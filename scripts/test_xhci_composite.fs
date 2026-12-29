@@ -1,4 +1,4 @@
-/// Composite USB HID through the real xHCI driver: scripts/test_xhci_composite.sh.
+/// Composite USB HID and storage through the real xHCI driver: scripts/test_xhci_composite.sh.
 module CompositeTest
 
 open System
@@ -81,7 +81,7 @@ let composite =
                          interfaceOf 5 1 3 0 0 @ hidOf asus @ endpointOf 0x89 3 64
                          reportAt 7 0x85 8 modul ])
         [ 0, media; 2, media; 3, media; 5, asus; 7, modul ]
-let fresh (d: Device) = { d with Requests = List() }
+let fresh (d: Device) = { d with Requests = List(); Wrappers = List() }
 let kbd, mou, scr1, scr2 = 7, 5, 13, 11 // device context index = 2 * endpoint + 1
 
 // ---------------------------------------------------------------------------
@@ -95,7 +95,7 @@ type Input =
     | Relative of int
     | Touch of device: int * phase: int * slot: int * x: int * y: int
 
-type Rig(hc: Controller, lane: Host.Channel, pads: Host.Channel) =
+type Rig(hc: Controller, lane: Host.Channel, pads: Host.Channel, msc: UsbMscPort) =
     let live = HashSet<struct (int * int)>()
     let held = HashSet<struct (int * int)>()
     let mutable stamp = 0L
@@ -127,6 +127,7 @@ type Rig(hc: Controller, lane: Host.Channel, pads: Host.Channel) =
     member _.Hc = hc
     member _.Lane = lane
     member _.Pads = pads
+    member _.Msc : UsbMscPort = msc
     member _.Send port dci report = hc.Complete (hc.SlotOf port) dci 1 report |> ignore
 
 /// The script runs whenever the driver is idle, up to its next yield.
@@ -140,8 +141,11 @@ let scenarioWith slots ports (classes: UsbClassBinding[]) name (before: Controll
     before hc
     let struct (_, tx, _) = endpointCreate 1024
     let struct (_, padTx, _) = endpointCreate 1024
-    let rig = Rig(hc, Host.channels.[int tx - 1], Host.channels.[int padTx - 1])
     // The driver makes storage, result, change, control and reply endpoints in turn.
+    let msc: UsbMscPort =
+        { Commands = (tx + 2L<sendendpoint>); Results = (int64 tx + 3L) * 1L<recvendpoint>
+          Changes = (int64 tx + 4L) * 1L<recvendpoint> }
+    let rig = Rig(hc, Host.channels.[int tx - 1], Host.channels.[int padTx - 1], msc)
     let control: UsbControlPort =
         { Commands = (tx + 5L<sendendpoint>); Results = (int64 tx + 6L) * 1L<recvendpoint> }
     let steps = (script rig control).GetEnumerator ()
@@ -163,6 +167,9 @@ let requests (d: Device) =
         | 0x81, 6 -> yield "report", s.Index
         | 0x21, 0x0B -> yield "protocol", s.Index
         | 0x21, 0x0A -> yield "idle", s.Index
+        | 0x21, 0xFF -> yield "reset", s.Index
+        | 0x02, 1 -> yield "clear", s.Index
+        | 0x80, 6 when s.Value >>> 8 = 3 -> yield "string", s.Value &&& 255
         | _ -> () ]
 let down, move, up, cancel = TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP, TOUCH_CANCEL
 
@@ -183,7 +190,7 @@ let released first second =
       Touch (second, cancel, 0, 32767, 0) ]
 let other = 97
 
-printfn "composite USB HID:"
+printfn "composite USB HID and storage:"
 actorCreate <- Actor.create
 
 let binding = fresh composite
@@ -495,24 +502,522 @@ scenario "interfaces of a kind share holds" (fun hc -> hc.Attach 1 two) (fun r _
         r.Expect "last release" [ Key (4, 0); Key (5, 0); Key (0xE1, 0); Button (0, 0); Relative 0 ]
     })
 
-// --- devices which are not, or not only, HID ----------------------------------
-let storageAt number = interfaceOf number 0 8 6 0x50 @ endpointOf 0x81 2 64 @ endpointOf 0x02 2 64
-let requestsOf d = requests d |> List.map fst |> List.distinct
-let storageFirst = device identity (configuration [ storageAt 0; keyboardAt 1 0x83 ]) []
-scenario "storage first keeps the device" (fun hc -> hc.Attach 1 storageFirst) (fun r _ ->
+/// Its last endpoint descriptor is cut short, though not its stated length.
+let cut = { fresh two with Configuration = Array.truncate (two.Configuration.Length - 3) two.Configuration }
+scenario "a short configuration is not completed from the last device's" (fun hc -> hc.Attach 1 (fresh two); hc.Attach 2 cut) (fun r _ ->
     seq {
-        check "bulk endpoints only" [ 3, 6; 4, 2 ] (r.Hc.Endpoints 1)
-        check "no HID requests" [ "configuration" ] (requestsOf storageFirst)
+        check "whole" [ 3, 7; 5, 7; 7, 7; 9, 7 ] (r.Hc.Endpoints 1)
+        check "cut" [ 3, 7; 5, 7; 7, 7 ] (r.Hc.Endpoints 2)
     })
-let storageLast = device identity (configuration [ reportAt 0 0x85 8 media; keyboardAt 1 0x83; storageAt 2; mouseAt 3 0x84 ]) [ 0, media ]
-scenario "HID first keeps the device" (fun hc -> hc.Attach 1 storageLast) (fun r _ ->
-    seq { check "interrupt endpoints only" [ kbd, 7; 9, 7 ] (r.Hc.Endpoints 1) })
+
+// ---------------------------------------------------------------------------
+// Bulk-only storage beside HID interfaces, in either order.
+// ---------------------------------------------------------------------------
+let storageOn number input output = interfaceOf number 0 8 6 0x50 @ endpointOf input 2 64 @ endpointOf output 2 64
+let bulkOut, bulkIn = 2, 17
+/// Runs as the device takes a read command, before any of its data.
+let mutable during : unit -> unit = ignore
+/// The data stage of the next read, if it is not the usual one.
+let mutable nextRead : Answer option = None
+/// The same for the next status stage, from the usual wrapper.
+let mutable nextStatus : (byte[] -> Answer) option = None
+let statusAnswer usual =
+    let now = nextStatus
+    nextStatus <- None
+    now |> Option.map (fun change -> change usual)
+let serialNumber (s: Setup) =
+    if s.Type = 0x80 && s.Request = 6 && s.Value >>> 8 = 3 then
+        let all = if s.Value &&& 255 = 0 then hex "04 03 09 04" else Array.append (hex "fe 03") (Array.create 252 7uy)
+        Some (Data (Array.truncate s.Length all))
+    else None
+let storageAnswer (wrapper: byte[]) =
+    if wrapper.[15] <> 0x28uy then None
+    else
+        let now = nextRead
+        nextRead <- None
+        during ()
+        now
+/// The interfaces of the composite device under other numbers. Storage has the
+/// highest endpoint, the lowest one, and a second protocol in an alternate setting.
+let mixedWith leading (special: Setup -> Answer option) (storage: byte[] -> Answer option) =
+    let hid =
+        [ keyboardAt 4 0x83
+          mouseAt 1 0x82
+          interfaceOf 5 0 3 0 0 @ hidOf asus @ endpointOf 0x04 3 64 @ endpointOf 0x86 3 64
+          reportAt 7 0x85 8 modul ]
+    let disk = storageOn 2 0x88 0x01 @ interfaceOf 2 1 8 6 0x62 @ endpointOf 0x89 2 64 @ endpointOf 0x09 2 64
+    let d =
+        device (Array.append (Array.truncate 16 identity) [| 1uy; 1uy |])
+            (configuration (if leading then disk :: hid else hid @ [ disk ])) [ 4, media; 1, media; 5, asus; 7, modul ]
+    { d with Special = (fun s -> match special s with Some a -> Some a | None -> serialNumber s); Storage = storage; Status = statusAnswer }
+let nothingSpecial (_: Setup) : Answer option = None
+let mixed leading = mixedWith leading nothingSpecial storageAnswer
+
+let drain (rx: RecvEndpoint) =
+    let records = Host.channels.[int rx - 1].Records
+    [ while records.Count > 0 do yield (records.Dequeue ()).[0] ]
+let answers (r: Rig) = drain r.Msc.Results
+/// Media generations the driver has announced, zero for none.
+let changes (r: Rig) = drain r.Msc.Changes
+let readAt (r: Rig) generation lba length =
+    let handle = bufAlloc length
+    for word in [ 2; generation; lba; 0; handle; 0; length; 0 ] do endpointTrySend r.Msc.Commands word |> ignore
+    handle
+let read r generation = readAt r generation 5 1024
+let outcome r handle = answers r, Memory.read (int64 (bufAtK (bufH handle) 0 1024)) 1024
+let fine = [ 0 ], blocks 5 1024
+let opcodes (d: Device) = [ for w in d.Wrappers -> int w.[15] ]
+let readiness = [ 0x00; 0x00; 0x25 ]
+let armed (r: Rig) port = [ for d in [ kbd; mou; scr1; scr2 ] do if (r.Hc.Armed (r.Hc.SlotOf port) d).IsSome then yield d ]
+let everything = [ kbd; mou; scr1; scr2 ]
+
+for leading in [ true; false ] do
+    let order = if leading then "storage before HID" else "HID before storage"
+    let d = mixed leading
+    scenario order (fun hc -> hc.Attach 1 d) (fun r _ ->
+        seq {
+            check "configured once, serial number last"
+                [ "configuration", 1; "protocol", 4; "idle", 4; "protocol", 1; "report", 5; "report", 7; "string", 0; "string", 1 ] (requests d)
+            check "all endpoints" [ bulkOut, 2; mou, 7; kbd, 7; scr2, 7; scr1, 7; bulkIn, 6 ] (r.Hc.Endpoints 1)
+            check "context entries" bulkIn (r.Hc.ContextEntries 1)
+            check "only asked if ready" readiness (opcodes d)
+            check "announced" [ 1 ] (changes r)
+            r.Expect "a mouse" [ Relative 1 ]
+            let first = holdAll r 1
+            yield ()
+            r.Expect "held" (held first other)
+            // Reports complete between the command and its data.
+            during <- fun () ->
+                during <- ignore
+                r.Send 1 scr1 (asusTouch (asusFinger true 0 3478 0) (asusFinger false 0 0 0))
+                r.Send 1 kbd (keys 0 [])
+            let handle = read r 1
+            yield ()
+            check "read" fine (outcome r handle)
+            r.Expect "input meanwhile"
+                [ Touch (first, up, 1, 32767, 32767); Touch (first, move, 0, 32767, 0); Key (4, 0) ]
+            // Around the bulk rings.
+            for i in 1 .. 70 do
+                let handle = read r 1
+                r.Send 1 kbd (keys 0 (if i &&& 1 = 1 then [ 5 ] else []))
+                yield ()
+                check "read" fine (outcome r handle)
+                r.Expect "key" [ Key (5, i &&& 1) ]
+            readAt r 2 5 1024 |> ignore
+            yield ()
+            check "another generation" [ 1 ] (answers r)
+            readAt r 1 999 1024 |> ignore
+            yield ()
+            check "past the end" [ 1 ] (answers r)
+            check "neither reaches the device" (readiness @ List.replicate 71 0x28) (opcodes d)
+            check "no change" [] (changes r)
+        })
+
+    scenario (order + ": a HID endpoint error stays its own") (fun hc -> hc.Attach 1 d) (fun r _ ->
+        seq {
+            r.Take () |> ignore
+            changes r |> ignore
+            let slot = r.Hc.SlotOf 1
+            let first = holdAll r 1
+            yield ()
+            r.Expect "held" (held first other)
+            for victim, address, code in [ kbd, 0x83, 4; mou, 0x82, 6; scr1, 0x86, 6; scr2, 0x85, 3 ] do
+                let owns event =
+                    match event with
+                    | Key _ -> victim = kbd
+                    | Button _ -> victim = mou
+                    | Touch (device, _, _, _, _) -> victim = (if device = first then scr1 else scr2)
+                    | _ -> false
+                r.Hc.Complete slot victim code [||] |> ignore
+                let handle = read r 1
+                yield ()
+                r.Expect "only its own holds end" (released first other |> List.filter owns)
+                check "halt cleared" ("clear", address) (List.last (requests d))
+                check "read" fine (outcome r handle)
+                holdAll r 1 |> ignore
+                yield ()
+                r.Expect "works again" (held first other |> List.filter (fun e -> owns e || e = Move (0, 5)))
+            // One that never works again is given up.
+            for _ in 1 .. 4 do
+                r.Hc.Complete slot mou 6 [||] |> ignore
+                yield ()
+            r.Expect "mouse gone" [ Button (0, 0); Relative 0 ]
+            check "others armed" [ kbd; scr1; scr2 ] (armed r 1)
+            let handle = read r 1
+            yield ()
+            check "read" fine (outcome r handle)
+            check "same media" [] (changes r)
+            check "same slot" slot (r.Hc.SlotOf 1)
+            r.Hc.Detach 1
+            yield ()
+            r.Expect "the rest ends once" (released first other |> List.filter (fun e -> e <> Button (0, 0)))
+            check "removed" [ 0 ] (changes r)
+            check "quiet" true r.Quiet
+            check "drivers closed" 0 actorsOpen
+        })
+
+    scenario (order + ": unplugged during a read, and back") (fun hc -> hc.Attach 1 (mixed leading)) (fun r _ ->
+        seq {
+            for generation in 1 .. 3 do
+                check "announced" [ generation ] (changes r)
+                r.Expect "a mouse" [ Relative 1 ]
+                let first = holdAll r 1
+                yield ()
+                r.Expect "held" (held first other)
+                during <- fun () ->
+                    during <- ignore
+                    r.Hc.Detach 1
+                read r generation |> ignore
+                yield ()
+                check "failed once" [ 1 ] (answers r)
+                check "removed once" [ 0 ] (changes r)
+                r.Expect "released once" (released first other @ [ Relative 0 ])
+                check "retired" -1 (r.Hc.SlotOf 1)
+                check "drivers closed" 0 actorsOpen
+                r.Hc.Attach 1 (mixed leading)
+                yield ()
+                read r generation |> ignore
+                yield ()
+                check "the old generation is no use" [ 1 ] (answers r)
+                let handle = read r (generation + 1)
+                yield ()
+                check "read" fine (outcome r handle)
+        })
+
+    // One interface which cannot be set up. The serial number stalls endpoint 0.
+    let screenAnswers answer = fun (s: Setup) -> if s.Type = 0x81 && s.Index = 5 then Some answer else None
+    let noSerial (s: Setup) = if s.Type = 0x80 && s.Value >>> 8 = 3 then Some Stall else None
+    for what, special, unavailable, hids, generation in
+        [ "screen descriptor is malformed", screenAnswers (Data (Array.truncate 60 asus)), 0, [ kbd; mou; scr2 ], 1
+          "screen never answers", screenAnswers Silent, 0, [ kbd; mou; scr2 ], 1
+          "no bandwidth for a screen", nothingSpecial, 1 <<< scr1, [ kbd; mou; scr2 ], 1
+          "no bandwidth for storage", nothingSpecial, 1 <<< bulkIn, everything, 0
+          "no serial number", noSerial, 0, everything, 1 ] do
+        scenario (order + ": " + what) (fun hc -> hc.Unavailable <- unavailable; hc.Attach 1 (mixedWith leading special storageAnswer)) (fun r _ ->
+            seq {
+                check "HID" hids (armed r 1)
+                check "storage" [ generation ] (changes r)
+                r.Take () |> ignore
+                let handle = read r 1
+                r.Send 1 kbd (keys 0 [ 4 ])
+                yield ()
+                if generation = 1 then check "read" fine (outcome r handle) else check "no read" [ 1 ] (answers r)
+                r.Expect "key" [ Key (4, 1) ]
+            })
+
+scenario "a HID endpoint error waits for its turn, storage does not" (fun hc -> hc.Attach 1 (mixed false)) (fun r _ ->
+    seq {
+        r.Take () |> ignore
+        let first = holdAll r 1
+        yield ()
+        r.Expect "held" (held first other)
+        r.Lane.Room <- 0
+        r.Send 1 kbd (keys 0 [ 4; 6 ])
+        r.Hc.Complete (r.Hc.SlotOf 1) scr1 4 [||] |> ignore
+        let handle = read r 1
+        yield ()
+        check "read" fine (outcome r handle)
+        r.Lane.Room <- 1000
+        yield ()
+        r.Expect "in order" [ Key (6, 1); Touch (first, cancel, 0, 0, 0); Touch (first, cancel, 1, 32767, 32767) ]
+        check "all armed" everything (armed r 1)
+    })
+
+/// Bulk-Only Transport 5.3.4 on interface 2, endpoints 0x88 and 0x01, whatever
+/// halted. Each endpoint gets the one command its state allows, and only the bulk
+/// pair is configured again.
+let recovery inHalted outHalted =
+    let request kind number index = Requested { Type = kind; Request = number; Value = 0; Index = index; Length = 0 }
+    let pair = (1 <<< bulkIn) ||| (1 <<< bulkOut)
+    [ EndpointCommand ((if inHalted then 14 else 15), bulkIn)
+      EndpointCommand ((if outHalted then 14 else 15), bulkOut)
+      request 0x21 0xFF 2
+      request 0x02 1 0x88
+      request 0x02 1 0x01
+      Configured (pair, pair ||| 1) ]
+/// Without the commands that revive endpoint 0 after it stalls.
+let steps (r: Rig) = [ for s in r.Hc.Steps do match s with EndpointCommand (_, 1) -> () | _ -> yield s ]
+/// The usual status wrapper with some bits of one byte inverted.
+let flipped at mask = fun (usual: byte[]) -> Data (Array.mapi (fun i b -> if i = at then b ^^^ mask else b) usual)
+
+/// Runs as the device takes a control request.
+let mutable duringRequest : Setup -> unit = ignore
+let watched (s: Setup) : Answer option =
+    duringRequest s
+    None
+/// What goes wrong, how, and whether bulk IN or bulk OUT halts.
+let faults : (string * (Rig -> unit) * bool * bool) list =
+    let data answer = fun (_: Rig) -> nextRead <- Some answer
+    let status change = fun (_: Rig) -> nextStatus <- Some change
+    [ "data stage stalls", data Stall, true, false
+      "data stage breaks off", data (Broken 4), true, false
+      "data stage is short, status good", data (Data (Array.zeroCreate 512)), false, false
+      "status stage stalls", status (fun _ -> Stall), true, false
+      "status stage breaks off", status (fun _ -> Broken 4), true, false
+      // Every transfer succeeds from here on, except for the last.
+      "status has a bad signature", status (flipped 0 1uy), false, false
+      "status is of another command", status (flipped 4 1uy), false, false
+      "status is a phase error", status (flipped 12 2uy), false, false
+      "status has a residue", status (flipped 8 1uy), false, false
+      "status is short", status (fun usual -> Data (Array.truncate 12 usual)), false, false
+      "command stage stalls", (fun r -> r.Hc.Halt (r.Hc.SlotOf 1) bulkOut), false, true ]
+
+for leading in [ true; false ] do
+    let faulty = mixedWith leading watched storageAnswer
+    scenario (sprintf "a failed read costs neither storage nor HID (storage first: %b)" leading) (fun hc -> hc.Attach 1 faulty) (fun r _ ->
+        seq {
+            r.Take () |> ignore
+            changes r |> ignore
+            let slot = r.Hc.SlotOf 1
+            let first = holdAll r 1
+            yield ()
+            r.Expect "held" (held first other)
+            let rings () = r.Hc.Ring slot bulkIn, r.Hc.Ring slot bulkOut
+            let before = rings ()
+            let pages = Memory.livePages ()
+            // Often enough for the bulk rings to wrap, in either cycle state. An
+            // even number of rounds takes the moving contact back to its start.
+            let rounds = 8
+            for round in 1 .. rounds do
+                for i, (what, inject, inHalted, outHalted) in List.indexed faults do
+                    // A held contact moves in the middle of the recovery.
+                    let x = if (round * faults.Length + i) &&& 1 = 1 then 3478 else 0
+                    duringRequest <- fun s ->
+                        if s.Type = 0x21 && s.Request = 0xFF then
+                            r.Send 1 scr1 (asusTouch (asusFinger true 0 x 0) (asusFinger true 1 3478 3478))
+                    r.Hc.Steps.Clear ()
+                    inject r
+                    read r 1 |> ignore
+                    yield ()
+                    duringRequest <- ignore
+                    check (what + ": failed once") [ 1 ] (answers r)
+                    check (what + ": recovery") (recovery inHalted outHalted) (steps r)
+                    r.Expect (what + ": the contact moved") [ Touch (first, move, 0, (if x = 0 then 0 else 32767), 0) ]
+                    check (what + ": all armed") everything (armed r 1)
+                    let handle = read r 1
+                    yield ()
+                    check (what + ": next read") fine (outcome r handle)
+                    check (what + ": nothing more to recover") 6 (steps r).Length
+            check "no invalid command" [] (List.ofSeq r.Hc.Invalid)
+            check "same rings" before (rings ())
+            // Every read has a buffer of one page, which the host never frees.
+            check "no memory kept" (pages + 2 * rounds * faults.Length) (Memory.livePages ())
+            check "same media" [] (changes r)
+            check "same slot" slot (r.Hc.SlotOf 1)
+            // The contacts were held all along and still end once.
+            r.Hc.Detach 1
+            yield ()
+            r.Expect "released" (released first other @ [ Relative 0 ])
+            check "quiet" true r.Quiet
+        })
+
+/// Refused once, at each step of the recovery from a stalled data stage. What
+/// comes after the refusal must not happen.
+let mutable refused : Setup -> bool = fun _ -> false
+let refusingOnce (s: Setup) =
+    if refused s then
+        refused <- fun _ -> false
+        Some Stall
+    else None
+for what, refuse, reached in
+    [ "resetting bulk IN", (fun (hc: Controller) -> hc.Refuse.[14] <- 19), 1
+      "stopping bulk OUT", (fun hc -> hc.Refuse.[15] <- 19), 2
+      "the class reset", (fun _ -> refused <- fun s -> s.Type = 0x21 && s.Request = 0xFF), 3
+      "clearing bulk IN", (fun _ -> refused <- fun s -> s.Type = 0x02 && s.Index = 0x88), 4
+      "clearing bulk OUT", (fun _ -> refused <- fun s -> s.Type = 0x02 && s.Index = 0x01), 5
+      "configuring the pair", (fun hc -> hc.Unavailable <- 1 <<< bulkIn), 6 ] do
+    let d = mixedWith true refusingOnce storageAnswer
+    scenario ("recovery fails at " + what + ": storage goes, HID stays") (fun hc -> hc.Attach 1 d) (fun r _ ->
+        seq {
+            r.Take () |> ignore
+            changes r |> ignore
+            let slot = r.Hc.SlotOf 1
+            let first = holdAll r 1
+            yield ()
+            r.Expect "held" (held first other)
+            r.Hc.Steps.Clear ()
+            refuse r.Hc
+            nextRead <- Some Stall
+            read r 1 |> ignore
+            yield ()
+            check "failed once" [ 1 ] (answers r)
+            check "removed" [ 0 ] (changes r)
+            check "no step after the refusal" (List.truncate reached (recovery true false)) (steps r)
+            check "no invalid command" [] (List.ofSeq r.Hc.Invalid)
+            r.Expect "no input" []
+            check "all armed" everything (armed r 1)
+            check "same slot" slot (r.Hc.SlotOf 1)
+            read r 1 |> ignore
+            yield ()
+            check "refused" [ 1 ] (answers r)
+            check "without asking the device" (readiness @ [ 0x28 ]) (opcodes d)
+            r.Send 1 scr1 (asusTouch (asusFinger true 0 3478 0) (asusFinger true 1 3478 3478))
+            yield ()
+            r.Expect "the contact still moves" [ Touch (first, move, 0, 32767, 0) ]
+            // Only a reset of the port returns it, here after a HID error.
+            r.Hc.Unavailable <- 0
+            r.Hc.Complete slot kbd 4 [||] |> ignore
+            yield ()
+            check "new media" [ 2 ] (changes r)
+            r.Take () |> ignore
+            let handle = read r 2
+            yield ()
+            check "read" fine (outcome r handle)
+        })
+
+let speechless = mixedWith true (fun s -> if s.Type = 0x02 && s.Index = 0x88 then Some Silent else None) storageAnswer
+scenario "recovery which is never answered resets the device" (fun hc -> hc.Attach 1 speechless) (fun r _ ->
+    seq {
+        r.Take () |> ignore
+        changes r |> ignore
+        let first = holdAll r 1
+        yield ()
+        r.Expect "held" (held first other)
+        nextStatus <- Some (flipped 0 1uy)
+        read r 1 |> ignore
+        yield ()
+        check "failed once" [ 1 ] (answers r)
+        check "new media" [ 0; 2 ] (changes r)
+        r.Expect "bound again" (released first other @ [ Relative 0; Relative 1 ])
+        let handle = read r 2
+        yield ()
+        check "read" fine (outcome r handle)
+    })
+
+let stubborn = mixedWith false (fun s -> if s.Type = 0x21 && s.Request = 0xFF then Some Stall else None) storageAnswer
+scenario "storage which cannot recover goes alone" (fun hc -> hc.Attach 1 stubborn) (fun r _ ->
+    seq {
+        r.Take () |> ignore
+        changes r |> ignore
+        let first = holdAll r 1
+        yield ()
+        r.Expect "held" (held first other)
+        nextRead <- Some Stall
+        read r 1 |> ignore
+        yield ()
+        check "failed once" [ 1 ] (answers r)
+        check "removed" [ 0 ] (changes r)
+        read r 1 |> ignore
+        yield ()
+        check "refused" [ 1 ] (answers r)
+        check "without asking the device" (readiness @ [ 0x28 ]) (opcodes stubborn)
+        r.Expect "no input" []
+        // Without storage to spare, a HID error resets the port, which returns it.
+        r.Hc.Complete (r.Hc.SlotOf 1) kbd 4 [||] |> ignore
+        yield ()
+        r.Expect "bound again" (released first other @ [ Relative 0; Relative 1 ])
+        check "new media" [ 2 ] (changes r)
+        let handle = read r 2
+        yield ()
+        check "read" fine (outcome r handle)
+    })
+
+let emptyReader = mixedWith true nothingSpecial (fun wrapper -> if wrapper.[15] = 0x25uy then Some Stall else None)
+scenario "a card reader without a card does not disturb HID" (fun hc -> hc.Attach 1 emptyReader) (fun r _ ->
+    seq {
+        check "no media" [ 0 ] (changes r)
+        r.Take () |> ignore
+        let first = holdAll r 1
+        yield ()
+        r.Expect "held" (held first other)
+        check "asked once" readiness (opcodes emptyReader)
+    })
+
+scenario "storage which never answers still resets the device" (fun hc -> hc.Attach 1 (mixed true)) (fun r _ ->
+    seq {
+        r.Take () |> ignore
+        changes r |> ignore
+        let first = holdAll r 1
+        yield ()
+        r.Expect "held" (held first other)
+        nextRead <- Some Silent
+        read r 1 |> ignore
+        yield ()
+        check "failed once" [ 1 ] (answers r)
+        check "new media" [ 0; 2 ] (changes r)
+        r.Expect "bound again" (released first other @ [ Relative 0; Relative 1 ])
+        let handle = read r 2
+        yield ()
+        check "read" fine (outcome r handle)
+    })
+
+scenario "the same media after a controller reset" (fun hc -> hc.Attach 1 (mixed false)) (fun r control ->
+    seq {
+        r.Take () |> ignore
+        changes r |> ignore
+        let first = holdAll r 1
+        yield ()
+        r.Expect "held" (held first other)
+        endpointTrySend control.Commands USB_CONTROLLER_RESET |> ignore
+        yield ()
+        r.Expect "bound again" (released first other @ [ Relative 0; Relative 1 ])
+        let handle = read r 1
+        yield ()
+        check "read" fine (outcome r handle)
+        check "same media" [] (changes r)
+    })
+
+let contested =
+    device identity
+        (configuration [ keyboardAt 0 0x83
+                         interfaceOf 5 0 3 0 0 @ hidOf asus @ endpointOf 0x02 3 64 @ endpointOf 0x89 3 64
+                         storageOn 1 0x83 0x04 // an endpoint of the keyboard
+                         storageOn 6 0x81 0x02 // one the screen has, though unused
+                         storageOn 0 0x81 0x06 // the keyboard's number
+                         storageOn 2 0x85 0x04
+                         mouseAt 4 0x85        // an endpoint of the storage
+                         storageOn 3 0x87 0x06 ]) [ 5, asus ]
+scenario "storage and HID never share an endpoint or a number" (fun hc -> hc.Attach 1 contested) (fun r _ ->
+    seq {
+        check "requests" [ "configuration", 1; "protocol", 0; "idle", 0; "report", 5 ] (requests contested)
+        check "endpoints" [ kbd, 7; 8, 2; 11, 6; 19, 7 ] (r.Hc.Endpoints 1)
+        check "announced" [ 1 ] (changes r)
+    })
+
+scenario "one storage per controller, HID on every device" (fun hc -> hc.Attach 1 (mixed true); hc.Attach 2 (mixed true)) (fun r _ ->
+    seq {
+        check "first" [ 1 ] (changes r)
+        check "second has HID only" [ mou, 7; kbd, 7; scr2, 7; scr1, 7 ] (r.Hc.Endpoints 2)
+        r.Take () |> ignore
+        r.Hc.Detach 1
+        yield ()
+        check "removed" [ 0 ] (changes r)
+        r.Send 2 kbd (keys 0 [ 4 ])
+        yield ()
+        r.Expect "key" [ Key (4, 1) ]
+    })
+
+// --- devices which are not HID, or not for this driver --------------------------
+let storageAt number = storageOn number 0x81 0x02
+let requestsOf d = requests d |> List.map fst |> List.distinct
+let alone = { device identity (configuration [ storageAt 0 ]) [] with Storage = storageAnswer; Status = statusAnswer }
+scenario "storage alone has its port reset" (fun hc -> hc.Attach 1 alone) (fun r _ ->
+    seq {
+        check "announced" [ 1 ] (changes r)
+        nextRead <- Some Stall
+        read r 1 |> ignore
+        yield ()
+        check "failed once" [ 1 ] (answers r)
+        check "new media" [ 0; 2 ] (changes r)
+        check "no recovery in place" [ "configuration" ] (requestsOf alone)
+        check "asked again" (readiness @ [ 0x28 ] @ readiness) (opcodes alone)
+        // The same for a bad status wrapper, although every transfer succeeded.
+        nextStatus <- Some (flipped 0 1uy)
+        read r 2 |> ignore
+        yield ()
+        check "failed once" [ 1 ] (answers r)
+        check "new media" [ 0; 3 ] (changes r)
+        check "no recovery in place" [ "configuration" ] (requestsOf alone)
+        let handle = read r 3
+        yield ()
+        check "read" fine (outcome r handle)
+    })
 let unusableFirst = device identity (configuration [ reportAt 0 0x85 8 media; storageAt 2 ]) [ 0, media ]
 scenario "an unusable HID interface does not hide storage" (fun hc -> hc.Attach 1 unusableFirst) (fun r _ ->
     seq { check "bulk endpoints" [ 3, 6; 4, 2 ] (r.Hc.Endpoints 1) })
 
 let camera =
-    device identity (configuration [ keyboardAt 0 0x83; interfaceOf 1 0 0x0E 1 0 @ endpointOf 0x81 3 16 ]) []
+    device identity (configuration [ keyboardAt 0 0x83; interfaceOf 1 0 0x0E 1 0 @ endpointOf 0x81 3 16; storageOn 2 0x85 0x02 ]) []
 let struct (_, noticeTx, noticeRx) = endpointCreate 16
 scenarioWith 8 4 [| { Class = 0x0E; Subclass = 1; Protocol = -1; NoticePort = noticeTx } |]
     "a class driver takes the whole device" (fun hc -> hc.Attach 1 camera) (fun r _ ->
@@ -521,6 +1026,7 @@ scenarioWith 8 4 [| { Class = 0x0E; Subclass = 1; Protocol = -1; NoticePort = no
         check "no HID requests" [ "configuration" ] (requestsOf camera)
         check "HID endpoint is not polled" None (r.Hc.Armed (r.Hc.SlotOf 1) kbd)
         check "no input" [] (r.Take ())
+        check "storage is not asked" ([ 0 ], []) (changes r, opcodes camera)
     })
 
 /// 045e:028e, interface 0 of the configuration in user/win/xinput/tests/usb.fsx.
@@ -547,4 +1053,4 @@ scenario "a gamepad beside a composite device" (fun hc -> hc.Attach 1 pad; hc.At
         r.Expect "keyboard" [ Key (4, 1) ]
     })
 
-printfn "PASS: composite USB HID, %d checks" checks
+printfn "PASS: composite USB HID and storage, %d checks" checks
