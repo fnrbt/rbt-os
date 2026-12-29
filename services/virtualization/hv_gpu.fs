@@ -141,6 +141,37 @@ let private vgNegotiateFeatures (s: VgState) (guestFeatures: uint64) =
         s.Virgl <- None
     negotiated
 
+// The 2D and 3D engines share one resource id space, one resource count and
+// one host memory quota, whichever engine holds the allocation.
+let private vgVirgl (s: VgState) = if s.VirglEnabled then s.Virgl else None
+
+let private vgRoute (s: VgState) (q: KPtr) typ =
+    let id = kRd32 q 24<bytes>
+    let owned = id <> 0 && not (kIsNull (vgFind s id))
+    HvGpuVirgl.routeResource typ (uint32 id) owned (vgVirgl s)
+
+let private vgCount2D (s: VgState) =
+    let mutable n = 0
+    for i = 0 to vgResourceCount - 1 do
+        if (kStruct<VgResource> (vgResource s i)).Id <> 0 then n <- n + 1
+    n
+
+let private vgCount3D (s: VgState) =
+    match vgVirgl s with
+    | Some vs -> HvGpuVirgl.activeResourceCount vs
+    | None -> 0
+
+let private vgHostUsed (s: VgState) =
+    match vgVirgl s with
+    | Some vs -> s.HostBytes + int (HvGpuVirgl.hostBytesUsed vs) * 1<bytes>
+    | None -> s.HostBytes
+
+// The control queue's DMA ticket is going away; 3D backing was checked under it.
+let private vgDropVirglBacking (s: VgState) =
+    match s.Virgl with
+    | Some vs -> HvGpuVirgl.dropAllBacking vs
+    | None -> ()
+
 let private vgIsVirglCmd (typ: int) =
     typ = HvGpuVirgl.VIRTIO_GPU_CMD_GET_CAPSET_INFO
     || typ = HvGpuVirgl.VIRTIO_GPU_CMD_GET_CAPSET
@@ -159,7 +190,19 @@ let private vgSubmitVirgl (s: VgState) (q: KPtr) (len: int<bytes>) =
             while i < reqLen do
                 req.[i] <- byte (kRd8 q (i * 1<bytes>) &&& 0xFF)
                 i <- i + 1
-            let resp = HvGpuVirgl.processControl vs req None
+            let bq = s.Ctrl
+            // Lent for this call only. Backing serves both transfer directions,
+            // so attaching it needs both rights.
+            let dma : HvGpuVirgl.VirglDma =
+                { Check = fun address length ->
+                      bqRange bq GuestDmaDirection.GuestDmaReadWrite (guestIOVA address) (length * 1L<bytes>)
+                  Transfer = fun toHost pixels walk ->
+                      let direction =
+                          if toHost then GuestDmaDirection.GuestDmaRead else GuestDmaDirection.GuestDmaWrite
+                      bqTransferArray bq direction pixels walk
+                  SharedResources = vgCount2D s
+                  SharedBytes = int64 s.HostBytes }
+            let resp = HvGpuVirgl.processControl vs req (Some dma)
             let copyLen = min resp.Length (int vgMaxResponse)
             let mutable j = 0
             while j < copyLen do
@@ -179,7 +222,8 @@ let private vgCreate (s: VgState) (q: KPtr) =
     else
         let n = vgPageCount (w * h * 4<bytes>)
         let slot = vgFind s 0
-        if kIsNull slot || s.HostBytes + n * 4096<bytes> > vgHostLimit then vgOom
+        if kIsNull slot || vgCount2D s + vgCount3D s >= vgResourceCount ||
+           vgHostUsed s + n * 4096<bytes> > vgHostLimit then vgOom
         else
             let p = pageAllocContiguousK n
             if kIsNull p then vgOom
@@ -207,7 +251,7 @@ let private vgAttach (s: VgState) (q: KPtr) (len: int<bytes>) =
         let mutable e = kStruct<VgResource> p
         let pages = vgAttachPages n
         if not (kIsNull e.Entries) then vgErr
-        elif s.HostBytes + pages * 4096<bytes> > vgHostLimit then vgOom
+        elif vgHostUsed s + pages * 4096<bytes> > vgHostLimit then vgOom
         else
             let entries = pageAllocContiguousK pages
             if kIsNull entries then vgOom
@@ -586,36 +630,46 @@ let private vgControl (s: VgState) (q: KPtr) (len: int<bytes>) =
             vgDisplayInfo s
             responseLen <- 408<bytes>
             0x1101
-        elif typ = 0x0101 && len >= 40<bytes> then vgCreate s q
+        elif typ = 0x0101 && len >= 40<bytes> then
+            match vgRoute s q typ with
+            | HvGpuVirgl.VirglRoute.Route2D -> vgCreate s q
+            | _ -> vgInvalidResource
         elif s.VirglEnabled && vgIsVirglCmd typ then
-            let vrc, vlen = vgSubmitVirgl s q len
-            responseLen <- vlen
-            vrc
-        elif typ = 0x0102 && len >= 32<bytes> then
-            let id = kRd32 q 24<bytes>
-            let p = vgGet s id
-            if kIsNull p then
-                match s.Virgl with
-                | Some vs when s.VirglEnabled -> HvGpuVirgl.handleResourceUnref vs (uint32 id)
-                | _ -> vgInvalidResource
+            let shadows =
+                typ = HvGpuVirgl.VIRTIO_GPU_CMD_RESOURCE_CREATE_3D && len >= 72<bytes> &&
+                (match vgRoute s q typ with
+                 | HvGpuVirgl.VirglRoute.Route3D -> false
+                 | _ -> true)
+            if shadows then vgInvalidResource
             else
-                if id = s.CursorId then
-                    let old = vgCursorBox s
-                    s.CursorId <- 0
-                    s.Damage <- vgUnion s.Damage old
-                if id = s.ScanId then vgDisableScanout s
-                vgUnref s p
-                vgOk
+                let vrc, vlen = vgSubmitVirgl s q len
+                responseLen <- vlen
+                vrc
+        elif (typ = 0x0102 || typ = 0x0106 || typ = 0x0107) && len >= 32<bytes> then
+            match vgRoute s q typ with
+            | HvGpuVirgl.VirglRoute.RouteInvalid -> vgInvalidResource
+            | HvGpuVirgl.VirglRoute.Route3D ->
+                let vrc, vlen = vgSubmitVirgl s q len
+                responseLen <- vlen
+                vrc
+            | HvGpuVirgl.VirglRoute.Route2D ->
+                let id = kRd32 q 24<bytes>
+                let p = vgGet s id
+                if typ = 0x0106 then vgAttach s q len
+                elif typ = 0x0107 then
+                    vgDetach s p
+                    vgOk
+                else
+                    if id = s.CursorId then
+                        let old = vgCursorBox s
+                        s.CursorId <- 0
+                        s.Damage <- vgUnion s.Damage old
+                    if id = s.ScanId then vgDisableScanout s
+                    vgUnref s p
+                    vgOk
         elif typ = 0x0103 && len >= 48<bytes> then vgSetScanout s q
         elif typ = 0x0104 && len >= 48<bytes> then vgFlush s q
         elif typ = 0x0105 && len >= 56<bytes> then vgTransfer s q
-        elif typ = 0x0106 && len >= 32<bytes> then vgAttach s q len
-        elif typ = 0x0107 && len >= 32<bytes> then
-            let p = vgGet s (kRd32 q 24<bytes>)
-            if kIsNull p then vgInvalidResource
-            else
-                vgDetach s p
-                vgOk
         elif typ = 0x010A && len >= 32<bytes> then
             if kRd32 q 24<bytes> <> 0 then vgInvalidScanout
             else
@@ -884,6 +938,7 @@ let private vgReset (s: VgState) =
     for i = 0 to vgResourceCount - 1 do
         let p = vgResource s i
         if (kStruct<VgResource> p).Id <> 0 then vgUnref s p
+    vgDropVirglBacking s
     kZero s.Ctrl (2 * BQ_SIZE * 1<bytes>)
     s.ScanId <- 0
     s.Scan <- vgEmpty
@@ -959,7 +1014,9 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
                         let q = kRd64 payload 0<bytes>
                         let n = kRd64 payload 8<bytes>
                         if n > 0L && n <= int64 vgQueueMax then
-                            if q = 0L then bqSetup s.Ctrl m
+                            if q = 0L then
+                                vgDropVirglBacking s
+                                bqSetup s.Ctrl m
                             elif q = 1L then bqSetup s.Cursorq m
                     msgRelease m
                 elif vioIsPauseControl x then paused <- vioBackendPause up slot paused x
@@ -979,6 +1036,7 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
                     let q = x &&& 0xFF
                     if q = 0 then
                         ctrl <- false
+                        vgDropVirglBacking s
                         kZero s.Ctrl (BQ_SIZE * 1<bytes>)
                     elif q = 1 then
                         cursor <- false

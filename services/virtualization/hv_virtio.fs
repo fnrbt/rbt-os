@@ -610,6 +610,47 @@ let bqCopy (bq: KPtr) (iova: GuestIOVA) (buf: KPtr) (len: int<bytes>) (direction
             bqLeave dma
             ok
 
+// Validate one span of a managed-array transfer, leaf by leaf, moving its
+// bytes only when commit is set. Host pointers never outlive one leaf and the
+// array is reopened by index, so a collection may move it.
+let private bqArraySpan (dma: BqDma) (direction: GuestDmaDirection) (data: byte[]) (commit: bool) (address: int64) (offset: int) (count: int) : bool =
+    if address < 0L || offset < 0 || count <= 0 || offset > data.Length - count ||
+       int64 count - 1L > 0x7FFFFFFFFFFFFFFFL - address then false
+    else
+        let mutable moved = 0
+        let mutable valid = true
+        while moved < count && valid do
+            let at = guestIOVA (address + int64 moved)
+            let n = int (min (int64 (count - moved) * 1L<bytes>) (bqSpan dma at))
+            let p = bqLeaf dma direction at (int64 n * 1L<bytes>)
+            if kIsNull p then valid <- false
+            else
+                if commit then
+                    if direction = dmaWrite then kCopyArrayBytes p data (offset + moved) n
+                    else
+                        let mutable i = 0
+                        while i < n do
+                            data.[offset + moved + i] <- byte (kRd8 p (i * 1<bytes>))
+                            i <- i + 1
+                moved <- moved + n
+        valid
+
+// Batched bqCopy between guest memory and one managed array. walk must yield
+// the same (IOVA, array offset, length) spans on both calls and stop when the
+// visitor returns false. Every leaf is checked before the first byte moves,
+// under the one scope that also covers the copy.
+let bqTransferArray (bq: KPtr) (direction: GuestDmaDirection) (data: byte[]) (walk: (int64 -> int -> int -> bool) -> bool) : bool =
+    if direction <> dmaRead && direction <> dmaWrite then false
+    else
+        let dma = bqEnter (bqTicket bq) direction
+        if dma.View = noGuestDmaView then false
+        else
+            let ok =
+                walk (fun address offset count -> bqArraySpan dma direction data false address offset count) &&
+                walk (fun address offset count -> bqArraySpan dma direction data true address offset count)
+            bqLeave dma
+            ok
+
 let bqRead (bq: KPtr) (iova: GuestIOVA) (n: int) =
     if n <> 1 && n <> 2 && n <> 4 && n <> 8 then struct (false, 0L)
     else

@@ -30,7 +30,10 @@ let VIRTIO_GPU_FLAG_FENCE = 1u
 let VIRTIO_GPU_MAX_DEBUG_NAME = 64
 
 // Control command types
+let VIRTIO_GPU_CMD_RESOURCE_CREATE_2D = 0x0101
 let VIRTIO_GPU_CMD_RESOURCE_UNREF = 0x0102
+let VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING = 0x0106
+let VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING = 0x0107
 let VIRTIO_GPU_CMD_GET_CAPSET_INFO = 0x0108
 let VIRTIO_GPU_CMD_GET_CAPSET = 0x0109
 
@@ -64,6 +67,9 @@ let VIRTIO_GPU_CTX_DESTROY_SIZE = 24
 let VIRTIO_GPU_CTX_RESOURCE_SIZE = 32
 let VIRTIO_GPU_RESOURCE_CREATE_3D_SIZE = 72
 let VIRTIO_GPU_RESOURCE_UNREF_SIZE = 32
+let VIRTIO_GPU_ATTACH_BACKING_HDR_SIZE = 32
+let VIRTIO_GPU_MEM_ENTRY_SIZE = 16
+let VIRTIO_GPU_DETACH_BACKING_SIZE = 32
 let VIRTIO_GPU_TRANSFER_3D_SIZE = 72
 let VIRTIO_GPU_SUBMIT_3D_HDR_SIZE = 32
 
@@ -140,7 +146,6 @@ let VIRGL_OBJECT_MAX = 15
 
 let VIRGL_MAX_COLOR_BUFS = 8
 let VIRGL_MAX_VIEWPORTS = 16
-let VIRGL_MAX_PRIM_MODE = 14u
 
 // Clear buffer bitmask
 let PIPE_CLEAR_DEPTH = 1u
@@ -162,6 +167,7 @@ let defaultMaxArraySize = 64
 let defaultMaxLevels = 13
 let defaultMaxHostBytes = 96L * 1024L * 1024L
 let defaultMaxCmdBufBytes = 256 * 1024
+let defaultMaxBackingEntries = 16384
 let private maxMsaaSamples = 16u
 let private bytesPerPixel = 4
 let private elementBytes target = if target = PIPE_BUFFER then 1 else bytesPerPixel
@@ -323,6 +329,20 @@ type VirglCapsetInfo =
       MaxVersion: uint32
       MaxSize: uint32 }
 
+// Guest memory access and device-wide usage lent for one processControl call.
+// The engine never stores this record or any of its callbacks.
+//   Check iova length: the whole range is DMA-accessible to the device.
+//   Transfer toHost pixels walk: run walk with a visitor taking spans of
+//     (guest IOVA, byte offset in pixels, length). walk is deterministic and
+//     may be run twice, to check every span before any byte moves.
+//   SharedResources/SharedBytes: 2D resources and host bytes that count
+//     against the same device quotas.
+type VirglDma =
+    { Check: int64 -> int64 -> bool
+      Transfer: bool -> byte[] -> ((int64 -> int -> int -> bool) -> bool) -> bool
+      SharedResources: int
+      SharedBytes: int64 }
+
 type VirglLimits =
     { MaxContexts: int
       MaxResources: int
@@ -469,6 +489,30 @@ let encodeResourceUnref (resourceId: uint32) (fenceId: uint64) : byte[] =
     writeU32Le buf 24 resourceId
     buf
 
+// pairs is flattened: guest IOVA, byte length, guest IOVA, byte length, ...
+let encodeResourceAttachBacking (resourceId: uint32) (pairs: int64[]) (fenceId: uint64) : byte[] =
+    let count = pairs.Length / 2
+    let buf =
+        encodeHeaderOnly
+            VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING
+            0u
+            fenceId
+            (VIRTIO_GPU_ATTACH_BACKING_HDR_SIZE + count * VIRTIO_GPU_MEM_ENTRY_SIZE)
+    writeU32Le buf 24 resourceId
+    writeU32Le buf 28 (uint32 count)
+    let mutable i = 0
+    while i < count do
+        let at = VIRTIO_GPU_ATTACH_BACKING_HDR_SIZE + i * VIRTIO_GPU_MEM_ENTRY_SIZE
+        writeU64Le buf at (uint64 pairs.[i * 2])
+        writeU32Le buf (at + 8) (uint32 pairs.[i * 2 + 1])
+        i <- i + 1
+    buf
+
+let encodeResourceDetachBacking (resourceId: uint32) (fenceId: uint64) : byte[] =
+    let buf = encodeHeaderOnly VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING 0u fenceId VIRTIO_GPU_DETACH_BACKING_SIZE
+    writeU32Le buf 24 resourceId
+    buf
+
 let encodeTransfer3D
     (cmdType: int)
     (ctxId: uint32)
@@ -579,7 +623,10 @@ type VirglResource =
       mutable NrSamples: uint32
       mutable Flags: uint32
       mutable TotalBytes: int64
-      mutable Pixels: byte[] }
+      mutable Pixels: byte[]
+      // Owned (guest IOVA, length) pairs; empty when no backing is attached.
+      mutable Backing: int64[]
+      mutable BackingBytes: int64 }
 
 type VirglObject =
     { mutable InUse: bool
@@ -605,7 +652,6 @@ type VirglContext =
       mutable HasScissor: bool
       Scissors: VirglScissor[]
       Viewports: VirglViewport[]
-      mutable DrawCount: int
       mutable EndTransfersCount: int }
 
 type VirglState =
@@ -630,7 +676,9 @@ let private emptyResource () : VirglResource =
       NrSamples = 0u
       Flags = 0u
       TotalBytes = 0L
-      Pixels = Array.zeroCreate<byte> 0 }
+      Pixels = Array.zeroCreate<byte> 0
+      Backing = Array.zeroCreate<int64> 0
+      BackingBytes = 0L }
 
 let private emptyObject () : VirglObject =
     { InUse = false
@@ -679,7 +727,6 @@ let private emptyContext (limits: VirglLimits) : VirglContext =
       HasScissor = false
       Scissors = scissors
       Viewports = viewports
-      DrawCount = 0
       EndTransfersCount = 0 }
 
 let createStateWithLimits (limits: VirglLimits) : VirglState =
@@ -847,11 +894,14 @@ let private isBoxInBounds (b: VirglBox) (lw: int) (lh: int) (lz: int) : bool =
     && b.Z <= ulz && b.D <= ulz - b.Z
 
 // Compute validated (rowBytes, rowStride, sliceStride, totalExtent) in uint64, overflow-safe.
+// A zero stride means defaultRow bytes; a zero layer stride means defaultRows rows.
 let private computeTransferLayout
     (target: int)
     (b: VirglBox)
     (stride: uint32)
     (layerStride: uint32)
+    (defaultRow: uint64)
+    (defaultRows: uint64)
     (backingLen: int64)
     (offset: uint64)
     : (int * int64 * int64 * uint64) option =
@@ -861,12 +911,11 @@ let private computeTransferLayout
         if offset > backingU then None
         else
             let rowBytesU = uint64 b.W * uint64 (elementBytes target)
-            let rowStrideU = if stride = 0u then rowBytesU else uint64 stride
+            let rowStrideU = if stride = 0u then defaultRow else uint64 stride
             // Padding after the final row/slice is not accessed. The products
             // fit in uint64: stride is u32 or a resource row, height is u32.
-            let minSlice = rowStrideU * uint64 b.H
-            let sliceStrideU = if layerStride = 0u then minSlice else uint64 layerStride
-            let sliceExtent = minSlice - rowStrideU + rowBytesU
+            let sliceStrideU = if layerStride = 0u then rowStrideU * defaultRows else uint64 layerStride
+            let sliceExtent = rowStrideU * uint64 (b.H - 1u) + rowBytesU
             let available = backingU - offset
             if rowStrideU < rowBytesU || sliceStrideU < sliceExtent || sliceExtent > available ||
                uint64 (b.D - 1u) > (available - sliceExtent) / sliceStrideU then None
@@ -936,7 +985,6 @@ let private resetContextSlot (c: VirglContext) : unit =
         c.Scissors.[v] <- emptyScissor ()
         c.Viewports.[v] <- emptyViewport ()
         v <- v + 1
-    c.DrawCount <- 0
     c.EndTransfersCount <- 0
 
 let private requireCtxAndAttachedRes (s: VirglState) (ctxId: uint32) (resId: uint32) : int * int * int =
@@ -1019,6 +1067,8 @@ let handleResourceCreate3D
     (lastLevel: uint32)
     (nrSamples: uint32)
     (flags: uint32)
+    (sharedResources: int)
+    (sharedBytes: int64)
     : int =
     if resId = 0u || findResIdx s resId >= 0 then VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
     elif target > uint32 PIPE_TEXTURE_CUBE_ARRAY then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
@@ -1055,7 +1105,8 @@ let handleResourceCreate3D
         if not targetValid then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
         else
             let slot = findFreeResIdx s
-            if slot < 0 then VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY
+            if slot < 0 || sharedResources >= s.Limits.MaxResources - s.ActiveResources then
+                VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY
             else
                 let totalBytes =
                     computeResourceBytes
@@ -1066,7 +1117,8 @@ let handleResourceCreate3D
                         (int depth)
                         (int arraySize)
                         (int lastLevel)
-                if totalBytes < 0L || totalBytes > 0x7fffffffL || totalBytes > s.Limits.MaxHostBytes - s.HostBytes then
+                if totalBytes < 0L || totalBytes > 0x7fffffffL ||
+                   totalBytes > s.Limits.MaxHostBytes - sharedBytes - s.HostBytes then
                     VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY
                 else
                     let r = s.Resources.[slot]
@@ -1088,6 +1140,77 @@ let handleResourceCreate3D
                     s.HostBytes <- s.HostBytes + totalBytes
                     VIRTIO_GPU_RESP_OK_NODATA
 
+// Drop the guest IOVA snapshot and its quota charge, never the host pixels.
+let private releaseBacking (s: VirglState) (r: VirglResource) : unit =
+    s.HostBytes <- s.HostBytes - int64 r.Backing.Length * 8L
+    r.Backing <- Array.zeroCreate<int64> 0
+    r.BackingBytes <- 0L
+
+// The control queue lost its DMA view. IOVAs checked under the old one must
+// not be used under its replacement; the guest has to attach again.
+let dropAllBacking (s: VirglState) : unit =
+    let mutable i = 0
+    while i < s.Resources.Length do
+        releaseBacking s s.Resources.[i]
+        i <- i + 1
+
+// req holds a complete RESOURCE_ATTACH_BACKING header.
+let private attachBacking (s: VirglState) (req: byte[]) (dma: VirglDma) : int =
+    let ri = findResIdx s (readU32Le req 24)
+    let entries = readU32Le req 28
+    if ri < 0 then VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
+    elif entries = 0u || entries > uint32 defaultMaxBackingEntries ||
+         req.Length <> VIRTIO_GPU_ATTACH_BACKING_HDR_SIZE + int entries * VIRTIO_GPU_MEM_ENTRY_SIZE then
+        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+    elif s.Resources.[ri].Backing.Length <> 0 then VIRTIO_GPU_RESP_ERR_UNSPEC
+    else
+        let count = int entries
+        let metadata = int64 count * 16L
+        // Bound the total before any translation, which bounds the pages that
+        // the checks below can visit.
+        let mutable total = 0L
+        let mutable ok = true
+        let mutable i = 0
+        while i < count && ok do
+            let at = VIRTIO_GPU_ATTACH_BACKING_HDR_SIZE + i * VIRTIO_GPU_MEM_ENTRY_SIZE
+            let address = int64 (readU64Le req at)
+            let length = int64 (readU32Le req (at + 8))
+            if address < 0L || length = 0L || length > defaultMaxHostBytes - total ||
+               length - 1L > 0x7FFFFFFFFFFFFFFFL - address then ok <- false
+            else total <- total + length
+            i <- i + 1
+        if not ok then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+        elif metadata > s.Limits.MaxHostBytes - dma.SharedBytes - s.HostBytes then
+            VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY
+        else
+            let mutable j = 0
+            while j < count && ok do
+                let at = VIRTIO_GPU_ATTACH_BACKING_HDR_SIZE + j * VIRTIO_GPU_MEM_ENTRY_SIZE
+                ok <- dma.Check (int64 (readU64Le req at)) (int64 (readU32Le req (at + 8)))
+                j <- j + 1
+            if not ok then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+            else
+                s.HostBytes <- s.HostBytes + metadata
+                let pairs = Array.zeroCreate<int64> (count * 2)
+                let mutable k = 0
+                while k < count do
+                    let at = VIRTIO_GPU_ATTACH_BACKING_HDR_SIZE + k * VIRTIO_GPU_MEM_ENTRY_SIZE
+                    pairs.[k * 2] <- int64 (readU64Le req at)
+                    pairs.[k * 2 + 1] <- int64 (readU32Le req (at + 8))
+                    k <- k + 1
+                let r = s.Resources.[ri]
+                r.Backing <- pairs
+                r.BackingBytes <- total
+                VIRTIO_GPU_RESP_OK_NODATA
+
+// Idempotent for a known resource, like the 2D path.
+let private detachBacking (s: VirglState) (resId: uint32) : int =
+    let ri = findResIdx s resId
+    if ri < 0 then VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
+    else
+        releaseBacking s s.Resources.[ri]
+        VIRTIO_GPU_RESP_OK_NODATA
+
 let handleResourceUnref (s: VirglState) (resId: uint32) : int =
     let ri = findResIdx s resId
     if ri < 0 then VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
@@ -1101,6 +1224,7 @@ let handleResourceUnref (s: VirglState) (resId: uint32) : int =
                 if slot >= 0 then c.Attached.[slot] <- 0u
             ci <- ci + 1
         let r = s.Resources.[ri]
+        releaseBacking s r
         s.HostBytes <- s.HostBytes - r.TotalBytes
         s.ActiveResources <- s.ActiveResources - 1
         r.InUse <- false
@@ -1119,8 +1243,48 @@ let handleResourceUnref (s: VirglState) (resId: uint32) : int =
         r.Pixels <- Array.zeroCreate<byte> 0
         VIRTIO_GPU_RESP_OK_NODATA
 
-let private transfer3DImpl
+// Yield (IOVA, pixel offset, length) for layers x rows runs of run bytes.
+// The caller proved that every run lies inside the backing and the pixels.
+// Guest offsets only grow, so one pass over the entries serves all runs.
+let private walkBacking
+    (pairs: int64[])
+    (guestStart: int64)
+    (rowStride: int64)
+    (sliceStride: int64)
+    (hostStart: int)
+    (hostRow: int)
+    (hostSlice: int)
+    (run: int)
+    (rows: int)
+    (layers: int)
+    (visit: int64 -> int -> int -> bool)
+    : bool =
+    let mutable entry = 0
+    let mutable entryStart = 0L
+    let mutable ok = true
+    let mutable z = 0
+    while z < layers && ok do
+        let mutable y = 0
+        while y < rows && ok do
+            let guest = guestStart + int64 z * sliceStride + int64 y * rowStride
+            let host = hostStart + z * hostSlice + y * hostRow
+            let mutable moved = 0
+            while moved < run && ok do
+                let at = guest + int64 moved
+                while at - entryStart >= pairs.[entry * 2 + 1] do
+                    entryStart <- entryStart + pairs.[entry * 2 + 1]
+                    entry <- entry + 1
+                let within = at - entryStart
+                let n = int (min (int64 (run - moved)) (pairs.[entry * 2 + 1] - within))
+                ok <- visit (pairs.[entry * 2] + within) (host + moved) n
+                moved <- moved + n
+            y <- y + 1
+        z <- z + 1
+    ok
+
+let private transfer3D
     (s: VirglState)
+    (dma: VirglDma)
     (toHost: bool)
     (ctxId: uint32)
     (resId: uint32)
@@ -1129,7 +1293,6 @@ let private transfer3DImpl
     (offset: uint64)
     (stride: uint32)
     (layerStride: uint32)
-    (guestBuf: byte[])
     : int =
     let rc, _, ri = requireCtxAndAttachedRes s ctxId resId
     if rc <> VIRTIO_GPU_RESP_OK_NODATA then rc
@@ -1140,54 +1303,35 @@ let private transfer3DImpl
             let lvl = int level
             let lw, lh, lz = levelDims r lvl
             if not (isBoxInBounds box lw lh lz) then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+            elif r.Backing.Length = 0 then VIRTIO_GPU_RESP_ERR_UNSPEC
             elif box.W = 0u || box.H = 0u || box.D = 0u then VIRTIO_GPU_RESP_OK_NODATA
             else
-                match computeTransferLayout r.Target box stride layerStride (int64 guestBuf.Length) offset with
+                // The offset already names the box origin. As in virglrenderer,
+                // zero strides mean the full row and height of the mip level.
+                let hostRow = lw * elementBytes r.Target
+                let hostSlice = hostRow * lh
+                match computeTransferLayout r.Target box stride layerStride (uint64 hostRow) (uint64 lh) r.BackingBytes offset with
                 | None -> VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
                 | Some (rowBytes, rowStride, sliceStride, _) ->
-                    let bx = int box.X
-                    let by = int box.Y
-                    let bz = int box.Z
                     let bh = int box.H
                     let bd = int box.D
-                    let baseGuest = int64 offset
-                    let mutable z = 0
-                    while z < bd do
-                        let mutable y = 0
-                        while y < bh do
-                            let gOff = int (baseGuest + int64 z * sliceStride + int64 y * rowStride)
-                            let rOff = pixelByteOffset r lvl bx (by + y) (bz + z)
-                            if toHost then copyBytes guestBuf gOff r.Pixels rOff rowBytes
-                            else copyBytes r.Pixels rOff guestBuf gOff rowBytes
-                            y <- y + 1
-                        z <- z + 1
-                    VIRTIO_GPU_RESP_OK_NODATA
-
-let handleTransferToHost3D
-    (s: VirglState)
-    (ctxId: uint32)
-    (resId: uint32)
-    (level: uint32)
-    (box: VirglBox)
-    (offset: uint64)
-    (stride: uint32)
-    (layerStride: uint32)
-    (guestBuf: byte[])
-    : int =
-    transfer3DImpl s true ctxId resId level box offset stride layerStride guestBuf
-
-let handleTransferFromHost3D
-    (s: VirglState)
-    (ctxId: uint32)
-    (resId: uint32)
-    (level: uint32)
-    (box: VirglBox)
-    (offset: uint64)
-    (stride: uint32)
-    (layerStride: uint32)
-    (guestBuf: byte[])
-    : int =
-    transfer3DImpl s false ctxId resId level box offset stride layerStride guestBuf
+                    let hostStart = pixelByteOffset r lvl (int box.X) (int box.Y) (int box.Z)
+                    // Merge rows, then slices, that are adjacent on both sides.
+                    let joinRows = bh = 1 || (rowBytes = hostRow && rowStride = int64 hostRow)
+                    let joinSlices =
+                        joinRows && (bd = 1 || (rowBytes * bh = hostSlice && sliceStride = int64 hostSlice))
+                    let run =
+                        if joinSlices then rowBytes * bh * bd
+                        elif joinRows then rowBytes * bh
+                        else rowBytes
+                    let rows = if joinRows then 1 else bh
+                    let layers = if joinSlices then 1 else bd
+                    let pairs = r.Backing
+                    let guestStart = int64 offset
+                    let walk (visit: int64 -> int -> int -> bool) : bool =
+                        walkBacking pairs guestStart rowStride sliceStride hostStart hostRow hostSlice run rows layers visit
+                    if dma.Transfer toHost r.Pixels walk then VIRTIO_GPU_RESP_OK_NODATA
+                    else VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
 
 // ============================================================================
 // Virgl3D command stream validator & software executor (SUBMIT_3D)
@@ -1229,7 +1373,9 @@ let private validateCommandFraming (words: uint32[]) : int =
                 elif ccmd = VIRGL_CCMD_CLEAR then
                     len = 8
                 elif ccmd = VIRGL_CCMD_DRAW_VBO then
-                    len = 12 || len = 14
+                    // No shader execution: refuse the stream before it runs
+                    // rather than report a draw that never happened.
+                    false
                 elif ccmd = VIRGL_CCMD_RESOURCE_INLINE_WRITE then
                     len >= 11
                 elif ccmd = VIRGL_CCMD_BLIT then
@@ -1489,7 +1635,9 @@ let private execInlineWrite (s: VirglState) (c: VirglContext) (words: uint32[]) 
             else
                 let dataWords = len - 11
                 let dataBytes = int64 dataWords * 4L
-                match computeTransferLayout r.Target box stride layerStride dataBytes 0UL with
+                // Inline data is packed to the box, not to the level.
+                let packedRow = uint64 box.W * uint64 (elementBytes r.Target)
+                match computeTransferLayout r.Target box stride layerStride packedRow (uint64 box.H) dataBytes 0UL with
                 | None -> VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
                 | Some (rowBytes, rowStride, sliceStride, _) ->
                     let bx = int box.X
@@ -1749,13 +1897,6 @@ let handleSubmit3D (s: VirglState) (ctxId: uint32) (words: uint32[]) : int =
                     rc <- execSetScissorState c words p len
                 elif ccmd = VIRGL_CCMD_CLEAR then
                     rc <- execClear s c words p
-                elif ccmd = VIRGL_CCMD_DRAW_VBO then
-                    let mode = words.[p + 2]
-                    if mode > VIRGL_MAX_PRIM_MODE then
-                        rc <- VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
-                    else
-                        c.DrawCount <- c.DrawCount + 1
-                        rc <- VIRTIO_GPU_RESP_OK_NODATA
                 elif ccmd = VIRGL_CCMD_RESOURCE_INLINE_WRITE then
                     rc <- execInlineWrite s c words p len
                 elif ccmd = VIRGL_CCMD_BLIT then
@@ -1771,10 +1912,41 @@ let handleSubmit3D (s: VirglState) (ctxId: uint32) (words: uint32[]) : int =
             rc
 
 // ============================================================================
+// Resource id ownership, shared by the 2D and 3D engines of one device
+// ============================================================================
+
+type VirglRoute =
+    | RouteInvalid // unknown, zero, colliding or doubly owned id
+    | Route2D
+    | Route3D
+
+let hasResource (s: VirglState) (resId: uint32) : bool = findResIdx s resId >= 0
+
+// Decide which engine serves a command that creates or names a resource at
+// wire offset 24. virgl is None when the 3D engine was not negotiated.
+let routeResource (cmd: int) (resId: uint32) (owned2D: bool) (virgl: VirglState option) : VirglRoute =
+    let enabled3D, owned3D =
+        match virgl with
+        | Some s -> true, hasResource s resId
+        | None -> false, false
+    if resId = 0u || (owned2D && owned3D) then RouteInvalid
+    elif cmd = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D then
+        if owned2D || owned3D then RouteInvalid else Route2D
+    elif cmd = VIRTIO_GPU_CMD_RESOURCE_CREATE_3D then
+        if owned2D || owned3D || not enabled3D then RouteInvalid else Route3D
+    elif cmd = VIRTIO_GPU_CMD_RESOURCE_UNREF
+         || cmd = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING
+         || cmd = VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING then
+        if owned2D then Route2D
+        elif owned3D then Route3D
+        else RouteInvalid
+    else RouteInvalid
+
+// ============================================================================
 // Top-level Virtio-GPU 3D wire dispatcher
 // ============================================================================
 
-let processControl (s: VirglState) (req: byte[]) (guestBacking: byte[] option) : byte[] =
+let processControl (s: VirglState) (req: byte[]) (dma: VirglDma option) : byte[] =
     match decodeCtrlHdr req 0 with
     | None ->
         let out = Array.zeroCreate<byte> VIRTIO_GPU_HDR_SIZE
@@ -1834,7 +2006,22 @@ let processControl (s: VirglState) (req: byte[]) (guestBacking: byte[] option) :
             let lastLevel = readU32Le req 56
             let nrSamples = readU32Le req 60
             let flags = readU32Le req 64
-            let rc = handleResourceCreate3D s resId target format bind w h d arraySize lastLevel nrSamples flags
+            let sharedResources, sharedBytes =
+                match dma with
+                | Some d -> d.SharedResources, d.SharedBytes
+                | None -> 0, 0L
+            let rc =
+                handleResourceCreate3D
+                    s resId target format bind w h d arraySize lastLevel nrSamples flags sharedResources sharedBytes
+            makeRespHdr hdr rc 0
+        elif cmd = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING && req.Length >= VIRTIO_GPU_ATTACH_BACKING_HDR_SIZE then
+            match dma with
+            | None -> makeRespHdr hdr VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER 0
+            | Some access ->
+                let rc = attachBacking s req access
+                makeRespHdr hdr rc 0
+        elif cmd = VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING && req.Length >= VIRTIO_GPU_DETACH_BACKING_SIZE then
+            let rc = detachBacking s (readU32Le req 24)
             makeRespHdr hdr rc 0
         elif cmd = VIRTIO_GPU_CMD_RESOURCE_UNREF && req.Length >= VIRTIO_GPU_RESOURCE_UNREF_SIZE then
             let resId = readU32Le req 24
@@ -1842,9 +2029,9 @@ let processControl (s: VirglState) (req: byte[]) (guestBacking: byte[] option) :
             makeRespHdr hdr rc 0
         elif (cmd = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D || cmd = VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D)
              && req.Length >= VIRTIO_GPU_TRANSFER_3D_SIZE then
-            match guestBacking with
+            match dma with
             | None -> makeRespHdr hdr VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER 0
-            | Some backing ->
+            | Some access ->
                 let box =
                     { X = readU32Le req 24
                       Y = readU32Le req 28
@@ -1858,7 +2045,7 @@ let processControl (s: VirglState) (req: byte[]) (guestBacking: byte[] option) :
                 let stride = readU32Le req 64
                 let layerStride = readU32Le req 68
                 let toHost = cmd = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D
-                let rc = transfer3DImpl s toHost hdr.CtxId resId level box offset stride layerStride backing
+                let rc = transfer3D s access toHost hdr.CtxId resId level box offset stride layerStride
                 makeRespHdr hdr rc 0
         elif cmd = VIRTIO_GPU_CMD_SUBMIT_3D && req.Length >= VIRTIO_GPU_SUBMIT_3D_HDR_SIZE then
             let size = readU32Le req 24
@@ -1883,7 +2070,7 @@ let processControl (s: VirglState) (req: byte[]) (guestBacking: byte[] option) :
 
 let activeContextCount (s: VirglState) : int = s.ActiveContexts
 let activeResourceCount (s: VirglState) : int = s.ActiveResources
-let hostBytesUsed (s: VirglState) : int64 = s.HostBytes
+let hostBytesUsed (s: VirglState) : int64 = s.HostBytes // pixels plus backing metadata
 
 let isResourceAttachedToContext (s: VirglState) (ctxId: uint32) (resId: uint32) : bool =
     let ci = findCtxIdx s ctxId
@@ -1917,10 +2104,6 @@ let contextBoundObject (s: VirglState) (ctxId: uint32) (objType: int) : uint32 =
     let ci = findCtxIdx s ctxId
     if ci < 0 || objType < 0 || objType > VIRGL_OBJECT_MAX then 0u
     else s.Contexts.[ci].BoundObjects.[objType]
-
-let contextDrawCount (s: VirglState) (ctxId: uint32) : int =
-    let ci = findCtxIdx s ctxId
-    if ci < 0 then 0 else s.Contexts.[ci].DrawCount
 
 let contextEndTransfersCount (s: VirglState) (ctxId: uint32) : int =
     let ci = findCtxIdx s ctxId

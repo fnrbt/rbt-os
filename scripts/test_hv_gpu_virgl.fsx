@@ -120,10 +120,43 @@ let create2D (s: VirglState) (resId: uint32) (fmt: int) (w: int) (h: int) : int 
     let req = encodeResourceCreate3D resId (uint32 PIPE_TEXTURE_2D) (uint32 fmt) 0x1Fu (uint32 w) (uint32 h) 1u 1u 0u 0u 0u 0UL
     respCode (processControl s req None)
 
+// Guest RAM is the byte array at guestBase; anything else is not DMA-accessible.
+let guestBase = 0x100000L
+
+let guestDma (guest: byte[]) : VirglDma =
+    let inside (address: int64) (length: int64) =
+        address >= guestBase && length > 0L && length <= int64 guest.Length - (address - guestBase)
+    { Check = inside
+      Transfer = fun toHost pixels walk ->
+          let valid address offset count =
+              count > 0 && offset >= 0 && offset <= pixels.Length - count && inside address (int64 count)
+          let copy address offset count =
+              let at = int (address - guestBase)
+              if toHost then System.Array.Copy(guest, at, pixels, offset, count)
+              else System.Array.Copy(pixels, offset, guest, at, count)
+              true
+          walk valid && walk copy
+      SharedResources = 0
+      SharedBytes = 0L }
+
+// Attach guest as a two-entry backing over the wire, run one transfer through
+// the dispatcher, detach over the wire. The odd split lands inside a texel.
+let transferWith (s: VirglState) (req: byte[]) (guest: byte[]) : byte[] =
+    let resId = readU32Le req 56
+    let dma = Some (guestDma guest)
+    let split = guest.Length / 2 ||| 1
+    let pairs = [| guestBase; int64 split; guestBase + int64 split; int64 (guest.Length - split) |]
+    let attached = respCode (processControl s (encodeResourceAttachBacking resId pairs 0UL) dma)
+    if attached <> VIRTIO_GPU_RESP_OK_NODATA then failwith (sprintf "attach backing failed with rc=0x%X" attached)
+    let resp = processControl s req dma
+    let detached = respCode (processControl s (encodeResourceDetachBacking resId 0UL) dma)
+    if detached <> VIRTIO_GPU_RESP_OK_NODATA then failwith (sprintf "detach backing failed with rc=0x%X" detached)
+    resp
+
 let readback2D (s: VirglState) (ctxId: uint32) (resId: uint32) (w: int) (h: int) : uint32[] =
     let buf = Array.zeroCreate<byte> (w * h * 4)
     let req = encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D ctxId (mkBox 0 0 0 w h 1) 0UL resId 0u 0u 0u 0UL
-    let rc = respCode (processControl s req (Some buf))
+    let rc = respCode (transferWith s req buf)
     if rc <> VIRTIO_GPU_RESP_OK_NODATA then
         failwith (sprintf "readback2D failed with rc=0x%X" rc)
     let out = Array.zeroCreate<uint32> (w * h)
@@ -320,9 +353,9 @@ checkEq "iso attach res2->ctx2" VIRTIO_GPU_RESP_OK_NODATA (respCode (processCont
 
 let isoBuf = Array.zeroCreate<byte> 64
 checkEq "iso ctx2 transfer to res1 rejected" VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
-    (respCode (processControl sIso (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 2u (mkBox 0 0 0 4 4 1) 0UL 10u 0u 0u 0u 0UL) (Some isoBuf)))
+    (respCode (transferWith sIso (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 2u (mkBox 0 0 0 4 4 1) 0UL 10u 0u 0u 0u 0UL) isoBuf))
 checkEq "iso ctx2 transfer from res1 rejected" VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
-    (respCode (processControl sIso (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D 2u (mkBox 0 0 0 4 4 1) 0UL 10u 0u 0u 0u 0UL) (Some isoBuf)))
+    (respCode (transferWith sIso (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D 2u (mkBox 0 0 0 4 4 1) 0UL 10u 0u 0u 0u 0UL) isoBuf))
 checkEq "iso ctx2 surface on res1 rejected" VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
     (respCode (processControl sIso (encodeSubmit3D 2u (mkCreateSurface 1u 10u 1 0u 0 0) 0UL) None))
 checkEq "iso ctx2 inline write res1 rejected" VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
@@ -335,7 +368,7 @@ checkEq "iso ctx2 detach res1 rejected" VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
 // Detach blocks subsequent access from original context
 checkEq "iso ctx1 detach res1 ok" VIRTIO_GPU_RESP_OK_NODATA (respCode (processControl sIso (encodeCtxDetachResource 1u 10u 0UL) None))
 checkEq "iso ctx1 transfer after detach rejected" VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
-    (respCode (processControl sIso (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 4 4 1) 0UL 10u 0u 0u 0u 0UL) (Some isoBuf)))
+    (respCode (transferWith sIso (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 4 4 1) 0UL 10u 0u 0u 0u 0UL) isoBuf))
 
 // ============================================================================
 // 6. TRANSFER_TO_HOST_3D / TRANSFER_FROM_HOST_3D Round-Trip & Bounds
@@ -353,11 +386,11 @@ for y = 0 to 3 do
         let px = 0xFF000000u ||| (uint32 (y * 16 + x))
         writeU32Le xferSrc (8 + y * 24 + x * 4) px
 checkEq "xfer 2D to host padded" VIRTIO_GPU_RESP_OK_NODATA
-    (respCode (processControl sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 4 4 1) 8UL 1u 0u 24u 0u 0UL) (Some xferSrc)))
+    (respCode (transferWith sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 4 4 1) 8UL 1u 0u 24u 0u 0UL) xferSrc))
 
 let xferDst = Array.zeroCreate<byte> (4 * 4 * 4)
 checkEq "xfer 2D from host" VIRTIO_GPU_RESP_OK_NODATA
-    (respCode (processControl sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D 1u (mkBox 0 0 0 4 4 1) 0UL 1u 0u 0u 0u 0UL) (Some xferDst)))
+    (respCode (transferWith sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D 1u (mkBox 0 0 0 4 4 1) 0UL 1u 0u 0u 0u 0UL) xferDst))
 let mutable xferMatch = true
 for y = 0 to 3 do
     for x = 0 to 3 do
@@ -368,7 +401,7 @@ check "xfer 2D padded roundtrip pixels exact" xferMatch
 
 // Empty box transfer is no-op OK
 checkEq "xfer empty box ok" VIRTIO_GPU_RESP_OK_NODATA
-    (respCode (processControl sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 0 4 1) 0UL 1u 0u 0u 0u 0UL) (Some xferDst)))
+    (respCode (transferWith sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 0 4 1) 0UL 1u 0u 0u 0u 0UL) xferDst))
 
 // Missing guest backing rejected
 checkEq "xfer no backing fails" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
@@ -376,17 +409,17 @@ checkEq "xfer no backing fails" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
 
 // Out-of-bounds, overflow-wrap, stride, offset checks
 checkEq "xfer x+w OOB" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
-    (respCode (processControl sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 3 0 0 2 1 1) 0UL 1u 0u 0u 0u 0UL) (Some xferDst)))
+    (respCode (transferWith sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 3 0 0 2 1 1) 0UL 1u 0u 0u 0u 0UL) xferDst))
 checkEq "xfer u32 wrap OOB" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
-    (respCode (processControl sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u { X = 0xFFFFFFF0u; Y = 0u; Z = 0u; W = 0x20u; H = 1u; D = 1u } 0UL 1u 0u 0u 0u 0UL) (Some xferDst)))
+    (respCode (transferWith sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u { X = 0xFFFFFFF0u; Y = 0u; Z = 0u; W = 0x20u; H = 1u; D = 1u } 0UL 1u 0u 0u 0u 0UL) xferDst))
 checkEq "xfer stride < rowBytes" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
-    (respCode (processControl sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 4 2 1) 0UL 1u 0u 8u 0u 0UL) (Some xferDst)))
+    (respCode (transferWith sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 4 2 1) 0UL 1u 0u 8u 0u 0UL) xferDst))
 checkEq "xfer layer_stride < slice" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
-    (respCode (processControl sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 2 2 1) 0UL 1u 0u 8u 4u 0UL) (Some xferDst)))
+    (respCode (transferWith sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 2 2 1) 0UL 1u 0u 8u 4u 0UL) xferDst))
 checkEq "xfer offset overflow" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
-    (respCode (processControl sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 2 2 1) 0xFFFFFFFFFFFFFFF8UL 1u 0u 0u 0u 0UL) (Some xferDst)))
+    (respCode (transferWith sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 2 2 1) 0xFFFFFFFFFFFFFFF8UL 1u 0u 0u 0u 0UL) xferDst))
 checkEq "xfer bad level" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
-    (respCode (processControl sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 1 1 1) 0UL 1u 1u 0u 0u 0UL) (Some xferDst)))
+    (respCode (transferWith sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 1 1 1) 0UL 1u 1u 0u 0u 0UL) xferDst))
 
 // 3D texture multi-slice transfer with layer_stride and mip level 1
 checkEq "xfer res 3D 4x4x2 mip1" VIRTIO_GPU_RESP_OK_NODATA
@@ -399,20 +432,20 @@ for z = 0 to 1 do
         for x = 0 to 3 do
             writeU32Le src3D (z * sliceStride + y * 16 + x * 4) (0xA0000000u ||| (uint32 z <<< 16) ||| (uint32 y <<< 8) ||| uint32 x)
 checkEq "xfer 3D to host" VIRTIO_GPU_RESP_OK_NODATA
-    (respCode (processControl sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 4 4 2) 0UL 2u 0u 16u (uint32 sliceStride) 0UL) (Some src3D)))
+    (respCode (transferWith sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 4 4 2) 0UL 2u 0u 16u (uint32 sliceStride) 0UL) src3D))
 let dst3D = Array.zeroCreate<byte> (4 * 4 * 2 * 4)
 checkEq "xfer 3D from host" VIRTIO_GPU_RESP_OK_NODATA
-    (respCode (processControl sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D 1u (mkBox 0 0 0 4 4 2) 0UL 2u 0u 0u 0u 0UL) (Some dst3D)))
+    (respCode (transferWith sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D 1u (mkBox 0 0 0 4 4 2) 0UL 2u 0u 0u 0u 0UL) dst3D))
 checkEq "xfer 3D slice0 pixel" 0xA0000203u (readU32Le dst3D ((2 * 4 + 3) * 4))
 checkEq "xfer 3D slice1 pixel" 0xA0010102u (readU32Le dst3D (((1 * 4 + 1) * 4 + 2) * 4))
 // Mip level 1 of 4x4x2 is 2x2x1
 let mip1Src = Array.zeroCreate<byte> (2 * 2 * 1 * 4)
 writeU32Le mip1Src 12 0x11223344u
 checkEq "xfer 3D mip1 to host" VIRTIO_GPU_RESP_OK_NODATA
-    (respCode (processControl sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 2 2 1) 0UL 2u 1u 0u 0u 0UL) (Some mip1Src)))
+    (respCode (transferWith sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 1u (mkBox 0 0 0 2 2 1) 0UL 2u 1u 0u 0u 0UL) mip1Src))
 let mip1Dst = Array.zeroCreate<byte> 16
 checkEq "xfer 3D mip1 from host" VIRTIO_GPU_RESP_OK_NODATA
-    (respCode (processControl sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D 1u (mkBox 0 0 0 2 2 1) 0UL 2u 1u 0u 0u 0UL) (Some mip1Dst)))
+    (respCode (transferWith sXfer (encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D 1u (mkBox 0 0 0 2 2 1) 0UL 2u 1u 0u 0u 0UL) mip1Dst))
 checkEq "xfer 3D mip1 pixel" 0x11223344u (readU32Le mip1Dst 12)
 
 // ============================================================================
@@ -567,15 +600,19 @@ let objBatch =
           [| virglCmd0 7 0 VIRGL_CCMD_SET_VIEWPORT_STATE; 0u
              f32Bits 2.0f; f32Bits 3.0f; f32Bits 0.5f
              f32Bits 1.0f; f32Bits 2.0f; f32Bits 0.5f |]
-          [| virglCmd0 12 0 VIRGL_CCMD_DRAW_VBO; 0u; 3u; 4u; 0u; 1u; 0u; 0u; 0u; 0u; 0u; 2u; 0u |]
-          [| virglCmd0 14 0 VIRGL_CCMD_DRAW_VBO; 0u; 6u; 4u; 1u; 1u; 0u; 0u; 0u; 0u; 0u; 5u; 0u; 0u; 0u |]
           [| virglCmd0 0 0 VIRGL_CCMD_END_TRANSFERS |] ]
 checkEq "obj batch ok" VIRTIO_GPU_RESP_OK_NODATA (respCode (processControl sObj (encodeSubmit3D 1u objBatch 0UL) None))
 checkEq "obj count=3" 3 (contextObjectCount sObj 1u)
 checkEq "bound blend=100" 100u (contextBoundObject sObj 1u VIRGL_OBJECT_BLEND)
 checkEq "bound rast=101" 101u (contextBoundObject sObj 1u VIRGL_OBJECT_RASTERIZER)
-checkEq "draw count=2" 2 (contextDrawCount sObj 1u)
 checkEq "end transfers=1" 1 (contextEndTransfersCount sObj 1u)
+// Well-formed draws are refused before the commands ahead of them run
+for draw in [ [| virglCmd0 12 0 VIRGL_CCMD_DRAW_VBO; 0u; 3u; 4u; 0u; 1u; 0u; 0u; 0u; 0u; 0u; 2u; 0u |]
+              [| virglCmd0 14 0 VIRGL_CCMD_DRAW_VBO; 0u; 6u; 4u; 1u; 1u; 0u; 0u; 0u; 0u; 0u; 5u; 0u; 0u; 0u |] ] do
+    let batch = concatWords [ [| virglCmd0 0 0 VIRGL_CCMD_END_TRANSFERS |]; draw ]
+    checkEq (sprintf "draw len=%d rejected" (draw.Length - 1)) VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+        (respCode (processControl sObj (encodeSubmit3D 1u batch 0UL) None))
+    checkEq "rejected draw has no side effect" 1 (contextEndTransfersCount sObj 1u)
 match contextViewport sObj 1u 0 with
 | None -> check "viewport stored" false
 | Some vp ->
@@ -699,7 +736,7 @@ checkEq "wrapping destination rejected" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
     (control (encodeSubmit3D 1u (copyRegion 2u 0xfffffffeu) 0UL))
 let byteRead = Array.create 9 0xffuy
 let byteReq = encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D 1u (mkBox 0 0 0 7 1 1) 2UL 2u 0u 0u 0u 0UL
-checkEq "byte transfer" VIRTIO_GPU_RESP_OK_NODATA (respCode (processControl sBuf byteReq (Some byteRead)))
+checkEq "byte transfer" VIRTIO_GPU_RESP_OK_NODATA (respCode (transferWith sBuf byteReq byteRead))
 checkEq "byte exact, no dword padding" [|255uy;255uy;0uy;17uy;34uy;51uy;68uy;85uy;0uy|] byteRead
 checkEq "byte buffer cannot be a color surface" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
     (control (encodeSubmit3D 1u (mkCreateSurface 3u 1u 1 0u 0 0) 0UL))
@@ -709,7 +746,7 @@ checkEq "detached copy rejected" VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
 let shortRows = Array.create 88 0xffuy
 let rowReq = encodeTransfer3D VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D 1u (mkBox 0 0 0 4 4 1) 0UL 1u 0u 24u 0u 0UL
 checkEq "final row does not require trailing padding" VIRTIO_GPU_RESP_OK_NODATA
-    (respCode (processControl sXfer rowReq (Some shortRows)))
+    (respCode (transferWith sXfer rowReq shortRows))
 checkEq "row padding retained" 0xffffffffu (readU32Le shortRows 16)
 checkEq "last texel exact" 0xff000033u (readU32Le shortRows 84)
 
