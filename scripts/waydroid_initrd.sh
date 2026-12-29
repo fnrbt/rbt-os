@@ -106,7 +106,7 @@ fi
 USER_CFLAGS=()
 IFS=$' \t\n' read -r -d '' -a USER_CFLAGS <<<"${CFLAGS:-}" || true
 
-for tool in "$CC" cpio find gzip install od readelf realpath sort touch tr; do
+for tool in "$CC" cpio find gzip install od python3 readelf realpath sort touch tr; do
     command -v -- "$tool" >/dev/null || die "missing required tool: $tool"
 done
 
@@ -174,21 +174,11 @@ if [[ -e $APP_DIR/app.apk || -L $APP_DIR/app.apk ]]; then
     install -m 0400 -- "$APP_DIR/app.apk" "$STAGE/rbt/app.apk"
 fi
 
-# Kernel modules, loaded by init in lexical order.
-shopt -s nullglob dotglob
-for module in "$MODULES_DIR"/*; do
-    name="${module##*/}"
-    [[ $name =~ ^[0-9][0-9]-[A-Za-z0-9_-]+\.ko$ ]] ||
-        die "unexpected entry in --modules-dir: $name"
-    require_plain_file "$module"
-    install -m 0444 -- "$module" "$STAGE/modules/$name"
-    check_elf "$STAGE/modules/$name" "0100" # ET_REL
-    sections="$(readelf -SW -- "$STAGE/modules/$name")" ||
-        die "$name: cannot read ELF sections"
-    [[ $sections == *.gnu.linkonce.this_module* ]] ||
-        die "$name: not a kernel module"
-done
-shopt -u nullglob dotglob
+# Kernel modules, loaded by init in lexical order. The tool stages exactly its
+# pinned, signed manifest and rejects anything missing, changed or extra.
+python3 -I -B "$ROOT/scripts/waydroid_kernel.py" stage-modules \
+    "$ARCH" "$MODULES_DIR" "$STAGE/modules" >&2 ||
+    die "kernel module staging failed"
 
 if [[ -n $BRIDGE_DIR ]]; then
     check_bridge_tree "$BRIDGE_DIR/system"

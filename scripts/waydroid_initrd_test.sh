@@ -4,7 +4,10 @@ set -euo pipefail
 # Packaging tests for scripts/waydroid_initrd.sh. Builds natively with CC=cc
 # (static libc required) from the real app sources. Never runs guest binaries.
 #
-# Usage: bash scripts/waydroid_initrd_test.sh
+# Usage: bash scripts/waydroid_initrd_test.sh KERNEL_ROOT
+#
+# KERNEL_ROOT/{x86_64,aarch64}/modules must both hold the pinned modules staged
+# by scripts/waydroid_kernel.py. They are only read; mutations use copies.
 
 export LC_ALL=C
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,10 +30,30 @@ for file in "$ROOT/user/android-guest/init.c" "$SHIM_SRC" \
     [[ -f $file ]] || fail "missing prerequisite: $file"
 done
 
+[[ $# == 1 && -n $1 ]] || fail "usage: bash scripts/waydroid_initrd_test.sh KERNEL_ROOT"
+KERNEL_ROOT="$(realpath -e -- "$1")" || fail "missing KERNEL_ROOT: $1"
+MODULE_NAMES=(
+    00-vsock.ko
+    01-vmw_vsock_virtio_transport_common.ko
+    02-vmw_vsock_virtio_transport.ko
+    03-binder_linux.ko
+    04-overlay.ko
+    05-nfnetlink.ko
+    06-nfnetlink_log.ko
+)
+for arch in x86_64 aarch64; do
+    for name in "${MODULE_NAMES[@]}"; do
+        file="$KERNEL_ROOT/$arch/modules/$name"
+        [[ -f $file && ! -L $file ]] || fail "missing staged module: $file"
+    done
+done
+MODULES="$KERNEL_ROOT/$NATIVE/modules"
+FOREIGN_MODULES="$KERNEL_ROOT/$FOREIGN/modules"
+
 WORK="$(mktemp -d)"
 trap 'rm -rf -- "$WORK"' EXIT
 WORK="$(realpath -e -- "$WORK")"
-mkdir "$WORK/out" "$WORK/modules" "$WORK/app"
+mkdir "$WORK/out" "$WORK/app"
 cp -- "$APP_SRC/app" "$APP_SRC/rbt.rc" "$APP_SRC/waydroid.prop" "$WORK/app/"
 GOOD="$WORK/out/good.cpio.gz"
 REFERENCE="$WORK/reference.cpio.gz"
@@ -56,9 +79,17 @@ archive_file() {
     gzip -dc -- "$1" | cpio --extract --to-stdout --quiet "$2"
 }
 
-# reject LABEL MESSAGE ARGS...: the build must fail with MESSAGE, keep the good
-# output intact and leave no temporary files behind.
-reject() {
+# Reset $WORK/bad to a writable copy of the native pinned modules.
+fresh_modules() {
+    rm -rf -- "$WORK/bad"
+    mkdir "$WORK/bad"
+    cp -- "$MODULES"/*.ko "$WORK/bad/"
+    chmod u+w "$WORK/bad"/*.ko
+}
+
+# expect_rejected LABEL MESSAGE ARGS...: the build must fail with MESSAGE, keep
+# the good output intact and leave no temporary files behind.
+expect_rejected() {
     local label="$1" message="$2"
     shift 2
     if build "$@" --output "$GOOD" >"$WORK/log" 2>&1; then
@@ -74,16 +105,18 @@ reject() {
 }
 
 # Reproducibility, including different input times, modes and caller umask.
-build --arch "$NATIVE" --app-dir "$WORK/app" --modules-dir "$WORK/modules" \
+build --arch "$NATIVE" --app-dir "$WORK/app" --modules-dir "$MODULES" \
     --output "$GOOD"
 [[ $(ls -A "$WORK/out") == good.cpio.gz ]] || fail "build left temporary files"
 cp -- "$GOOD" "$REFERENCE"
 cp -R -- "$WORK/app" "$WORK/app2"
 chmod 0755 "$WORK/app2"/*
 touch -d @1000000000 "$WORK/app2"/*
+# This also shows that an unmodified copy of the modules is accepted.
+fresh_modules
 (
     umask 000
-    build --arch "$NATIVE" --app-dir "$WORK/app2" --modules-dir "$WORK/modules" \
+    build --arch "$NATIVE" --app-dir "$WORK/app2" --modules-dir "$WORK/bad" \
         --output "$WORK/second.cpio.gz"
 )
 cmp -- "$GOOD" "$WORK/second.cpio.gz" || fail "archive is not reproducible"
@@ -109,6 +142,13 @@ drwxr-xr-x 0 0 mask/etc/init/hw
 -r--r--r-- 0 0 mask/etc/init/hw/init.usb.rc
 -r--r--r-- 0 0 mask/etc/init/rbt.rc
 drwxr-xr-x 0 0 modules
+-r--r--r-- 0 0 modules/00-vsock.ko
+-r--r--r-- 0 0 modules/01-vmw_vsock_virtio_transport_common.ko
+-r--r--r-- 0 0 modules/02-vmw_vsock_virtio_transport.ko
+-r--r--r-- 0 0 modules/03-binder_linux.ko
+-r--r--r-- 0 0 modules/04-overlay.ko
+-r--r--r-- 0 0 modules/05-nfnetlink.ko
+-r--r--r-- 0 0 modules/06-nfnetlink_log.ko
 drwx------ 0 0 rbt
 -r-------- 0 0 rbt/app
 -r--r--r-- 0 0 rbt/waydroid.prop
@@ -118,6 +158,10 @@ diff -u "$WORK/expected" "$WORK/listing" || fail "unexpected archive listing"
 for name in rbt/app rbt/waydroid.prop mask/etc/init/rbt.rc; do
     archive_file "$GOOD" "$name" | cmp - "$APP_SRC/${name##*/}" ||
         fail "$name differs from its source"
+done
+for name in "${MODULE_NAMES[@]}"; do
+    archive_file "$GOOD" "modules/$name" | cmp - "$MODULES/$name" ||
+        fail "modules/$name differs from its source"
 done
 # One link and size 0: newc also stores size 0 for all but one of a set of links.
 for name in apex/com.android.adbd/bin/adbd apex/com.android.adbd/etc/init.rc \
@@ -134,38 +178,59 @@ done
 echo "ok: contents and permissions"
 
 # Architecture.
-reject "foreign binaries from CC=cc" "init: ELF machine does not match $FOREIGN" \
-    --arch "$FOREIGN" --app-dir "$WORK/app" --modules-dir "$WORK/modules"
-mkdir "$WORK/bad"
-cc -std=c11 -c "$SHIM_SRC" -o "$WORK/bad/01-object.ko"
-reject "foreign module" "01-object.ko: ELF machine does not match $FOREIGN" \
-    --arch "$FOREIGN" --app-dir "$WORK/app" --modules-dir "$WORK/bad"
-reject "native object that is not a module" "01-object.ko: not a kernel module" \
-    --arch "$NATIVE" --app-dir "$WORK/app" --modules-dir "$WORK/bad"
+STAGING_FAILED="kernel module staging failed"
+expect_rejected "foreign binaries from CC=cc" \
+    "init: ELF machine does not match $FOREIGN" \
+    --arch "$FOREIGN" --app-dir "$WORK/app" --modules-dir "$FOREIGN_MODULES"
+expect_rejected "foreign modules" "$STAGING_FAILED" \
+    --arch "$NATIVE" --app-dir "$WORK/app" --modules-dir "$FOREIGN_MODULES"
 
-# Modules.
+# Modules. Each case changes one thing in a fresh copy of the pinned modules.
 bad_modules() {
-    reject "$1" "$2" --arch "$NATIVE" --app-dir "$WORK/app" --modules-dir "$WORK/bad"
-    rm -rf -- "$WORK/bad"
-    mkdir "$WORK/bad"
+    expect_rejected "$1" "$STAGING_FAILED" \
+        --arch "$NATIVE" --app-dir "$WORK/app" --modules-dir "$WORK/bad"
+    fresh_modules
 }
-rm -- "$WORK/bad/01-object.ko"
-echo "not an ELF file" >"$WORK/bad/01-text.ko"
-bad_modules "malformed module" "01-text.ko: not a little-endian ELF64 file"
-ln -s "$SHIM_SRC" "$WORK/bad/01-link.ko"
-bad_modules "symlink module" "not a plain file"
-echo x >"$WORK/bad/01-packed.ko.xz"
-bad_modules "compressed module" "unexpected entry in --modules-dir"
+fresh_modules
+echo "not an ELF file" >"$WORK/bad/00-vsock.ko"
+bad_modules "malformed module"
+truncate -s -1 "$WORK/bad/06-nfnetlink_log.ko"
+bad_modules "truncated module"
+cc -std=c11 -c "$SHIM_SRC" -o "$WORK/bad/00-vsock.ko"
+bad_modules "native object that is not a module"
+# Flip one bit just after the ELF header; the size and signature stay the same.
+byte="$(od -An -v -tu1 -j64 -N1 -- "$WORK/bad/03-binder_linux.ko")"
+printf "$(printf '\\x%02x' "$((byte ^ 1))")" |
+    dd of="$WORK/bad/03-binder_linux.ko" bs=1 seek=64 conv=notrunc status=none
+bad_modules "mutated signed module"
+ln -sf "$MODULES/04-overlay.ko" "$WORK/bad/04-overlay.ko"
+bad_modules "symlink to the correct module"
+gzip -n -- "$WORK/bad/04-overlay.ko"
+bad_modules "compressed module"
 echo x >"$WORK/bad/.hidden"
-bad_modules "hidden entry" "unexpected entry in --modules-dir"
-ln -s "$WORK/modules" "$WORK/modules-link"
-reject "symlink modules directory" "--modules-dir is not a plain directory" \
+bad_modules "hidden extra entry"
+cp -- "$MODULES/04-overlay.ko" "$WORK/bad/07-overlay.ko"
+bad_modules "extra valid module"
+rm -- "$WORK/bad/05-nfnetlink.ko"
+bad_modules "missing nfnetlink"
+cp -- "$MODULES/05-nfnetlink.ko" "$WORK/bad/06-nfnetlink_log.ko"
+cp -- "$MODULES/06-nfnetlink_log.ko" "$WORK/bad/05-nfnetlink.ko"
+bad_modules "swapped dependency contents"
+mv -- "$WORK/bad/05-nfnetlink.ko" "$WORK/bad/06-nfnetlink.ko"
+mv -- "$WORK/bad/06-nfnetlink_log.ko" "$WORK/bad/05-nfnetlink_log.ko"
+bad_modules "wrong module order"
+mv -- "$WORK/bad/00-vsock.ko" "$WORK/bad/10-vsock.ko"
+bad_modules "wrong module prefix"
+rm -- "$WORK/bad"/*.ko
+bad_modules "empty modules directory"
+ln -s "$MODULES" "$WORK/modules-link"
+expect_rejected "symlink modules directory" "--modules-dir is not a plain directory" \
     --arch "$NATIVE" --app-dir "$WORK/app" --modules-dir "$WORK/modules-link/"
 
 # App inputs. Each case starts from a fresh copy without its "app" file.
 bad_app() {
-    reject "$1" "$2" --arch "$NATIVE" --app-dir "$WORK/app2" \
-        --modules-dir "$WORK/modules"
+    expect_rejected "$1" "$2" --arch "$NATIVE" --app-dir "$WORK/app2" \
+        --modules-dir "$MODULES"
     rm -rf -- "$WORK/app2/app"
 }
 rm -- "$WORK/app2/app"
@@ -182,16 +247,16 @@ bad_app "dangling app.apk symlink" "not a plain file"
 
 # Options and bridge. An incomplete bridge must fail verification, whether or
 # not the verifier is present. Unsafe entries are rejected before it runs.
-reject "duplicate option" "duplicate option: --arch" \
+expect_rejected "duplicate option" "duplicate option: --arch" \
     --arch "$NATIVE" --arch "$NATIVE" --app-dir "$WORK/app" \
-    --modules-dir "$WORK/modules"
+    --modules-dir "$MODULES"
 mkdir "$WORK/bridge"
-reject "bridge on aarch64" "--bridge-dir is valid only with --arch x86_64" \
-    --arch aarch64 --app-dir "$WORK/app" --modules-dir "$WORK/modules" \
-    --bridge-dir "$WORK/bridge"
+expect_rejected "bridge on aarch64" "--bridge-dir is valid only with --arch x86_64" \
+    --arch aarch64 --app-dir "$WORK/app" \
+    --modules-dir "$KERNEL_ROOT/aarch64/modules" --bridge-dir "$WORK/bridge"
 bad_bridge() {
-    reject "$1" "$2" --arch x86_64 --app-dir "$WORK/app" \
-        --modules-dir "$WORK/modules" --bridge-dir "$WORK/bridge"
+    expect_rejected "$1" "$2" --arch x86_64 --app-dir "$WORK/app" \
+        --modules-dir "$KERNEL_ROOT/x86_64/modules" --bridge-dir "$WORK/bridge"
 }
 echo "test=1" >"$WORK/bridge/bridge.prop"
 ln -s "$WORK/app" "$WORK/bridge/system"

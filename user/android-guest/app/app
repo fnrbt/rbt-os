@@ -11,7 +11,7 @@ APK=/run/rbt/app.apk
 DEADLINE=165            # report before init's 180 s kill
 
 emit() {
-    printf '<4>RBT-ANDROID %s\n' "$1" > /dev/kmsg
+    echo "<4>RBT-ANDROID $1" > /dev/kmsg
 }
 
 fail() {
@@ -20,13 +20,18 @@ fail() {
     exit 1
 }
 
-# run <seconds> <command...>: also bounded by the overall deadline.
-run() {
+# bounded <seconds> <command...>: also bounded by the overall deadline.
+bounded() {
     local limit=$1 left=$((DEADLINE - SECONDS))
     shift
     [ $left -gt 0 ] || return 124
     [ $limit -le $left ] || limit=$left
-    timeout -k 1 $limit "$@" 2> /dev/null
+    timeout -k 1 $limit "$@"
+}
+
+# run <seconds> <command...>: bounded, with stderr discarded.
+run() {
+    bounded "$@" 2> /dev/null
 }
 
 # wait_for <stage> <seconds> <predicate>
@@ -67,7 +72,7 @@ display_size() {
 
 # Prints SurfaceFlinger's own "GLES: vendor, renderer, version" line, if any.
 gles_renderer() {
-    run 10 dumpsys SurfaceFlinger | grep -m 1 -o 'GLES: .*'
+    run 10 dumpsys SurfaceFlinger | grep -m 1 -o 'GLES: .*' | tr '\\' '/'
 }
 
 check_probe_abi() {
@@ -83,12 +88,28 @@ check_probe_abi() {
     esac
 }
 
+# install_detail <output>: prints the first specific error line, sanitized.
+install_detail() {
+    local line
+    line=$(printf '%s\n' "$1" | LC_ALL=C tr -c '\n -~' ' ' | tr '\\' '/' |
+        sed 's/RBT-ANDROID/ /g' |
+        grep -m 1 -E '^(Failure \[INSTALL_|Error:|java\.lang\.[A-Za-z.]*Exception:)')
+    line=${line:-no_detail}
+    echo "${line:0:145}"
+}
+
 install_probe() {
-    local size out
+    local size out meta readable=no rc=0
+    meta=$(stat -c 'size=%s mode=%a' "$APK" 2> /dev/null)
+    [ ! -r "$APK" ] || readable=yes
+    emit "probe apk ${meta:-size=unknown mode=unknown} readable=$readable abilist64=$(getprop ro.product.cpu.abilist64) bridge=$(getprop ro.dalvik.vm.native.bridge)"
     [ -f "$APK" ] && [ ! -L "$APK" ] || return 1
     size=$(stat -c %s "$APK") && [ "$size" -gt 0 ] || return 1
-    out=$(run 90 cmd package install --user 0 -S "$size" - < "$APK") || return 1
-    has_line "$out" Success
+    # No "-" path: Android 13 rejects it as an option and defaults to stdin.
+    out=$(bounded 90 cmd package install --user 0 -S "$size" < "$APK" 2>&1) || rc=$?
+    [ $rc != 0 ] || ! has_line "$out" Success || return 0
+    emit "probe install rc=$rc $(install_detail "$out")"
+    return 1
 }
 
 # Every APK of the package must be in the expected location.
@@ -192,6 +213,245 @@ check_isolation() {
     [ $rc = 1 ] && [ -z "$out" ] && [ "$(getprop ro.debuggable)" = 0 ]
 }
 
+# late_log <logcat args...>: bounded, sanitized log lines.
+late_log() {
+    timeout -k 1 3 logcat -d -t 2000 "$@" 2> /dev/null |
+        LC_ALL=C tr -c '\n -~' ' ' | tr '\\' '/' |
+        grep -v -i -e RBT-ANDROID -e '^--------- '
+}
+
+# late_emit <label>: reports each stdin line.
+late_emit() {
+    local line
+    while IFS= read -r line; do
+        emit "diag late $1 ${line:0:155}"
+    done
+}
+
+# proc_state <pid>: both values are empty if the pid is missing or unreadable.
+proc_state() {
+    local stat= wchan=
+    case $1 in
+        ''|*[!0-9]*) ;;
+        *)
+            stat=$(cat "/proc/$1/stat" 2> /dev/null)
+            stat=${stat##*') '}     # skip "pid (comm) "
+            wchan=$(cat "/proc/$1/wchan" 2> /dev/null) ;;
+    esac
+    echo "state=${stat%% *} wchan=$wchan"
+}
+
+# hex_dec <0x...>: prints decimal. At most 7 digits: mksh integers are 32-bit.
+hex_dec() {
+    case $1 in 0x+([0-9a-f])) ;; *) return 1 ;; esac
+    [ ${#1} -le 9 ] || return 1
+    echo $(($1))
+}
+
+# blocked_call <pid>: syscall number and, for read or recvfrom only, the byte
+# count and whether the fd is a socket. Never prints other arguments.
+blocked_call() {
+    local nr= arg0= addr= arg2= rest= fd bytes socket=unknown
+    case $1 in
+        ''|*[!0-9]*) ;;
+        *) IFS=' ' read -r nr arg0 addr arg2 rest 2> /dev/null < "/proc/$1/syscall" ;;
+    esac
+    case $nr in
+        running|-1) nr=none ;;      # not blocked in a syscall
+        ''|*[!0-9]*) nr=unavailable ;;
+    esac
+    case "$(getprop ro.product.cpu.abi):$nr" in
+        x86_64:0|x86_64:45|arm64-v8a:63|arm64-v8a:207) ;;
+        *) echo "syscall=$nr"; return ;;
+    esac
+    bytes=$(hex_dec "$arg2") || bytes=unavailable
+    if fd=$(hex_dec "$arg0"); then
+        case "$(readlink "/proc/$1/fd/$fd" 2> /dev/null)" in
+            'socket:['*']') socket=yes ;;
+            '') ;;
+            *) socket=no ;;
+        esac
+    fi
+    echo "syscall=$nr bytes=$bytes socket=$socket"
+}
+
+# unix_count <path>: sockets bound to exactly this path.
+unix_count() {
+    local n
+    n=$(grep -c " $1\$" 2> /dev/null < /proc/net/unix)
+    echo "${n:-unavailable}"
+}
+
+idmap_status() {
+    local pid=$(pidof -s idmap2d) wchan=$(cat /proc/1/wchan 2> /dev/null)
+    local line="idmap2d=$(getprop init.svc.idmap2d absent) pid=${pid:-none}"
+    [ -z "$pid" ] || line="$line $(proc_state "$pid")"
+    echo "$line init_wchan=${wchan:-unavailable}"
+}
+
+# late_diagnostics <boot>: at most 9 lines under 200 bytes, to avoid kmsg
+# ratelimiting. Worst case about 24 s, within rbt-boot-diag's timeout_period.
+late_diagnostics() {
+    local line svc out rc pid
+    line=$(cat /proc/uptime)
+    line="uptime=${line%% *} boot=$1"
+    line="$line ce0=$(getprop sys.user.0.ce_available absent)"
+    line="$line anim=$(getprop init.svc.bootanim absent)"
+    line="$line anim_exit=$(getprop service.bootanim.exit absent)"
+    line="$line app=$(getprop init.svc.rbt-app absent)"
+    pid=$(pidof -s system_server)
+    line="$line ss=${pid:-none} $(proc_state "$pid")"
+    echo "$line" | late_emit status
+
+    # Tells a property_service wait from a prng_seeder wait.
+    line="$(blocked_call "$pid") property_service=$(unix_count /dev/socket/property_service)"
+    line="$line prng_seeder=$(unix_count /dev/socket/prng_seeder)"
+    echo "$line" | late_emit wait
+    idmap_status | late_emit idmap
+
+    line=
+    for svc in activity package window display; do
+        out=$(timeout -k 1 2 service check $svc 2> /dev/null)
+        rc=$?
+        case "$rc:$out" in
+            *': found') out=present ;;
+            *': not found') out=absent ;;
+            124:*|137:*|143:*) out=timeout ;;
+            *) out=error ;;
+        esac
+        line="$line $svc=$out"
+    done
+    echo "${line# }" | late_emit services
+
+    # First and last line only.
+    late_log -b system -v raw SystemServerTiming:V '*:S' |
+        sed -e 1b -e '$!d' | late_emit timing
+    late_log -b events -v brief |
+        grep '^[A-Z]/boot_progress_' | tail -n 1 | late_emit progress
+    late_log -b system -b main -v brief SystemServer:I Watchdog:I \
+        WatchdogDiagnostics:W ActivityManager:I PackageManager:I WindowManager:I ServiceManager:I '*:S' |
+        grep -i -E 'block|waiting for|watchdog|timeout|timed out|dependen|error' |
+        tail -n 2 | late_emit log
+}
+
+# system_owned <path>: not a symlink, and owned by root or system.
+system_owned() {
+    [ ! -L "$1" ] || return 1
+    case "$(stat -c %u "$1" 2> /dev/null)" in 0|1000) return 0 ;; esac
+    return 1
+}
+
+# watchdog_summary <pid>: filters a sanitized ANR file on stdin to its subject
+# and up to 3 frames. Prints nothing unless system_server <pid> comes first.
+watchdog_summary() {
+    local line subject n=0
+    IFS= read -r subject || return 0
+    case $subject in 'Subject: Blocked in '*) ;; *) return 0 ;; esac
+    while IFS= read -r line; do
+        case $line in '----- pid '*|'Cmd line:'*) break ;; esac
+    done
+    case $line in "----- pid $1 at "*' -----') ;; *) return 0 ;; esac
+    IFS= read -r line && [ "$line" = 'Cmd line: system_server' ] || return 0
+    echo "$subject"
+    while [ $n -lt 3 ] && IFS= read -r line; do
+        case $line in
+            '----- '*) return 0 ;;      # end of this process
+            +([\ ])'at com.android.server.'*)
+                echo "at ${line#*at }"
+                n=$((n + 1)) ;;
+        esac
+    done
+}
+
+# Reports the newest pre-watchdog dump, if it is this system_server's.
+# At most 4 lines and about 4 s.
+watchdog_diagnostics() {
+    local dir=/data/anr file pid
+    [ -d $dir ] && system_owned $dir || return 0
+    pid=$(pidof -s system_server)
+    case $pid in ''|*[!0-9]*) return 0 ;; esac
+    file=$(timeout -k 1 1 ls -1 /data/anr 2> /dev/null |
+        grep -E '^anr_[0-9]{4}(-[0-9]{2}){5}-[0-9]{3}$' | tail -n 1)
+    [ -n "$file" ] || return 0
+    file=$dir/$file
+    [ -f "$file" ] && system_owned "$file" || return 0
+    timeout -k 1 1 head -c 65536 "$file" 2> /dev/null |
+        LC_ALL=C tr -c '\n -~' ' ' | tr '\\' '/' |
+        watchdog_summary "$pid" |
+        grep -v -i -F RBT-ANDROID | late_emit watchdog
+}
+
+# Reports netd startup errors, not per-request or network activity errors.
+# At most 4 lines and about 4 s.
+netd_diagnostics() {
+    late_log -b main -b system -v brief Netd:E netd:E NFLogListener:E \
+        BpfHandler:E libnetd_updatable:E init:E '*:S' |
+        grep -i -E 'failed|unable|cannot|permission denied|not supported|not permitted|no such|error|exited' |
+        grep -i -E \
+            -e '^E/(NFLogListener|BpfHandler|libnetd_updatable) *\(' \
+            -e '^E/init *\(.*[^a-z_]netd([^a-z_]|$)' \
+            -e '^E/netd *\(.*(netlink|nflog|nfulnl|cgroup|bpf|FwmarkServer|NetdNativeService|MDnsService|NetdHwService|libnetd_updatable)' \
+            -e '^E/netd *\(.*(resolv.*init|init.*resolv|failed (to )?start)' |
+        tail -n 4 | late_emit netd
+}
+
+# Reports a stalled boot about 8 s, 45 s and 60 s after service start.
+# Reads properties, /proc, service presence, logs and one bounded ANR file
+# prefix only; changes nothing.
+boot_diagnostics() {
+    local line boot
+    sleep 8
+    boot=$(getprop sys.boot_completed 0)
+    [ "$boot" = 1 ] || netd_diagnostics
+    line="zygote=$(getprop init.svc.zygote absent)"
+    line="$line zygote_secondary=$(getprop init.svc.zygote_secondary absent)"
+    line="$line surfaceflinger=$(getprop init.svc.surfaceflinger absent)"
+    line="$line hwcomposer=$(getprop init.svc.vendor.hwcomposer-2-1 absent)"
+    line="$line logd=$(getprop init.svc.logd absent)"
+    line="$line apexd=$(getprop apexd.status absent)"
+    emit "diag status $line"
+    line="system_server=$(pidof -s system_server || echo none)"
+    line="$line boot=$boot"
+    line="$line ce0=$(getprop sys.user.0.ce_available absent)"
+    line="$line app=$(getprop init.svc.rbt-app absent)"
+    line="$line anim=$(getprop init.svc.bootanim absent)"
+    line="$line seeder=$(getprop init.svc.prng_seeder absent)"
+    line="$line netd=$(getprop init.svc.netd absent)"
+    emit "diag readiness $line"
+    [ "$boot" != 1 ] || return 0
+
+    # Dropping the PID lets uniq collapse the same error across restarts.
+    timeout -k 1 4 logcat -d -b crash -b main -b system -t 1200 -v brief \
+        AndroidRuntime:E Zygote:E zygote64:E zygote:E SystemServer:E \
+        ActivityManager:E PackageManager:E SurfaceFlinger:E hwcomposer:E \
+        WaydroidHWC:E libc:E linker:E DEBUG:E art:E libEGL:E EGL_emulation:E \
+        vold:E '*:S' 2> /dev/null |
+        LC_ALL=C tr -c '\n -~' ' ' | tr '\\' '/' |
+        grep -v -i -F RBT-ANDROID |
+        grep -i -E 'fatal|error|abort|failed|exception|linker|composer|egl' |
+        sed 's/^\(.\/[^(]*\)( *[0-9]*)/\1/' |
+        uniq | tail -n 3 |
+        while IFS= read -r line; do
+            emit "diag ${line:0:164}"
+        done
+
+    line=$((45 - SECONDS))
+    [ $line -le 0 ] || sleep $line
+    boot=$(getprop sys.boot_completed 0)
+    [ "$boot" != 1 ] || return 0
+    late_diagnostics "$boot"
+
+    line=$((60 - SECONDS))
+    [ $line -le 0 ] || sleep $line
+    [ "$(getprop sys.boot_completed 0)" = 1 ] || watchdog_diagnostics
+}
+
+# Fixed flag used only by rbt-boot-diag; rbt-app passes no arguments.
+if [ $# = 1 ] && [ "$1" = --boot-diagnostics ]; then
+    boot_diagnostics
+    exit 0
+fi
+
 trap 'fail signal' HUP INT TERM
 setprop waydroid.active_apps none
 
@@ -201,7 +461,7 @@ emit 'framework boot_completed=1 unlocked=1'
 init=$(readlink /proc/1/exe) || fail init
 emit "system init=$init gralloc=$(getprop ro.hardware.gralloc) egl=$(getprop ro.hardware.egl) vulkan=$(getprop ro.hardware.vulkan) display=$(display_size)"
 renderer=$(gles_renderer)
-[ -z "$renderer" ] || emit "renderer $renderer"
+[ -z "$renderer" ] || emit "renderer ${renderer:0:164}"
 check_isolation || fail isolation
 
 if [ -e "$APK" ] || [ -L "$APK" ]; then

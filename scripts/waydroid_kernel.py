@@ -9,8 +9,18 @@ prepare creates the new directory OUT from Ubuntu packages; check verifies one:
   OUT/modules/02-vmw_vsock_virtio_transport.ko
   OUT/modules/03-binder_linux.ko
   OUT/modules/04-overlay.ko
+  OUT/modules/05-nfnetlink.ko
+  OUT/modules/06-nfnetlink_log.ko
 The numbers are the load order.  The modules are uncompressed and still signed.
 The kernel is a bzImage for x86_64 and an uncompressed Image for aarch64.
+
+Usage:
+  python3 -I -B scripts/waydroid_kernel.py prepare ARCH OUT [--packages DIR]
+  python3 -I -B scripts/waydroid_kernel.py check ARCH OUT
+  python3 -I -B scripts/waydroid_kernel.py stage-modules ARCH MODULES_DIR DEST_DIR
+stage-modules verifies a directory of exactly the modules above, without needing the
+kernel or config, and writes the verified bytes, mode 0444, into DEST_DIR, which must
+exist and be empty.  Neither directory may be a symlink.
 
 Works offline.  Download the packages yourself, from Ubuntu noble-updates/main, and
 keep their file names.  Put both in the parent of OUT, or name their directory with
@@ -54,8 +64,11 @@ BUILTIN = frozenset('''
     MEMCG MEMCG_V1 CPUSETS CPUSETS_V1 CGROUP_PIDS DEBUG_FS DEBUG_FS_ALLOW_ALL SW_SYNC SYNC_FILE
     UNIX INET SECCOMP_FILTER PID_NS USER_NS BPF_SYSCALL
 '''.split())
+# Android 13 netd requires a NETLINK_NETFILTER listener even without any guest NIC.
+# nfnetlink_log depends on nfnetlink, so it loads after it.
 MODULAR = frozenset('''
     ANDROID_BINDER_IPC ANDROID_BINDERFS VSOCKETS VIRTIO_VSOCKETS VIRTIO_VSOCKETS_COMMON OVERLAY_FS
+    NETFILTER_NETLINK NETFILTER_NETLINK_LOG
 '''.split())
 
 
@@ -156,6 +169,10 @@ GUESTS = {
                 'aaa89346c7ecacd2f0af7fe308430a473919a9765b0f2994f6db6f4f5d3d3b47',
             'fs/overlayfs/overlay':
                 'a69972c6c56150ec39353482e41e9bf05d75ae49b4542d0d7263697856737604',
+            'net/netfilter/nfnetlink':
+                'e7d0b23323397b4a9f9ac6c960b2eca97c486492aeead3a6eacf7a299b6d634a',
+            'net/netfilter/nfnetlink_log':
+                '1e1e3352a837f3e6ec2a4ae9748a1beee1af899819e972863610beac4006fbe9',
         },
         elf_machine=62,
         builtin=BUILTIN | {'X86_64', 'SERIAL_8250_CONSOLE'},
@@ -182,6 +199,10 @@ GUESTS = {
                 '4f17cace850d063f8d037ab83725eb103fdb3b86ab390391cda82ae08053d2f2',
             'fs/overlayfs/overlay':
                 '6af2c729d07cb116dd0abe9b5013d787e01a4f10ab368dc122a8ae9cef67971c',
+            'net/netfilter/nfnetlink':
+                '7884420ea8780640dbb44911171d085477b986d0b860c7b8c9d8e29ce5264459',
+            'net/netfilter/nfnetlink_log':
+                '852dba65e322102864a6f10e19544138da02a754e57f390bbd16c38a5cf69f62',
         },
         elf_machine=183,
         builtin=BUILTIN | {'ARM64', 'ARM64_4K_PAGES', 'SERIAL_AMBA_PL011_CONSOLE'},
@@ -223,33 +244,73 @@ def read_pinned(path, name, digest, keep=FILE_MAX):
     if not stat.S_ISREG(path.lstat().st_mode):
         raise ValueError(f'{name}: not a regular file')
     with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as source:
-        data = source.read(keep)
-        sha256 = hashlib.sha256(data)
+        data = bytearray()  # Grown by chunks; read(keep) would allocate all of keep first.
+        sha256 = hashlib.sha256()
         while source.tell() < FILE_MAX and (chunk := source.read(CHUNK)):
             sha256.update(chunk)
+            data += chunk[:keep - len(data)]
     found = sha256.hexdigest()
     if found != digest:
         raise ValueError(f'{name}: SHA256 is {found}, expected {digest}')
-    return data
+    return bytes(data)
+
+
+def check_directory(directory):
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise ValueError(f'{directory}: not a directory')
+
+
+def check_names(directory, found, expected):
+    if found != expected:
+        raise ValueError(f'{directory}: missing {sorted(expected - found)}, '
+                         f'unexpected {sorted(found - expected)}')
+
+
+def read_modules(directory, guest):
+    """Return {file name: contents} of a directory that must hold exactly the pinned modules."""
+    check_directory(directory)
+    pins = {output.rpartition('/')[2]: guest.modules[source]
+            for source, output in guest.module_outputs().items()}
+    check_names(directory, set(os.listdir(directory)), set(pins))
+    modules = {}
+    for name, digest in pins.items():
+        modules[name] = read_pinned(directory / name, name, digest)
+        check_module(name, modules[name], guest)
+    return modules
 
 
 def check(out, guest):
     """Require out to hold exactly the pinned files, and those to suit the guest."""
-    for directory in (out, out / 'modules'):
-        if not stat.S_ISDIR(directory.lstat().st_mode):
-            raise ValueError(f'{directory}: not a directory')
-    files = guest.files()
-    expected = {'modules', *files}
-    found = {str(path.relative_to(out)) for path in out.rglob('*')}
-    if found != expected:
-        raise ValueError(f'{out}: missing {sorted(expected - found)}, unexpected {sorted(found - expected)}')
-    for name, digest in files.items():
-        if name == 'kernel':
-            guest.check_kernel(read_pinned(out / name, name, digest, KERNEL_HEAD), guest.release)
-        elif name == 'config':
-            check_config(read_pinned(out / name, name, digest), guest.builtin)
-        else:
-            check_module(name, read_pinned(out / name, name, digest), guest)
+    check_directory(out)
+    check_directory(out / 'modules')
+    check_names(out, {str(path.relative_to(out)) for path in out.rglob('*')}, {'modules', *guest.files()})
+    guest.check_kernel(read_pinned(out / 'kernel', 'kernel', guest.kernel_sha256, KERNEL_HEAD), guest.release)
+    check_config(read_pinned(out / 'config', 'config', guest.config_sha256), guest.builtin)
+    read_modules(out / 'modules', guest)
+
+
+def stage_modules(source, dest, guest):
+    """Write the verified bytes of the pinned modules into the existing empty directory dest."""
+    modules = read_modules(source, guest)  # Everything is verified before the first write.
+    check_directory(dest)
+    directory = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    created = []
+    try:
+        if os.listdir(directory):
+            raise ValueError(f'{dest}: not empty')
+        for name, data in modules.items():
+            descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444,
+                                 dir_fd=directory)
+            created.append(name)
+            with open(descriptor, 'wb') as target:
+                os.fchmod(descriptor, 0o444)  # Regardless of the umask.
+                target.write(data)
+    except BaseException:
+        for name in created:
+            os.unlink(name, dir_fd=directory)
+        raise
+    finally:
+        os.close(directory)
 
 
 def extract(deb, members, tree, zboot):
@@ -313,24 +374,31 @@ def prepare(out, guest, directory):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('prepare', 'check'))
+    parser.add_argument('command', choices=('prepare', 'check', 'stage-modules'))
     parser.add_argument('arch', choices=tuple(GUESTS))
-    parser.add_argument('out', type=Path, metavar='OUT', help='staged directory; prepare requires a new one')
+    parser.add_argument('out', type=Path, metavar='OUT',
+                        help='staged directory; prepare requires a new one, stage-modules takes MODULES_DIR here')
+    parser.add_argument('dest', type=Path, nargs='?', metavar='DEST_DIR',
+                        help='existing empty directory, only for stage-modules')
     parser.add_argument('--packages', type=Path, metavar='DIR',
                         help='where prepare finds the .deb files (default: the parent of OUT)')
     args = parser.parse_args(argv)
-    if args.command == 'check' and args.packages:
+    if args.command != 'prepare' and args.packages is not None:
         parser.error('--packages is only for prepare')
+    if (args.command == 'stage-modules') != (args.dest is not None):
+        parser.error('stage-modules requires MODULES_DIR and DEST_DIR; the other commands take only OUT')
     out, guest = args.out.absolute(), GUESTS[args.arch]
     try:
         if args.command == 'prepare':
             prepare(out, guest, (args.packages or out.parent).absolute())
-        else:
+        elif args.command == 'check':
             check(out, guest)
+        else:
+            stage_modules(out, args.dest.absolute(), guest)
     except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
         print(f'waydroid_kernel: {error}', file=sys.stderr)
         return 1
-    print(f'{out}: verified {args.arch} {guest.release}')
+    print(f'{args.dest.absolute() if args.dest else out}: verified {args.arch} {guest.release}')
     return 0
 
 

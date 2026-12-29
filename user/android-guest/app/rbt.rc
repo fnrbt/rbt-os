@@ -8,6 +8,23 @@ service rbt-app /system/bin/sh /run/rbt/app
     oneshot
     timeout_period 180
 
+# Read-only report for boots that never reach sys.boot_completed.
+service rbt-boot-diag /system/bin/sh /run/rbt/app --boot-diagnostics
+    user root
+    group root
+    seclabel u:r:init:s0
+    disabled
+    oneshot
+    timeout_period 75
+
+# After KeychordInit, before HWC: otherwise init's keychord scanner blocks
+# PID 1 opening Waydroid's input FIFOs as evdev nodes.
+on init
+    mkdir /dev/input 0755 host system
+
+on zygote-start
+    start rbt-boot-diag
+
 on early-init
     write /dev/kmsg "<4>RBT-ANDROID early-init"
     exec u:r:init:s0 root root -- /system/bin/sh -c "echo '<4>RBT-ANDROID early pid1='`/system/bin/readlink /proc/1/exe` >/dev/kmsg"

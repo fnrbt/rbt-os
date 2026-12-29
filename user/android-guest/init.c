@@ -14,7 +14,6 @@
 #define _GNU_SOURCE
 #endif
 
-#include <dirent.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -23,7 +22,6 @@
 #include <linux/loop.h>
 #include <poll.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
@@ -57,6 +55,7 @@
 #define NO_SUID_DEV      (MS_NOSUID | MS_NODEV)
 #define NO_SUID_DEV_EXEC (MS_NOSUID | MS_NODEV | MS_NOEXEC)
 
+/* Exceptional diagnostics only: normal startup records must use GATE. */
 #define LOG(...) ((void)dprintf(STDERR_FILENO, "rbt-android: " __VA_ARGS__))
 
 /* err is an errno value, or 0 when an input is present but unacceptable. */
@@ -77,6 +76,33 @@ static long long now_ms(void) {
     }
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+
+/*
+ * All normal startup records go through printk, one write(2) per record, because
+ * direct console writes interleave with kernel messages on the UART and can
+ * split an adjacent gate. /dev/kmsg is rate-limited per open file (10 records
+ * per burst); a boot writes at most 7 here, including the native bridge record.
+ */
+static int gate_fd = -1;
+
+static void open_gates(void) {
+    gate_fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    if (gate_fd < 0) {
+        die("open", "/dev/kmsg", errno);
+    }
+}
+
+static void write_gate(const char *record, size_t len) {
+    ssize_t n = write(gate_fd, record, len);
+    if (n != (ssize_t)len) {
+        die("write", "/dev/kmsg", n < 0 ? errno : EIO);
+    }
+}
+
+/* text must be a string literal; <4> is KERN_WARNING. */
+#define GATE(text) \
+    write_gate("<4>rbt-android: " text "\n", \
+               sizeof("<4>rbt-android: " text "\n") - 1)
 
 /* Require a real object of the given S_IFMT type, never a symlink. */
 static struct stat need(const char *path, mode_t type) {
@@ -164,37 +190,31 @@ static void setup_console(void) {
     }
 }
 
-static int module_filter(const struct dirent *e) {
-    return strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0;
-}
-
-static int module_order(const struct dirent **a, const struct dirent **b) {
-    return strcmp((*a)->d_name, (*b)->d_name);
-}
-
+/*
+ * The explicit dependency order mirrors scripts/waydroid_kernel.py. Android
+ * netd requires NETLINK_NETFILTER (nfnetlink, nfnetlink_log) for its local
+ * diagnostics even though this VM has no network interface.
+ */
 static void load_modules(void) {
-    struct dirent **list = NULL;
-    int count = scandir("/modules", &list, module_filter, module_order);
+    static const char *const modules[] = {
+        "/modules/00-vsock.ko",
+        "/modules/01-vmw_vsock_virtio_transport_common.ko",
+        "/modules/02-vmw_vsock_virtio_transport.ko",
+        "/modules/03-binder_linux.ko",
+        "/modules/04-overlay.ko",
+        "/modules/05-nfnetlink.ko",
+        "/modules/06-nfnetlink_log.ko",
+    };
+    const int count = (int)(sizeof(modules) / sizeof(modules[0]));
+    _Static_assert(sizeof(modules) / sizeof(modules[0]) == 7,
+                   "update the modules loaded gate");
     int i;
 
-    if (count < 0) {
-        die("scan", "/modules", errno);
-    }
     for (i = 0; i < count; i++) {
-        const char *name = list[i]->d_name;
-        size_t len = strlen(name);
-        char path[512];
+        const char *path = modules[i];
         int fd;
 
-        if (len < 7 || name[0] < '0' || name[0] > '9' || name[1] < '0' ||
-            name[1] > '9' || name[2] != '-' ||
-            strcmp(name + len - 3, ".ko") != 0) {
-            die("module name", name, 0);
-        }
-        if (snprintf(path, sizeof(path), "/modules/%s", name) >=
-            (int)sizeof(path)) {
-            die("module path", name, ENAMETOOLONG);
-        }
+        (void)need(path, S_IFREG);
         fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) {
             die("open", path, errno);
@@ -203,10 +223,8 @@ static void load_modules(void) {
             die("finit_module", path, errno);
         }
         close(fd);
-        free(list[i]);
     }
-    free(list);
-    LOG("modules loaded: %d\n", count);
+    GATE("modules loaded: 7");
 }
 
 static void wait_device(const char *path, mode_t type) {
@@ -310,7 +328,7 @@ static void mount_media(void) {
     (void)need("/new/data", S_IFDIR);
     bind_mount("/media/data", "/new/data", NO_SUID_DEV);
     own("/new/data", 0771, AID_SYSTEM, AID_SYSTEM);
-    LOG("images mounted\n");
+    GATE("images mounted");
 }
 
 /*
@@ -342,7 +360,7 @@ static void mask_adb(void) {
     if (lstat("/bridge/system", &st) == 0) {
         (void)need("/bridge/system", S_IFDIR);
         lower = "lowerdir=/mask:/bridge/system:/new/system";
-        LOG("native bridge layer enabled\n");
+        GATE("native bridge layer enabled");
     } else if (errno != ENOENT) {
         die("stat", "/bridge/system", errno);
     }
@@ -360,7 +378,7 @@ static void mask_adb(void) {
     if (st.st_uid != 0 || st.st_size == 0 || (st.st_mode & 022) != 0) {
         die("ownership, mode or size", rc, 0);
     }
-    LOG("adb masked\n");
+    GATE("adb masked");
 }
 
 static void setup_binder(void) {
@@ -399,7 +417,7 @@ static void setup_binder(void) {
     }
     close(fd);
     own(control, 0600, 0, 0);
-    LOG("binder ready\n");
+    GATE("binder ready");
 }
 
 /* Expose the single sw_sync file, never the rest of debugfs. */
@@ -445,9 +463,11 @@ static void setup_dev(void) {
     if (symlink("pts/ptmx", "/new/dev/ptmx") != 0) {
         die("symlink", "/new/dev/ptmx", errno);
     }
-    /* Waydroid's hwcomposer creates its input FIFOs here. */
-    make_dir("/new/dev/input", 0755);
-    own("/new/dev/input", 0755, HOST_ID, AID_SYSTEM);
+    /*
+     * Do not create /dev/input here: LineageOS keychords watches any such
+     * directory at KeychordInit and blocks PID 1 opening Waydroid's FIFOs
+     * before InputFlinger starts. rbt.rc creates it in the later init trigger.
+     */
     setup_sw_sync();
     setup_binder();
 }
@@ -468,7 +488,6 @@ static void setup_filesystems(void) {
     do_mount("tmpfs", "/new/tmp", "tmpfs", NO_SUID_DEV, "mode=1777");
     do_mount("tmpfs", "/new/mnt_extra", "tmpfs", NO_SUID_DEV, "mode=0755");
     setup_dev();
-    LOG("filesystems ready\n");
 }
 
 static void bind_inputs(void) {
@@ -498,7 +517,6 @@ static void bind_inputs(void) {
     bind_mount("/rbt_wl_shim", "/new" SHIM_PATH, MS_RDONLY | NO_SUID_DEV);
     make_dir("/new/run/xdg", 0700);
     own("/new/run/xdg", 0700, HOST_ID, HOST_ID);
-    LOG("inputs bound\n");
 }
 
 /*
@@ -523,7 +541,6 @@ static void switch_root(void) {
     if (access("/init", X_OK) != 0) {
         die("access", "/init", errno);
     }
-    LOG("root switched\n");
 }
 
 /* Child side: must never return, and must never power off the VM itself. */
@@ -531,8 +548,10 @@ static _Noreturn void exec_shim(int ready_fd) {
     char *const argv[] = { "rbt_wl_shim", "--listen", WAYLAND_SOCKET,
                            "--ready-stdout", NULL };
     char *const envp[] = { NULL };
-    int null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    int null_fd;
 
+    close(gate_fd);
+    null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (null_fd >= 0 && dup2(null_fd, STDIN_FILENO) >= 0 &&
         dup2(ready_fd, STDOUT_FILENO) >= 0 && setsid() >= 0 &&
         setgroups(0, NULL) == 0 && setgid(HOST_ID) == 0 &&
@@ -597,7 +616,7 @@ static void start_shim(void) {
     if (st.st_uid != HOST_ID || (st.st_mode & 07777) != 0600) {
         die("ownership or mode", WAYLAND_SOCKET, 0);
     }
-    LOG("wayland ready\n");
+    GATE("wayland ready");
 }
 
 int main(void) {
@@ -610,7 +629,7 @@ int main(void) {
     }
     (void)umask(0);
     setup_console();
-    LOG("start\n");
+    open_gates();
     do_mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
 
     load_modules();
@@ -623,7 +642,7 @@ int main(void) {
     switch_root();
     start_shim();
 
-    LOG("exec /init pid=1\n");
+    GATE("exec /init pid=1");
     execve("/init", argv, envp);
     die("exec", "/init", errno);
 }
