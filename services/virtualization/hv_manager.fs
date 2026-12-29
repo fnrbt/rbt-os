@@ -33,11 +33,19 @@ let runGuest (boot: HvBootInput) (spec: LinuxSpec) cid placement disk record net
         | None -> true
         | Some (HvAgentDesktop, _) -> spec.Kind = SystemLinux
         | Some (HvAgentProof _, _) -> spec.Kind = SystemLinux || boot.Managed <> 0
-    if not authorized || boot.LinuxKind <> spec.Kind then false
+    // Only the host's appliance flag selects the single-window lifecycle. The
+    // presentation just matches a guest app_id: refuse either without the other,
+    // and an appliance outside its one controlled component launch.
+    let dedicated = boot.HomeAppliance
+    let presentable =
+        dedicated = (boot.PresentationId.Length <> 0) &&
+        (not dedicated ||
+         (spec.Kind = ComponentLinux && boot.Managed = 0 && Option.isSome control && hvLinuxTransport boot))
+    if not authorized || not presentable || boot.LinuxKind <> spec.Kind then false
     elif not (hvLinuxTransport boot) then run None None
     else
         let system = spec.Kind = SystemLinux
-        let wl = hvWaylandBridgeCreate ()
+        let wl = if dedicated then hvWaylandBridgeCreateDedicated () else hvWaylandBridgeCreate ()
         let service = if system && not (kIsNull wl) then hvSystemLinuxBridgeCreate () else kptrNull
         let ok =
             if kIsNull wl || (system && kIsNull service) then
@@ -48,7 +56,8 @@ let runGuest (boot: HvBootInput) (spec: LinuxSpec) cid placement disk record net
                     { GuestCid = cid
                       ListenPorts = linuxPorts spec.Kind
                       CompartmentId = spec.Id; Marking = spec.Marking
-                      SystemLinuxBridge = service; WaylandBridge = wl }
+                      SystemLinuxBridge = service; WaylandBridge = wl
+                      Presentation = boot.PresentationId }
                 let launch fs =
                     if system then hvSystemLinuxBridgePublish service
                     hvWaylandBridgePublish wl

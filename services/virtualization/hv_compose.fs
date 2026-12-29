@@ -377,13 +377,25 @@ type Linux = private {
     mutable Provision: Provision
     mutable Next: int
     Slots: LaunchSlot[]
+    // An installation with Boot.HomeAppliance is reached only through homeAppliance.
+    mutable ApplianceUsed: bool
 }
+
+// hvBoot already refused every other option. Check the assembled grants too:
+// exactly one disk label, no network, and one boot without display or agent.
+let private applianceInstall (boot: HvBootInput) (first, second, cowBase) (network: NdPort[]) =
+    boot.LinuxKind = ComponentLinux && hvLinuxTransport boot && boot.MaxBoots = 1 && boot.Repeats = 1 &&
+    boot.GpuMode = 0 && not boot.Agent && not boot.LinuxX11 && not boot.RingProbe && not boot.ConsoleSync &&
+    hvBootInputSize boot.Media = 0<bytes> && not (hvHasTestPayload boot.Media) &&
+    first > 0 && second = -1 && cowBase = -1 && network.Length = 0
 
 let linux (input: HvBootInput option) labels scan network =
     match input with
     | Some boot when boot.Mode = 2 && boot.Managed = 0 && (boot.GpuMode > 0 || hvLinuxTransport boot) &&
-                     boot.Sound = 0 && boot.FbMode = 0 && not boot.EduProbe && not boot.PauseTest ->
+                     boot.Sound = 0 && boot.FbMode = 0 && not boot.EduProbe && not boot.PauseTest &&
+                     (not boot.HomeAppliance || applianceInstall boot labels network) ->
         Some { Boot = { boot with LinuxSession = true }; Network = network; Provision = Pending (labels, scan); Next = 0
+               ApplianceUsed = false
                Slots = Array.init 3 (fun _ -> { Current = 0L<procidentity>; Cancel = 0L<endpointctl> }) }
     | _ ->
         Option.iter (fun (boot: HvBootInput) -> hvReleaseBootMedia boot.Media) input
@@ -410,21 +422,24 @@ let bindLinux installation child =
 
 let takeLinux installation =
     match installation with
-    | Some spec ->
+    | Some (spec: Linux) ->
         match spec.Provision with
         | Pending (labels, scan) ->
             if not (hvTakeBootMedia spec.Boot.Media) then failwith "Linux media grant"
             spec.Provision <-
                 match hvDiskResolveBoot labels scan with
-                | Some disks when disks.Second.IsNone || spec.Boot.LinuxKind = SystemLinux -> Installed disks
+                | Some disks when (disks.Second.IsNone || spec.Boot.LinuxKind = SystemLinux) &&
+                                    (not spec.Boot.HomeAppliance || disks.First.IsSome) -> Installed disks
                 | _ ->
                     putS "[LINUX] disk grant rejected\n"
                     Unavailable
         | _ -> ()
     | None -> ()
 
+// Never true of an appliance, so launchLinux refuses it as well.
 let linuxAvailable installation kind =
     match installation with
+    | Some (spec: Linux) when spec.Boot.HomeAppliance -> false
     | Some spec ->
         match spec.Provision with
         | Installed disks ->
@@ -572,57 +587,62 @@ let private desktop (boot: HvBootInput, disk, network, graphics, environment, ca
     Option.iter (fun route -> CapRpc.release route |> ignore) environment
     putS (if ok then "[LINUX] retired\n" else "[LINUX] launch or retirement failed\n")
 
+// Shared by launchLinux and homeAppliance, which decide whether to launch and with
+// which boot value: spec.Boot, or one derived from it that shares its media. The
+// caller still owns client and environment if this returns zero.
+let private spawnLinux (spec: Linux) (slot: LaunchSlot) (disks: HvBootDisks) (boot: HvBootInput) client environment =
+    cancelLinux slot
+    let kind = boot.LinuxKind
+    let primary = kind = spec.Boot.LinuxKind
+    let disk =
+        if kind = EphemeralLinux then None
+        elif primary then disks.First
+        else disks.Second
+    let networked = primary && spec.Network.Length <> 0
+    let struct (ctl, _, cancel) = endpointCreate 2
+    let mutable shared = 0L<procidentity>
+    let wire child =
+        let display = gpuMovePort client child
+        let rx = endpointMoveRecv cancel child false
+        let env =
+            match environment with
+            | Some route -> CapRpc.bindRoot route child
+            | None -> None
+        let net =
+            if not networked then ndNoPort
+            else
+                let port = ndMovePort spec.Network.[spec.Next] child true
+                spec.Next <- spec.Next + 1
+                port
+        if gpuPortAvailable display <> (boot.GpuMode > 0) || int64 rx = 0L || env.IsSome <> environment.IsSome ||
+           (networked && not (ndPortValid net)) || not (hvShareBootMedia boot.Media child) then None
+        else
+            shared <- child
+            Some (boot, disk, net, display, env, rx)
+    let id =
+        if int64 ctl = 0L then 0L<procidentity>
+        else spawnWithEndpointWiring "linux" 0 (heapSize 1048576L<bytes>) 131072L<bytes> wire desktop
+    slot.Cancel <- ctl
+    slot.Current <- id
+    if int64 id = 0L then
+        if int64 shared <> 0L then hvReclaimBootMedia boot.Media shared
+        cancelLinux slot
+    id
+
 // One active launch per role. Network registrations are one-use and are
 // not inherited by siblings spawned from a System installation.
 let launchLinux installation kind client environment =
-    let launch spec (slot: LaunchSlot) (disks: HvBootDisks) =
-        cancelLinux slot
-        let primary = kind = spec.Boot.LinuxKind
-        let disk =
-            if kind = EphemeralLinux then None
-            elif primary then disks.First
-            else disks.Second
-        let boot =
-            if primary then spec.Boot
-            else { hvLinuxSibling spec.Boot kind with GpuMode = spec.Boot.GpuMode }
-        let networked = primary && spec.Network.Length <> 0
-        let struct (ctl, _, cancel) = endpointCreate 2
-        let mutable shared = 0L<procidentity>
-        let wire child =
-            let display = gpuMovePort client child
-            let rx = endpointMoveRecv cancel child false
-            let env =
-                match environment with
-                | Some route -> CapRpc.bindRoot route child
-                | None -> None
-            let net =
-                if not networked then ndNoPort
-                else
-                    let port = ndMovePort spec.Network.[spec.Next] child true
-                    spec.Next <- spec.Next + 1
-                    port
-            if gpuPortAvailable display <> (boot.GpuMode > 0) || int64 rx = 0L || env.IsSome <> environment.IsSome ||
-               (networked && not (ndPortValid net)) || not (hvShareBootMedia boot.Media child) then None
-            else
-                shared <- child
-                Some (boot, disk, net, display, env, rx)
-        let id =
-            if int64 ctl = 0L then 0L<procidentity>
-            else spawnWithEndpointWiring "linux" 0 (heapSize 1048576L<bytes>) 131072L<bytes> wire desktop
-        slot.Cancel <- ctl
-        slot.Current <- id
-        if int64 id = 0L then
-            if int64 shared <> 0L then hvReclaimBootMedia boot.Media shared
-            cancelLinux slot
-        id
     let id =
         match installation with
-        | Some spec when linuxAvailable installation kind && (kind = SystemLinux || environment.IsNone) ->
+        | Some spec when linuxAvailable installation kind && (kind = SystemLinux || Option.isNone environment) ->
             let slot = spec.Slots.[linuxNumber kind]
             match spec.Provision with
             | Installed disks when (int64 slot.Current = 0L || rtProcRetired slot.Current) &&
                                    (kind <> spec.Boot.LinuxKind || spec.Network.Length = 0 || spec.Next < spec.Network.Length) ->
-                launch spec slot disks
+                let boot: HvBootInput =
+                    if kind = spec.Boot.LinuxKind then spec.Boot
+                    else { hvLinuxSibling spec.Boot kind with GpuMode = spec.Boot.GpuMode }
+                spawnLinux spec slot disks boot client environment
             | _ -> 0L<procidentity>
         | _ -> 0L<procidentity>
     if int64 id = 0L then
@@ -630,6 +650,39 @@ let launchLinux installation kind client environment =
         Option.iter (fun route -> CapRpc.release route |> ignore) environment
         putS "[LINUX] launch denied\n"
     id
+
+/// All that the root Home gets of an appliance: which component it is, and one
+/// start. stopLinux and closeLinux cancel it like any other launch.
+type HomeAppliance =
+    { ApplianceId: string
+      /// Takes the PresentationId, which only selects what is displayed. Zero if it
+      /// did not start. An empty presentation is refused and does not count as the
+      /// start; otherwise every call after the first returns zero.
+      StartOnce: string -> ProcIdentity }
+
+/// Call after takeLinux. None unless this process holds a clean appliance
+/// installation: its sole disk resolved, no network, and never started.
+let homeAppliance (installation: Linux option) : HomeAppliance option =
+    match installation with
+    | Some spec when spec.Boot.HomeAppliance && not spec.ApplianceUsed && spec.Network.Length = 0 ->
+        match spec.Provision with
+        | Installed disks when disks.First.IsSome && disks.Second.IsNone ->
+            let start (presentation: string) : ProcIdentity =
+                if presentation.Length = 0 || spec.ApplianceUsed then 0L<procidentity>
+                else
+                    // Used even if the spawn fails: the disk is disposable, and a
+                    // failure does not prove that it is still pristine.
+                    spec.ApplianceUsed <- true
+                    match spec.Provision with
+                    // closeLinux may have withdrawn it since.
+                    | Installed _ ->
+                        // applianceInstall made ComponentLinux the kind of spec.Boot.
+                        let boot: HvBootInput = { spec.Boot with PresentationId = presentation }
+                        spawnLinux spec spec.Slots.[linuxNumber ComponentLinux] disks boot gpuNoPort None
+                    | _ -> 0L<procidentity>
+            Some { ApplianceId = spec.Boot.ComponentId; StartOnce = start }
+        | _ -> None
+    | _ -> None
 
 // Each slot receives its own payloads and import bytes. The sibling token
 // range is supplied only to exercise denial; it conveys no endpoint.

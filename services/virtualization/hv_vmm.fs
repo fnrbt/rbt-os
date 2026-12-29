@@ -1697,10 +1697,13 @@ let vmAddDesktop (vm: KPtr) (graphics: GpuPort) (width: int) (height: int) (acpi
             gpuClosePort graphics
         ok
 
-let private vmAddDevices (vm: KPtr) (disk: HvDiskPort option) (network: NdPort) agent =
+// Without withConsole, slot 0 stays empty and an agent, which needs it, is refused.
+let private vmAddDevices (vm: KPtr) (disk: HvDiskPort option) (network: NdPort) (withConsole: bool) agent =
     let id = int (kRd64 vm (VM_ID * 1<bytes>))
-    let console =
+    let consoleOk =
         match agent with
+        | None when not withConsole -> true
+        | Some _ when not withConsole -> false
         | None -> vmStartBackend vm 0 3 5 2 0L "hv-console" id (fun (r, up, vmId) -> hvConProc r up 0 vmId)
         | Some (grant, server) ->
             let wire child =
@@ -1712,7 +1715,7 @@ let private vmAddDevices (vm: KPtr) (disk: HvDiskPort option) (network: NdPort) 
                     | None -> None
             vmStartBackendWired vm 0 3 5 2 0L "hv-agent" wire
                 (fun (r, up, (g, port)) -> hvAgentConProc r up 0 g port)
-    if not console then false
+    if not consoleOk then false
     else
         // VIRTIO_BLK_F_FLUSH (9); capacity in 512-byte sectors.
         let blkOk =
@@ -1772,7 +1775,10 @@ type HvVsockSpec =
       CompartmentId: string
       Marking: HvVsock.Rwl1Marking
       SystemLinuxBridge: KPtr
-      WaylandBridge: KPtr }
+      WaylandBridge: KPtr
+      // The xdg app_id a dedicated launch shows; empty for every other VM.
+      // It filters presentation only. It never selects or authorizes a launch.
+      Presentation: string }
 
 // ============================================================================
 // Heap-isolated System Linux Port 5002 RPC Bridge (two kernel rings + KPtr
@@ -2164,6 +2170,16 @@ let private WLB_LABEL_LEN = 28<bytes>
 let private WLB_ACCENT = 32<bytes>
 let private WLB_LABEL = 40<bytes>
 let private WLB_WORKER = 80<bytes>
+// Only a dedicated launch has a stop ring. It carries one word to the VM
+// owner, once, so closing the window never competes with queued input.
+let private WLB_STOP_RING = 88<bytes>
+let private WLB_PIN = 92<bytes>
+let private WLB_PIN_STREAM = 96<bytes>
+let private WLB_PIN_SURFACE = 100<bytes>
+let private wlUnpinned = 0
+let private wlPinned = 1
+let private wlStopped = 2 // final: nothing is shown or accepted again
+let private wlStopWord = 1
 let private wlInputTag = 0x52570000
 let private wlTicket n = 128<bytes> + n * 16<bytes>
 let private wlSlots = 8
@@ -2215,10 +2231,12 @@ let hvWaylandBridgeWatch ring =
 let private wlFree pa =
     if pa <> 0L then pageFreeContiguousK (kvaOfPaddr (paddrOf pa)) (wlBridgePixelPages * 1<pages>)
 
-let hvWaylandBridgeCreate () : KPtr =
+let private wlCreate dedicated : KPtr =
     let ctl = pageAllocK ()
     let input = ringCreate 64
-    if kIsNull ctl || input = 0 then
+    let stop = if dedicated then ringCreate 2 else 0
+    if kIsNull ctl || input = 0 || (dedicated && stop = 0) then
+        if stop <> 0 then ringFree stop
         if input <> 0 then ringFree input
         if not (kIsNull ctl) then pageFreeK ctl
         kptrNull
@@ -2226,7 +2244,14 @@ let hvWaylandBridgeCreate () : KPtr =
         kZero ctl 4096<bytes>
         kWr32 ctl WLB_MAGIC wlBridgeMagic
         kWr32 ctl WLB_INPUT_RING input
+        kWr32 ctl WLB_STOP_RING stop
         ctl
+
+let hvWaylandBridgeCreate () : KPtr = wlCreate false
+
+/// A bridge that shows exactly one guest toplevel. Once that window is gone,
+/// the VM's owner is asked to stop the VM.
+let hvWaylandBridgeCreateDedicated () : KPtr = wlCreate true
 
 let hvWaylandBridgePublish ctl =
     spinLockK (wlGate ())
@@ -2246,10 +2271,24 @@ let private wlBind (spec: HvVsockSpec) =
         for i = 0 to n - 1 do kWr8 root (WLB_LABEL + i * 1<bytes>) (int label.[i])
         spinUnlockK (wlGate ())
 
-let private wlReset ctl =
+// wlGate held. True for every surface unless the launch is dedicated.
+let private wlAdmits root sid (surface: uint32) =
+    if kRd32 root WLB_STOP_RING = 0 then true
+    else
+        let pin = kRd32 root WLB_PIN
+        pin = wlUnpinned ||
+        (pin = wlPinned && kRd32 root WLB_PIN_STREAM = sid && uint32 (kRd32 root WLB_PIN_SURFACE) = surface)
+
+// wlGate held, ctl live. A dedicated root has no other live window than the
+// pinned one, so losing it ends the launch.
+let private wlReset root ctl =
     kWr64 ctl WLB_ID 0L
     kWr32 ctl WLB_OPEN_PENDING 0
     rtWatchChanged wlWindows
+    let stop = kRd32 root WLB_STOP_RING
+    if stop <> 0 && kRd32 root WLB_PIN = wlPinned then
+        kWr32 root WLB_PIN wlStopped
+        ringTryWriteWake stop wlStopWord |> ignore
 
 let hvWaylandBridgeDestroy (root: KPtr) =
     if root <> kptrNull then
@@ -2266,6 +2305,8 @@ let hvWaylandBridgeDestroy (root: KPtr) =
         spinUnlockK (wlGate ())
         if bridgeRetired root WLB_WORKER then
             ringFree (kRd32 root WLB_INPUT_RING)
+            let stop = kRd32 root WLB_STOP_RING
+            if stop <> 0 then ringFree stop
             for i = 0 to wlSlots - 1 do
                 let ctl = wlSlot root i
                 wlFree (kRd64 ctl WLB_PIXELS_PA)
@@ -2274,6 +2315,23 @@ let hvWaylandBridgeDestroy (root: KPtr) =
 
 let hvWaylandBridgeInputRing (ctl: KPtr) =
     if kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic then 0 else kRd32 ctl WLB_INPUT_RING
+
+/// Zero unless the bridge is dedicated.
+let hvWaylandBridgeStopRing (ctl: KPtr) =
+    if kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic then 0 else kRd32 ctl WLB_STOP_RING
+
+/// VM owner only: consume the stop request of a dedicated launch.
+let hvWaylandBridgeTakeStop (ctl: KPtr) =
+    let stop = hvWaylandBridgeStopRing ctl
+    stop <> 0 && ringTryRead stop = wlStopWord
+
+/// The desktop could not show this window. A dedicated launch ends; any other
+/// guest keeps running, as before.
+let hvWaylandBridgeOpenFailed id =
+    spinLockK (wlGate ())
+    let struct (root, ctl) = wlLookup id false false
+    if id <> 0L && ctl <> kptrNull && kRd32 root WLB_STOP_RING <> 0 then wlReset root ctl
+    spinUnlockK (wlGate ())
 
 let hvWaylandBridgeWindow () =
     spinLockK (wlGate ())
@@ -2286,14 +2344,19 @@ let hvWaylandBridgePushInput id scalar =
     spinLockK (wlGate ())
     let struct (root, ctl) = wlLookup id false false
     if id <> 0L && ctl <> kptrNull then
-        let n = kRd32 root WLB_TICKET
-        let off = wlTicket n
-        if kRd64 root off = 0L then
-            kWr64 root off id
-            kWr32 root (off + 8<bytes>) scalar
-            if ringTryWriteWake (kRd32 root WLB_INPUT_RING) (wlInputTag ||| n) = 1 then
-                kWr32 root WLB_TICKET ((n + 1) &&& 63)
-            else kWr64 root off 0L
+        if scalar >>> 24 = 0x06 && kRd32 root WLB_STOP_RING <> 0 then
+            // Closing the window of a dedicated launch does not need the
+            // guest's consent, nor room behind its queued input.
+            wlReset root ctl
+        else
+            let n = kRd32 root WLB_TICKET
+            let off = wlTicket n
+            if kRd64 root off = 0L then
+                kWr64 root off id
+                kWr32 root (off + 8<bytes>) scalar
+                if ringTryWriteWake (kRd32 root WLB_INPUT_RING) (wlInputTag ||| n) = 1 then
+                    kWr32 root WLB_TICKET ((n + 1) &&& 63)
+                else kWr64 root off 0L
     spinUnlockK (wlGate ())
 
 let private wlTakeInput root ticket =
@@ -2327,8 +2390,8 @@ let hvWaylandBridgeWaitClose id deadline =
         if epoch < 0L then waiting <- false
         elif syncUntil (WatchChanged (rtWatchSet wlWindows, windows)) deadline = NOT_READY then
             spinLockK (wlGate ())
-            let struct (_, ctl) = wlLookup id false false
-            if ctl <> kptrNull then wlReset ctl
+            let struct (root, ctl) = wlLookup id false false
+            if ctl <> kptrNull then wlReset root ctl
             spinUnlockK (wlGate ())
             waiting <- false
 
@@ -2339,10 +2402,11 @@ let private wlSelect root sid surface =
     let mutable found = kptrNull
     if root <> kptrNull then
         spinLockK (wlGate ())
-        for i = 0 to wlSlots - 1 do
-            let ctl = wlSlot root i
-            if kRd64 ctl WLB_ID = 0L then free <- ctl
-            elif kRd32 ctl WLB_STREAM = sid && uint32 (kRd32 ctl WLB_SURFACE) = surface then found <- ctl
+        if wlAdmits root sid surface then
+            for i = 0 to wlSlots - 1 do
+                let ctl = wlSlot root i
+                if kRd64 ctl WLB_ID = 0L then free <- ctl
+                elif kRd32 ctl WLB_STREAM = sid && uint32 (kRd32 ctl WLB_SURFACE) = surface then found <- ctl
         if found = kptrNull && free <> kptrNull then
             kWr32 free WLB_STREAM sid
             kWr32 free WLB_SURFACE (int surface)
@@ -2350,8 +2414,13 @@ let private wlSelect root sid surface =
         spinUnlockK (wlGate ())
     found
 
-let private hvWaylandBridgePublishFrame root sid (fr: Wayland.CommittedFrame) =
-    let ctl = wlSelect root sid fr.SurfaceId
+let private hvWaylandBridgePublishFrame root (presentation: string) sid (fr: Wayland.CommittedFrame) =
+    let dedicated = hvWaylandBridgeStopRing root <> 0
+    // Other surfaces of a dedicated guest keep their protocol session. They
+    // just get no window, no pixels and no wake.
+    let ctl =
+        if dedicated && (fr.AppId.Length = 0 || fr.AppId <> presentation) then kptrNull
+        else wlSelect root sid fr.SurfaceId
     let w = min fr.Width wlBridgeMaxW
     let h = min fr.Height wlBridgeMaxH
     if not (kIsNull ctl) && w > 0 && h > 0 && fr.Offset >= 0 && fr.Stride >= w * 4 &&
@@ -2377,25 +2446,33 @@ let private hvWaylandBridgePublishFrame root sid (fr: Wayland.CommittedFrame) =
             let title = if fr.Title.Length > 0 then fr.Title else "Linux App"
             let mutable release = 0L
             spinLockK (wlGate ())
-            let prev = kRd64 ctl WLB_PIXELS_PA
-            if prev <> 0L then
-                release <- kRd64 ctl WLB_SPARE
-                kWr64 ctl WLB_SPARE prev
-            kWr64 ctl WLB_PIXELS_PA (int64 (paddrOfKva dst))
-            kWr32 ctl WLB_WIDTH w
-            kWr32 ctl WLB_HEIGHT h
-            if kRd64 ctl WLB_ID = 0L then
-                let n = min title.Length wlBridgeMaxTitle
-                for i = 0 to n - 1 do
-                    let ch = int title.[i]
-                    kWr8 ctl (WLB_TITLE_OFF + i * 1<bytes>) (if ch >= 32 && ch < 127 then ch else 63)
-                kWr32 ctl WLB_TITLE_LEN n
-                kWr32 ctl WLB_OPEN_PENDING 1
-                rtWatchChanged wlWindows
-                kWr64 ctl WLB_ID (rtWatchGeneration wlWindows)
-                wlNotifyOpen ()
-            rtWatchChanged wlFrames
-            kWr64 ctl WLB_EPOCH (rtWatchGeneration wlFrames)
+            if not (wlAdmits root sid fr.SurfaceId) then
+                // Closed during the copy. Publishing now would reopen it.
+                release <- int64 (paddrOfKva dst)
+            else
+                let prev = kRd64 ctl WLB_PIXELS_PA
+                if prev <> 0L then
+                    release <- kRd64 ctl WLB_SPARE
+                    kWr64 ctl WLB_SPARE prev
+                kWr64 ctl WLB_PIXELS_PA (int64 (paddrOfKva dst))
+                kWr32 ctl WLB_WIDTH w
+                kWr32 ctl WLB_HEIGHT h
+                if kRd64 ctl WLB_ID = 0L then
+                    let n = min title.Length wlBridgeMaxTitle
+                    for i = 0 to n - 1 do
+                        let ch = int title.[i]
+                        kWr8 ctl (WLB_TITLE_OFF + i * 1<bytes>) (if ch >= 32 && ch < 127 then ch else 63)
+                    kWr32 ctl WLB_TITLE_LEN n
+                    kWr32 ctl WLB_OPEN_PENDING 1
+                    if dedicated then
+                        kWr32 root WLB_PIN_STREAM sid
+                        kWr32 root WLB_PIN_SURFACE (int fr.SurfaceId)
+                        kWr32 root WLB_PIN wlPinned
+                    rtWatchChanged wlWindows
+                    kWr64 ctl WLB_ID (rtWatchGeneration wlWindows)
+                    wlNotifyOpen ()
+                rtWatchChanged wlFrames
+                kWr64 ctl WLB_EPOCH (rtWatchGeneration wlFrames)
             spinUnlockK (wlGate ())
             wlFree release
 
@@ -2481,6 +2558,7 @@ type private HvVsockStreamOut =
 type private HvVsockService =
     { Store: LinuxCompartments.Store
       WlMarking: HvVsock.Rwl1Marking
+      Presentation: string
       Waylands: HvWayland.Session option[]
       WaylandBridge: KPtr
       PortalDec: HvVsock.Rct1Decoder
@@ -2553,6 +2631,7 @@ let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
         Some
             { Store = store
               WlMarking = spec.Marking
+              Presentation = spec.Presentation
               Waylands = waylands
               WaylandBridge = spec.WaylandBridge
               PortalDec = HvVsock.createRct1Decoder 65536
@@ -2627,7 +2706,7 @@ let private wlRetireMissing root sid (srv: Wayland.WaylandServer option) =
                         live <- s.InUse && s.SurfaceId = surface && s.ToplevelId <> 0u && s.RawFrame.IsSome
                         j <- j + 1
                 if not live then
-                    if kRd64 ctl WLB_ID <> 0L then wlReset ctl
+                    if kRd64 ctl WLB_ID <> 0L then wlReset root ctl
                     pixels <- kRd64 ctl WLB_PIXELS_PA
                     spare <- kRd64 ctl WLB_SPARE
                     kWr64 ctl WLB_PIXELS_PA 0L
@@ -2710,6 +2789,38 @@ let private hvVsockFlushWaylandOut (mux: HvVsock.VsockMux) (svc: HvVsockService)
             putS " sid="; putd sid
             nl ()
             putcLineRelease ()
+
+// False once a protocol error has reset the stream.
+let private hvVsockFeedWayland (mux: HvVsock.VsockMux) (svc: HvVsockService) (sid: int) (rxBuf: byte[]) (got: int) : bool =
+    let session = hvVsockEnsureWaylandStream svc sid
+    match HvWayland.feedRwl1Bytes session rxBuf 0 got with
+    | Ok () ->
+        hvVsockFlushWaylandOut mux svc session sid
+        wlRetireMissing svc.WaylandBridge sid (Some session.Protocol)
+        let commits = Wayland.drainCommittedFrames session.Protocol
+        for ci = 0 to commits.Length - 1 do
+            let cf = commits.[ci]
+            if hvVsockIsWlToplevel session.Protocol cf.SurfaceId then
+                putcLineAcquire ()
+                putS "[HV-WAYLAND] commit surf="; putd (int cf.SurfaceId)
+                putS " sid="; putd sid
+                putS " "; putd cf.Width; putS "x"; putd cf.Height
+                putS " title="; putS cf.Title
+                nl ()
+                putcLineRelease ()
+                hvWaylandBridgePublishFrame svc.WaylandBridge svc.Presentation sid cf
+        hvVsockFlushWaylandOut mux svc session sid
+        true
+    | Error err ->
+        putcLineAcquire ()
+        putS "[HV-WAYLAND] err="; putS err
+        putS " sid="; putd sid
+        putS " label="; putS svc.WlMarking.Label
+        nl ()
+        putcLineRelease ()
+        HvVsock.hostReset mux sid |> ignore
+        hvVsockResetWaylandStream svc sid
+        false
 
 let private hvVsockPumpWaylandInput (mux: HvVsock.VsockMux) (svc: HvVsockService) ticket : unit =
     let struct (sid, target, scalar) = wlTakeInput svc.WaylandBridge ticket
@@ -2913,34 +3024,7 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
                 if got <= 0 then
                     draining <- false
                 elif port = HvVsock.VSOCK_PORT_WAYLAND then
-                    let session = hvVsockEnsureWaylandStream svc sid
-                    match HvWayland.feedRwl1Bytes session rxBuf 0 got with
-                    | Ok () ->
-                        hvVsockFlushWaylandOut mux svc session sid
-                        wlRetireMissing svc.WaylandBridge sid (Some session.Protocol)
-                        let commits = Wayland.drainCommittedFrames session.Protocol
-                        for ci = 0 to commits.Length - 1 do
-                            let cf = commits.[ci]
-                            if hvVsockIsWlToplevel session.Protocol cf.SurfaceId then
-                                putcLineAcquire ()
-                                putS "[HV-WAYLAND] commit surf="; putd (int cf.SurfaceId)
-                                putS " sid="; putd sid
-                                putS " "; putd cf.Width; putS "x"; putd cf.Height
-                                putS " title="; putS cf.Title
-                                nl ()
-                                putcLineRelease ()
-                                hvWaylandBridgePublishFrame svc.WaylandBridge sid cf
-                        hvVsockFlushWaylandOut mux svc session sid
-                    | Error err ->
-                        putcLineAcquire ()
-                        putS "[HV-WAYLAND] err="; putS err
-                        putS " sid="; putd sid
-                        putS " label="; putS svc.WlMarking.Label
-                        nl ()
-                        putcLineRelease ()
-                        HvVsock.hostReset mux sid |> ignore
-                        hvVsockResetWaylandStream svc sid
-                        draining <- false
+                    draining <- hvVsockFeedWayland mux svc sid rxBuf got
                 elif port = HvVsock.VSOCK_PORT_PORTAL then
                     if svc.LastPortalStream <> sid then
                         HvVsock.resetRct1Decoder svc.PortalDec
@@ -3056,7 +3140,9 @@ let private hvVsockFlushRx (rxq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (s
     used
 
 let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpec) =
-    if spec.GuestCid <= HvVsock.VSOCK_CID_HOST then
+    // A filter without a dedicated bridge, or the reverse, is a composition error.
+    let dedicated = hvWaylandBridgeStopRing spec.WaylandBridge <> 0
+    if spec.GuestCid <= HvVsock.VSOCK_CID_HOST || dedicated <> (spec.Presentation.Length <> 0) then
         vioBackendSend vmmRing slot VIO_CODE_FAILED
     else
         match hvVsockCreateService spec with
@@ -5275,8 +5361,8 @@ let hvVmmProcEx (boot: HvBootInput) (placement: int array) (disk: HvDiskPort opt
             let ready = spawnOk && vmWaitVcpus vm all
             let testDevices = mode = 1 && hvHasTestPayload boot.Media
             if not ready then putS "[HV] vCPU procs failed to start\n"
-            elif (mode = 1 && (not testDevices || vmAddDevices vm disk network None)) ||
-                 (mode = 2 && vmAddDevices vm disk network agent &&
+            elif (mode = 1 && (not testDevices || vmAddDevices vm disk network true None)) ||
+                 (mode = 2 && vmAddDevices vm disk network (not boot.HomeAppliance) agent &&
                   (not desktop || vmAddDesktop vm graphics width height boot.PciProfile) &&
                   (not boot.Viommu || vmAddViommu vm) &&
                   (match sound with Some port -> vmAddSound vm port | None -> true) &&
@@ -5312,7 +5398,22 @@ let hvVmmProcEx (boot: HvBootInput) (placement: int array) (disk: HvDiskPort opt
                                 kWr64 vm (VM_STATE * 1<bytes>) 1L
                             else
                                 let lifeInput = boot.ManagedLifecycle && id = 0
-                                vmRunCore vm boot display (EndpointReadable c.Port.Commands) (vmServiceControl c lifeInput)
+                                let commands = EndpointReadable c.Port.Commands
+                                let service = vmServiceControl c lifeInput
+                                let bridge = match vsock with Some spec -> spec.WaylandBridge | None -> kptrNull
+                                let stop = hvWaylandBridgeStopRing bridge
+                                if stop = 0 then vmRunCore vm boot display commands service
+                                else
+                                    vmRunCore vm boot display (Choose(commands, RingReadable stop)) (fun owner ->
+                                        let due = service owner
+                                        if hvWaylandBridgeTakeStop bridge then
+                                            // The same park and teardown as vmDestroy. It overrides
+                                            // a reset accepted just now, but never hides a fault.
+                                            let state = kRd64 owner (VM_STATE * 1<bytes>)
+                                            if state = 0L || state = 2L then
+                                                c.Starting <- false
+                                                kWr64 owner (VM_STATE * 1<bytes>) 1L
+                                        due)
                         | None ->
                             if boot.PauseTest then vmRunPauseTest vm boot display
                             else vmRun vm boot display

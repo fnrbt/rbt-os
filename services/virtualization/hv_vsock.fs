@@ -1335,10 +1335,15 @@ let private rwl1EnsureCap (s: Rwl1Session) (extra: int) : bool =
             s.Buf <- grown
         true
 
-let private rwl1Poison (s: Rwl1Session) (err: Rwl1Error) : Result<Rwl1Frame[], Rwl1Error> =
+type Rwl1FeedOutcome =
+    | Rwl1FeedOk
+    | Rwl1FeedFailed of Rwl1Error // Stream error; the session is poisoned.
+    | Rwl1FeedRejected of string // Reason returned by the dispatch callback.
+
+let private rwl1Poison (s: Rwl1Session) (err: Rwl1Error) : Rwl1FeedOutcome =
     s.Poison <- Some err
     s.BufLen <- 0
-    Error err
+    Rwl1FeedFailed err
 
 let private rwl1ValidateHeader (buf: byte[]) (off: int) (maxFrameBytes: int) : Result<struct (uint16 * int), Rwl1Error> =
     let magic = readU32Le buf off
@@ -1395,9 +1400,20 @@ let private rwl1DecodePayload (buf: byte[]) (poff: int) (ft: uint16) (plen: int)
         else Ok (Rwl1ShmClose pid)
     else Error (Rwl1UnknownType ft)
 
-let rwl1Feed (s: Rwl1Session) (chunk: byte[]) (off: int) (len: int) : Result<Rwl1Frame[], Rwl1Error> =
+// Dispatches each validated and applied frame before any later frame is applied,
+// so pool bytes borrowed inside dispatch reflect exactly that stream position.
+// After a rejection the remaining complete frames of the batch are skipped
+// unapplied; a partial tail is kept so framing stays aligned. dispatch must not
+// feed or reset the same session.
+let rwl1FeedOrdered
+    (s: Rwl1Session)
+    (chunk: byte[])
+    (off: int)
+    (len: int)
+    (dispatch: Rwl1Frame -> Result<unit, string>)
+    : Rwl1FeedOutcome =
     match s.Poison with
-    | Some err -> Error err
+    | Some err -> Rwl1FeedFailed err
     | None ->
         if not (isValidSlice chunk off len) then rwl1Poison s (Rwl1InvalidLength (0us, len))
         elif len > 0 && not (rwl1EnsureCap s len) then rwl1Poison s (Rwl1PayloadTooLarge (uint32 len))
@@ -1408,10 +1424,8 @@ let rwl1Feed (s: Rwl1Session) (chunk: byte[]) (off: int) (len: int) : Result<Rwl
             let buf = s.Buf
             let total = s.BufLen
             let mutable pos = 0
-            let mutable cap = 8
-            let mutable out = Array.zeroCreate<Rwl1Frame> cap
-            let mutable outCount = 0
             let mutable errOpt : Rwl1Error option = None
+            let mutable rejected : string option = None
             let mutable go = true
             while go && total - pos >= RWL1_HEADER_SIZE do
                 match rwl1ValidateHeader buf pos s.MaxFrameBytes with
@@ -1422,6 +1436,8 @@ let rwl1Feed (s: Rwl1Session) (chunk: byte[]) (off: int) (len: int) : Result<Rwl
                     let frameBytes = RWL1_HEADER_SIZE + plen
                     if total - pos < frameBytes then
                         go <- false
+                    elif rejected.IsSome then
+                        pos <- pos + frameBytes
                     else
                         match rwl1DecodePayload buf (pos + RWL1_HEADER_SIZE) ft plen with
                         | Error e ->
@@ -1433,26 +1449,51 @@ let rwl1Feed (s: Rwl1Session) (chunk: byte[]) (off: int) (len: int) : Result<Rwl
                                 errOpt <- Some e
                                 go <- false
                             | None ->
-                                if outCount >= cap then
-                                    let nextCap = cap * 2
-                                    let grown = Array.zeroCreate<Rwl1Frame> nextCap
-                                    let mutable k = 0
-                                    while k < outCount do
-                                        grown.[k] <- out.[k]
-                                        k <- k + 1
-                                    out <- grown
-                                    cap <- nextCap
-                                out.[outCount] <- frame
-                                outCount <- outCount + 1
                                 pos <- pos + frameBytes
-            match errOpt with
-            | Some e -> rwl1Poison s e
-            | None ->
-                let rem = total - pos
-                if pos > 0 && rem > 0 then
-                    copyBytes buf pos buf 0 rem
-                s.BufLen <- rem
-                Ok (if outCount = out.Length then out else Array.sub out 0 outCount)
+                                match dispatch frame with
+                                | Ok () -> ()
+                                | Error reason -> rejected <- Some reason
+            let outcome =
+                match errOpt with
+                | Some e -> rwl1Poison s e
+                | None ->
+                    let rem = total - pos
+                    if pos > 0 && rem > 0 then
+                        copyBytes buf pos buf 0 rem
+                    s.BufLen <- rem
+                    Rwl1FeedOk
+            // A rejection always precedes any framing error found while skipping.
+            match rejected with
+            | Some reason -> Rwl1FeedRejected reason
+            | None -> outcome
+
+type private Rwl1Collector =
+    { mutable Collected: Rwl1Frame[]
+      mutable CollectedCount: int }
+
+let private rwl1Collect (c: Rwl1Collector) (frame: Rwl1Frame) : Result<unit, string> =
+    let cap = c.Collected.Length
+    if c.CollectedCount >= cap then
+        let grown = Array.zeroCreate<Rwl1Frame> (cap * 2)
+        let mutable k = 0
+        while k < cap do
+            grown.[k] <- c.Collected.[k]
+            k <- k + 1
+        c.Collected <- grown
+    c.Collected.[c.CollectedCount] <- frame
+    c.CollectedCount <- c.CollectedCount + 1
+    Ok ()
+
+// Collecting form for callers that do not read pool bytes per frame: every
+// mutation in the chunk has been applied by the time this returns.
+let rwl1Feed (s: Rwl1Session) (chunk: byte[]) (off: int) (len: int) : Result<Rwl1Frame[], Rwl1Error> =
+    let c : Rwl1Collector = { Collected = Array.zeroCreate<Rwl1Frame> 8; CollectedCount = 0 }
+    match rwl1FeedOrdered s chunk off len (fun frame -> rwl1Collect c frame) with
+    | Rwl1FeedFailed e -> Error e
+    | Rwl1FeedRejected _ -> Error Rwl1Poisoned // Unreachable: rwl1Collect never rejects.
+    | Rwl1FeedOk ->
+        Ok (if c.CollectedCount = c.Collected.Length then c.Collected
+            else Array.sub c.Collected 0 c.CollectedCount)
 
 let rwl1FormatTelemetry (s: Rwl1Session) : string =
     let ssd = if s.Marking.ForceSsd then "1" else "0"

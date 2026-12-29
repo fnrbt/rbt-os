@@ -1641,6 +1641,7 @@ let private waylandWindowProc (gpuPort: GpuPort, id: int64, x: int, y: int, w: i
     match RawSurface.openClientAt gpuPort x y w h with
     | None ->
         putS "[WAYLAND-WIN] FAIL openClient\n"
+        hvWaylandBridgeOpenFailed id
     | Some surface ->
         let mutable last = -1L
         let mutable running = true
@@ -1687,7 +1688,9 @@ let openWaylandWindow width height () : GpuServerPort option =
         let wy = max 12 (min 24 (height - safeH - 44))
         let struct (clientPort, serverPort) = wireWindow wlTitle wx wy true
         let serverPort = gpuMarkLinuxPort serverPort label accent
-        if not (gpuPortAvailable clientPort) then None
+        if not (gpuPortAvailable clientPort) then
+            hvWaylandBridgeOpenFailed id
+            None
         else
             let pid =
                 spawnWithWiring "wayland-window" 0 (heapSize 8388608L<bytes>) 65536L<bytes>
@@ -1701,6 +1704,7 @@ let openWaylandWindow width height () : GpuServerPort option =
             else
                 gpuClosePort clientPort
                 gpuCloseServerPorts [| serverPort |]
+                hvWaylandBridgeOpenFailed id
                 None
     | None -> None
 

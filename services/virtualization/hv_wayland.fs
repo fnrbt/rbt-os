@@ -56,27 +56,21 @@ let private applyFrame (srv: WaylandServer) (frame: HvVsock.Rwl1Frame) : Result<
     match frame with
     | HvVsock.Rwl1Wire data -> feedWireBytes srv data
     | HvVsock.Rwl1ShmCreate (poolId, size) -> registerPool srv poolId size
-    | HvVsock.Rwl1ShmData _ -> Ok () // rwl1Feed has already updated the backing bytes.
+    | HvVsock.Rwl1ShmData _ -> Ok () // The RWL1 session has already updated the backing bytes.
     | HvVsock.Rwl1ShmResize (poolId, size) -> resizePool srv poolId size
     | HvVsock.Rwl1ShmClose poolId -> closePool srv poolId
 
 let feedRwl1Bytes (srv: Session) (chunk: byte[]) (off: int) (len: int) : Result<unit, string> =
-    match HvVsock.rwl1Feed srv.Rwl1 chunk off len with
-    | Error e ->
+    // Ordered dispatch: a commit must snapshot its pool before later SHM frames in
+    // the same chunk overwrite or close it.
+    match HvVsock.rwl1FeedOrdered srv.Rwl1 chunk off len (fun frame -> applyFrame srv.Protocol frame) with
+    | HvVsock.Rwl1FeedOk -> Ok ()
+    | HvVsock.Rwl1FeedRejected reason -> Error reason // Already recorded by the protocol server.
+    | HvVsock.Rwl1FeedFailed e ->
         let msg = HvVsock.rwl1ErrorText e
         srv.Protocol.ErrorCount <- srv.Protocol.ErrorCount + 1
         srv.Protocol.LastError <- Some msg
         Error msg
-    | Ok frames ->
-        let mutable i = 0
-        let mutable errOpt : string option = None
-        while i < frames.Length && errOpt.IsNone do
-            match applyFrame srv.Protocol frames.[i] with
-            | Error e -> errOpt <- Some e
-            | Ok () -> i <- i + 1
-        match errOpt with
-        | Some e -> Error e
-        | None -> Ok ()
 
 let feedRwl1Frame (srv: Session) (frame: HvVsock.Rwl1Frame) : Result<unit, string> =
     let encodedOpt =

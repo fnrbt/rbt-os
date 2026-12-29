@@ -843,5 +843,110 @@ expectOk "usrv create_surface" (sendWire usrv (mkMsg 3u WL_COMPOSITOR_OP_CREATE_
 expectOk "usrv attach" (sendWire usrv (mkMsg 12u WL_SURFACE_OP_ATTACH (mkU32Args [| 11u; 0u; 0u |])))
 expectErr "commit without SHM backing rejected" (sendWire usrv (mkMsg 12u WL_SURFACE_OP_COMMIT [||]))
 
+// ============================================================================
+// 4. RWL1 stream ordering: Waydroid single-window HWC commit/overwrite/teardown
+// ============================================================================
+
+let hwcWire id op args = (encodeRwl1Wire (mkMsg id op (mkU32Args args))).Value
+let hwcServer () =
+    let s = createDefaultServer (mkDefaultMarking ())
+    expectOk "hwc registry" (sendWire s (mkMsg WL_DISPLAY_ID WL_DISPLAY_OP_GET_REGISTRY (mkU32Args [| 2u |])))
+    expectOk "hwc compositor" (sendWire s (mkBindMsg 2u GLOBAL_COMPOSITOR "wl_compositor" 4u 3u))
+    expectOk "hwc shm" (sendWire s (mkBindMsg 2u GLOBAL_SHM "wl_shm" 1u 4u))
+    expectOk "hwc xdg" (sendWire s (mkBindMsg 2u GLOBAL_XDG_WM_BASE "xdg_wm_base" 2u 5u))
+    expectOk "hwc surface" (sendWire s (mkMsg 3u WL_COMPOSITOR_OP_CREATE_SURFACE (mkU32Args [| 12u |])))
+    expectOk "hwc xdg_surface" (sendWire s (mkMsg 5u XDG_WM_BASE_OP_GET_XDG_SURFACE (mkU32Args [| 16u; 12u |])))
+    expectOk "hwc toplevel" (sendWire s (mkMsg 16u XDG_SURFACE_OP_GET_TOPLEVEL (mkU32Args [| 17u |])))
+    expectOk "hwc app_id" (sendWire s (mkMsg 17u XDG_TOPLEVEL_OP_SET_APP_ID (wlStrBytes "waydroid.org.rbt.abi")))
+    expectOk "hwc initial commit" (sendWire s (mkMsg 12u WL_SURFACE_OP_COMMIT [||]))
+    let (_, _, configure) = decodeAllOutEvents s |> Array.last
+    expectOk "hwc ack" (sendWire s (mkMsg 16u XDG_SURFACE_OP_ACK_CONFIGURE (mkU32Args [| rdU32 configure 8 |])))
+    s
+let hwcData (px: byte[]) = (encodeRwl1ShmData 10u 0u px).Value
+let hwcClose = (encodeRwl1ShmClose 10u).Value
+let hwcPublish (px: byte[]) =
+    [| (encodeRwl1ShmCreate 10u 64u).Value
+       hwcData px
+       hwcWire 4u WL_SHM_OP_CREATE_POOL [| 10u; 64u |]
+       hwcWire 10u WL_SHM_POOL_OP_CREATE_BUFFER [| 11u; 0u; 4u; 4u; 16u; WL_SHM_FORMAT_ARGB8888 |]
+       hwcWire 12u WL_SURFACE_OP_ATTACH [| 11u; 0u; 0u |]
+       hwcWire 12u WL_SURFACE_OP_COMMIT [||] |]
+let hwcRetire =
+    [| hwcWire 11u WL_BUFFER_OP_DESTROY [||]
+       hwcWire 10u WL_SHM_POOL_OP_DESTROY [||]
+       hwcClose |]
+let hwcGarbage = Array.create 64 0xA5uy
+let hwcBadAttach = hwcWire 12u WL_SURFACE_OP_ATTACH [| 777u; 0u; 0u |]
+let hwcFeed (s: HvWayland.Session) (stream: byte[]) (step: int) : Result<unit, string> =
+    let mutable off = 0
+    let mutable result : Result<unit, string> = Ok ()
+    while off < stream.Length && Result.isOk result do
+        let n = min step (stream.Length - off)
+        result <- feedRwl1Bytes s stream off n
+        off <- off + n
+    result
+let hwcFrames (s: HvWayland.Session) =
+    drainCommittedFrames s.Protocol |> Array.map (fun f -> f.SurfaceId, f.AppId, f.Pixels)
+let hwcFrame (px: byte[]) = 12u, "waydroid.org.rbt.abi", px
+
+// The same pool/buffer ids are published twice; every pool write after a commit is garbage.
+let hwcStream =
+    Array.concat [| yield! hwcPublish pixels
+                    yield hwcData hwcGarbage
+                    yield! hwcRetire
+                    yield! hwcPublish pixels2
+                    yield hwcData hwcGarbage
+                    yield! hwcRetire |]
+let hwcCycleEvents =
+    [| (11u, WL_BUFFER_EV_RELEASE, 0u)
+       (WL_DISPLAY_ID, WL_DISPLAY_EV_DELETE_ID, 11u)
+       (WL_DISPLAY_ID, WL_DISPLAY_EV_DELETE_ID, 10u) |]
+// Whole stream, single bytes, then splits that land inside headers and payloads.
+for step in [| hwcStream.Length; 1; 7; 13; 100 |] do
+    let name what = sprintf "hwc step %d: %s" step what
+    let s = hwcServer ()
+    expectOk (name "feed") (hwcFeed s hwcStream step)
+    checkEq (name "snapshots") [| hwcFrame pixels; hwcFrame pixels2 |] (hwcFrames s)
+    checkEq (name "release and delete order") (Array.append hwcCycleEvents hwcCycleEvents)
+        (decodeAllOutEvents s |> Array.map (fun (o, p, d) -> o, p, (if o = WL_DISPLAY_ID then rdU32 d 8 else 0u)))
+    checkEq (name "RWL1 drained") (0, 0UL, 0) (s.Rwl1.ActivePools, s.Rwl1.TotalPoolBytes, s.Rwl1.BufLen)
+    check (name "pool links freed") (s.Protocol.Pools |> Array.forall (fun p -> not p.InUse))
+    check (name "buffers freed") (s.Protocol.Buffers |> Array.forall (fun b -> not b.InUse))
+
+// A stream error keeps earlier commits, runs nothing later, and poisons the session.
+let hwcOob = hwcServer ()
+let hwcOobStream =
+    Array.concat [| yield! hwcPublish pixels
+                    yield (encodeRwl1ShmData 10u 60u (Array.zeroCreate 8)).Value
+                    yield! hwcRetire |]
+checkEq "hwc OOB reason" (Error "pool_out_of_bounds") (hwcFeed hwcOob hwcOobStream hwcOobStream.Length)
+checkEq "hwc OOB keeps earlier commit" [| hwcFrame pixels |] (hwcFrames hwcOob)
+checkEq "hwc OOB skips teardown" 1 hwcOob.Rwl1.ActivePools
+checkEq "hwc OOB poisons" (Some Rwl1PoolOutOfBounds) hwcOob.Rwl1.Poison
+checkEq "hwc OOB stays poisoned" (Error "pool_out_of_bounds") (feedRwl1Bytes hwcOob hwcClose 0 hwcClose.Length)
+checkEq "hwc poisoned feed runs nothing" 1 hwcOob.Rwl1.ActivePools
+checkEq "hwc OOB errors counted" (2, Some "pool_out_of_bounds") (hwcOob.Protocol.ErrorCount, hwcOob.Protocol.LastError)
+
+// A Wayland rejection skips the rest of the batch but keeps a partial tail framed.
+let hwcRej = hwcServer ()
+let hwcRejStream =
+    Array.concat [| yield! hwcPublish pixels
+                    yield hwcBadAttach
+                    yield hwcData hwcGarbage
+                    yield! hwcRetire
+                    yield Array.sub hwcClose 0 5 |]
+checkEq "hwc reject reason" (Error "attach_unknown_buffer") (hwcFeed hwcRej hwcRejStream hwcRejStream.Length)
+checkEq "hwc reject keeps earlier commit" [| hwcFrame pixels |] (hwcFrames hwcRej)
+checkEq "hwc reject skips later SHM" (Some pixels) (rwl1GetPoolBytes hwcRej.Rwl1 10u)
+checkEq "hwc reject does not poison" (None, 1) (hwcRej.Rwl1.Poison, hwcRej.Protocol.ErrorCount)
+expectOk "hwc partial tail completes" (feedRwl1Bytes hwcRej hwcClose 5 (hwcClose.Length - 5))
+checkEq "hwc tail close applied" 0 hwcRej.Rwl1.ActivePools
+
+// The first error is reported even when the skipped remainder loses framing.
+let hwcBoth = hwcServer ()
+let hwcBothStream = Array.append hwcBadAttach (Array.create RWL1_HEADER_SIZE 0xFFuy)
+checkEq "hwc first error wins" (Error "attach_unknown_buffer") (hwcFeed hwcBoth hwcBothStream hwcBothStream.Length)
+checkEq "hwc lost framing poisons" (Error "bad_magic") (feedRwl1Bytes hwcBoth hwcClose 0 hwcClose.Length)
+
 printfn "HvWayland tests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

@@ -42,7 +42,13 @@ type HvBootInput = {
     LinuxKind: HvLinuxKind
     LinuxSession: bool
     LinuxX11: bool
+    // One isolated component VM for the root Home (opt/fsc/home-appliance).
+    HomeAppliance: bool
     ComponentId: string
+    // Which of an appliance's untrusted surfaces to display. A filter only: it
+    // grants nothing. Empty except in the boot value of an appliance's one start
+    // (HvCompose.homeAppliance), and never read from fw_cfg or a guest.
+    PresentationId: string
     RamMiB: int
     CpuCount: int
     MaxBoots: int
@@ -382,6 +388,64 @@ let private fwMedia (prefix: string) linux scripted =
                    Catalog0 = 0L; Catalog1 = 0L; Catalog2 = 0L; Catalog3 = 0L
                    NativeViewport = 0L }
 
+let private fwNameStarts (name: int[]) (text: string) =
+    let mutable same = text.Length <= name.Length
+    let mutable i = 0
+    while same && i < text.Length do
+        if name.[i] <> int text.[i] then same <- false
+        i <- i + 1
+    same
+
+let private fwNameEquals (name: int[]) (text: string) =
+    fwNameStarts name text && (text.Length = name.Length || name.[text.Length] = 0)
+
+// An appliance accepts a closed set of options, so an option it does not know,
+// including one added later, is refused instead of silently granting something.
+let private fwApplianceFilesOnly () =
+    let allowed =
+        [| "opt/fsc/home"; "opt/fsc/home-linux"; "opt/fsc/home-appliance"
+           "opt/fsc/hv/linux-kind"; "opt/fsc/hv/component-id"; "opt/fsc/hv/boots"
+           "opt/fsc/hv/smp"; "opt/fsc/hv/ram-mib"; "opt/fsc/hv/kernel"
+           "opt/fsc/hv/initrd"; "opt/fsc/hv/cmdline"; "opt/fsc/hv/disk" |]
+    fwcfgSel 0x19
+    let count = fwcfgBE 4
+    let name = Array.zeroCreate<int> 56
+    let mutable ok = count > 0 && count <= 4096
+    let mutable i = 0
+    while ok && i < count do
+        let _ = fwcfgBE 4
+        let _ = fwcfgBE 2
+        let _ = fwcfgBE 2
+        for j = 0 to name.Length - 1 do name.[j] <- fwcfgByte ()
+        if fwNameStarts name "opt/fsc/hv/" || fwNameStarts name "opt/fsc/vm/" || fwNameStarts name "opt/fsc/home" then
+            let mutable known = false
+            for j = 0 to allowed.Length - 1 do
+                if fwNameEquals name allowed.[j] then known <- true
+            if not known then ok <- false
+        i <- i + 1
+    ok
+
+// "" if the requested appliance is well formed, otherwise the reason to refuse
+// it. Reads options only. The usual checks in hvBoot still apply afterwards.
+let private fwApplianceFault linux =
+    let size name = fwFileSize (hvFwcfgFile name)
+    let absent name = hvFwcfgFile name = 0L
+    let disk = size "opt/fsc/hv/disk"
+    let cpus = fwSwitch "opt/fsc/hv/smp"
+    if fwSwitch "opt/fsc/home-appliance" <> 1 then "home-appliance must be 1"
+    elif not linux then "hv=linux is required"
+    elif absent "opt/fsc/home" || absent "opt/fsc/home-linux" then "home and home-linux are required"
+    elif fwSwitch "opt/fsc/hv/linux-kind" <> 2 then "linux-kind=2 is required"
+    elif absent "opt/fsc/hv/component-id" then "component-id is required"
+    elif fwSwitch "opt/fsc/hv/boots" <> 1 then "boots=1 is required"
+    elif size "opt/fsc/hv/kernel" < 0x264L || size "opt/fsc/hv/initrd" = 0L then "kernel and initrd are required"
+    elif disk < 1L || disk > 37L then "one disk label is required"
+    elif not (absent "opt/fsc/hv/smp") && (cpus < 1 || cpus > 8) then "smp must be 1..8"
+    // fwMedia drops an oversized command line. Do not boot without it.
+    elif size "opt/fsc/hv/cmdline" >= 3000L then "cmdline is too long"
+    elif not (fwApplianceFilesOnly ()) then "an unrelated hv, vm or home option is present"
+    else ""
+
 // Kernel composition only, before the first proc dispatch. None never
 // touches virtualization hardware. The result owns one media reference.
 let hvBoot () =
@@ -409,7 +473,13 @@ let hvBoot () =
         let componentId = if linux then fwComponentId () else ""
         let pci = linux && fwSwitch "opt/fsc/hv/pci" = 1
         let iommu = pci && fwSwitch "opt/fsc/hv/iommu" = 1
-        if kind < 1 || kind > 3 || (managed <> 0 && kind <> 2) then
+        let appliance = hvFwcfgFile "opt/fsc/home-appliance" <> 0L
+        let applianceFault = if appliance then fwApplianceFault linux else ""
+        if applianceFault <> "" then
+            // Nothing runs instead: a refused appliance is not another role.
+            putS "[HV] home appliance refused: "; putS applianceFault; nl ()
+            None
+        elif kind < 1 || kind > 3 || (managed <> 0 && kind <> 2) then
             putS "[HV] linux-kind: 1=System Linux, 2=component, 3=ephemeral; managed requires components\n"
             None
         elif linux && componentId.Length = 0 then
@@ -452,7 +522,7 @@ let hvBoot () =
                 Some { Mode = mode; RamMiB = mib
                        LinuxKind = if kind = 1 then SystemLinux elif kind = 2 then ComponentLinux else EphemeralLinux
                        LinuxSession = explicitKind || x11; LinuxX11 = x11
-                       ComponentId = componentId
+                       HomeAppliance = appliance; ComponentId = componentId; PresentationId = ""
                        CpuCount = if sn >= 1 && sn <= 8 then sn else 1
                        MaxBoots = if bn >= 1 then bn else 4
                        Repeats = if repeats >= 1 && repeats <= 99 then repeats else 1
@@ -497,7 +567,8 @@ let hvConsoleBoot () : HvBootInput option =
             | None -> None
             | Some media ->
                 Some { Mode = 2; LinuxKind = ComponentLinux; LinuxSession = false; LinuxX11 = false
-                       ComponentId = "machine-console"; RamMiB = mib; CpuCount = cpus
+                       HomeAppliance = false; ComponentId = "machine-console"; PresentationId = ""
+                       RamMiB = mib; CpuCount = cpus
                        MaxBoots = 4; Repeats = 1
                        PciProfile = true; BridgeXhci = false; Viommu = false
                        Managed = 0; ManagedLifecycle = false; ManagerMiB = 0; ManagerCpus = 0
@@ -520,7 +591,7 @@ let hvNativeBoot (image: FrozenBuf) (length: int<bytes>) (ramMiB: int) : HvBootI
     if not (hvNativeLimits (int length) ramMiB) || image = noFrozenBuf || bufFrozenLength image < int length then None
     else
         Some { Mode = 3; LinuxKind = EphemeralLinux; LinuxSession = false; LinuxX11 = false
-               ComponentId = ""; RamMiB = ramMiB; CpuCount = 1
+               HomeAppliance = false; ComponentId = ""; PresentationId = ""; RamMiB = ramMiB; CpuCount = 1
                MaxBoots = 1; Repeats = 1
                PciProfile = false; BridgeXhci = false; Viommu = false
                Managed = 0; ManagedLifecycle = false; ManagerMiB = 0; ManagerCpus = 0

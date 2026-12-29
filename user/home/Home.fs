@@ -214,6 +214,23 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
     let builtin = [| ""; "F# editor"; "Wasm Lights"; "Image editor"; "Home"; "F# editor (private)";
                      ""; "System Linux"; "Browser"; "Dinah"; "PDF viewer"; "Private Browser"
                      "Component Linux"; "Ephemeral Linux" |]
+    let linux = match session.Resources with Some r -> r.Linux | None -> None
+    // Takes the place of Component Linux. Only a root Home has resources, and an
+    // appliance installation offers no other Linux role.
+    let appliance : ComponentApp.App<ProcIdentity> option =
+        match HvCompose.homeAppliance linux with
+        | None -> None
+        | Some grant ->
+            let startOnce (presentation: string) =
+                let id = grant.StartOnce presentation
+                if int64 id = 0L then None else Some id
+            match ComponentApp.create grant.ApplianceId startOnce (fun () -> HvCompose.stopLinux linux ComponentLinux) with
+            | AppRunner.Ok app -> Some app
+            | AppRunner.Err e ->
+                putS "[HOME] appliance refused: "; putS e; nl ()
+                None
+    let applianceSlot = 12
+    Option.iter (fun app -> builtin.[applianceSlot] <- ComponentApp.label app) appliance
     // Media and its registry belong to this desktop alone. Nested desktops
     // have no resources, hence no runner entries. The durable pool is opened
     // only for runner media, and by the process which owns their providers.
@@ -260,7 +277,7 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
             let elf, _, _ = r.Widget
             if runnerCount > 0 then bits <- bits ||| 64
             if HvCompose.linuxAvailable r.Linux SystemLinux then bits <- bits ||| 128
-            if HvCompose.linuxAvailable r.Linux ComponentLinux then bits <- bits ||| 8192
+            if appliance.IsSome || HvCompose.linuxAvailable r.Linux ComponentLinux then bits <- bits ||| 8192
             if HvCompose.linuxAvailable r.Linux EphemeralLinux then bits <- bits ||| 16384
             if r.Browser <> noFrozenBuf then bits <- bits ||| 256
             if elf.Length > 0 then bits <- bits ||| 512
@@ -374,8 +391,20 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
             | AppRunner.Err e ->
                 putS "[HOME] runner: "; putS e; nl ()
                 0L<procidentity>
-    let linux = match session.Resources with Some r -> r.Linux | None -> None
-    let launch slot x y =
+    // No window is wired: the VM's own windows arrive through the Wayland bridge.
+    let launchAppliance app =
+        match ComponentApp.launch app with
+        | AppRunner.Ok id ->
+            children.[applianceSlot] <- id
+            putS "[HOME] launch "; putS (ComponentApp.label app); nl ()
+        | AppRunner.Err e ->
+            putS "[HOME] unavailable "; putS (ComponentApp.label app); putS ": "; putS e; nl ()
+    let reapAppliance () =
+        match appliance with
+        | Some app when ComponentApp.retire app rtProcRetired ->
+            putS "[HOME] retired "; putS (ComponentApp.label app); nl ()
+        | _ -> ()
+    let launchWindow slot x y =
         let title = labels.[slot]
         let kind = linuxKind slot
         let window = kind.IsNone || HvCompose.linuxUsesGpu linux
@@ -399,6 +428,12 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
                 Some (gpuMarkLinuxPort server marking.Label marking.AccentRgb)
             | Some _ -> None
             | None -> Some server
+    let launch slot x y =
+        match appliance with
+        | Some app when slot = applianceSlot ->
+            launchAppliance app
+            None
+        | _ -> launchWindow slot x y
     let showMonitor () =
         let rows = ResizeArray<string>()
         rows.Add "Back to Apps"
@@ -415,6 +450,7 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
         putS "[HOME] implementation "; putd revision; nl ()
     let select row =
         Option.iter RunnerMenu.pump menu
+        reapAppliance ()
         if monitor then
             monitor <- false
             panel <- model ()
@@ -427,8 +463,11 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
                 for i = 1 to children.Length - 1 do
                     if live i then active <- active + 1
                 if live op then
-                    match linuxKind op with
-                    | Some role when not (HvCompose.linuxUsesGpu linux) -> HvCompose.stopLinux linux role
+                    match appliance, linuxKind op with
+                    | Some app, _ when op = applianceSlot ->
+                        ComponentApp.revoke app
+                        putS "[HOME] stopping "; putS (ComponentApp.label app); nl ()
+                    | _, Some role when not (HvCompose.linuxUsesGpu linux) -> HvCompose.stopLinux linux role
                     | _ -> ()
                     None
                 elif active >= session.ChildLimit then
@@ -478,8 +517,14 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
             hvWaylandBridgeWatch bridge
             Some (Recv bridge, DesktopHome.openWaylandWindow session.Width session.Height)
     let addServices =
-        match menu with
-        | Some m when m.Providers.Length > 0 -> Some (fun (events: ResizeArray<Event>) -> RunnerMenu.addRequests m events)
+        match menu, appliance with
+        // An appliance boot admits no runner media, so its menu has no providers.
+        | _, Some app ->
+            Some (fun (events: ResizeArray<Event>) ->
+                match ComponentApp.active app with
+                | Some id -> events.Add (Wrap (Retired id, fun _ -> reapAppliance (); 1))
+                | None -> ())
+        | Some m, None when m.Providers.Length > 0 -> Some (fun (events: ResizeArray<Event>) -> RunnerMenu.addRequests m events)
         | _ -> None
     let mutable previousBusy = 0L
     let mutable previousTotal = 0L
@@ -507,6 +552,8 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
         hvWaylandBridgeWatch 0
         ringFree bridge
     CompositImage.close instance
+    // Before closeLinux withdraws the installation.
+    Option.iter ComponentApp.revoke appliance
     // Providers end their own instances; the wait below needs them ended.
     Option.iter RunnerMenu.close menu
     // No runner volume is leased any more.
@@ -516,6 +563,7 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
     Option.iter (fun r -> HvCompose.closeLinux r.Linux) session.Resources
     for i = 1 to children.Length - 1 do
         if int64 children.[i] <> 0L then Proc.waitRetired children.[i] deadlineNever |> ignore
+    reapAppliance ()
     Option.iter awaitRetirement exchange
     boxRelease image
     if session.Vault.IsSome then release target |> ignore
