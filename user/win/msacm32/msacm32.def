@@ -1,0 +1,9 @@
+LIBRARY msacm32.dll
+EXPORTS
+    acmFormatSuggest
+    acmStreamClose
+    acmStreamConvert
+    acmStreamOpen
+    acmStreamPrepareHeader
+    acmStreamSize
+    acmStreamUnprepareHeader

@@ -1,0 +1,9 @@
+LIBRARY kernel32.dll
+EXPORTS
+    DeleteCriticalSection
+    EnterCriticalSection
+    GetProcessHeap
+    HeapAlloc
+    HeapFree
+    InitializeCriticalSection
+    LeaveCriticalSection
