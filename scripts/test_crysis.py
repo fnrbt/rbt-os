@@ -197,9 +197,17 @@ class AudioTest(unittest.TestCase):
         self.assertEqual(self.status(PCM)['status'], 'failed')
 
 
-class RequireAudioTest(unittest.TestCase):
+PASSED = {'status': 'passed', 'findings': [], 'private_dlls': ['/a.dll', '/b.dll'], 'manifest': None,
+          'expected_from_system': ['kernel32.dll'], 'absent_likely_runtime_dlls': []}
+BLOCKED = {**PASSED, 'status': 'blocked', 'absent_likely_runtime_dlls': ['crygame.dll'], 'findings': [
+    {'kind': 'ungranted-module', 'module': 'dbghelp.dll', 'required_by': ['crysis.exe needs dbghelp.dll!X']}]}
+
+
+class ExecuteCase(unittest.TestCase):
     """execute() with a stand-in for the install and for every tool it runs."""
-    def execute(self, *extra, mode='benchmark', sound=False, visual='passed', runs=(0, 1, 2, 3)):
+    def execute(self, *extra, mode='benchmark', sound=False, visual='passed', runs=(0, 1, 2, 3),
+                preflight=PASSED):
+        self.build = None
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
@@ -212,6 +220,7 @@ class RequireAudioTest(unittest.TestCase):
 
         def run(command, log, **settings):
             if log.name == 'build.log':
+                self.build = settings
                 (work / 'image').mkdir()
                 (work / 'image/engine.pages').write_bytes(b'x')
             elif log.name == 'media.log':
@@ -234,15 +243,28 @@ class RequireAudioTest(unittest.TestCase):
         read_profile = mock.Mock(side_effect=[FileNotFoundError(), log(*runs)])
         result, error = {}, None
         with mock.patch.object(crysis, 'run', run), \
-                mock.patch.object(crysis, 'select_dlls', return_value=([], [])), \
+                mock.patch.object(crysis, 'static_preflight', return_value=preflight), \
                 mock.patch.object(crysis, 'benchmark_reader', return_value=read_profile):
             try:
-                crysis.execute(args, mock.Mock(RUNTIME_HINTS=()), Path('/game'), Path('/game/Bin64'),
+                crysis.execute(args, mock.Mock(), Path('/game'), Path('/game/Bin64'),
                                Path('/game/Bin64/Crysis.exe'), work, result, lambda: None)
             except RuntimeError as caught:
                 error = str(caught)
         return result, error
 
+
+class PreflightTest(ExecuteCase):
+    def test_blocked_gate_stops_before_the_build(self):
+        result, error = self.execute(mode='menu', preflight=BLOCKED)
+        self.assertEqual(error, '1 static findings: ungranted-module: dbghelp.dll')
+        self.assertIsNone(self.build)
+        self.assertEqual(result['preflight'], BLOCKED)
+        self.assertNotIn('stage', result)
+        for name in ('private_dlls', 'expected_from_system', 'absent_likely_runtime_dlls'):
+            self.assertEqual(result[name], BLOCKED[name])
+
+
+class RequireAudioTest(ExecuteCase):
     def test_silent_run_passes_unless_audio_is_required(self):
         for mode in ('menu', 'gameplay', 'benchmark'):
             for extra, required in (((), False), (('--require-audio',), True)):

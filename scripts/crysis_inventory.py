@@ -7,12 +7,16 @@ Exit status: 0 no eager gaps or launch blockers, 1 either is present, 2 invalid 
 Not a claim the game runs.
 """
 import argparse
+import base64
 from collections import defaultdict
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
+from xml.etree import ElementTree
 
 import pefile
 
@@ -53,6 +57,47 @@ DYNAMIC_LOOKUPS = {
 UNVERIFIED = [
     'LoadLibrary targets', 'GetProcAddress lookups',
     'behavior of any resolved export, DLL initialization, or the game itself',
+]
+
+# Cry*.dll files the DX9 client does not load by name. Hard imports still count.
+ALTERNATIVES = re.compile(r'd3d10|rendernull|editor|server|dedicated')
+# The installed DX9 client. A launch must have selected all of these. The list
+# grants nothing: a file that no import reaches still needs an explicit grant.
+CLIENT_IMAGES = '''
+crysis.exe cry3dengine.dll cryaction.dll cryaisystem.dll cryanimation.dll cryentitysystem.dll
+cryfont.dll crygame.dll cryinput.dll crymovie.dll crynetwork.dll cryphysics.dll
+cryrenderd3d9.dll cryscriptsystem.dll crysoundsystem.dll crysystem.dll
+fmod_event64.dll fmod_event_net64.dll fmodex64.dll
+'''.split()
+
+ASM = '{urn:schemas-microsoft-com:asm.v1}'
+DSIG = '{http://www.w3.org/2000/09/xmldsig#}'
+DIGEST_LENGTHS = {'sha1': 40, 'sha256': 64}  # In hex digits.
+DIGEST_METHODS = {
+    'http://www.w3.org/2000/09/xmldsig#sha1': 'sha1',
+    'http://www.w3.org/2001/04/xmlenc#sha256': 'sha256',
+    'http://www.w3.org/2000/09/xmldsig#sha256': 'sha256',  # Nonstandard, but unambiguous.
+}
+WHOLE_FILE = 'urn:schemas-microsoft-com:HashTransforms.Identity'
+MANIFEST_MAX = 1 << 16
+# Lowercase, as _identity returns them.
+CRT_IDENTITY = {'type': 'win32', 'name': 'microsoft.vc80.crt', 'version': '8.0.50727.762',
+                'processorarchitecture': 'amd64', 'publickeytoken': '1fc8b3b9a1e18e3b'}
+# A private assembly is found by this name, beside the program.
+CRT_MANIFEST = 'microsoft.vc80.crt.manifest'
+CRT_DLL = re.compile(r'msvc[rpm]80\.dll')
+# Without these exports a manifest cannot take effect. Having them proves nothing more.
+ACTIVATION_EXPORTS = {
+    'ntdll.dll': ('RtlCreateActivationContext', 'RtlActivateActivationContext',
+                  'RtlFindActivationContextSectionString'),
+    'kernel32.dll': ('CreateActCtxW',),
+}
+GATE_UNVERIFIED = [
+    *UNVERIFIED,
+    'image placement and mapping, which only the image build checks',
+    'whether the raw bytes of all files fit the boot volume; only their number is checked',
+    'whether the guest loader finds the CRT manifest and activates its context',
+    'optional system features that need the modules in system_optional_gaps',
 ]
 
 
@@ -295,13 +340,470 @@ def audio_lookup(report):
     }
 
 
-def _desktop(cache):
-    """Return exactly the DLL grants the NT desktop projects from an engine cache."""
+def _engine_path():
     engine = str(REPO / 'harness/nt-host/engine')
     if engine not in sys.path:
         sys.path.append(engine)
+
+
+def _desktop(cache):
+    """Return exactly the DLL grants the NT desktop projects from an engine cache."""
+    _engine_path()
     from native import desktop_providers  # needs user/nt/modules, added above
     return desktop_providers(_real(cache))
+
+
+@contextmanager
+def _environment(**settings):
+    """Temporarily set environment variables, or unset those given as None."""
+    def apply(values):
+        for name, value in values.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    saved = {name: os.environ.get(name) for name in settings}
+    apply(settings)
+    try:
+        yield
+    finally:
+        apply(saved)
+
+
+def launch_profile(cache, engine_cache):
+    """Return (system DLL paths, files left for one external program, boot volume file limit).
+
+    This is what build.sh projects for an external program: always the split
+    client tree, whatever the caller's own environment selects. The files left
+    are for the EXE, its DLLs and data; native.py already deducted all others.
+    """
+    _engine_path()
+    with _environment(RBT_NT_DESKTOP_SPLIT='1', RBT_ENGINE_CACHE=str(engine_cache),
+                      NT_CAPDLLS=None, NT_PUZZLES=None):
+        import native
+        if native.CAPDLLS:
+            raise ValueError('native.py was already loaded with NT_CAPDLLS=1')
+        return native.desktop_providers(_real(cache)), native.desktop_external_capacity(), native.MEDIA_FILE_MAX
+
+
+class _ManifestTree(ElementTree.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise ValueError('document type declarations are not accepted')
+
+
+def _parse_manifest(data):
+    if len(data) > MANIFEST_MAX:
+        raise ValueError(f'manifest exceeds {MANIFEST_MAX} bytes')
+    parser = ElementTree.XMLParser(target=_ManifestTree())
+    try:
+        parser.feed(data)
+        root = parser.close()
+    except (ElementTree.ParseError, LookupError) as error:
+        raise ValueError(f'invalid manifest XML: {error}') from error
+    if root.tag != f'{ASM}assembly' or root.get('manifestVersion') != '1.0':
+        raise ValueError('not a version 1.0 assembly manifest')
+    return root
+
+
+def _attributes(element):
+    """Return attributes by lowercase name; raise ValueError if two differ only in case."""
+    result = {}
+    for name, value in element.attrib.items():
+        if name.lower() in result:
+            raise ValueError(f'ambiguous attribute {name!r}')
+        result[name.lower()] = value
+    return result
+
+
+def _identity(element):
+    return {name: value.lower() for name, value in _attributes(element).items()}
+
+
+def _identity_errors(identity):
+    errors = [f'{name} is {identity.get(name)!r}, not {value!r}'
+              for name, value in CRT_IDENTITY.items() if identity.get(name) != value]
+    if identity.get('language', '*') not in ('', '*', 'neutral'):
+        errors.append(f'language is {identity["language"]!r}, not neutral')
+    return errors
+
+
+def read_crt_manifest(path):
+    """Return {DLL name: file element}; raise ValueError unless this is the CRT's manifest."""
+    if path.name.lower() != CRT_MANIFEST:
+        raise ValueError(f'the file must be named Microsoft.VC80.CRT.manifest, not {path.name}')
+    with open(path, 'rb') as source:
+        root = _parse_manifest(source.read(MANIFEST_MAX + 1))
+    identities = root.findall(f'{ASM}assemblyIdentity')
+    if len(identities) != 1:
+        raise ValueError(f'expected one assembly identity, found {len(identities)}')
+    if errors := _identity_errors(_identity(identities[0])):
+        raise ValueError(f'wrong assembly identity: {"; ".join(errors)}')
+    if root.find(f'{ASM}dependency') is not None:
+        raise ValueError('the CRT manifest must not depend on other assemblies')
+    files = {}
+    for element in root.findall(f'{ASM}file'):
+        name = element.get('name', '').lower()
+        if not CRT_DLL.fullmatch(name) or name in files:
+            raise ValueError(f'unexpected or duplicate CRT file {name!r}')
+        if 'loadfrom' in _attributes(element):
+            raise ValueError(f'{name}: loadFrom redirection is not accepted')
+        files[name] = element
+    return files
+
+
+def _assembly_requests(path):
+    """Return the identities that an image's own embedded manifest depends on."""
+    resource = 1 if path.suffix.lower() == '.exe' else 2  # The IDs the loader uses.
+    with pefile.PE(str(path), fast_load=True) as pe:
+        pe.parse_data_directories(directories=[2])
+        table = getattr(pe, 'DIRECTORY_ENTRY_RESOURCE', None)
+        if table is None:
+            if pe.OPTIONAL_HEADER.DATA_DIRECTORY[2].Size:
+                raise ValueError('unreadable resource directory')
+            return []
+        found = [language.data.struct
+                 for kind in table.entries if kind.id == 24  # RT_MANIFEST
+                 for item in kind.directory.entries if item.id == resource
+                 for language in item.directory.entries]
+        if len(found) > 1:
+            raise ValueError(f'{len(found)} manifests with resource ID {resource}')
+        if not found:
+            return []
+        data = pe.get_data(found[0].OffsetToData, found[0].Size)
+        if len(data) != found[0].Size:
+            raise ValueError('truncated manifest resource')
+    requests = []
+    for dependency in _parse_manifest(data).iter(f'{ASM}dependentAssembly'):
+        identities = dependency.findall(f'{ASM}assemblyIdentity')
+        if len(identities) != 1:
+            raise ValueError('a dependent assembly needs exactly one identity')
+        requests.append(_identity(identities[0]))
+    return requests
+
+
+def _declared_digests(element):
+    """Return (source, algorithm, hex digest) rows; raise ValueError if any cannot be verified."""
+    rows, attributes = [], _attributes(element)
+    if attributes.keys() & {'hash', 'hashalg'}:
+        rows.append(('hash attribute', attributes.get('hashalg', 'sha1').lower(),
+                     attributes.get('hash', '').lower()))
+    for holder in element.iter():
+        methods, values = holder.findall(f'{DSIG}DigestMethod'), holder.findall(f'{DSIG}DigestValue')
+        if not methods and not values and holder.tag.rpartition('}')[2].lower() != 'hash':
+            continue
+        if len(methods) != 1 or len(values) != 1 or len(values[0]):
+            raise ValueError('a hash element needs exactly one digest method and value')
+        if any(transform.get('Algorithm') != WHOLE_FILE for transform in holder.iter(f'{DSIG}Transform')):
+            raise ValueError('unsupported hash transform')
+        method = methods[0].get('Algorithm')
+        try:
+            digest = base64.b64decode(''.join((values[0].text or '').split()), validate=True).hex()
+        except ValueError as error:
+            raise ValueError(f'DigestValue is not base64: {error}') from error
+        rows.append(('DigestValue', DIGEST_METHODS.get(method, method), digest))
+    for source, algorithm, digest in rows:
+        if algorithm not in DIGEST_LENGTHS:
+            raise ValueError(f'{source}: unsupported algorithm {algorithm!r}')
+        if not re.fullmatch(f'[0-9a-f]{{{DIGEST_LENGTHS[algorithm]}}}', digest):
+            raise ValueError(f'{source}: malformed {algorithm} digest {digest!r}')
+    return rows
+
+
+def _digest_evidence(path, element):
+    """Compare a CRT file with every digest its entry declares. Return (evidence, problem or None)."""
+    try:
+        declared = _declared_digests(element)
+    except ValueError as error:
+        return 'unverifiable', str(error)
+    if not declared:
+        return 'not declared', None
+    hashes = {algorithm: hashlib.new(algorithm) for _, algorithm, _ in declared}
+    with open(path, 'rb') as source:
+        while chunk := source.read(1 << 20):
+            for state in hashes.values():
+                state.update(chunk)
+    actual = {algorithm: state.hexdigest() for algorithm, state in hashes.items()}
+    wrong = [f'{source} is {digest}, but the file has {algorithm} {actual[algorithm]}'
+             for source, algorithm, digest in declared if digest != actual[algorithm]]
+    return ('no match', '; '.join(wrong)) if wrong else ('match', None)
+
+
+def _activation(images, private, manifest, main):
+    """Check the CRT manifest against its consumers. Return (report, findings).
+
+    The DX9 client always needs the manifest, and main's own request for it,
+    even if no selected image imports the CRT.
+    """
+    findings, consumers, needed = [], {}, set()
+    for name, path in private.items():
+        if name not in images:
+            continue  # Unreadable, which is a finding of its own.
+        needs = {row['provider'] for table in ('imports', 'delay_imports')
+                 for row in images[name][table] if CRT_DLL.fullmatch(row['provider'])}
+        needed |= needs
+        try:
+            requests = _assembly_requests(path)
+        except (AttributeError, ValueError, pefile.PEFormatError) as error:
+            findings.append({'kind': 'invalid-embedded-manifest', 'module': name, 'reason': str(error)})
+            requests = None
+        asked = False
+        for request in requests or ():
+            if request.get('name') != CRT_IDENTITY['name']:
+                findings.append({'kind': 'unsupported-assembly-request', 'module': name, 'request': request})
+                continue
+            asked = True
+            if errors := _identity_errors(request):
+                findings.append({'kind': 'mismatched-crt-request', 'module': name, 'reason': '; '.join(errors)})
+        # The CRT's own DLLs find each other as members of one assembly.
+        must_ask = name == main or needs and not CRT_DLL.fullmatch(name)
+        if must_ask and not asked and requests is not None:
+            findings.append({'kind': 'missing-crt-request', 'module': name, 'needs': sorted(needs)})
+        if needs or asked:
+            consumers[name] = {'files': sorted(needs), 'own_request': asked}
+
+    report = {'manifest': str(manifest) if manifest else None, 'consumers': consumers, 'files': {}}
+    if manifest is None:
+        findings.append({'kind': 'missing-crt-manifest', 'module': CRT_MANIFEST})
+        return report, findings
+    try:
+        files = read_crt_manifest(manifest)
+    except ValueError as error:
+        findings.append({'kind': 'invalid-crt-manifest', 'path': str(manifest), 'reason': str(error)})
+        return report, findings
+    granted = {name for name in private if CRT_DLL.fullmatch(name)}
+    findings += [{'kind': 'unbound-crt-file', 'module': name, 'reason': 'the manifest does not list it'}
+                 for name in sorted((needed | granted) - files.keys())]
+    # The assembly may list files that nobody needs. Those are neither granted nor checked.
+    for name, element in files.items():
+        digest, problem = _digest_evidence(private[name], element) if name in granted else (None, None)
+        report['files'][name] = {'granted': name in granted, 'digest': digest}
+        if problem:
+            kind = 'unverifiable-crt-digest' if digest == 'unverifiable' else 'crt-digest-mismatch'
+            findings.append({'kind': kind, 'module': name, 'path': str(private[name]), 'reason': problem})
+    return report, findings
+
+
+def _missing_activation_exports(plan, system, private):
+    """Report required exports of the projected DLLs that are absent or forward to nothing."""
+    findings, images = [], plan['images']
+    for module, symbols in ACTIVATION_EXPORTS.items():
+        exports, unresolved = {}, {}
+        if module in images and module in system and module not in private:  # So the planner could read it.
+            exports = closure._read_image(system[module], Path(module)).exports
+            broken = {row['symbol']: plan['blockers'][row['blocker']]
+                      for row in images[module]['forwarders'] if row['target'] is None}
+            unresolved = {symbol: broken[symbol] for symbol in symbols
+                          if symbol in broken and broken[symbol]['kind'] not in PLACEMENT_KINDS}
+        if missing := [symbol for symbol in symbols if symbol not in exports or symbol in unresolved]:
+            finding = {'kind': 'missing-activation-support', 'module': module, 'symbols': missing}
+            if unresolved:
+                finding['unresolved_forwarders'] = unresolved
+            findings.append(finding)
+    return findings
+
+
+def private_grants(bin64, explicit):
+    """Return the DLLs beside the EXE and the explicitly granted ones, each as {name: path}."""
+    local, extra = {}, {}
+    for path in _flat(bin64, {'.dll'}):
+        if other := local.get(path.name.lower()):
+            raise ValueError(f'ambiguous local DLLs: {other}, {path}')
+        local[path.name.lower()] = path
+    for path in explicit:
+        if not path.is_absolute():
+            raise ValueError(f'--dll must be absolute: {path}')
+        path = _real(path)
+        name = path.name.lower()
+        if not path.is_file() or path.suffix.lower() != '.dll':
+            raise ValueError(f'--dll is not a DLL file: {path}')
+        if name in extra or local.get(name, path) != path:
+            raise ValueError(f'ambiguous DLL {name}: {extra.get(name) or local[name]}, {path}')
+        extra[name] = path
+    if 'd3d9.dll' not in extra:
+        raise ValueError('a first-party d3d9.dll must be granted with --dll')
+    return local, extra
+
+
+def _export_table(path):
+    """Return the name that an image's export table gives it, or None, and its exported names."""
+    with pefile.PE(str(path), fast_load=True) as pe:
+        pe.parse_data_directories(directories=[0])
+        table = getattr(pe, 'DIRECTORY_ENTRY_EXPORT', None)
+        if table is None:
+            return None, set()
+        own = pe.get_string_at_rva(table.struct.Name) or b''
+        return own.decode('ascii', 'replace').lower() or None, {symbol.name for symbol in table.symbols}
+
+
+def _substitutions(dlls, local, extra, install, reactos, images):
+    """Report selected DLLs that nobody approved, or that are not the DLL they are named after."""
+    findings = []
+    for path in dlls:
+        name, reasons = path.name.lower(), []
+        if name in CLIENT_IMAGES:
+            if path != local.get(name):
+                reasons.append('this client image must come from Bin64')
+        elif name not in extra:
+            findings.append({'kind': 'ungranted-local-dll', 'module': name, 'path': str(path)})
+        elif name in images:  # Otherwise unreadable, which is a finding of its own.
+            own, symbols = _export_table(path)
+            if own != name:
+                reasons.append(f'its export table calls it {own}' if own else 'no export table names it')
+            if name == 'd3d9.dll':
+                if any(path.is_relative_to(tree) for tree in (install, *reactos)):
+                    reasons.append('d3d9.dll must be first-party, not from the install or ReactOS')
+                if any(row['provider'] == 'wined3d.dll' for row in images[name]['imports']):
+                    reasons.append('Wine d3d9.dll is not accepted')
+                if b'Direct3DCreate9' not in symbols:
+                    reasons.append('it does not export Direct3DCreate9')
+        findings +=[{'kind': 'unapproved-substitution', 'module': name, 'path': str(path), 'reason': reason}
+                     for reason in reasons]
+    return findings
+
+
+def _closure_findings(plan, private, local):
+    """Return (findings, modules that only optional system features lack)."""
+    needed = defaultdict(list)
+    for name, record in plan['images'].items():
+        # A delay import or unused forwarder of a system DLL is an optional
+        # feature. Those of the selected images have to resolve as well.
+        for table in ('imports', 'delay_imports', 'forwarders') if name in private else ('imports',):
+            for row in record[table]:
+                if row['target'] is None:
+                    wanted = (f'forwards {row["symbol"]} to {row["forwarder"]}' if table == 'forwarders'
+                              else f'needs {row["provider"]}!{row["symbol"]}')
+                    needed[row['blocker']].append(f'{name} {wanted}')
+    findings, optional = [], set()
+    for index, blocker in enumerate(plan['blockers']):
+        module = blocker['module']
+        if blocker['kind'] in PLACEMENT_KINDS:
+            continue
+        if index not in needed and (module not in private or module in plan['images']):
+            optional.add(module)
+            continue
+        finding = {**blocker, 'required_by': needed.get(index, [])}
+        if module in local and module not in private:
+            finding['in_install'] = str(local[module])  # Needs an explicit grant.
+        findings.append(finding)
+    return findings, sorted(optional)
+
+
+def _import_counts(images, names):
+    """Count the distinct symbols that these images import from each provider."""
+    symbols = defaultdict(set)
+    for name in names:
+        if name in images:
+            for table in ('imports', 'delay_imports'):
+                for row in images[name][table]:
+                    symbols[row['provider']].add(row['symbol'])
+    return {provider: len(found) for provider, found in sorted(symbols.items())}
+
+
+def _check_launch_files(exe, dlls, manifest):
+    """Apply the image build's own checks to exactly the files it would be given."""
+    _engine_path()
+    import app
+    data = [manifest] if manifest else []
+    if colon := next((path for path in (*dlls, *data) if ':' in str(path)), None):
+        raise ValueError(f'path must not contain a colon: {colon}')
+    images = (app._file('RBT_NT_APP', str(exe), '.exe'),
+              *(app._file('RBT_NT_DLLS', str(path), '.dll') for path in dlls))
+    files = tuple(app._file('RBT_NT_DATA', str(path)) for path in data)
+    app._check(app.External(images, files, '', app.SYSTEM, False), 'RBT_NT_DLLS', 'RBT_NT_DATA', 'RBT_NT_CWD')
+
+
+def launch_gate(install, bin64, exe, explicit, manifest, system, room, reactos=()):
+    """Statically check everything a DX9 launch would be given. This runs nothing.
+
+    explicit and manifest are the --dll and --manifest grants. system lists the
+    DLLs the desktop projects, and room is how many more files its boot volume
+    holds. reactos lists trees that must not supply d3d9.dll. Invalid grants
+    raise ValueError; anything wrong with valid ones is in 'findings', and
+    'passed' means only that there are none.
+    """
+    validate_exe(exe)
+    if manifest:
+        if not manifest.is_absolute():
+            raise ValueError(f'--manifest must be absolute: {manifest}')
+        manifest = _real(manifest)
+    local, extra = private_grants(bin64, explicit)
+    main = exe.name.lower()
+    granted = {main: exe} | {name: path for name, path in local.items()
+                             if closure._MODULE.fullmatch(name)} | extra
+
+    findings, provided = [], {}
+    for path in dict.fromkeys(system):
+        name = path.name.lower()
+        if name in provided:
+            raise ValueError(f'ambiguous system DLL {name}: {provided[name]}, {path}')
+        if name in granted:
+            findings.append({'kind': 'desktop-provider-collision', 'module': name,
+                             'local': str(granted[name]), 'provider': str(path)})
+        if path.is_file():
+            provided[name] = _real(path)
+        else:
+            findings.append({'kind': 'missing-system-provider', 'module': name, 'path': str(path)})
+
+    def plan(images, roots, full):
+        paths = images.values()
+        out = os.path.commonpath([path.parent for path in paths])
+        return closure.plan_closure(out, roots, [path.relative_to(out) for path in paths],
+                                    base=USER_BASE, limit=USER_LIMIT, bind_delay=full, eager_forwarders=full)
+
+    # Only eager imports of private images select further DLLs of the install, so
+    # this first plan has no system DLLs. Needs of a system DLL, a delay import or
+    # an unused forwarder never grant a file by themselves; they become findings.
+    runtime = [name for name in granted if name.startswith('cry') and not ALTERNATIVES.search(name)]
+    eager = plan(granted, [main, *runtime, *extra], False)
+    reached = eager['images'].keys() | {blocker['module'] for blocker in eager['blockers']}
+    private = {name: path for name, path in sorted(granted.items()) if name in reached}
+    dlls = [path for name, path in private.items() if name != main]
+    _check_launch_files(exe, dlls, manifest)  # Before anything opens the manifest.
+    full = plan(provided | private, list(private), True)
+    images = full['images']
+
+    findings += [{'kind': 'missing-client-image', 'module': name,
+                  'in_install': str(local[name]) if name in local else None}
+                 for name in CLIENT_IMAGES if name not in private]
+    closure_findings, optional = _closure_findings(full, private, local)
+    findings += closure_findings
+    findings += [{'kind': 'not-a-dll', 'module': name, 'path': str(path)}
+                 for name, path in private.items()
+                 if name != main and name in images and not _header(path)['characteristics'] & 0x2000]
+    findings += _substitutions(dlls, local, extra, install, reactos, images)
+    activation, activation_findings = _activation(images, private, manifest, main)
+    findings += activation_findings
+    findings += _missing_activation_exports(full, provided, private)
+
+    files = len(private) + bool(manifest)
+    if files > room:
+        findings.append({'kind': 'boot-volume-file-limit', 'files': files, 'available': room})
+    # A client image is part of the game even if --dll also names it.
+    game = [name for name in private if name in CLIENT_IMAGES or name not in extra]
+    return {
+        'status': 'blocked' if findings else 'passed',
+        'findings': findings,
+        'exe': str(exe),
+        'private_dlls': [str(path) for path in dlls],
+        # Eager imports of the private images that no private image provides.
+        'expected_from_system': sorted({row['provider'] for image in eager['images'].values()
+                                        for row in image['imports']} - private.keys()),
+        'absent_likely_runtime_dlls': [name for name in RUNTIME_HINTS
+                                       if name not in private and not ALTERNATIVES.search(name)],
+        'manifest': str(manifest) if manifest else None,
+        'system_modules': [name for name in images if name not in private],
+        'activation': activation,
+        'boot_volume_files': {
+            'needed': files, 'available': room,
+            'note': 'number of files only (EXE, DLLs and manifest); raw bytes and placement are unverified'},
+        # Distinct symbols per provider: of the EXE alone, then of all game images including it.
+        'imports': {'exe': _import_counts(images, [main]), 'game_modules': _import_counts(images, game)},
+        'fixed_base_images': {name: hex(images[name]['preferred_base']) for name in private
+                              if name in images and images[name]['relocations_stripped']},
+        'system_optional_gaps': optional,
+        'unverified': GATE_UNVERIFIED,
+    }
 
 
 def crysis_report(root, providers=(), desktop=()):

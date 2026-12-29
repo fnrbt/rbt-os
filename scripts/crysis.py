@@ -23,8 +23,8 @@ BENCHMARK_LOG = 'Game/Levels/island/benchmark_gpu.log'
 ARGUMENTS = {'menu': '-dx9', 'gameplay': '-dx9',
              'benchmark': '-dx9 -DEVMODE +map island +exec benchmark_gpu'}
 RUNS = [0, 1, 2, 3]
-# Cry*.dll files the DX9 client does not load by name. Hard imports still count.
-ALTERNATIVES = re.compile(r'd3d10|rendernull|editor|server|dedicated')
+# Parts of the static report that result.json also has at its top level.
+SUMMARY_KEYS = ('private_dlls', 'expected_from_system', 'absent_likely_runtime_dlls')
 # Settings this script owns, and ones that would alter its child interpreters.
 OWNED_ENV = re.compile(r'(RBT_NT_|CRYSIS_|NT_).*|WORKDIR|OS_EFI|ENGINE_PAGES|TIMEOUT|'
                        r'PYTHONPATH|PYTHONHOME|BASH_ENV|ENV')
@@ -37,8 +37,13 @@ requirements:
   * An owned, installed copy of the game. For benchmark mode its stock
     benchmark_gpu timedemo must be unmodified: runs 0 to 3 must all finish
     within --timeout.
-  * A first-party d3d9.dll outside the install, granted with --dll. Other DLLs
-    the install lacks (such as VC or D3DX runtimes) also need --dll grants.
+  * A first-party d3d9.dll outside the install, granted with --dll. Every other
+    needed DLL that is neither a stock client image nor supplied by the desktop
+    (such as VC or D3DX runtimes) also needs a --dll grant, even one in Bin64.
+  * Microsoft.VC80.CRT.manifest for version 8.0.50727.762 (amd64), granted with
+    --manifest, beside --dll grants of the CRT files that the game imports.
+  * An NT_CACHE whose split client DLLs (engine-amd64/client-amd64) are already
+    built. The static check needs them before this script builds anything.
   * A GPU worker prebuilt with: bash user/gpu-worker/build.sh OUTPUT
   * A prebuilt OS_EFI, and Pillow for the system python3 (guest driver).
 
@@ -73,6 +78,13 @@ sound:
     bash user/win/dsound/build.sh /ABS/dsound   --dll /ABS/dsound/dsound.dll
   dsound.dll plays through winmm.dll. Granting them does not show that the game
   uses them; only the audio check does.
+
+static check:
+  Every run first checks the selected images and grants statically, and stops
+  before the image build if anything is unresolved. --preflight does only that:
+  no build, disk, VM or work directory. It exits with 0 if nothing was found, 1
+  if the launch is blocked and 2 for invalid input. Passing does not show that
+  the game starts; the report lists what stays unverified.
 
 results: WORK/result.json, WORK/build.log, WORK/media.log, WORK/vm.log, WORK/vm/
 exit status: 0 passed, 1 failed, 2 invalid arguments, install or work directory
@@ -181,58 +193,26 @@ def audio_status(vm):
     return status
 
 
-def check_d3d9(path, install, cache, plan):
-    import pefile
-    if path.is_relative_to(install) or path.is_relative_to(cache / 'out'):
-        raise ValueError(f'd3d9.dll must be first-party, not from the install or ReactOS: {path}')
-    with pefile.PE(str(path), fast_load=True) as pe:
-        pe.parse_data_directories(directories=[0])
-        exports = {symbol.name for symbol in pe.DIRECTORY_ENTRY_EXPORT.symbols} \
-            if hasattr(pe, 'DIRECTORY_ENTRY_EXPORT') else set()
-    if any(patch['provider'] == 'wined3d.dll' for patch in plan['images']['d3d9.dll']['imports']):
-        raise ValueError(f'Wine d3d9.dll not accepted: {path}')
-    if b'Direct3DCreate9' not in exports:
-        raise ValueError(f'd3d9.dll does not export Direct3DCreate9: {path}')
+def engine_cache(cache):
+    """Return the engine tree that build.sh would use when run from ROOT."""
+    return ROOT / (os.environ.get('RBT_ENGINE_CACHE') or cache / 'engine-amd64')
 
 
-def select_dlls(ci, install, bin64, exe, explicit, cache):
-    """Return (private DLL grants, modules left for the system image to provide)."""
-    local, extra = {}, {}
-    for path in ci._flat(bin64, {'.dll'}):
-        if other := local.get(path.name.lower()):
-            raise ValueError(f'ambiguous local DLLs: {other}, {path}')
-        local[path.name.lower()] = path
-    for path in explicit:
-        if not path.is_absolute():
-            raise ValueError(f'--dll must be absolute: {path}')
-        path = ci._real(path)
-        name = path.name.lower()
-        if not path.is_file() or path.suffix.lower() != '.dll':
-            raise ValueError(f'--dll is not a DLL file: {path}')
-        if name in extra or local.get(name, path) != path:
-            raise ValueError(f'ambiguous DLL {name}: {extra.get(name) or local[name]}, {path}')
-        extra[name] = path
-    if 'd3d9.dll' not in extra:
-        raise ValueError('a first-party d3d9.dll must be granted with --dll')
+def static_preflight(args, ci, install, bin64, exe):
+    """Return the static gate's report for exactly what a launch would grant."""
+    engine = engine_cache(args.cache)
+    system, room, limit = ci.launch_profile(args.cache, engine)
+    report = ci.launch_gate(install, bin64, exe, args.dll, args.manifest, system, room,
+                            (args.cache / 'out', engine.resolve()))
+    report['boot_volume_files']['media_file_max'] = limit
+    return report
 
-    granted = {name: path for name, path in local.items() if ci.closure._MODULE.fullmatch(name)} | extra
-    runtime = [name for name in granted if name.startswith('cry') and not ALTERNATIVES.search(name)]
-    paths = [exe, *granted.values()]
-    out = os.path.commonpath([path.parent for path in paths])
-    plan = ci.closure.plan_closure(
-        out, [exe.name, *runtime, *extra], [path.relative_to(out) for path in paths],
-        base=ci.USER_BASE, limit=ci.USER_LIMIT, eager_forwarders=False)
-    # The image build places everything and checks the system's own exports.
-    ignored = ci.PLACEMENT_KINDS | {'ungranted-module'}
-    if bad := [blocker for blocker in plan['blockers'] if blocker['kind'] not in ignored]:
-        raise ValueError(f'invalid private DLL closure: {bad}')
-    check_d3d9(extra['d3d9.dll'], install, cache, plan)
-    dlls = [granted[name] for name in plan['images'] if name in granted]
-    if colon := next((path for path in dlls if ':' in str(path)), None):
-        raise ValueError(f'DLL path must not contain a colon: {colon}')
-    system = sorted({blocker['module'] for blocker in plan['blockers']
-                     if blocker['kind'] == 'ungranted-module'})
-    return dlls, system
+
+def blocked_summary(report):
+    lines = [f'{finding["kind"]}: ' + ', '.join(
+        str(value) for name, value in finding.items() if name not in ('kind', 'required_by') and value is not None)
+        for finding in report['findings']]
+    return f'{len(lines)} static findings: ' + '; '.join(lines)
 
 
 def run(command, log, **settings):
@@ -304,19 +284,19 @@ def execute(args, ci, install, bin64, exe, work, result, save):
     result['gpu_worker'] = str(args.gpu_worker)
     benchmark = args.mode == 'benchmark'
     read_profile = benchmark_reader(ci, install) if benchmark else None
-    dlls, system = select_dlls(ci, install, bin64, exe, args.dll, args.cache)
-    result['private_dlls'] = list(map(str, dlls))
-    result['expected_from_system'] = system
-    names = {path.name.lower() for path in dlls}
-    result['absent_likely_runtime_dlls'] = [
-        name for name in ci.RUNTIME_HINTS if name not in names and not ALTERNATIVES.search(name)]
+    preflight = result['preflight'] = static_preflight(args, ci, install, bin64, exe)
+    result.update({name: preflight[name] for name in SUMMARY_KEYS})
+    if preflight['status'] != 'passed':
+        raise RuntimeError(blocked_summary(preflight))
 
     stage('build')
     image = work / 'image'
+    data = {'RBT_NT_DATA': preflight['manifest']} if preflight['manifest'] else {}
     code = run(['bash', str(ROOT / 'harness/nt-host/engine/build.sh'), str(args.cache), str(image), '--desktop'],
                work / 'build.log', PYTHONPATH=str(args.cache / 'pefile.whl'),
-               RBT_NT_SPLIT='1', RBT_NT_APP=str(exe), RBT_NT_DLLS=':'.join(map(str, dlls)), RBT_NT_CWD='G:\\Bin64',
-               RBT_NT_ARGS=ARGUMENTS[args.mode])
+               RBT_ENGINE_CACHE=str(engine_cache(args.cache)), RBT_NT_SPLIT='1', RBT_NT_APP=str(exe),
+               RBT_NT_DLLS=':'.join(preflight['private_dlls']), RBT_NT_CWD='G:\\Bin64',
+               RBT_NT_ARGS=ARGUMENTS[args.mode], **data)
     pages = image / 'engine.pages'
     if code or not pages.is_file() or not pages.stat().st_size:
         raise RuntimeError(f'isolated image prerequisite not met (build exit {code}, see {work}/build.log); '
@@ -385,15 +365,21 @@ def parse_args(argv):
                         help='directory holding Bin64/Crysis.exe')
     parser.add_argument('--cache', type=absolute, required=True, metavar='NT_CACHE',
                         help='prepared NT cache, including pefile.whl')
-    parser.add_argument('--efi', type=absolute, required=True, metavar='OS_EFI', help='prebuilt OS EFI image')
-    worker = os.environ.get('WIN_GPU_WORKER') or None
-    parser.add_argument('--gpu-worker', type=absolute, default=worker, required=worker is None, metavar='FILE',
+    parser.add_argument('--preflight', action='store_true',
+                        help='only check the grants statically and print a JSON report; launch options are '
+                             'not needed and ignored')
+    parser.add_argument('--efi', type=absolute, metavar='OS_EFI', help='prebuilt OS EFI image')
+    parser.add_argument('--gpu-worker', type=absolute, default=os.environ.get('WIN_GPU_WORKER') or None,
+                        metavar='FILE',
                         help='prebuilt user/gpu-worker/build.sh output (default: $WIN_GPU_WORKER)')
-    parser.add_argument('--work', type=absolute, required=True, metavar='FRESH',
+    parser.add_argument('--work', type=absolute, metavar='FRESH',
                         help='directory to create, outside the install')
-    parser.add_argument('--mode', choices=ARGUMENTS, required=True)
+    parser.add_argument('--mode', choices=ARGUMENTS)
     parser.add_argument('--dll', type=Path, action='append', default=[], metavar='/ABS/NAME.dll',
                         help='grant another private DLL; repeatable, d3d9.dll is required')
+    parser.add_argument('--manifest', type=Path, metavar='/ABS/Microsoft.VC80.CRT.manifest',
+                        help='grant the private VC80 CRT manifest, read-only; the static check always '
+                             'requires it')
     parser.add_argument('--input', type=absolute, metavar='FILE', help='timed guest input (JSON)')
     parser.add_argument('--reference', type=absolute, metavar='FILE', help='visual reference crops (JSON)')
     parser.add_argument('--require-audio', action='store_true',
@@ -403,6 +389,10 @@ def parse_args(argv):
     parser.add_argument('--disk', type=absolute, metavar='FILE',
                         help='reuse a game disk; not allowed for benchmark')
     args = parser.parse_args(argv)
+    missing = [f'--{name.replace("_", "-")}' for name in ('efi', 'gpu_worker', 'work', 'mode')
+               if getattr(args, name) is None]
+    if missing and not args.preflight:
+        parser.error(f'the following arguments are required: {", ".join(missing)}')
     if args.disk and args.mode == 'benchmark':
         parser.error('--disk cannot be used with --mode benchmark')
     args.timeout = args.timeout or (3600 if args.mode == 'benchmark' else 600)
@@ -420,6 +410,10 @@ def main(argv=None):
         import crysis_inventory as ci
 
         install, bin64, exe = ci.locate(args.install)
+        if args.preflight:
+            report = static_preflight(args, ci, install, bin64, exe)
+            print(json.dumps(report, indent=2))
+            return 0 if report['status'] == 'passed' else 1
         work = args.work.parent.resolve(strict=True) / args.work.name
         if work.is_relative_to(install):
             raise ValueError(f'work directory must be outside the install: {work}')
