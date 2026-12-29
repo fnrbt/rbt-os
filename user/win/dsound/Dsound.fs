@@ -66,6 +66,7 @@ let [<Literal>] Stopped = 24L
 let [<Literal>] OutputRate = 48000L
 let [<Literal>] Periods = 4L // As in dsound.c, which checks this and LeadFrames.
 let [<Literal>] LeadFrames = 4096L // Output frames that may be rendered ahead: all periods.
+let [<Literal>] FloatLimit = 2305843009213693952L // 2^61, in units of the accumulator
 
 let private get (s: int64) (field: int64) : int64 = ptrRead64 (s + field)
 let private put (s: int64) (field: int64) (value: int64) : unit = ptrWrite64 (s + field) value
@@ -74,14 +75,30 @@ let private read32 (address: int64) : int64 = int64 (ptrRead32 address) &&& 0xFF
 
 // --- format and gain --------------------------------------------------------
 
-/// Is this WAVEFORMATEX consistent mono or stereo PCM, unsigned 8-bit or signed 16-bit?
+/// Is this WAVEFORMATEX consistent mono or stereo, as unsigned 8-bit or signed 16-bit PCM or as 32-bit
+/// float? It may be extensible, if that adds nothing: every bit is valid, and the speakers are
+/// unspecified or the usual ones. Bits alone then tells the sample type.
 [<UnmanagedCallersOnly(EntryPoint = "RbtDsFormat")>]
 let format (at: int64) : int64 =
+    let given = read16 at
     let channels = read16 (at + 2L)
     let rate = read32 (at + 4L)
     let align = read16 (at + 12L)
     let bits = read16 (at + 14L)
-    if read16 at = 1L && (channels = 1L || channels = 2L) && (bits = 8L || bits = 16L)
+    // Only PCM may lack cbSize, at 16, and only cbSize tells whether the extension follows.
+    let tag =
+        if given = 3L then (if read16 (at + 16L) = 0L then 3L else 0L)
+        elif given <> 0xFFFEL then given
+        elif read16 (at + 16L) <> 22L then 0L
+        else
+            let speakers = read32 (at + 20L)
+            let usual = if channels = 1L then 4L else 3L // Front center, or front left and right
+            // KSDATAFORMAT_SUBTYPE_* are a format tag followed by a fixed suffix.
+            let known = read32 (at + 28L) = 0x100000L && ptrRead64 (at + 32L) = 0x719B3800AA000080L
+            if known && read16 (at + 18L) = bits && (speakers = 0L || speakers = usual) then read32 (at + 24L)
+            else 0L
+    if ((tag = 1L && (bits = 8L || bits = 16L)) || (tag = 3L && bits = 32L))
+       && (channels = 1L || channels = 2L)
        && rate >= 100L && rate <= 200000L && align * 8L = channels * bits
        && read32 (at + 8L) = rate * align then 1L
     else 0L
@@ -154,12 +171,36 @@ let writeCursor (v: int64) : int64 =
 
 // --- mixing -----------------------------------------------------------------
 
-/// One channel of one frame as a signed 16-bit value.
+/// One channel of one PCM frame as a signed 16-bit value.
 let private sample (at: int64) (bits: int64) : int64 =
     if bits = 8L then ((int64 (ptrRead8 at) &&& 0xFFL) - 128L) * 256L
     else ((read16 at) ^^^ 0x8000L) - 0x8000L
 
 let private add (at: int64) (value: int64) : unit = ptrWrite64 at (ptrRead64 at + value)
+
+/// The float32 at this address. Subnormals, infinities and NaNs become 0.
+let private readFloat (at: int64) : float =
+    let bits = read32 at
+    let exponent = (bits >>> 23) &&& 255L
+    if exponent = 0L || exponent = 255L then 0.0
+    else
+        System.BitConverter.Int64BitsToDouble (
+            ((bits &&& 0x80000000L) <<< 32) ||| ((exponent + 896L) <<< 52) ||| ((bits &&& 0x7FFFFFL) <<< 29))
+
+/// Add one channel, interpolated from the float32 at `a` to that at `b`. A double holds any finite
+/// sample, so overrange ones are scaled by the gain first. Only then does the accumulator saturate,
+/// at 2^61: over 20000 times full scale, with room for the PCM voices and for finishSample.
+let private addFloat (at: int64) (a: int64) (b: int64) (fraction: int64) (gain: int64) : unit =
+    let mutable value = readFloat a * float (OutputRate - fraction)
+    if fraction <> 0L then value <- value + readFloat b * float fraction
+    let scaled = value * 32768.0 * float gain
+    let limit = float FloatLimit
+    let part =
+        if scaled >= limit then FloatLimit
+        elif scaled <= 0.0 - limit then 0L - FloatLimit
+        else int64 scaled
+    let sum = ptrRead64 at + part
+    ptrWrite64 at (if sum > FloatLimit then FloatLimit elif sum < 0L - FloatLimit then 0L - FloatLimit else sum)
 
 /// Add up to `count` stereo output frames of a playing voice to the accumulator, and record them as
 /// the span of `period`. Returns 0 if the voice has nothing to play.
@@ -187,14 +228,19 @@ let mix (v: int64) (target: int64) (count: int64) (period: int64) : int64 =
             let after = if frame + 1L < frames then frame + 1L elif looping then 0L else frame
             let a = data + frame * align
             let b = data + after * align
-            let first = sample a bits * (OutputRate - fraction) + sample b bits * fraction
-            let second =
-                if stereo then
-                    let other = bits / 8L
-                    sample (a + other) bits * (OutputRate - fraction) + sample (b + other) bits * fraction
-                else first
-            add (target + i * 16L) (first * left)
-            add (target + i * 16L + 8L) (second * right)
+            if bits = 32L then
+                let other = if stereo then 4L else 0L
+                addFloat (target + i * 16L) a b fraction left
+                addFloat (target + i * 16L + 8L) (a + other) (b + other) fraction right
+            else
+                let first = sample a bits * (OutputRate - fraction) + sample b bits * fraction
+                let second =
+                    if stereo then
+                        let other = bits / 8L
+                        sample (a + other) bits * (OutputRate - fraction) + sample (b + other) bits * fraction
+                    else first
+                add (target + i * 16L) (first * left)
+                add (target + i * 16L + 8L) (second * right)
             let next = fraction + rate
             let step = next / OutputRate
             fraction <- next - step * OutputRate
@@ -221,7 +267,7 @@ let mix (v: int64) (target: int64) (count: int64) (period: int64) : int64 =
         put v Ended ended
         1L
 
-/// Apply the master gain. This is the only place that rounds to 16 bits or clips.
+/// Apply the master gain. This is the only place that rounds to 16 bits or clips to them.
 let private finishSample (total: int64) (master: int64) : int =
     let value = (total / OutputRate * master + 0x80000000L) >>> 32
     let clipped = if value > 32767L then 32767L elif value < -32768L then -32768L else value

@@ -9,7 +9,8 @@
 //
 // If the stream fails, every buffer stops and is lost. Restore reopens the stream; the memory of a
 // buffer survives. Limits: software mixing only, no 3D, effects, capture or primary buffer access,
-// and buffers are heard regardless of focus, as if all had DSBCAPS_GLOBALFOCUS.
+// and buffers are heard regardless of focus, as if all had DSBCAPS_GLOBALFOCUS. Secondary buffers are
+// mono or stereo: PCM of 8 or 16 bits, or 32-bit float, either of them plain or extensible.
 #define CONST_VTABLE
 #define INITGUID
 #define WIN32_LEAN_AND_MEAN
@@ -17,6 +18,7 @@
 #include <stdint.h>
 #include <windows.h>
 #include <mmsystem.h>
+#include <mmreg.h>
 #include <dsound.h>
 
 enum {
@@ -42,6 +44,8 @@ _Static_assert(offsetof(struct Voice, rate) == 40 && offsetof(struct Voice, play
                offsetof(struct Voice, looping) == 96 && offsetof(struct Voice, playing) == 120 &&
                offsetof(struct Voice, spans) == 128 && sizeof(struct Span) == 40 &&
                offsetof(struct Consumed, stopped) == 24, "Dsound.fs layouts");
+_Static_assert(offsetof(WAVEFORMATEXTENSIBLE, Samples) == 18 && offsetof(WAVEFORMATEXTENSIBLE, dwChannelMask) == 20 &&
+               offsetof(WAVEFORMATEXTENSIBLE, SubFormat) == 24 && sizeof(WAVEFORMATEXTENSIBLE) == 40, "RbtDsFormat");
 
 int64_t WINAPI RbtDsFormat(const WAVEFORMATEX *);
 void WINAPI RbtDsGain(struct Voice *, int64_t volume, int64_t pan);
@@ -78,7 +82,7 @@ struct Buffer {
     struct Buffer *next;
     struct Storage *storage; // NULL in the primary buffer, whose voice has only gains and flags.
     struct Voice voice;
-    WAVEFORMATEX format;
+    WAVEFORMATEXTENSIBLE format; // Only the first format_size() bytes are meaningful.
     DWORD flags, bytes;
     LONG volume, pan;
     BOOL lost;
@@ -121,6 +125,12 @@ static BOOL same(const GUID *a, const GUID *b)
     for (size_t i = 0; i < sizeof *a; ++i)
         if (x[i] != y[i]) return FALSE;
     return TRUE;
+}
+
+// Of a format that RbtDsFormat accepted
+static DWORD format_size(const WAVEFORMATEX *format)
+{
+    return format->wFormatTag == WAVE_FORMAT_EXTENSIBLE ? sizeof(WAVEFORMATEXTENSIBLE) : sizeof(WAVEFORMATEX);
 }
 
 // --- worker -------------------------------------------------------------------
@@ -448,7 +458,7 @@ static HRESULT WINAPI getPosition(Buf *self, DWORD *play, DWORD *write)
 static HRESULT WINAPI getFormat(Buf *self, WAVEFORMATEX *out, DWORD size, DWORD *written)
 {
     if (!out && !written) return DSERR_INVALIDPARAM;
-    DWORD count = sizeof(WAVEFORMATEX);
+    DWORD count = format_size(&bufferOf(self)->format.Format);
     if (out) {
         if (size < count) count = size;
         RbtDsCopy(out, &bufferOf(self)->format, count);
@@ -602,7 +612,7 @@ static HRESULT WINAPI setPosition(Buf *self, DWORD position)
     if (!buffer->storage) return DSERR_INVALIDCALL;
     if (position >= buffer->bytes) return DSERR_INVALIDPARAM;
     EnterCriticalSection(&lock);
-    RbtDsSeek(&buffer->voice, position / buffer->format.nBlockAlign);
+    RbtDsSeek(&buffer->voice, position / buffer->format.Format.nBlockAlign);
     LeaveCriticalSection(&lock);
     return DS_OK;
 }
@@ -648,7 +658,7 @@ static HRESULT WINAPI setFrequency(Buf *self, DWORD frequency)
 {
     struct Buffer *buffer = bufferOf(self);
     if (!(buffer->flags & DSBCAPS_CTRLFREQUENCY)) return DSERR_CONTROLUNAVAIL;
-    if (frequency == DSBFREQUENCY_ORIGINAL) frequency = buffer->format.nSamplesPerSec;
+    if (frequency == DSBFREQUENCY_ORIGINAL) frequency = buffer->format.Format.nSamplesPerSec;
     if (frequency < DSBFREQUENCY_MIN || frequency > DSBFREQUENCY_MAX) return DSERR_INVALIDPARAM;
     EnterCriticalSection(&lock);
     buffer->voice.rate = frequency;
@@ -763,9 +773,9 @@ static struct Buffer *new_buffer(const WAVEFORMATEX *format, DWORD flags, DWORD 
     buffer->methods = &bufferMethods;
     buffer->notify = (struct Notify){&notifyMethods, buffer};
     buffer->refs = 1;
-    // PCM callers may pass a 16-byte PCMWAVEFORMAT, which has no cbSize.
-    RbtDsCopy(&buffer->format, format, offsetof(WAVEFORMATEX, cbSize));
-    buffer->format.cbSize = 0;
+    // PCM callers may pass a 16-byte PCMWAVEFORMAT, which has no cbSize. It is 0 then, and for float.
+    RbtDsCopy(&buffer->format, format, format->wFormatTag == WAVE_FORMAT_EXTENSIBLE
+                                           ? sizeof(WAVEFORMATEXTENSIBLE) : offsetof(WAVEFORMATEX, cbSize));
     buffer->flags = flags;
     buffer->bytes = bytes;
     RbtDsGain(&buffer->voice, 0, 0);

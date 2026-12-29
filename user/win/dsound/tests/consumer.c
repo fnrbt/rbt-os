@@ -9,6 +9,7 @@
 #define INITGUID
 #include "bridge.h"
 #include <mmsystem.h>
+#include <mmreg.h>
 #include <dsound.h>
 
 #define host (*bridge->host)
@@ -48,6 +49,26 @@ static WAVEFORMATEX pcm(WORD channels, DWORD rate, WORD bits)
     return (WAVEFORMATEX){WAVE_FORMAT_PCM, channels, rate, rate * align, align, bits, 0};
 }
 
+static WAVEFORMATEX ieee(WORD channels, DWORD rate)
+{
+    WAVEFORMATEX format = pcm(channels, rate, 32);
+    format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    return format;
+}
+
+// The equivalent extensible format
+static WAVEFORMATEXTENSIBLE extend(WAVEFORMATEX plain)
+{
+    WAVEFORMATEXTENSIBLE format = {
+        .Format = plain, .Samples.wValidBitsPerSample = plain.wBitsPerSample,
+        .dwChannelMask = plain.nChannels == 1 ? 4 : 3, // Front center, or front left and right
+        .SubFormat = {plain.wFormatTag, 0, 0x10, {0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71}}, // KSDATAFORMAT_SUBTYPE_*
+    };
+    format.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    format.Format.cbSize = 22;
+    return format;
+}
+
 static IDirectSound8 *open_guid(const GUID *guid)
 {
     IDirectSound8 *device = NULL;
@@ -60,13 +81,19 @@ static IDirectSound8 *open_guid(const GUID *guid)
 
 static IDirectSound8 *open_device(void) { return open_guid(NULL); }
 
-static HRESULT try_create(IDirectSound8 *device, WAVEFORMATEX format, DWORD bytes, DWORD flags, IDirectSoundBuffer **out)
+// `format` is any structure that starts as a WAVEFORMATEX does.
+static HRESULT try_format(IDirectSound8 *device, const void *format, DWORD bytes, DWORD flags, IDirectSoundBuffer **out)
 {
     const DSBUFFERDESC description = {
         .dwSize = sizeof(description), .dwFlags = flags | DSBCAPS_GLOBALFOCUS | DSBCAPS_GETCURRENTPOSITION2,
-        .dwBufferBytes = bytes, .lpwfxFormat = &format,
+        .dwBufferBytes = bytes, .lpwfxFormat = (WAVEFORMATEX *)format,
     };
     return CALL(device, CreateSoundBuffer, &description, out, NULL);
+}
+
+static HRESULT try_create(IDirectSound8 *device, WAVEFORMATEX format, DWORD bytes, DWORD flags, IDirectSoundBuffer **out)
+{
+    return try_format(device, &format, bytes, flags, out);
 }
 
 static void write(IDirectSoundBuffer *buffer, DWORD offset, const BYTE *source, DWORD bytes)
@@ -81,19 +108,31 @@ static void write(IDirectSoundBuffer *buffer, DWORD offset, const BYTE *source, 
 }
 
 // A secondary buffer with the first `bytes` of `data`
-static IDirectSoundBuffer *create(IDirectSound8 *device, WAVEFORMATEX format, DWORD bytes, DWORD flags)
+static IDirectSoundBuffer *create_format(IDirectSound8 *device, const void *format, DWORD bytes, DWORD flags)
 {
     IDirectSoundBuffer *buffer = NULL;
-    OK(try_create(device, format, bytes, flags, &buffer));
+    OK(try_format(device, format, bytes, flags, &buffer));
     CHECK(buffer);
     write(buffer, 0, data, bytes);
     return buffer;
+}
+
+static IDirectSoundBuffer *create(IDirectSound8 *device, WAVEFORMATEX format, DWORD bytes, DWORD flags)
+{
+    return create_format(device, &format, bytes, flags);
 }
 
 static void put16(DWORD index, int value)
 {
     data[index * 2] = (BYTE)value;
     data[index * 2 + 1] = (BYTE)(value >> 8);
+}
+
+static void put_float(DWORD index, float value)
+{
+    const uint32_t bits = __builtin_bit_cast(uint32_t, value);
+    put16(index * 2, (int)(bits & 0xffff));
+    put16(index * 2 + 1, (int)(bits >> 16));
 }
 
 // Fills `data`, too.
@@ -413,6 +452,93 @@ static void test_requests(void)
     RELEASE(device);
 }
 
+// GetFormat returns exactly these bytes, or as many as fit.
+static void check_format(IDirectSoundBuffer *buffer, const void *expected, DWORD size)
+{
+    BYTE got[48];
+    DWORD bytes = 0;
+    OK(CALL(buffer, GetFormat, NULL, 0, &bytes));
+    CHECK(bytes == size);
+    for (DWORD room = size - 1; room <= sizeof(got); room += sizeof(got) - size + 1) {
+        const DWORD count = room < size ? room : size;
+        for (DWORD i = 0; i < sizeof(got); ++i) got[i] = 0xa5;
+        OK(CALL(buffer, GetFormat, (WAVEFORMATEX *)got, room, &bytes));
+        CHECK(bytes == count);
+        for (DWORD i = 0; i < sizeof(got); ++i) CHECK(got[i] == (i < count ? ((const BYTE *)expected)[i] : 0xa5));
+    }
+}
+
+static void check_accepted(IDirectSound8 *device, const void *format, const void *expected, DWORD size)
+{
+    IDirectSoundBuffer *buffer = NULL, *copy = NULL;
+    OK(try_format(device, format, 4096, 0, &buffer));
+    check_format(buffer, expected, size);
+    OK(CALL(device, DuplicateSoundBuffer, buffer, &copy));
+    RELEASE(buffer);
+    check_format(copy, expected, size);
+    RELEASE(copy);
+}
+
+static void test_format_rules(void)
+{
+    IDirectSound8 *device = open_device();
+    for (WORD bits = 8; bits <= 32; bits *= 2)
+        for (WORD channels = 1; channels <= 2; ++channels) {
+            const WAVEFORMATEX plain = bits == 32 ? ieee(channels, Rate) : pcm(channels, Rate, bits);
+            WAVEFORMATEXTENSIBLE wide = extend(plain);
+            check_accepted(device, &plain, &plain, sizeof(plain));
+            check_accepted(device, &wide, &wide, sizeof(wide));
+            wide.dwChannelMask = 0; // Unspecified
+            check_accepted(device, &wide, &wide, sizeof(wide));
+        }
+    const WAVEFORMATEX reported = pcm(2, Rate, 16);
+    WAVEFORMATEX old = reported;
+    old.cbSize = 0xffff; // What follows a PCMWAVEFORMAT is not part of it.
+    check_accepted(device, &old, &reported, sizeof(reported));
+
+    IDirectSoundBuffer *buffer = NULL;
+#define REFUSED(format, ...) do { \
+    __typeof__(format) bad = format; \
+    __VA_ARGS__; \
+    CHECK(try_format(device, &bad, 4096, 0, &buffer) == DSERR_BADFORMAT && !buffer); \
+} while (0)
+    WAVEFORMATEX plain = ieee(2, Rate);
+    REFUSED(plain, bad.wFormatTag = WAVE_FORMAT_PCM); // 32-bit integers
+    REFUSED(plain, bad.wFormatTag = WAVE_FORMAT_EXTENSIBLE); // Without the extension
+    REFUSED(plain, bad.cbSize = 2);
+    REFUSED(plain, bad.nChannels = 1);
+    REFUSED(plain, bad.nBlockAlign = 4);
+    REFUSED(plain, bad.nAvgBytesPerSec -= 1);
+    REFUSED(plain, bad.nSamplesPerSec = 99, bad.nAvgBytesPerSec = 99 * 8);
+    REFUSED(plain, bad.wBitsPerSample = 16, bad.nBlockAlign = 4, bad.nAvgBytesPerSec = Rate * 4);
+    REFUSED(plain, bad.wBitsPerSample = 64, bad.nBlockAlign = 16, bad.nAvgBytesPerSec = Rate * 16);
+    WAVEFORMATEXTENSIBLE wide = extend(plain);
+    REFUSED(wide, bad.Format.cbSize = 0);
+    REFUSED(wide, bad.Format.cbSize = 21);
+    REFUSED(wide, bad.Format.cbSize = 24);
+    REFUSED(wide, bad.Format.nBlockAlign = 4);
+    REFUSED(wide, bad.Format.nAvgBytesPerSec += 1);
+    REFUSED(wide, bad.Samples.wValidBitsPerSample = 0);
+    REFUSED(wide, bad.Samples.wValidBitsPerSample = 24);
+    REFUSED(wide, bad.Samples.wValidBitsPerSample = 33);
+    REFUSED(wide, bad.dwChannelMask = 1); // Fewer speakers than channels,
+    REFUSED(wide, bad.dwChannelMask = 7); // more,
+    REFUSED(wide, bad.dwChannelMask = 0x30); // and others: back left and right
+    REFUSED(wide, bad.SubFormat.Data1 = WAVE_FORMAT_PCM);
+    REFUSED(wide, bad.SubFormat.Data1 = WAVE_FORMAT_ADPCM);
+    REFUSED(wide, bad.SubFormat.Data1 |= 0x10000);
+    REFUSED(wide, bad.SubFormat.Data2 = 1);
+    REFUSED(wide, bad.SubFormat.Data3 = 0);
+    REFUSED(wide, bad.SubFormat.Data4[7] ^= 1);
+    wide = extend(pcm(1, Rate, 16));
+    REFUSED(wide, bad.Samples.wValidBitsPerSample = 12);
+    REFUSED(wide, bad.dwChannelMask = 3);
+    REFUSED(wide, bad.SubFormat.Data1 = WAVE_FORMAT_IEEE_FLOAT);
+#undef REFUSED
+    CHECK(try_format(device, &plain, 4100, 0, &buffer) == DSERR_INVALIDPARAM && !buffer); // Half a frame
+    RELEASE(device);
+}
+
 static HRESULT try_play(void)
 {
     IDirectSound8 *device = NULL;
@@ -454,12 +580,14 @@ static int noise(DWORD index)
 }
 
 // The value that sample `index` contributes at full volume
-static int sample(DWORD index, WORD bits) { return bits == 16 ? noise(index) : noise(index) / 79 * 256; }
+static int sample(DWORD index, WORD bits) { return bits == 8 ? noise(index) / 79 * 256 : noise(index); }
 
+// 32 bits are float.
 static void fill(DWORD first, DWORD samples, WORD bits)
 {
     for (DWORD i = 0; i < samples; ++i) {
-        if (bits == 16) put16(i, noise(first + i));
+        if (bits == 32) put_float(i, (float)noise(first + i) / 32768);
+        else if (bits == 16) put16(i, noise(first + i));
         else data[i] = (BYTE)(noise(first + i) / 79 + 128);
     }
 }
@@ -470,10 +598,14 @@ static void test_formats(void)
     enum { Frames = 1500 };
     IDirectSound8 *device = open_device();
     IDirectSoundBuffer *background = constant(device, 777, 100, -200, 0); // Loops within a period.
-    for (WORD bits = 8; bits <= 16; bits += 8) {
-        for (WORD channels = 1; channels <= 2; ++channels) {
+    for (WORD bits = 8; bits <= 32; bits *= 2) {
+        for (int kind = 0; kind < 4; ++kind) { // Mono and stereo, plain and extensible
+            const WORD channels = (WORD)(1 + kind % 2);
+            const WAVEFORMATEX plain = bits == 32 ? ieee(channels, Rate) : pcm(channels, Rate, bits);
+            const WAVEFORMATEXTENSIBLE wide = extend(plain);
             fill(0, Frames * channels, bits);
-            IDirectSoundBuffer *voice = create(device, pcm(channels, Rate, bits), Frames * channels * bits / 8, 0);
+            IDirectSoundBuffer *voice = create_format(device, kind < 2 ? (const void *)&plain : &wide,
+                                                      Frames * channels * bits / 8, 0);
             start(background, DSBPLAY_LOOPING);
             OK(CALL(voice, Play, 0, 0, 0));
             advance(Startup + Frames + 500);
@@ -532,6 +664,12 @@ static void test_resampling(void)
     OK(CALL(slowed, SetFrequency, 24000));
     check_resampled(slowed, source, Frames, 24000, FALSE);
     RELEASE(slowed);
+    fill(0, Frames, 32);
+    IDirectSoundBuffer *real = create(device, ieee(1, Rate), Frames * 4, DSBCAPS_CTRLFREQUENCY);
+    OK(CALL(real, SetFrequency, 24000));
+    check_resampled(real, source, Frames, 24000, FALSE);
+    check_resampled(real, source, Frames, 24000, TRUE);
+    RELEASE(real);
 
     // Gentle slopes, so that a small error in the ratio is no large error in the value
     for (DWORD i = 0; i < Frames; ++i) put16(i, source[i] = 1000 + 16 * (int)(i & 32 ? 32 - (i & 31) : i & 31));
@@ -579,6 +717,92 @@ static void test_mixing(void)
     }
     stop(voice);
     RELEASE(voice);
+    RELEASE(device);
+}
+
+static IDirectSoundBuffer *constant_float(IDirectSound8 *device, float left, float right)
+{
+    enum { Frames = 1024 };
+    for (DWORD i = 0; i < Frames; ++i) {
+        put_float(i * 2, left);
+        put_float(i * 2 + 1, right);
+    }
+    return create(device, ieee(2, Rate), Frames * 8, DSBCAPS_CTRLVOLUME | DSBCAPS_CTRLPAN);
+}
+
+// Float samples are rounded and clipped only once, after the controls and the mix.
+static void test_float(void)
+{
+    static const struct { float value; int expected; } edges[] = {
+        {1.0f, 32767}, {-1.0f, -32768}, {32767.0f / 32768, 32767}, {0.5f, 16384}, {-0.25f, -8192},
+        {1.0f / 32768, 1}, {-1.0f / 32768, -1}, {0.6f / 32768, 1}, {-0.6f / 32768, -1}, {0.4f / 32768, 0},
+        {-0.4f / 32768, 0}, {1.5f, 32767}, {-8.0f, -32768}, {0x1.fffffep127f, 32767}, {-0x1.fffffep127f, -32768},
+        {__builtin_nanf(""), 0}, {__builtin_inff(), 0}, {-__builtin_inff(), 0}, {0x1p-149f, 0}, {-0.0f, 0}, {0.25f, 8192},
+    };
+    enum { Count = sizeof(edges) / sizeof(*edges) };
+    IDirectSound8 *device = open_device();
+    for (DWORD i = 0; i < Count; ++i) put_float(i, edges[i].value);
+    IDirectSoundBuffer *voice = create(device, ieee(1, Rate), Count * 4, 0), *copy = NULL;
+    start(voice, 0);
+    host.hold = false;
+    EVENTUALLY(status(voice) == 0);
+    drain();
+    const DWORD at = find_change(0, 0);
+    CHECK(at + Count < captured_frames());
+    for (DWORD i = 0; i < Count; ++i)
+        CHECK(captured(at + i, 0) == edges[i].expected && captured(at + i, 1) == edges[i].expected);
+    CHECK(captured(at + Count, 0) == 0 && captured(at + Count, 1) == 0);
+    RELEASE(voice);
+
+    // Overrange samples are attenuated, not clipped first. A duplicate has its own controls.
+    voice = constant_float(device, 4, -4);
+    OK(CALL(voice, SetVolume, -2000));
+    OK(CALL(device, DuplicateSoundBuffer, voice, &copy));
+    OK(CALL(voice, SetVolume, DSBVOLUME_MIN));
+    start(copy, DSBPLAY_LOOPING);
+    OK(CALL(voice, Play, 0, 0, DSBPLAY_LOOPING));
+    check_settled(13107, -13107, 1);
+    OK(CALL(copy, SetPan, 1000));
+    check_settled(4145, -13107, 1);
+    OK(CALL(copy, SetPan, 0));
+    OK(CALL(copy, SetVolume, 0));
+    check_settled(32767, -32768, 0);
+    stop(voice);
+    stop(copy);
+    RELEASE(voice);
+    RELEASE(copy);
+
+    // Only the sum with a PCM voice is in range.
+    voice = constant_float(device, 1.5f, -1.5f);
+    IDirectSoundBuffer *opposite = constant(device, 333, -30000, 30000, 0);
+    start(voice, DSBPLAY_LOOPING);
+    OK(CALL(opposite, Play, 0, 0, DSBPLAY_LOOPING));
+    check_settled(19152, -19152, 0);
+    stop(voice);
+    stop(opposite);
+    RELEASE(voice);
+    RELEASE(opposite);
+
+    // Sums of the largest samples saturate instead of wrapping.
+    voice = constant_float(device, 0x1.fffffep127f, -0x1.fffffep127f);
+    OK(CALL(device, DuplicateSoundBuffer, voice, &copy));
+    start(voice, DSBPLAY_LOOPING);
+    OK(CALL(copy, Play, 0, 0, DSBPLAY_LOOPING));
+    check_settled(32767, -32768, 0);
+    stop(voice);
+    stop(copy);
+    RELEASE(voice);
+    RELEASE(copy);
+
+    // Four quarters of a 16-bit step, each of which alone rounds to nothing
+    IDirectSoundBuffer *quarters[4] = {constant_float(device, 0.25f / 32768, -0.25f / 32768)};
+    for (int i = 1; i < 4; ++i) OK(CALL(device, DuplicateSoundBuffer, quarters[0], &quarters[i]));
+    start(quarters[0], DSBPLAY_LOOPING);
+    check_settled(0, 0, 0);
+    for (int i = 1; i < 4; ++i) OK(CALL(quarters[i], Play, 0, 0, DSBPLAY_LOOPING));
+    check_settled(1, -1, 0);
+    for (int i = 0; i < 4; ++i) stop(quarters[i]);
+    for (int i = 0; i < 4; ++i) RELEASE(quarters[i]);
     RELEASE(device);
 }
 
@@ -1092,10 +1316,12 @@ int WINAPI TestMain(const struct Bridge *given)
     RUN(test_create);
     RUN(test_primary);
     RUN(test_requests);
+    RUN(test_format_rules);
     RUN(test_denied);
     RUN(test_formats);
     RUN(test_resampling);
     RUN(test_mixing);
+    RUN(test_float);
     RUN(test_primary_play);
     RUN(test_duplicate);
     RUN(test_streaming);
