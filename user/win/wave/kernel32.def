@@ -11,13 +11,19 @@ EXPORTS
     FreeLibrary
     FreeLibraryAndExitThread
     GetCurrentThreadId
+    GetFileSize
     GetLastError
     GetModuleHandleExW
+    GetProcessHeap
     GetTickCount
+    HeapAlloc
+    HeapFree
     InitializeCriticalSection
     LeaveCriticalSection
     PulseEvent
+    ReadFile
     SetEvent
+    SetFilePointer
     SetThreadPriority
     Sleep
     WaitForSingleObject

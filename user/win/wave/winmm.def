@@ -1,6 +1,13 @@
 LIBRARY winmm.dll
 EXPORTS
+    PlaySoundW
     mciSendCommandA
+    mmioAscend
+    mmioClose
+    mmioDescend
+    mmioOpenW
+    mmioRead
+    mmioSeek
     timeBeginPeriod
     timeEndPeriod
     timeGetDevCaps
