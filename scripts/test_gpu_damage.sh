@@ -232,6 +232,7 @@ module PrismMotion =
 type PrismOutput =
     { On: bool; mutable Reduced: bool; mutable Live: int; mutable Moving: int
       mutable LaunchHeld: int; mutable LaunchSent: int; mutable ConfigHeld: int; ConfigDue: Deadline[]
+      mutable Retained: int; mutable Kick: bool
       Identity: int[]; ShownX: int[]; ShownY: int[]
       Windows: PrismLayout.Window[]; Motions: PrismMotion.State[]
       mutable ClickSid: int; mutable Reflow: bool }
@@ -254,7 +255,7 @@ type GpuSurfaceState =
       Clients: SceneClient[]; SceneLane: Render.Port option; Drawing: Drawing.Target
       Width: int; Height: int; Desktop: int; Titles: string[]; Chrome: DesktopHost.Chrome option
       Prism: PrismOutput; mutable Relative: int; mutable WindowsChanged: bool
-      mutable DragSid: int; mutable DragEdges: uint32
+      mutable DragSid: int; mutable DragEdges: uint32; mutable NextSerial: int
       mutable Hidden: int; mutable PixelScenes: int; mutable FlatScenes: int
       mutable SceneUploads: int; mutable SceneReuses: int; mutable Released: int
       mutable MaxWorkerUs: int64; mutable MaxPaintUs: int64 }
@@ -326,8 +327,18 @@ let gpuEventControl (state: GpuSurfaceState) sid =
     if gpuConfigPending state sid && not (gpuConfigDeferred state sid) then
         configPending <- configPending &&& ~~~(1 <<< sid)
         configSent.Add sid
+let gpuQueueConfigure (state: GpuSurfaceState) sid =
+    configPending <- configPending ||| (1 <<< sid)
+    gpuEventControl state sid
+// Frames, panels, the cursor and the log play no part in a change of geometry here.
+let gpuDecorated (_: GpuSurfaceState) (_: int) = false
+let gpuDismissPanel (_: GpuSurfaceState) (_: int) = ()
+let gpuCursorRefresh (_: GpuSurfaceState) () = ()
+let gpuSurfComposeFrame (_: GpuSurfaceState) (_: bool) (_: int) (_: int) (_: int) (_: int) = ()
+let gpuViewport (_: GpuSurfaceState) (_: int) = ()
 FS
-# In file order: the choice of a scene's pixels and stamp, then the CONFIGURE hold.
+# In file order: the choice of a scene's pixels and stamp, then the CONFIGURE hold
+# with the change of geometry which follows it.
 sed -n '/^let private gpuHasImages /,/^$/p
 /^let private gpuCollectImages /,/^$/p
 /^let private gpuSceneBytes /,/^$/p
@@ -335,6 +346,8 @@ sed -n '/^let private gpuHasImages /,/^$/p
 /^let private gpuSceneFits /,/^$/p
 /^let private gpuCollectScene /,/^$/p
 /^let private gpuFlushConfigure /,/^$/p
+/^let private gpuFollowDrag /,/^$/p
+/^let private gpuWindowGeometry /,/^$/p
 /^let private gpuPrismGlides /,/^$/p
 /^let private gpuPrismHoldConfigure /,/^$/p
 /^let private gpuPrismConfigure /,/^$/p' services/graphics/gpu_comp.fs
@@ -343,7 +356,7 @@ let parentSurface sid : ParentSurface =
     { EnsureScene = (fun _ need -> need > 0); SceneSid = sid; SceneShows = 0L; SceneRetry = 0L; Dirty = kptrNull }
 let prismOutput () : PrismOutput =
     { On = true; Reduced = false; Live = 0; Moving = 0; LaunchHeld = 0; LaunchSent = 0
-      ConfigHeld = 0; ConfigDue = Array.create gpuSurfMax 0L
+      ConfigHeld = 0; ConfigDue = Array.create gpuSurfMax 0L; Retained = 0; Kick = false
       Identity = Array.create gpuSurfMax 0; ShownX = Array.create gpuSurfMax 0; ShownY = Array.create gpuSurfMax 0
       Windows = Array.init gpuSurfMax (fun _ -> PrismLayout.createWindow ())
       Motions = Array.init gpuSurfMax (fun _ -> PrismMotion.create ()); ClickSid = -1; Reflow = false }
@@ -352,7 +365,7 @@ let sceneState parent lane : GpuSurfaceState =
       Clients = [| { Port = { AppTitle = "test" }; Render = None } |]; SceneLane = lane
       Drawing = Drawing.surface canvas canvasW; Hidden = 0; PixelScenes = 0; FlatScenes = 0
       Width = canvasW; Height = canvasH; Desktop = 0; Titles = Array.create gpuSurfMax ""; Chrome = None
-      Prism = prismOutput (); Relative = 0; WindowsChanged = false; DragSid = -1; DragEdges = 0u
+      Prism = prismOutput (); Relative = 0; WindowsChanged = false; DragSid = -1; DragEdges = 0u; NextSerial = 0
       SceneUploads = 0; SceneReuses = 0; Released = 0; MaxWorkerUs = 0L; MaxPaintUs = 0L }
 let guest = sceneState (Some (parentSurface 0)) None
 let worker : Render.Port = { Next = 1 }
@@ -903,7 +916,68 @@ configState 0 4 "flush sent a configure which was not pending"
 resizeTo 10
 gpuPrismForget gliding 0
 configState 0 4 "forgotten slot kept its hold"
+check (gliding.Prism.Retained = 0) "forgotten slot kept its retained frame"
 printfn "PASS: configure hold, first deadline, settled glide and immediate resizes"
+
+// A resized window which glides shows its old frame, clipped to the new size, until a
+// frame with the current serial and size is accepted. It is on screen at 0,0.
+let resized640 = sceneState None None
+for field, value in [0, 1; 4, 640; 5, 440; 7, 1; gpuSurfWindow, 1] do gpuSurfSet resized640 0 field value
+let committed = bufAllocTry (640 * 440 * 4)
+gpuSurfShowWith resized640 false 0 [||] false 0L 0 committed (640 * 4) 0 0 0 0 kptrNull
+resized640.Prism.Live <- 1
+resized640.Prism.Moving <- 1
+resized640.Prism.Motions.[0].Live <- true
+configPending <- 0
+configSent.Clear()
+// The two steps of gpuPrismPlace for a new size.
+let glideTo x w h =
+    gpuPrismHoldConfigure resized640 0 x 0
+    gpuWindowGeometry resized640 0 0 x 0 w h
+let shownState retained held sent w h msg =
+    let p = resized640.Prism
+    check (p.Retained = retained && p.ConfigHeld = held && configSent.Count = sent) (msg + ": wrong masks or configures")
+    check (gpuShownSize resized640 0 = struct (w, h)) (msg + ": wrong shown size")
+let presentAt serial h frame =
+    bufRetain frame
+    gpuRegionClear dirty
+    gpuRegionAdd dirty 0 0 550 h
+    gpuNestedPresent resized640 1 7 (gpuParentPresent 0 frame serial dirty)
+shownState 0 0 0 640 440 "first frame"
+glideTo 10 550 720
+shownState 1 1 0 550 440 "configure held"
+clockMs <- clockMs + 150L
+gpuPrismConfigure resized640
+shownState 1 0 1 550 440 "configure sent"
+// Clipped to the committed 640x440, not to the 550x720 which never had a frame.
+glideTo 20 700 400
+shownState 1 1 1 640 400 "retarget"
+glideTo 30 550 720
+shownState 1 1 1 550 440 "second retarget"
+
+let replacement = bufAllocTry (550 * 720 * 4)
+let small = bufAllocTry (640 * 440 * 4)
+let serial = gpuSurfGet resized640 0 gpuSurfSerial
+check (serial = 3) "a resize did not take a new serial"
+for what, sent, h, frame in
+    [ "stale serial", serial - 1, 720, replacement
+      "unknown serial", serial + 1, 720, replacement
+      "old size", serial, 440, small ] do
+    check (presentAt sent h frame = 0 && refs frame = 1) (what + ": frame accepted or leaked")
+    check (gpuSurfGet resized640 0 1 = committed && refs committed = 1) (what + ": committed frame lost")
+    shownState 1 1 1 550 440 what
+check (presentAt serial 720 replacement = 1) "current frame refused"
+check (gpuSurfGet resized640 0 1 = replacement && refs replacement = 2 && refs committed = 0) "current frame not shown"
+shownState 0 1 1 550 720 "current frame"
+
+// A resize in place retains nothing. Its configure is sent at once.
+glideTo 0 600 700
+shownState 0 0 2 600 700 "resize in place"
+glideTo 40 500 710
+shownState 1 1 2 500 710 "glide before destruction"
+check (gpuSurfDestroy resized640 1 0 = 1 && refs replacement = 1) "retained slot not destroyed"
+check (resized640.Prism.Retained = 0 && resized640.Prism.ConfigHeld = 0) "destroyed slot kept its masks"
+printfn "PASS: retained frame size, retargets, refused frames, current commit and slot reuse"
 FS
 } > "$testfile"
 dotnet fsi --exec "$testfile"

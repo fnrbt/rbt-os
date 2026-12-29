@@ -461,6 +461,10 @@ type private PrismOutput =
       // each is sent at the latest. ConfigDue means nothing for other slots.
       mutable ConfigHeld: int
       ConfigDue: Deadline[]
+      // Slots resized by a glide which still show a frame of an earlier size. They
+      // are on screen only where that frame and the target overlap. Unlike
+      // ConfigHeld, this lasts until a frame of the new size is shown.
+      mutable Retained: int
       mutable Gap: int
       mutable Reduced: bool
       // Requests for the next work step: new layout, new motion targets.
@@ -507,6 +511,7 @@ let private gpuPrismOutput (look: Theme.Appearance) =
       NextFrame = deadlineNever
       ConfigHeld = 0
       ConfigDue = Array.create slots deadlineNever
+      Retained = 0
       Gap = gpuClamp look.Gap 0 48
       Reduced = not look.Motion
       Reflow = on
@@ -694,13 +699,21 @@ let private gpuSurfSet (state: GpuSurfaceState) (sid: int) (f: int) (v: int) = k
 let private gpuSurfGetK (state: GpuSurfaceState) (sid: int) (f: int) : KPtr = kRdPtr state.Surfaces (gpuSurfOff sid f)
 let private gpuSurfSetK (state: GpuSurfaceState) (sid: int) (f: int) (k: KPtr) = kWrPtr state.Surfaces (gpuSurfOff sid f) k
 
-// Where a surface is painted now. Only a live slot differs from its
-// logical origin; sizes are always logical, so chrome is not rerasterized.
+// Where a surface is painted now. Only a live slot differs from its logical
+// origin, and only a retained one from its logical size. After any change to
+// either, project the slot before the next paint.
 let private gpuLive (state: GpuSurfaceState) sid = state.Prism.Live &&& (1 <<< sid) <> 0
 let private gpuShownX (state: GpuSurfaceState) sid =
     if gpuLive state sid then state.Prism.ShownX.[sid] else gpuSurfGet state sid 2
 let private gpuShownY (state: GpuSurfaceState) sid =
     if gpuLive state sid then state.Prism.ShownY.[sid] else gpuSurfGet state sid 3
+let private gpuRetained (state: GpuSurfaceState) sid = state.Prism.Retained &&& (1 <<< sid) <> 0
+let private gpuShownSize (state: GpuSurfaceState) sid =
+    let w = gpuSurfGet state sid 4
+    let h = gpuSurfGet state sid 5
+    if gpuRetained state sid then
+        struct (min w (gpuSurfGet state sid gpuSurfBufW), min h (gpuSurfGet state sid gpuSurfBufH))
+    else struct (w, h)
 
 // Focus sample of a frame, 0..255. Without motion it is just active or not.
 let private gpuShownFocus (state: GpuSurfaceState) sid =
@@ -802,8 +815,9 @@ let private gpuNode state s =
         match mark with
         | Some m when m.Label <> "" && raw = m.Label -> ""
         | _ -> raw
+    let struct (w, h) = gpuShownSize state s
     DesktopHost.node chrome s title (WM.focused state.Desktop = s) (gpuShownFocus state s) mark
-        (gpuShownX state s) (gpuShownY state s) (gpuSurfGet state s 4) (gpuSurfGet state s 5)
+        (gpuShownX state s) (gpuShownY state s) w h
 
 
 let private gpuVisible state sid =
@@ -817,9 +831,7 @@ let private gpuBacked state sid w h =
     elif gpuSurfGet state sid 1 = 0 then struct (0, 0)
     else struct (min w (gpuSurfGet state sid gpuSurfBufW), min h (gpuSurfGet state sid gpuSurfBufH))
 
-let private gpuProjectAt state sid x y =
-    let w = gpuSurfGet state sid 4
-    let h = gpuSurfGet state sid 5
+let private gpuProjectAt state sid x y w h =
     let struct (pw, ph) = gpuBacked state sid w h
     let flags =
         (if gpuSurfGet state sid gpuSurfWindow = 1 then DrawWire.Window else 0) |||
@@ -827,14 +839,17 @@ let private gpuProjectAt state sid x y =
         (if gpuSurfGet state sid gpuSurfFlags &&& COMP_F_OPAQUE <> 0 then DrawWire.Opaque else 0)
     Server.project state.Desktop sid x y w h pw ph flags
 
-let private gpuProject state sid = gpuProjectAt state sid (gpuShownX state sid) (gpuShownY state sid)
+let private gpuProject state sid =
+    let struct (w, h) = gpuShownSize state sid
+    gpuProjectAt state sid (gpuShownX state sid) (gpuShownY state sid) w h
 
-// The actor plans moves, restores and drags from the projected origin. Lend
-// it the logical one for that call only, then return to what is on screen.
+// The actor plans moves, restores and drags from the projected box. Lend it
+// the logical one for that call only, then return to what is on screen.
 let private gpuPlanLogical state sid =
-    if sid >= 0 && gpuLive state sid then gpuProjectAt state sid (gpuSurfGet state sid 2) (gpuSurfGet state sid 3)
+    if sid >= 0 && (gpuLive state sid || gpuRetained state sid) then
+        gpuProjectAt state sid (gpuSurfGet state sid 2) (gpuSurfGet state sid 3) (gpuSurfGet state sid 4) (gpuSurfGet state sid 5)
 let private gpuPlanDone state sid =
-    if sid >= 0 && gpuLive state sid then gpuProject state sid
+    if sid >= 0 && (gpuLive state sid || gpuRetained state sid) then gpuProject state sid
 
 let private gpuChrome state sid =
     let node = gpuNode state sid
@@ -959,8 +974,7 @@ let private gpuExecuteBox (state: GpuSurfaceState) boxes collect preserve bx by 
         | DrawWire.Matte | DrawWire.Copy when not reserve ->
             let x = gpuShownX state sid
             let y = gpuShownY state sid
-            let w = gpuSurfGet state sid 4
-            let h = gpuSurfGet state sid 5
+            let struct (w, h) = gpuShownSize state sid
             let struct (pw, ph) = if op = DrawWire.Copy then gpuBacked state sid w h else struct (w, h)
             let struct (l, t, r, b) = DrawClient.rectangle state.Desktop bx by br bb x y pw ph
             if collect then
@@ -1036,7 +1050,8 @@ let private gpuSurfComposeFrame state decorated x y w h =
 let private gpuSurfComposeSlot (state: GpuSurfaceState) (s: int) =
     let decorated = gpuDecorated state s
     if decorated && gpuSurfGet state s 0 = 1 && gpuVisible state s then gpuChrome state s |> ignore
-    gpuSurfComposeFrame state decorated (gpuShownX state s) (gpuShownY state s) (gpuSurfGet state s 4) (gpuSurfGet state s 5)
+    let struct (w, h) = gpuShownSize state s
+    gpuSurfComposeFrame state decorated (gpuShownX state s) (gpuShownY state s) w h
 
 let mutable private displaySubmissions = 0L
 let mutable private displayLastUs = 0L
@@ -1238,6 +1253,7 @@ let private gpuPrismSent (state: GpuSurfaceState) =
 let private gpuPrismUnhold (p: PrismOutput) sid =
     p.LaunchHeld <- p.LaunchHeld &&& ~~~(1 <<< sid)
     p.LaunchSent <- p.LaunchSent &&& ~~~(1 <<< sid)
+let private gpuPrismUnretain (p: PrismOutput) sid = p.Retained <- p.Retained &&& ~~~(1 <<< sid)
 
 let private gpuSurfFlushDirty (state: GpuSurfaceState) =
     gpuChooseScene state
@@ -1373,6 +1389,7 @@ let private gpuPrismForget (state: GpuSurfaceState) sid =
     p.Live <- p.Live &&& ~~~(1 <<< sid)
     p.Moving <- p.Moving &&& ~~~(1 <<< sid)
     p.ConfigHeld <- p.ConfigHeld &&& ~~~(1 <<< sid)
+    gpuPrismUnretain p sid
     gpuPrismUnhold p sid
     p.Identity.[sid] <- p.Identity.[sid] + 1
     p.Windows.[sid] <- PrismLayout.createWindow ()
@@ -1419,7 +1436,12 @@ let private gpuSurfShowWith (state: GpuSurfaceState) defer image layers pixels s
     gpuDropDormant state sid
     let old = gpuSurfGet state sid 1
     let oldLayers = state.Inherited.[sid]
-    let changed = old = 0 || gpuSurfGet state sid gpuSurfAwaitFrame = 1 || gpuSurfGet state sid gpuSurfImage <> image
+    let changed =
+        old = 0 || gpuSurfGet state sid gpuSurfAwaitFrame = 1 || gpuSurfGet state sid gpuSurfImage <> image ||
+        gpuRetained state sid
+    // This frame fills the whole target. End the clipping before the projection and
+    // damage below, whose full frame covers the smaller one and its shadow.
+    gpuPrismUnretain state.Prism sid
     let full = changed || (dw = 0 && kIsNull regions)
     gpuSurfSet state sid gpuSurfAwaitFrame 0
     gpuSurfSet state sid gpuSurfImage image
@@ -1699,8 +1721,9 @@ let private gpuWindowHit (state: GpuSurfaceState) px py =
             if gpuSurfOk state s = 1 && state.Hidden &&& (1 <<< s) = 0 then
                 let inside =
                     if gpuDecorated state s then Window.contains (gpuNode state s) px py
-                    else Scene.contains (gpuShownX state s) (gpuShownY state s)
-                             (gpuSurfGet state s 4) (gpuSurfGet state s 5) px py
+                    else
+                        let struct (w, h) = gpuShownSize state s
+                        Scene.contains (gpuShownX state s) (gpuShownY state s) w h px py
                 if inside then hits <- hits ||| (1 <<< s)
         let s = Server.pick state.Desktop hits
         if s >= 0 && s < gpuSurfMax && hits &&& (1 <<< s) <> 0 && gpuSurfGet state s gpuSurfWindow = 1 then s
@@ -1713,8 +1736,9 @@ let private gpuWindowContent (state: GpuSurfaceState) sid =
         let y = gpuShownY state sid
         // The margin of a viewport larger than its grant is not the client's.
         let struct (grantW, grantH) = gpuBufferSize state sid
-        Composit.ScenePolicy.contains x y (PrismLayout.viewportExtent (gpuSurfGet state sid 4) grantW)
-            (PrismLayout.viewportExtent (gpuSurfGet state sid 5) grantH) state.PointerX state.PointerY
+        let struct (w, h) = gpuShownSize state sid
+        Composit.ScenePolicy.contains x y (PrismLayout.viewportExtent w grantW)
+            (PrismLayout.viewportExtent h grantH) state.PointerX state.PointerY
 
 let private gpuCursorRefresh (state: GpuSurfaceState) () =
     if state.PointerOn then
@@ -1779,8 +1803,7 @@ let private gpuFollowDrag (state: GpuSurfaceState) sid x y =
         state.Prism.ShownY.[sid] <- y
 
 let private gpuApplyMove (state: GpuSurfaceState) sid nx ny =
-    let w = gpuSurfGet state sid 4
-    let h = gpuSurfGet state sid 5
+    let struct (w, h) = gpuShownSize state sid
     if nx <> gpuSurfGet state sid 2 || ny <> gpuSurfGet state sid 3 then
         let x = gpuShownX state sid
         let y = gpuShownY state sid
@@ -1823,6 +1846,8 @@ let private gpuWindowGeometry (state: GpuSurfaceState) sid full x y w h =
         gpuSurfSet state sid 5 h
         gpuSurfSet state sid gpuSurfFull full
         gpuFollowDrag state sid x y
+        // Fullscreen and a live resize show the whole target at once.
+        if full = 1 || gpuResizing state sid then gpuPrismUnretain state.Prism sid
         if state.Prism.On then
             state.Prism.Kick <- true
             if full <> oldFull then state.Prism.Reflow <- true
@@ -1832,6 +1857,7 @@ let private gpuWindowGeometry (state: GpuSurfaceState) sid full x y w h =
                 PrismMotion.reset state.Prism.Motions.[sid]
         gpuProject state sid
         gpuCursorRefresh state ()
+        // The old logical box also covers a matte painted before the slot was retained.
         gpuSurfComposeFrame state decorated sx sy ow oh
         gpuSurfComposeSlot state sid
         if not (gpuResizing state sid) then gpuViewport state sid
@@ -1909,13 +1935,20 @@ let private gpuPrismGlides (state: GpuSurfaceState) sid x y =
 // A client redraws and uploads at its new size as soon as it is configured, which
 // would stall the first and fastest part of a glide. Hold only that event for a
 // while. A retarget keeps the first deadline, so it cannot postpone it further.
+// The shown frame stays retained past the hold, until one of the new size is shown.
 let private gpuPrismHoldConfigure (state: GpuSurfaceState) sid x y =
     let p = state.Prism
     let bit = 1 <<< sid
     if not (gpuPrismGlides state sid x y) then p.ConfigHeld <- p.ConfigHeld &&& ~~~bit
-    elif p.ConfigHeld &&& bit = 0 then
-        p.ConfigHeld <- p.ConfigHeld ||| bit
-        p.ConfigDue.[sid] <- deadlineInMs 150L<ms>
+    else
+        if not (gpuRetained state sid) then
+            p.Retained <- p.Retained ||| bit
+            // An earlier resize may already have outgrown the frame, and the caller
+            // can paint before it projects the new geometry.
+            gpuProject state sid
+        if p.ConfigHeld &&& bit = 0 then
+            p.ConfigHeld <- p.ConfigHeld ||| bit
+            p.ConfigDue.[sid] <- deadlineInMs 150L<ms>
 
 // Same bounds check as a planned action, before any serial or grant changes.
 let private gpuPrismPlace (state: GpuSurfaceState) sid x y w h =
@@ -2059,8 +2092,7 @@ let private gpuPrismAdvance (state: GpuSurfaceState) (sample: int64<us>) ready =
                 let y = p.ShownY.[sid]
                 let ox = p.FromX.[sid]
                 let oy = p.FromY.[sid]
-                let w = gpuSurfGet state sid 4
-                let h = gpuSurfGet state sid 5
+                let struct (w, h) = gpuShownSize state sid
                 let dx = abs (x - ox)
                 let dy = abs (y - oy)
                 if dx < w && dy < h then
@@ -2074,8 +2106,9 @@ let private gpuPrismAdvance (state: GpuSurfaceState) (sample: int64<us>) ready =
 // Back to logical geometry, for an output which opted out. The caller repaints.
 let private gpuPrismStop (state: GpuSurfaceState) =
     let p = state.Prism
-    let live = p.Live
+    let live = p.Live ||| p.Retained
     p.Live <- 0
+    p.Retained <- 0
     p.Moving <- 0
     p.LaunchHeld <- 0
     p.LaunchSent <- 0
@@ -2286,9 +2319,11 @@ let private gpuEventKey (state: GpuSurfaceState) sid code value stamp mods =
 
 let private gpuEventPointer (state: GpuSurfaceState) sid stamp priority =
     // A grab may leave the viewport, but never points into hidden content.
+    // While a frame is retained, stay inside both its size and the new one.
     let struct (grantW, grantH) = gpuBufferSize state sid
-    let x = PrismLayout.viewportPoint (gpuShownX state sid) (gpuSurfGet state sid 4) grantW state.PointerX
-    let y = PrismLayout.viewportPoint (gpuShownY state sid) (gpuSurfGet state sid 5) grantH state.PointerY
+    let struct (w, h) = gpuShownSize state sid
+    let x = PrismLayout.viewportPoint (gpuShownX state sid) w grantW state.PointerX
+    let y = PrismLayout.viewportPoint (gpuShownY state sid) h grantH state.PointerY
     DeliveryClient.pointer (gpuEventTarget state sid) x y state.Buttons stamp priority
 
 let private gpuEventButton (state: GpuSurfaceState) sid button value stamp =
@@ -4290,7 +4325,10 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
             | Loop.Hotplug when parent.IsNone ->
                 gpuHotplugService audio
                 gpuDisplayResizeMaybe state
-            | Loop.Promote when state.FenceMask <> 0 -> gpuSurfPromote state
+            | Loop.Promote when state.FenceMask <> 0 ->
+                let retained = state.Prism.Retained
+                gpuSurfPromote state
+                if state.Prism.Retained <> retained then gpuCursorRefresh state ()
             | Loop.ParentWritable when i = Loop.ParentSource && parent.IsSome ->
                 let p = Option.get parent
                 p.Blocked <- Never
@@ -4303,7 +4341,10 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
                     gpuSurfSet state sid gpuSurfDelivery 0
                 else gpuEventControl state sid
             | Loop.Serve when i >= 0 && i < clientCount && not clients.[i].Retired ->
+                let retained = state.Prism.Retained
                 gpuServe state (i + 1) msg
+                // A new frame may have grown its window under a resting pointer.
+                if state.Prism.Retained <> retained then gpuCursorRefresh state ()
             | Loop.Reap when i >= 0 && i < clientCount && not clients.[i].Retired ->
                 let client = clients.[i]
                 gpuReap state i (msg = ENDPOINT_CLOSED)
