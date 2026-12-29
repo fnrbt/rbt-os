@@ -92,13 +92,13 @@ install -m 0600 -- "$efi" "$work/esp/EFI/BOOT/BOOTX64.EFI"
 install -m 0600 -- "$vars" "$work/vars.fd"
 
 # A standalone KVM host can run just the driver and prebuilt EFI/pages.
+hold=()
 if [[ -x "$ROOT/tools/build/b" || -n ${B_PIN_DIR:-} ]]; then
-    "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --kvm --weight "$cpus" --mem "$memory" \
-        --max "$seconds" --tag engine-screen
+    hold=(/bin/bash "$ROOT/scripts/engine_windows_vm.sh" "$cpus" "$memory" "$seconds")
 fi
 
 # Relative QEMU paths below resolve in WORKDIR.
-exec python3 -IB "$driver" "$work" "$seconds" \
+exec "${hold[@]}" python3 -IB "$driver" "$work" "$seconds" \
     "$qemu" -machine q35,accel=kvm -cpu host -m "$memory" -smp "$cpus" \
     -drive "if=pflash,unit=0,format=raw,readonly=on,file=${code//,/,,}" \
     -drive if=pflash,unit=1,format=raw,file=vars.fd \

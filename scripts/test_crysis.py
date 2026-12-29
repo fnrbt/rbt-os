@@ -471,28 +471,57 @@ class MetricsOptInTest(ExecuteCase):
 
 
 class LauncherTest(unittest.TestCase):
-    """crysis_vm.sh alone in an empty tree, with a driver that only prints its arguments."""
-    def test_metrics_argument(self):
+    """crysis_vm.sh in a bare tree, standalone or broker-managed, with a driver that only prints its arguments."""
+    def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name).resolve()
+        self.root = root = Path(temp.name).resolve()
         (root / 'scripts').mkdir()
         for name in ('crysis_vm.sh', 'hostfiles.sh'):
             shutil.copy(crysis.SCRIPTS / name, root / 'scripts')
-        dummy, driver = root / 'dummy', root / 'driver.py'
-        dummy.write_bytes(b'x')
-        driver.write_text('import json, sys\nprint(json.dumps(sys.argv[1:]))\n')
+        (root / 'dummy').write_bytes(b'x')
+        (root / 'driver.py').write_text('import json, sys\nprint(json.dumps(sys.argv[1:]))\n')
 
+    def start(self, name, **extra):
+        # Only PATH is inherited: no build service, disk or GPU worker unless a test passes its settings in extra.
+        root = self.root
+        env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(root), 'WORKDIR': str(root / name),
+               'GL': '0', 'QEMU_BIN': '/bin/true', 'CRYSIS_DRIVER': str(root / 'driver.py'),
+               **dict.fromkeys(('OVMF_CODE', 'OVMF_VARS', 'OS_EFI', 'ENGINE_PAGES'), str(root / 'dummy')), **extra}
+        return subprocess.run(['bash', str(root / 'scripts/crysis_vm.sh')], env=env, cwd=root,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+
+    def refused(self, obstacle):
+        """The real helper and `b vm hold`, copied into the tree, with slots and store of their own."""
+        shutil.copy(crysis.SCRIPTS / 'engine_windows_vm.sh', self.root / 'scripts')
+        (self.root / 'tools/build').mkdir(parents=True)
+        shutil.copy(crysis.SCRIPTS.parent / 'tools/build/b', self.root / 'tools/build')
+        result = self.start('refused', B_STORE=str(self.root / 'store'), B_VM_DIR=str(obstacle.parent),
+                            B_BUILD_SLOT_DIR=str(self.root / 'build'), B_VM_SLOTS='2', B_VM_PRIO='1')
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '')    # the driver always prints its arguments
+        # b reports the obstacle but exits 0; the helper turns that into a refusal.
+        self.assertIn(str(obstacle), result.stderr)
+        self.assertIn('running without a slot', result.stderr)
+        self.assertIn('did not confirm a VM slot; not starting the driver', result.stderr)
+
+    def test_unavailable_queue_does_not_run_driver(self):
+        slots = self.root / 'vm'
+        slots.mkdir()
+        (slots / 'waiters').write_text('')
+        self.refused(slots / 'waiters')
+
+    def test_unavailable_kvm_slot_does_not_run_driver(self):
+        slots = self.root / 'vm'
+        (slots / 'kvm.0').mkdir(parents=True)
+        self.refused(slots / 'kvm.0')
+
+    def test_metrics_argument(self):
         def launch(name, **extra):
-            # Nothing is inherited but PATH, so there is no build service, disk or GPU worker.
-            env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(root), 'WORKDIR': str(root / name),
-                   'GL': '0', 'QEMU_BIN': '/bin/true', 'CRYSIS_DRIVER': str(driver),
-                   **dict.fromkeys(('OVMF_CODE', 'OVMF_VARS', 'OS_EFI', 'ENGINE_PAGES'), str(dummy)), **extra}
-            result = subprocess.run(['bash', str(root / 'scripts/crysis_vm.sh')], env=env, cwd=root,
-                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            result = self.start(name, **extra)
             self.assertEqual(result.returncode, 0, result.stderr)
             work, *arguments = json.loads(result.stdout)
-            self.assertEqual(work, str(root / name))
+            self.assertEqual(work, str(self.root / name))
             return arguments
 
         default = launch('default')
