@@ -14,6 +14,7 @@
     <Compile Include="../../services/storage/block_lease.fs" />
     <Compile Include="../../services/storage/block_pool.fs" />
     <Compile Include="../../user/packages/packages.fs" />
+    <Compile Include="../../user/packages/SignedApps.fs" />
     <Compile Include="../../user/packages/package_release.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

@@ -8,9 +8,20 @@ module GenerationLoader
 // plain closure, view or byte array for minting. Callers keep ownership of the
 // generation and must close it.
 //
-// paintingRef is the exception: it admits art, which is data, by reference only.
+// A v2 generation may carry any valid package version: its signed manifest pins
+// each package by name, version and digest, so unchanged packages stay the same
+// across OS updates. In a v1 generation every package admitted here must have the
+// generation number as its version.
+//
+// Apps run only if they are authorized one by one. In a v2 generation that takes
+// an entry in its SignedApps catalog, which pins the exact package; without a
+// valid catalog there are no apps. A v1 generation has no catalog, and its only
+// app is pkg-notes.
+//
+// paintingRef and fontPackRef are the exceptions: they admit art and typefaces,
+// which are data, by reference only.
 
-/// Limit for Notes and userspace.
+/// Limit for userspace, and for the Notes of a v1 generation.
 [<Literal>]
 let private MaxAssetBytes = 2097152 // 2 MiB
 
@@ -27,9 +38,9 @@ let private HeaderBytes = 16
 [<Literal>]
 let private NotesPackage = "pkg-notes"
 [<Literal>]
-let private NotesAsset = "app.rbo"
-[<Literal>]
-let private NotesMagic = 0x31504252 // "RBP1"
+let private AppMagic = 0x31504252 // "RBP1"
+
+type App = SignedApps.App
 
 [<Literal>]
 let private CompositorPackage = "rbt-compositor"
@@ -136,11 +147,15 @@ let private validWorker (bytes: byte[]) : bool =
                 i <- i + 1
             ok && hasEntry
 
-/// True for `name`@`version` with no dependencies and `path` as both its only
+/// The version rule for a package that the open generation `os` has signed.
+let private admitsVersion (os: InstalledDeployment.OsGeneration) (version: string) : bool =
+    if PackageRelease.indexedGeneration os then true
+    else version = InstalledDeployment.digits (InstalledDeployment.generation os)
+
+/// True for package `name` with no dependencies and `path` as both its only
 /// entrypoint and its only asset, which has at most `maxBytes`.
-let private validManifest (name: string) (version: string) (path: string) (maxBytes: int) (m: Packages.PackageManifest) : bool =
+let private validManifest (name: string) (path: string) (maxBytes: int) (m: Packages.PackageManifest) : bool =
     m.Ref.Name = name
-    && m.Ref.Version = version
     && m.Provenance = Packages.UntrustedArtifact
     && m.Dependencies.Length = 0
     && m.Entrypoints.Length = 1
@@ -150,40 +165,188 @@ let private validManifest (name: string) (version: string) (path: string) (maxBy
     && m.Assets.[0].Size > HeaderBytes
     && m.Assets.[0].Size <= maxBytes
 
+/// Run `action` with the closure of an open generation.
+let private withClosure (os: InstalledDeployment.OsGeneration) (action: Packages.ClosureGrant -> 'T option) : 'T option =
+    // Package storage and hashing can raise; that is a failure like any other.
+    try
+        if InstalledDeployment.generation os <= 0L then None
+        else
+            match InstalledDeployment.closure os with
+            | None -> None
+            | Some grant -> action grant
+    with ex -> None
+
+let private loadView
+    (os: InstalledDeployment.OsGeneration)
+    (view: Packages.PackageView)
+    (name: string)
+    (path: string)
+    (maxBytes: int)
+    (valid: byte[] -> bool)
+    : (Packages.PackageRef * byte[]) option =
+    // manifest and openAsset each check the package digest.
+    match Packages.manifest view with
+    | Packages.Err _ -> None
+    | Packages.Ok m ->
+        if not (admitsVersion os m.Ref.Version) || not (validManifest name path maxBytes m) then None
+        else
+            match Packages.openAsset view path with
+            | Packages.Err _ -> None
+            | Packages.Ok bytes ->
+                if bytes.Length = m.Assets.[0].Size && valid bytes then Some (m.Ref, bytes)
+                else None
+
 let private load
     (os: InstalledDeployment.OsGeneration)
     (name: string)
     (path: string)
     (maxBytes: int)
-    (valid:byte[] -> bool)
+    (valid: byte[] -> bool)
     : (Packages.PackageRef * byte[]) option =
-    // Package storage and hashing can raise; that is a failure like any other.
-    try
-        let generation = InstalledDeployment.generation os
-        if generation <= 0L then None
-        else
-            match InstalledDeployment.closure os with
-            | None -> None
-            | Some grant ->
-                match Packages.resolve grant name with
-                | Packages.Err _ -> None
-                | Packages.Ok view ->
-                    // manifest and openAsset each check the package digest.
-                    match Packages.manifest view with
-                    | Packages.Err _ -> None
-                    | Packages.Ok m ->
-                        if not (validManifest name (InstalledDeployment.digits generation) path maxBytes m) then None
-                        else
-                            match Packages.openAsset view path with
-                            | Packages.Err _ -> None
-                            | Packages.Ok bytes ->
-                                if bytes.Length = m.Assets.[0].Size && valid bytes then Some (m.Ref, bytes)
-                                else None
-    with ex -> None
+    withClosure os (fun grant ->
+        match Packages.resolve grant name with
+        | Packages.Err _ -> None
+        | Packages.Ok view -> loadView os view name path maxBytes valid)
 
-/// The generation's own pkg-notes RBP1 bundle.
-let notes (os: InstalledDeployment.OsGeneration) : (Packages.PackageRef * byte[]) option =
-    load os NotesPackage NotesAsset MaxAssetBytes (fun bytes -> validSegments NotesMagic bytes)
+// ---- Apps -------------------------------------------------------------------
+
+/// The manifest of the catalog: plain data, with nothing that could be run.
+let private validCatalogManifest (m: Packages.PackageManifest) : bool =
+    m.Ref.Name = SignedApps.packageName
+    && m.Provenance = Packages.UntrustedArtifact
+    && m.Dependencies.Length = 0
+    && m.Entrypoints.Length = 0
+    && m.Assets.Length = 1
+    && m.Assets.[0].Path = SignedApps.assetName
+    && m.Assets.[0].Size <= SignedApps.maxCatalogBytes
+
+/// Whether the closure has every listed package, by exact ref.
+let private hasAll (grant: Packages.ClosureGrant) (apps: App[]) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while ok && i < apps.Length do
+        match Packages.resolveRef grant apps.[i].Package with
+        | Packages.Ok _ -> ()
+        | Packages.Err _ -> ok <- false
+        i <- i + 1
+    ok
+
+/// The catalog of a v2 generation and the ref of its package. None if it is
+/// absent, malformed, or lists a package that the generation does not have.
+let private signedCatalog (grant: Packages.ClosureGrant) : (Packages.PackageRef * App[]) option =
+    match Packages.resolve grant SignedApps.packageName with
+    | Packages.Err _ -> None
+    | Packages.Ok view ->
+        match Packages.manifest view with
+        | Packages.Err _ -> None
+        | Packages.Ok m ->
+            if not (validCatalogManifest m) then None
+            else
+                match Packages.openAsset view SignedApps.assetName with
+                | Packages.Err _ -> None
+                | Packages.Ok bytes ->
+                    match SignedApps.decode bytes with
+                    | None -> None
+                    | Some apps ->
+                        if m.Ref.Version = SignedApps.version apps && hasAll grant apps then Some (m.Ref, apps)
+                        else None
+
+/// The bundle of an app that the catalog lists.
+let private loadListed
+    (os: InstalledDeployment.OsGeneration)
+    (grant: Packages.ClosureGrant)
+    (entry: App)
+    : (Packages.PackageRef * byte[]) option =
+    match Packages.resolveRef grant entry.Package with
+    | Packages.Err _ -> None
+    | Packages.Ok view ->
+        loadView os view entry.Package.Name SignedApps.appAsset SignedApps.maxAppBytes (fun bytes -> validSegments AppMagic bytes)
+
+/// The pkg-notes bundle of a v1 generation.
+let private legacyNotes (os: InstalledDeployment.OsGeneration) : (Packages.PackageRef * byte[]) option =
+    load os NotesPackage SignedApps.appAsset MaxAssetBytes (fun bytes -> validSegments AppMagic bytes)
+
+/// Lowercase hex SHA-256 of the canonical catalog of `apps`, or "" if they are not
+/// a valid catalog, as when there are none.
+let catalogDigest (apps: App[]) : string = SignedApps.digest apps
+
+/// The names of the authorized apps, in display order. For a v2 generation only
+/// the catalog and its refs are checked, not the bundles.
+let appNames (os: InstalledDeployment.OsGeneration) : string[] =
+    if not (PackageRelease.indexedGeneration os) then
+        match legacyNotes os with
+        | None -> [||]
+        | Some _ -> [| NotesPackage |]
+    else
+        match withClosure os signedCatalog with
+        | None -> [||]
+        | Some (_, apps) -> Array.map (fun (entry: App) -> entry.Package.Name) apps
+
+/// Whether the signed catalog of an open v2 generation requests rendering (+render)
+/// for any app. The request is an authenticated requirement: the generation needs
+/// native Render/1 support from its boot and for its apps. It is not authorization,
+/// and grants nothing. Only the catalog and its refs are checked, not the bundles,
+/// worker or compositor. False if the catalog is absent or not valid, for a v1
+/// generation, and for a closed one.
+let requestsRender (generation: InstalledDeployment.OsGeneration) : bool =
+    if not (PackageRelease.indexedGeneration generation) then false
+    else
+        match withClosure generation signedCatalog with
+        | None -> false
+        | Some (_, apps) ->
+            let mutable found = false
+            let mutable i = 0
+            while not found && i < apps.Length do
+                if apps.[i].Render then found <- true
+                i <- i + 1
+            found
+
+/// The RBP1 bundle of the authorized app `name`. None for any other package of the
+/// generation, whatever it holds.
+let app (os: InstalledDeployment.OsGeneration) (name: string) : (Packages.PackageRef * byte[]) option =
+    if not (PackageRelease.indexedGeneration os) then
+        if name = NotesPackage then legacyNotes os else None
+    else
+        withClosure os (fun grant ->
+            match signedCatalog grant with
+            | None -> None
+            | Some (_, apps) ->
+                let mutable found = -1
+                let mutable i = 0
+                while found < 0 && i < apps.Length do
+                    if apps.[i].Package.Name = name then found <- i
+                    i <- i + 1
+                if found < 0 then None else loadListed os grant apps.[found])
+
+/// Every authorized app, in display order, and the ref of the catalog package. All
+/// bundles are checked, one at a time, and none is kept. None if there are no
+/// apps or any of them is not valid: a partial list would not match the catalog's
+/// digest. A v1 generation has no catalog; its Notes get the usual metadata.
+let admittedApps (os: InstalledDeployment.OsGeneration) : (Packages.PackageRef option * App[]) option =
+    if not (PackageRelease.indexedGeneration os) then
+        match legacyNotes os with
+        | None -> None
+        | Some (package, _) ->
+            let entry : App = { Package = package; Label = "Notes"; Width = 540; Height = 380; Mono = false; Render = false }
+            Some (None, [| entry |])
+    else
+        withClosure os (fun grant ->
+            match signedCatalog grant with
+            | None -> None
+            | Some (catalog, apps) ->
+                let mutable ok = true
+                let mutable i = 0
+                while ok && i < apps.Length do
+                    match loadListed os grant apps.[i] with
+                    | Some _ -> ()
+                    | None -> ok <- false
+                    i <- i + 1
+                if ok then Some (Some catalog, apps) else None)
+
+/// The generation's own pkg-notes RBP1 bundle, if it is an authorized app.
+let notes (os: InstalledDeployment.OsGeneration) : (Packages.PackageRef * byte[]) option = app os NotesPackage
+
+// ---- System images ----------------------------------------------------------
 
 /// The generation's own rbt-compositor RMC1 image.
 let compositor (os: InstalledDeployment.OsGeneration) : (Packages.PackageRef * byte[]) option =
@@ -203,6 +366,16 @@ let gpuWorker (os: InstalledDeployment.OsGeneration) : (Packages.PackageRef * by
 /// 1280x800 pixels of B, G, R, A bytes, as written by scripts/mk_desktop_art.py.
 [<Literal>]
 let private PaintingBytes = 4096000
+
+[<Literal>]
+let private FontPackage = "rbt-fonts"
+[<Literal>]
+let private FontAsset = "fonts.rbtf"
+/// The smallest RBTF pack: its header and one face, with a one-letter family.
+[<Literal>]
+let private MinFontPackBytes = 37
+[<Literal>]
+let private MaxFontPackBytes = 1572864 // 1.5 MiB
 
 /// The package that holds painting `path`, or "" for any other path.
 let private paintingPackage (path: string) : string =
@@ -250,16 +423,20 @@ let private signedPackage (manifest: byte[]) (name: string) : (Packages.PackageR
 let private soleAssetBytes (package: Packages.PackageRef) (path: string) (size: int) : int =
     24 + 4 + package.Name.Length + 4 + package.Version.Length + 12 + 4 + path.Length + 4 + size
 
-/// The exact ref of the generation's own painting prism.rbta, sumi.rbta or
-/// solstice.rbta: plain data of 4096000 bytes, with no entrypoints or
-/// dependencies. None for any other path, and for a generation without that
-/// painting. Reads package metadata only, never the pixels: opening the generation
-/// has already verified the whole package and that it is an UntrustedArtifact.
-let paintingRef (os: InstalledDeployment.OsGeneration) (path: string) : Packages.PackageRef option =
+/// The exact ref of the generation's own data package `name`: the one asset
+/// `path`, of `minBytes` to `maxBytes`, with no entrypoints or dependencies. None
+/// if `name` is "" or the generation has no such package. Reads package metadata
+/// only, never the asset: opening the generation has already verified the whole
+/// package and that it is an UntrustedArtifact.
+let private dataRef
+    (os: InstalledDeployment.OsGeneration)
+    (name: string)
+    (path: string)
+    (minBytes: int)
+    (maxBytes: int)
+    : Packages.PackageRef option =
     try
-        let generation = InstalledDeployment.generation os
-        let name = paintingPackage path
-        if generation <= 0L || name = "" then None
+        if InstalledDeployment.generation os <= 0L || name = "" then None
         else
             match InstalledDeployment.closure os with
             | None -> None
@@ -270,8 +447,10 @@ let paintingRef (os: InstalledDeployment.OsGeneration) (path: string) : Packages
                     match signedPackage release.Manifest name with
                     | None -> None
                     | Some (package, length) ->
-                        if package.Version <> InstalledDeployment.digits generation then None
-                        elif length <> soleAssetBytes package path PaintingBytes then None
+                        // The size of the asset if the package holds nothing else.
+                        let expected = length - soleAssetBytes package path 0
+                        if not (admitsVersion os package.Version) then None
+                        elif expected < minBytes || expected > maxBytes then None
                         else
                             match Packages.resolveRef grant package with
                             | Packages.Err _ -> None
@@ -282,18 +461,33 @@ let paintingRef (os: InstalledDeployment.OsGeneration) (path: string) : Packages
                                 | Packages.Ok blob ->
                                     match Blob.size blob with
                                     | Blob.Err _ -> None
-                                    | Blob.Ok size -> if size = int64 PaintingBytes then Some package else None
+                                    | Blob.Ok size -> if size = int64 expected then Some package else None
     with ex -> None
+
+/// The generation's own painting prism.rbta, sumi.rbta or solstice.rbta: plain
+/// data of exactly 4096000 bytes. None for any other path, and for a generation
+/// without that painting.
+let paintingRef (os: InstalledDeployment.OsGeneration) (path: string) : Packages.PackageRef option =
+    dataRef os (paintingPackage path) path PaintingBytes PaintingBytes
+
+/// The generation's own fonts.rbtf: plain data of at most 1.5 MiB, whose format is
+/// left to Fonts.openCatalog. None for a generation without it.
+let fontPackRef (os: InstalledDeployment.OsGeneration) : Packages.PackageRef option =
+    dataRef os FontPackage FontAsset MinFontPackBytes MaxFontPackBytes
 #endif
 
 #if RBT
-/// Seal the generation's Notes bundle. The handle holds a private copy, so it
-/// outlives the generation. The caller must release it.
-let mintNotes (minter: Ipc.RboMinter) (os: InstalledDeployment.OsGeneration) : (Packages.PackageRef * Ipc.TrustedRbo) option =
-    match notes os with
+/// Seal the bundle of the authorized app `name`. The handle holds a private copy,
+/// so it outlives the generation. The caller must release it.
+let mintApp (minter: Ipc.RboMinter) (os: InstalledDeployment.OsGeneration) (name: string) : (Packages.PackageRef * Ipc.TrustedRbo) option =
+    match app os name with
     | None -> None
     | Some (pkgRef, bytes) ->
         match Ipc.rboMintFromBytes minter bytes with
         | Some rbo -> Some (pkgRef, rbo)
         | None -> None
+
+/// mintApp for pkg-notes.
+let mintNotes (minter: Ipc.RboMinter) (os: InstalledDeployment.OsGeneration) : (Packages.PackageRef * Ipc.TrustedRbo) option =
+    mintApp minter os NotesPackage
 #endif

@@ -1121,6 +1121,11 @@ let private computePackageDigest (name: string) (version: string) (deps: Package
 let singleEntrypointDigest (name: string) (version: string) (path: string) (data: byte[]) : string =
     computePackageDigest name version [||] [| path |] [| { Path = path; Data = data } |]
 
+/// As singleEntrypointDigest, for a plain data package: one asset, with no
+/// dependencies and no entrypoints.
+let singleAssetDigest (name: string) (version: string) (path: string) (data: byte[]) : string =
+    computePackageDigest name version [||] [||] [| { Path = path; Data = data } |]
+
 let private serializeBlob(name: string) (version: string) (provenance: Provenance) (deps: PackageRef[]) (entrypoints: string[]) (assets: StagedAsset[]) : byte[] =
     let mutable payloadLen = (4 + name.Length) + (4 + version.Length) + 4 + 4 + 4
     let mutable i = 0

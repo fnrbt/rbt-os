@@ -321,6 +321,11 @@ let pull
 //   "RBT-BOOT:"  u32 version=1
 //   32-byte SHA-256 of the exact package manifest (which holds target and generation)
 //   32-byte SHA-256 of the EFI image  u32 EFI length (1..256 MiB)
+// Envelope v2 is the same 81 bytes with version=2, then one 64-byte index entry
+// per EFI chunk, in image order:
+//   32-byte SHA-256 of the raw chunk
+//   32-byte Packages digest of the chunk's internal package (see chunkCommitment)
+// Equal chunks have equal entries, so they share one package at any position.
 // Remote layout, beside the package release: boot.manifest, boot.sig, and
 // boot/0..boot/255 holding BootChunkBytes each, except an exact last chunk.
 
@@ -331,10 +336,33 @@ let private BootMagic = "RBT-BOOT:"
 let private BootVersion = 1
 
 [<Literal>]
+let private IndexedBootVersion = 2
+
+[<Literal>]
 let private HashBytes = 32
 
 [<Literal>]
-let private BootManifestBytes = 81
+let private BootManifestBytes = 81 // all of v1, and the fixed part of v2
+
+[<Literal>]
+let private IndexEntryBytes = 64
+
+[<Literal>]
+let private MaxBootManifestBytes = 16465 // BootManifestBytes + 256 * IndexEntryBytes
+
+// A v2 chunk package is named ChunkPrefix + the first 52 hex digits of the raw
+// chunk digest, which fills the 64 characters a name may have.
+[<Literal>]
+let private ChunkPrefix = "rbt-os.boot."
+
+[<Literal>]
+let private ChunkNameHashBytes = 26
+
+[<Literal>]
+let private InternalVersion = "1"
+
+[<Literal>]
+let private ChunkAsset = "data"
 
 [<Literal>]
 let BootChunkBytes = 1048576 // 1 MiB
@@ -356,9 +384,44 @@ type BootRelease = {
     Digest: byte[]   // raw SHA-256 of the EFI image
     Closure: byte[]  // raw SHA-256 of Manifest
     Manifest: byte[] // exact package manifest
+    BootIndex: byte[] // signed v2 index entries, concatenated; empty for v1
 }
 
+let private chunkCount (length: int) : int = (length + BootChunkBytes - 1) / BootChunkBytes
+
+let private chunkLength (length: int) (index: int) : int =
+    let rest = length - index * BootChunkBytes
+    if rest < BootChunkBytes then rest else BootChunkBytes
+
+/// Package storage, hashing and callbacks can raise; that is a failure like any
+/// other.
+let private guarded (action: unit -> 'T option) : 'T option =
+    try action ()
+    with ex -> None
+
 let private hexDigit (c: int) : int = if c <= 57 then c - 48 else c - 87
+
+/// Raw bytes of valid lowercase hex.
+let private fromHex (hex: string) : byte[] =
+    let out = Array.zeroCreate<byte> (hex.Length / 2)
+    let mutable i = 0
+    while i < out.Length do
+        out.[i] <- byte ((hexDigit (int hex.[2 * i]) <<< 4) ||| hexDigit (int hex.[2 * i + 1]))
+        i <- i + 1
+    out
+
+let private hexChar (n: int) : char = if n < 10 then char (48 + n) else char (87 + n)
+
+/// Lowercase hex of `count` bytes at `at`.
+let private toHex (data: byte[]) (at: int) (count: int) : string =
+    let chars = Array.zeroCreate<char> (2 * count)
+    let mutable i = 0
+    while i < count do
+        let b = int data.[at + i]
+        chars.[2 * i] <- hexChar (b >>> 4)
+        chars.[2 * i + 1] <- hexChar (b &&& 0xF)
+        i <- i + 1
+    System.String(chars)
 
 /// Lowercase hex SHA-256 of what `feed` absorbs, or None if it returns false or
 /// hashing is unavailable.
@@ -380,13 +443,7 @@ let private hashWith (feed: (byte[] -> int -> unit) -> bool) : string option =
 let private sha256With (feed: (byte[] -> int -> unit) -> bool) : byte[] option =
     match hashWith feed with
     | None -> None
-    | Some hex ->
-        let out = Array.zeroCreate<byte> HashBytes
-        let mutable i = 0
-        while i < HashBytes do
-            out.[i] <- byte ((hexDigit (int hex.[2 * i]) <<< 4) ||| hexDigit (int hex.[2 * i + 1]))
-            i <- i + 1
-        Some out
+    | Some hex -> Some (fromHex hex)
 
 /// Raw SHA-256, or None for null data or if hashing is unavailable.
 let private sha256 (data: byte[]) : byte[] option =
@@ -424,50 +481,120 @@ let private parseBootPackages (manifest: byte[]) : Release option =
             i <- i + 1
         if ok then Some release else None
 
-let private putHash (buf: byte[]) (pos: int) (hash: byte[]) : int =
+let private putBytes (buf: byte[]) (pos: int) (data: byte[]) : int =
     let mutable i = 0
-    while i < HashBytes do
-        buf.[pos + i] <- hash.[i]
+    while i < data.Length do
+        buf.[pos + i] <- data.[i]
         i <- i + 1
-    pos + HashBytes
+    pos + data.Length
 
-let private getHash (r: Reader) : byte[] =
-    let out = Array.zeroCreate<byte> HashBytes
-    let at = advance r HashBytes
+/// A copy of the next `count` bytes; zeros after a failure.
+let private getBytes (r: Reader) (count: int) : byte[] =
+    let out = Array.zeroCreate<byte> count
+    let at = advance r count
     if at >= 0 then
         let mutable i = 0
-        while i < HashBytes do
+        while i < count do
             out.[i] <- r.Raw.[at + i]
             i <- i + 1
     out
 
-/// Encode the exact envelope to sign with the boot key. `manifest` is the exact
+let private sameSpan (data: byte[]) (a: int) (b: int) (count: int) : bool =
+    let mutable same = true
+    let mutable i = 0
+    while same && i < count do
+        if data.[a + i] <> data.[b + i] then same <- false
+        i <- i + 1
+    same
+
+/// True when `index` has one entry for each chunk of an image of `length` bytes,
+/// and any two entries that share a package name or package digest are the same
+/// entry for chunks of the same length.
+let private validIndex (length: int) (index: byte[]) : bool =
+    let chunks = chunkCount length
+    let mutable ok = index.Length = chunks * IndexEntryBytes
+    let mutable i = 1
+    while ok && i < chunks do
+        let a = i * IndexEntryBytes
+        let mutable j = 0
+        while ok && j < i do
+            let b = j * IndexEntryBytes
+            if sameSpan index a b ChunkNameHashBytes || sameSpan index (a + HashBytes) (b + HashBytes) HashBytes then
+                ok <- sameSpan index a b IndexEntryBytes && chunkLength length i = chunkLength length j
+            j <- j + 1
+        i <- i + 1
+    ok
+
+/// The package manifest and EFI digest must be non-null here, and `index` valid.
+let private encodeEnvelope (version: int) (manifest: byte[]) (length: int) (digest: byte[]) (index: byte[]) : byte[] option =
+    match sha256 manifest with
+    | None -> None
+    | Some closure ->
+        let buf = Array.zeroCreate<byte> (BootManifestBytes + index.Length)
+        let mutable pos = putText buf 0 BootMagic
+        pos <- putInt buf pos 4 (int64 version)
+        pos <- putBytes buf pos closure
+        pos <- putBytes buf pos digest
+        pos <- putInt buf pos 4 (int64 length)
+        pos <- putBytes buf pos index
+        if pos = buf.Length then Some buf else None
+
+let private validBootInput (manifest: byte[]) (length: int) (digest: byte[]) : bool =
+    not (isNull manifest) && not (isNull digest) && digest.Length = HashBytes && length >= 1 && length <= MaxBootBytes
+
+/// Encode the exact v1 envelope to sign with the boot key. `manifest` is the exact
 /// package manifest and `digest` the raw SHA-256 of the EFI image.
 let encodeBoot (manifest: byte[]) (length: int) (digest: byte[]) : byte[] option =
-    if isNull manifest || isNull digest || digest.Length <> HashBytes then None
-    elif length < 1 || length > MaxBootBytes then None
+    if not (validBootInput manifest length digest) then None
+    else encodeEnvelope BootVersion manifest length digest (Array.zeroCreate<byte> 0)
+
+/// The 64-byte v2 index entry of one EFI chunk of 1..BootChunkBytes bytes, or None
+/// if its size is wrong or hashing is unavailable. The package digest is that of
+/// the UntrustedArtifact package which stores the chunk: its only content is the
+/// asset "data", and its name is derived from the raw digest, not the position.
+let chunkCommitment (data: byte[]) : byte[] option =
+    if isNull data || data.Length < 1 || data.Length > BootChunkBytes then None
     else
-        match sha256 manifest with
-        | None -> None
-        | Some closure ->
-            let buf = Array.zeroCreate<byte> BootManifestBytes
-            let mutable pos = putText buf 0 BootMagic
-            pos <- putInt buf pos 4 (int64 BootVersion)
-            pos <- putHash buf pos closure
-            pos <- putHash buf pos digest
-            pos <- putInt buf pos 4 (int64 length)
-            if pos = BootManifestBytes then Some buf else None
+        guarded (fun () ->
+            match sha256 data with
+            | None -> None
+            | Some raw ->
+                let name = ChunkPrefix + toHex raw 0 ChunkNameHashBytes
+                let package = fromHex (Packages.singleAssetDigest name InternalVersion ChunkAsset data)
+                let entry = Array.zeroCreate<byte> IndexEntryBytes
+                let pos = putBytes entry 0 raw
+                if putBytes entry pos package = IndexEntryBytes then Some entry else None)
+
+/// As encodeBoot, for a v2 envelope. `entries` holds the chunkCommitment of every
+/// BootChunkBytes of the image in order; the last chunk may be shorter. None if
+/// their number or sizes are wrong or two entries conflict. Whether they match the
+/// image is not checked here.
+let encodeBootIndexed (manifest: byte[]) (length: int) (digest: byte[]) (entries: byte[][]) : byte[] option =
+    if not (validBootInput manifest length digest) then None
+    elif isNull entries || entries.Length <> chunkCount length then None
+    else
+        let index = Array.zeroCreate<byte> (entries.Length * IndexEntryBytes)
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < entries.Length do
+            if isNull entries.[i] || entries.[i].Length <> IndexEntryBytes then ok <- false
+            else putBytes index (i * IndexEntryBytes) entries.[i] |> ignore
+            i <- i + 1
+        if not ok || not (validIndex length index) then None
+        else encodeEnvelope IndexedBootVersion manifest length digest index
 
 /// Match an authenticated envelope to an authenticated package manifest.
 let private pairBoot (target: string) (highWater: int64) (manifest: byte[]) (envelope: byte[]) : BootRelease option =
     let r : Reader = { Raw = envelope; Pos = 0; Good = true }
     let magic = getText r BootMagic.Length
-    let version = getBounded r 4 BootVersion
-    let closure = getHash r
-    let digest = getHash r
+    let version = getBounded r 4 IndexedBootVersion
+    let closure = getBytes r HashBytes
+    let digest = getBytes r HashBytes
     let length = getBounded r 4 MaxBootBytes
+    let index = getBytes r (if version = IndexedBootVersion then chunkCount length * IndexEntryBytes else 0)
     if not r.Good || r.Pos <> envelope.Length then None
-    elif magic <> BootMagic || version <> BootVersion || length < 1 then None
+    elif magic <> BootMagic || version < BootVersion || length < 1 then None
+    elif version = IndexedBootVersion && not (validIndex length index) then None
     elif not (hasHash closure manifest) then None
     else
         match parseBootPackages manifest with
@@ -481,6 +608,7 @@ let private pairBoot (target: string) (highWater: int64) (manifest: byte[]) (env
                     Digest = digest
                     Closure = closure
                     Manifest = manifest
+                    BootIndex = index
                 }
                 Some boot
 
@@ -495,10 +623,10 @@ let authenticateBoot
     (verifyBoot: byte[] -> byte[] -> bool)
     (fetch: string -> int -> byte[] option)
     : BootRelease option =
-    match fetch "boot.manifest" BootManifestBytes with
+    match fetch "boot.manifest" MaxBootManifestBytes with
     | None -> None
     | Some envelope ->
-        if envelope.Length <> BootManifestBytes then None
+        if envelope.Length < BootManifestBytes || envelope.Length > MaxBootManifestBytes then None
         else
             match fetch "boot.sig" SignatureBytes with
             | None -> None
@@ -618,11 +746,14 @@ let verifyInstalled (store: Packages.PackageStore) (target: string) (generation:
 // exactly:
 //   - the packages of the signed package manifest,
 //   - rbt-os.meta: both signed envelopes and their signatures,
-//   - rbt-os.boot.000 ...: the EFI image, BootChunkBytes each except the last.
-// Internal packages are UntrustedArtifact, and their fixed version lets equal
-// chunks of different generations share storage. The root is pinned only after
-// all of it has been verified from the store. Nothing here activates a profile,
-// and opening a generation checks both signatures again. Calls must be serial.
+//   - the EFI image, BootChunkBytes per package except the last. For a v1
+//     envelope these are rbt-os.boot.000 ..., so equal chunks of different
+//     generations share storage only at the same position. For v2 they are the
+//     distinct packages that the signed index names.
+// Internal packages are UntrustedArtifact and have a fixed version. The root is
+// pinned only after all of it has been verified from the store. Nothing here
+// activates a profile, and opening a generation checks both signatures again.
+// Calls must be serial.
 
 /// No signed package may use this prefix.
 [<Literal>]
@@ -630,15 +761,6 @@ let private ReservedPrefix = "rbt-os."
 
 [<Literal>]
 let private MetaPackage = "rbt-os.meta"
-
-[<Literal>]
-let private ChunkPrefix = "rbt-os.boot."
-
-[<Literal>]
-let private InternalVersion = "1"
-
-[<Literal>]
-let private ChunkAsset = "data"
 
 /// Private copies of the four signed inputs of a boot release.
 type private Evidence = {
@@ -653,6 +775,7 @@ type OsGeneration = private {
     Owner: Packages.PackageStore
     Boot: BootRelease
     RootRefs: Packages.PackageRef[]
+    ChunkRefs: Packages.PackageRef[]    // one per EFI chunk, in image order
     RootLease: Packages.ClosureGrant    // everything, never handed out
     PackageLease: Packages.ClosureGrant // signed packages only
     mutable IsOpen: bool
@@ -661,12 +784,6 @@ type OsGeneration = private {
     mutable CachedIndex: int
     mutable CachedChunk: byte[]
 }
-
-/// Package storage, hashing and callbacks can raise; that is a failure like any
-/// other.
-let private guarded (action: unit -> 'T option) : 'T option =
-    try action ()
-    with ex -> None
 
 let private copyOf (data: byte[]) : byte[] = Array.sub data 0 data.Length
 
@@ -680,7 +797,7 @@ let private capturing (fetch: string -> int -> byte[] option) : string -> int ->
 
 /// Read all four signed inputs. `read` must return private arrays.
 let private readEvidence (read: string -> int -> byte[] option) : Evidence option =
-    match read "boot.manifest" BootManifestBytes with
+    match read "boot.manifest" MaxBootManifestBytes with
     | None -> None
     | Some bootEnvelope ->
         match read "boot.sig" SignatureBytes with
@@ -743,13 +860,62 @@ let private decimal (value: int) (width: int) : string =
         rest <- rest / 10
     text
 
-let private chunkCount (length: int) : int = (length + BootChunkBytes - 1) / BootChunkBytes
-
-let private chunkLength (length: int) (index: int) : int =
-    let rest = length - index * BootChunkBytes
-    if rest < BootChunkBytes then rest else BootChunkBytes
-
+/// Package name of a v1 chunk.
 let private chunkName (index: int) : string = ChunkPrefix + decimal index 3
+
+let private sameRef (a: Packages.PackageRef) (b: Packages.PackageRef) : bool =
+    a.Name = b.Name && a.Version = b.Version && a.DigestHex = b.DigestHex
+
+let private containsRef (refs: Packages.PackageRef[]) (pkg: Packages.PackageRef) : bool =
+    let mutable found = false
+    let mutable i = 0
+    while not found && i < refs.Length do
+        if sameRef refs.[i] pkg then found <- true
+        i <- i + 1
+    found
+
+/// Index of the package called `name` in `refs`, or -1.
+let private indexOfName (refs: Packages.PackageRef[]) (name: string) : int =
+    let mutable at = -1
+    let mutable i = 0
+    while at < 0 && i < refs.Length do
+        if refs.[i].Name = name then at <- i
+        i <- i + 1
+    at
+
+/// The refs named by the signed v2 index, in image order, with repeats; empty for
+/// v1. validIndex guarantees that refs with equal names are equal.
+let private indexedChunks (boot: BootRelease) : Packages.PackageRef[] =
+    let refs = Array.zeroCreate<Packages.PackageRef> (boot.BootIndex.Length / IndexEntryBytes)
+    let mutable i = 0
+    while i < refs.Length do
+        let at = i * IndexEntryBytes
+        let pkg : Packages.PackageRef = {
+            Name = ChunkPrefix + toHex boot.BootIndex at ChunkNameHashBytes
+            Version = InternalVersion
+            DigestHex = toHex boot.BootIndex (at + HashBytes) HashBytes
+        }
+        refs.[i] <- pkg
+        i <- i + 1
+    refs
+
+/// `refs` without repeated names, in order of first appearance.
+let private distinctRefs (refs: Packages.PackageRef[]) : Packages.PackageRef[] =
+    let kept = Array.zeroCreate<Packages.PackageRef> refs.Length
+    let mutable count = 0
+    let mutable i = 0
+    while i < refs.Length do
+        if indexOfName refs refs.[i].Name = i then
+            kept.[count] <- refs.[i]
+            count <- count + 1
+        i <- i + 1
+    Array.sub kept 0 count
+
+/// True when `data` has the raw digest that a v2 index signs for chunk `index`.
+/// A v1 envelope signs none, so any data passes; the image digest still applies.
+let private matchesIndex (boot: BootRelease) (index: int) (data: byte[]) : bool =
+    if boot.BootIndex.Length = 0 then true
+    else hasHash (Array.sub boot.BootIndex (index * IndexEntryBytes) HashBytes) data
 
 let private metaAssets (evidence: Evidence) : (string * byte[])[] =
     [|
@@ -803,6 +969,79 @@ let private commitInternal
             | Packages.Err _ -> None
             | Packages.Ok pkg -> Some pkg
 
+/// Exact encoded length of a chunk package called `name` that holds `length` bytes.
+let private chunkBlobBytes (name: string) (length: int) : int =
+    internalBytes name (assetBytes ChunkAsset length)
+
+/// Fetch EFI chunk `index`, check it against any signed index, and store it as
+/// package `name`.
+let private downloadChunk
+    (store: Packages.PackageStore)
+    (pin: Packages.ImportPin)
+    (fetch: string -> int -> byte[] option)
+    (boot: BootRelease)
+    (index: int)
+    (name: string)
+    : Packages.PackageRef option =
+    let expected = chunkLength boot.Length index
+    match fetch ("boot/" + decimal index 1) expected with
+    | None -> None
+    | Some data ->
+        if data.Length <> expected || not (matchesIndex boot index data) then None
+        else
+            let assets : (string * byte[])[] = [| (ChunkAsset, data) |]
+            commitInternal store pin name assets
+
+/// Make the signed v2 chunk `pkg` present, fetching it only if it is not
+/// installed. A damaged installed copy is a failure, not a reason to fetch.
+let private importIndexedChunk
+    (store: Packages.PackageStore)
+    (pin: Packages.ImportPin)
+    (fetch: string -> int -> byte[] option)
+    (boot: BootRelease)
+    (index: int)
+    (pkg: Packages.PackageRef)
+    : bool =
+    match Packages.hasVerifiedBlob store pkg (chunkBlobBytes pkg.Name (chunkLength boot.Length index)) with
+    | Packages.Err _ -> false
+    | Packages.Ok present ->
+        if present then true
+        else
+            // The commit computes the package digest, so compare it afterwards
+            // rather than hash twice. Only a wrongly signed index can fail here;
+            // the package it leaves behind is unreferenced, for GC to collect.
+            match downloadChunk store pin fetch boot index pkg.Name with
+            | None -> false
+            | Some stored -> sameRef stored pkg
+
+/// Install the EFI image under `pin`; returns its distinct packages. `indexed` is
+/// the result of indexedChunks.
+let private importChunks
+    (store: Packages.PackageStore)
+    (pin: Packages.ImportPin)
+    (fetch: string -> int -> byte[] option)
+    (boot: BootRelease)
+    (indexed: Packages.PackageRef[])
+    : Packages.PackageRef[] option =
+    let chunks = chunkCount boot.Length
+    let mutable ok = true
+    let mutable i = 0
+    if indexed.Length > 0 then
+        while ok && i < chunks do
+            // validIndex makes a repeat identical to its first appearance.
+            if indexOfName indexed indexed.[i].Name = i then
+                ok <- importIndexedChunk store pin fetch boot i indexed.[i]
+            i <- i + 1
+        if ok then Some (distinctRefs indexed) else None
+    else
+        let refs = Array.zeroCreate<Packages.PackageRef> chunks
+        while ok && i < chunks do
+            match downloadChunk store pin fetch boot i (chunkName i) with
+            | None -> ok <- false
+            | Some pkg -> refs.[i] <- pkg
+            i <- i + 1
+        if ok then Some refs else None
+
 /// Install every part of a generation under `pin`; returns the refs of its root.
 /// `fetch` must return private arrays.
 let private importGeneration
@@ -812,6 +1051,7 @@ let private importGeneration
     (evidence: Evidence)
     (boot: BootRelease)
     (packages: Release)
+    (indexed: Packages.PackageRef[])
     : Packages.PackageRef[] option =
     match importObjects store fetch packages evidence.PackageEnvelope.Length with
     | Rejected _ -> None
@@ -819,54 +1059,27 @@ let private importGeneration
         match commitInternal store pin MetaPackage (metaAssets evidence) with
         | None -> None
         | Some meta ->
-            let chunks = chunkCount boot.Length
-            let signed = packages.Refs.Length
-            let refs = Array.zeroCreate<Packages.PackageRef> (signed + 1 + chunks)
-            let mutable i = 0
-            while i < signed do
-                refs.[i] <- packages.Refs.[i]
-                i <- i + 1
-            refs.[signed] <- meta
-            let mutable ok = true
-            i <- 0
-            while ok && i < chunks do
-                let expected = chunkLength boot.Length i
-                match fetch ("boot/" + decimal i 1) expected with
-                | None -> ok <- false
-                | Some data ->
-                    if data.Length <> expected then ok <- false
-                    else
-                        let assets : (string * byte[])[] = [| (ChunkAsset, data) |]
-                        match commitInternal store pin (chunkName i) assets with
-                        | None -> ok <- false
-                        | Some pkg -> refs.[signed + 1 + i] <- pkg
-                i <- i + 1
-            if ok then Some refs else None
+            match importChunks store pin fetch boot indexed with
+            | None -> None
+            | Some chunks -> Some (Array.append (Array.append packages.Refs [| meta |]) chunks)
 
-/// Read one asset through a lease; Packages checks the whole package digest.
-let private leasedAsset (lease: Packages.ClosureGrant) (name: string) (path: string) : byte[] option =
-    match Packages.resolve lease name with
+/// Read one asset of a resolved package; Packages checks the whole package digest.
+let private viewedAsset (resolved: Packages.PackageResult<Packages.PackageView>) (path: string) : byte[] option =
+    match resolved with
     | Packages.Err _ -> None
     | Packages.Ok view ->
         match Packages.openAsset view path with
         | Packages.Err _ -> None
         | Packages.Ok data -> Some data
 
-let private leasedChunk (lease: Packages.ClosureGrant) (length: int) (index: int) : byte[] option =
-    match leasedAsset lease (chunkName index) ChunkAsset with
+let private leasedMeta (lease: Packages.ClosureGrant) (path: string) : byte[] option =
+    viewedAsset (Packages.resolve lease MetaPackage) path
+
+/// Read chunk `index`, stored as `pkg`, of an EFI image of `length` bytes.
+let private leasedChunk (lease: Packages.ClosureGrant) (pkg: Packages.PackageRef) (length: int) (index: int) : byte[] option =
+    match viewedAsset (Packages.resolveRef lease pkg) ChunkAsset with
     | None -> None
     | Some data -> if data.Length = chunkLength length index then Some data else None
-
-let private sameRef (a: Packages.PackageRef) (b: Packages.PackageRef) : bool =
-    a.Name = b.Name && a.Version = b.Version && a.DigestHex = b.DigestHex
-
-let private containsRef (refs: Packages.PackageRef[]) (pkg: Packages.PackageRef) : bool =
-    let mutable found = false
-    let mutable i = 0
-    while not found && i < refs.Length do
-        if sameRef refs.[i] pkg then found <- true
-        i <- i + 1
-    found
 
 /// True when both hold the same refs in any order. `expected` has unique names.
 let private sameRoot (expected: Packages.PackageRef[]) (actual: Packages.PackageRef[]) : bool =
@@ -877,52 +1090,62 @@ let private sameRoot (expected: Packages.PackageRef[]) (actual: Packages.Package
         i <- i + 1
     same
 
-/// Index of the package called `name` in `refs`, or -1.
-let private indexOfName (refs: Packages.PackageRef[]) (name: string) : int =
-    let mutable at = -1
-    let mutable i = 0
-    while at < 0 && i < refs.Length do
-        if refs.[i].Name = name then at <- i
-        i <- i + 1
-    at
-
-/// True when `refs` holds internal package `name` with exactly `length` encoded
-/// bytes. Reads no blob.
-let private hasInternal (store: Packages.PackageStore) (refs: Packages.PackageRef[]) (name: string) (length: int) : bool =
-    let at = indexOfName refs name
-    if at < 0 || refs.[at].Version <> InternalVersion then false
+/// True when `refs` holds `pkg`, installed with exactly `length` encoded bytes.
+/// Reads no blob.
+let private hasMember (store: Packages.PackageStore) (refs: Packages.PackageRef[]) (pkg: Packages.PackageRef) (length: int) : bool =
+    if not (containsRef refs pkg) then false
     else
-        match Packages.releaseBlobLength store refs.[at] with
+        match Packages.releaseBlobLength store pkg with
         | Packages.Ok actual -> actual = length
         | Packages.Err _ -> false
 
-/// True when `refs` is exactly the root of this release. The expected names are
-/// distinct, so equal counts rule out additions. Reads no blob.
-let private exactRoot
+/// The internal package `name` in `refs`, or None if absent or of another version.
+let private internalRef (refs: Packages.PackageRef[]) (name: string) : Packages.PackageRef option =
+    let at = indexOfName refs name
+    if at < 0 || refs.[at].Version <> InternalVersion then None else Some refs.[at]
+
+/// The package of every EFI chunk in image order: as signed by a v2 index, or
+/// found in the root `refs` by its v1 name.
+let private orderedChunks (refs: Packages.PackageRef[]) (boot: BootRelease) : Packages.PackageRef[] option =
+    if boot.BootIndex.Length > 0 then Some (indexedChunks boot)
+    else
+        let chunks = Array.zeroCreate<Packages.PackageRef> (chunkCount boot.Length)
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < chunks.Length do
+            match internalRef refs (chunkName i) with
+            | None -> ok <- false
+            | Some pkg -> chunks.[i] <- pkg
+            i <- i + 1
+        if ok then Some chunks else None
+
+/// The package of every EFI chunk in image order if `refs` is exactly the root of
+/// this release, otherwise None. The expected names are distinct, so equal counts
+/// rule out additions. Reads no blob.
+let private rootChunks
     (store: Packages.PackageStore)
     (refs: Packages.PackageRef[])
     (evidence: Evidence)
     (boot: BootRelease)
     (packages: Release)
-    : bool =
-    let chunks = chunkCount boot.Length
-    let mutable ok = refs.Length = packages.Refs.Length + 1 + chunks
-    let mutable i = 0
-    while ok && i < packages.Refs.Length do
-        if not (containsRef refs packages.Refs.[i]) then ok <- false
-        else
-            match Packages.releaseBlobLength store packages.Refs.[i] with
-            | Packages.Ok length -> if length <> packages.Lengths.[i] then ok <- false
-            | Packages.Err _ -> ok <- false
-        i <- i + 1
-    if ok then ok <- hasInternal store refs MetaPackage (metaBytes evidence)
-    i <- 0
-    while ok && i < chunks do
-        let assets = assetBytes ChunkAsset (chunkLength boot.Length i)
-        let name = chunkName i
-        ok <- hasInternal store refs name (internalBytes name assets)
-        i <- i + 1
-    ok
+    : Packages.PackageRef[] option =
+    match internalRef refs MetaPackage with
+    | None -> None
+    | Some meta ->
+        match orderedChunks refs boot with
+        | None -> None
+        | Some chunks ->
+            let mutable ok = refs.Length = packages.Refs.Length + 1 + (distinctRefs chunks).Length
+            let mutable i = 0
+            while ok && i < packages.Refs.Length do
+                ok <- hasMember store refs packages.Refs.[i] packages.Lengths.[i]
+                i <- i + 1
+            if ok then ok <- hasMember store refs meta (metaBytes evidence)
+            i <- 0
+            while ok && i < chunks.Length do
+                ok <- hasMember store refs chunks.[i] (chunkBlobBytes chunks.[i].Name (chunkLength boot.Length i))
+                i <- i + 1
+            if ok then Some chunks else None
 
 /// Verify every signed package, and that its dependencies are signed too.
 let private packagesIntact (lease: Packages.ClosureGrant) (packages: Release) : bool =
@@ -943,17 +1166,19 @@ let private packagesIntact (lease: Packages.ClosureGrant) (packages: Release) : 
         i <- i + 1
     ok
 
-/// Stream the stored EFI image, one chunk at a time, against its signed digest.
-let private payloadIntact (lease: Packages.ClosureGrant) (boot: BootRelease) : bool =
+/// Stream the stored EFI image, one chunk at a time, against its signed digest and
+/// any signed index. Later reads then need only check each package digest.
+let private payloadIntact (lease: Packages.ClosureGrant) (boot: BootRelease) (chunks: Packages.PackageRef[]) : bool =
     let digest =
         sha256With (fun absorb ->
-            let chunks = chunkCount boot.Length
             let mutable ok = true
             let mutable i = 0
-            while ok && i < chunks do
-                match leasedChunk lease boot.Length i with
+            while ok && i < chunks.Length do
+                match leasedChunk lease chunks.[i] boot.Length i with
                 | None -> ok <- false
-                | Some data -> absorb data data.Length
+                | Some data ->
+                    if matchesIndex boot i data then absorb data data.Length
+                    else ok <- false
                 i <- i + 1
             ok)
     match digest with
@@ -973,30 +1198,33 @@ let private openRefs
     | Packages.Ok root ->
         let mutable keep = false
         try
-            match readEvidence (fun (path: string) (_: int) -> leasedAsset root MetaPackage path) with
+            match readEvidence (fun (path: string) (_: int) -> leasedMeta root path) with
             | None -> None
             | Some evidence ->
                 match authenticateEvidence target 0L verifyPackage verifyBoot evidence with
                 | None -> None
                 | Some (boot, packages) ->
-                    if not (exactRoot store refs evidence boot packages) then None
-                    elif not (packagesIntact root packages) || not (payloadIntact root boot) then None
-                    else
-                        match Packages.leaseRefs store packages.Refs with
-                        | Packages.Err _ -> None
-                        | Packages.Ok closure ->
-                            let opened : OsGeneration = {
-                                Owner = store
-                                Boot = boot
-                                RootRefs = refs
-                                RootLease = root
-                                PackageLease = closure
-                                IsOpen = true
-                                CachedIndex = -1
-                                CachedChunk = Array.zeroCreate<byte> 0
-                            }
-                            keep <- true
-                            Some opened
+                    match rootChunks store refs evidence boot packages with
+                    | None -> None
+                    | Some chunks ->
+                        if not (packagesIntact root packages) || not (payloadIntact root boot chunks) then None
+                        else
+                            match Packages.leaseRefs store packages.Refs with
+                            | Packages.Err _ -> None
+                            | Packages.Ok closure ->
+                                let opened : OsGeneration = {
+                                    Owner = store
+                                    Boot = boot
+                                    RootRefs = refs
+                                    ChunkRefs = chunks
+                                    RootLease = root
+                                    PackageLease = closure
+                                    IsOpen = true
+                                    CachedIndex = -1
+                                    CachedChunk = Array.zeroCreate<byte> 0
+                                }
+                                keep <- true
+                                Some opened
         finally
             if not keep then Packages.closeLease root
 
@@ -1036,11 +1264,13 @@ let retainGeneration
                 match authenticateEvidence target highWater verifyPackage verifyBoot evidence with
                 | None -> None
                 | Some (boot, packages) ->
-                    match Packages.beginImport store packages.Refs with
+                    // Pin every signed ref first, including chunks already installed.
+                    let indexed = indexedChunks boot
+                    match Packages.beginImport store (Array.append packages.Refs (distinctRefs indexed)) with
                     | Packages.Err _ -> None
                     | Packages.Ok pin ->
                         try
-                            match importGeneration store pin captured evidence boot packages with
+                            match importGeneration store pin captured evidence boot packages indexed with
                             | None -> None
                             | Some refs ->
                                 // Check what was stored exactly as a later open will.
@@ -1094,18 +1324,23 @@ let describeGeneration
                 | Packages.Err _ -> None
                 | Packages.Ok lease ->
                     try
-                        match readEvidence (fun (path: string) (_: int) -> leasedAsset lease MetaPackage path) with
+                        match readEvidence (fun (path: string) (_: int) -> leasedMeta lease path) with
                         | None -> None
                         | Some evidence ->
                             match authenticateEvidence target 0L verifyPackage verifyBoot evidence with
                             | None -> None
                             | Some (boot, packages) ->
-                                if exactRoot store refs evidence boot packages then Some boot else None
+                                match rootChunks store refs evidence boot packages with
+                                | None -> None
+                                | Some _ -> Some boot
                     finally
                         Packages.closeLease lease)
 
 /// Signed generation number, or 0 when closed.
 let generation (g: OsGeneration) : int64 = if g.IsOpen then g.Boot.Generation else 0L
+
+/// True when `os` is open and its boot envelope is v2, with a signed chunk index.
+let indexedGeneration (os: OsGeneration) : bool = os.IsOpen && os.Boot.BootIndex.Length > 0
 
 /// Lease of the signed packages only, or None when closed. closeGeneration
 /// revokes it.
@@ -1119,12 +1354,12 @@ let payloadLength (g: OsGeneration) : int = if g.IsOpen then g.Boot.Length else 
 let private sharedChunk (g: OsGeneration) (index: int) : byte[] option =
     if g.CachedIndex = index then
         // Reads no blob, but still requires a live lease.
-        match Packages.resolve g.RootLease (chunkName index) with
+        match Packages.resolveRef g.RootLease g.ChunkRefs.[index] with
         | Packages.Err _ -> None
         | Packages.Ok _ -> Some g.CachedChunk
     else
         dropCachedChunk g // so that at most one chunk is ever held
-        match leasedChunk g.RootLease g.Boot.Length index with
+        match leasedChunk g.RootLease g.ChunkRefs.[index] g.Boot.Length index with
         | None -> None
         | Some data ->
             // Closed during the read: neither keep nor deliver the bytes.
@@ -1167,7 +1402,7 @@ let readPayload (g: OsGeneration) (offset: int) (count: int) : byte[] option =
             let result =
                 // openAsset returns a fresh array, so an uncached whole chunk
                 // needs no copy. It is not cached, since the caller may change it.
-                if whole && g.CachedIndex <> index then leasedChunk g.RootLease g.Boot.Length index
+                if whole && g.CachedIndex <> index then leasedChunk g.RootLease g.ChunkRefs.[index] g.Boot.Length index
                 else copyPayload g offset count
             if g.IsOpen then result else None)
 
@@ -1182,6 +1417,7 @@ let generationRelease (g: OsGeneration) : BootRelease option =
             Digest = copyOf g.Boot.Digest
             Closure = copyOf g.Boot.Closure
             Manifest = copyOf g.Boot.Manifest
+            BootIndex = copyOf g.Boot.BootIndex
         }
         Some release
 

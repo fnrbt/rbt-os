@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Check that only the options for executables make a published package executable, and --desktop-art.
 
+Also check both versions of the boot envelope, the versions of packages, the signed app catalog, and how
+test_installed_boot.py validates its releases.
+
     python3 scripts/storage/test_publish_executable.py
 
 Needs .NET 10 and OpenSSL 3. Build output, throwaway keys and releases all live in temporary
@@ -10,9 +13,11 @@ never opened.
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
+import hashlib
 import io
 import itertools
 import os
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -20,6 +25,7 @@ import unittest
 import zlib
 
 import publish_desktop as desktop
+import test_installed_boot as installed
 
 DOTNET_RUN = ['dotnet', 'run', '--project', 'tools/package-release', '--']
 real_run = subprocess.run
@@ -32,7 +38,7 @@ def setUpModule():
     build = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(build.cleanup)
     real_run(['dotnet', 'build', 'tools/package-release/package-release.fsproj', '--artifacts-path', build.name,
-              '-o', f'{build.name}/host', '--nologo', '-v:q'], cwd=desktop.REPO, check=True)
+              '-o', f'{build.name}/host', '--nologo', '-v:q', '-m:1', '--disable-build-servers'], cwd=desktop.REPO, check=True)
     DLL = f'{build.name}/host/package-release.dll'
 
 
@@ -165,6 +171,51 @@ def package(name, entrypoints, filename, data, deps=(), provenance=0, version='2
     return header + payload, desktop.sha256(text('RBTPKG1') + payload)
 
 
+def content(data):
+    """The default version of a package made from `data`."""
+    return desktop.sha256(data)[:24]
+
+
+def app_entry(name, data, label, width, height, flags=0, version=None):
+    """A catalog entry, as a tuple in the order of its fields, for the app package holding `data`."""
+    version = content(data) if version is None else version
+    return name, version, package(name, ('app.rbo',), 'app.rbo', data, version=version)[1], label, width, height, flags
+
+
+def notes_entry(data, **options):
+    return app_entry('pkg-notes', data, 'Notes', 540, 380, **options)
+
+
+def catalog(*entries):
+    """Encode a catalog as SignedApps does, whether or not it is valid."""
+    def short(value):
+        return bytes([len(value)]) + value.encode()
+
+    return b'RBA1' + bytes([len(entries)]) + b''.join(
+        short(name) + short(version) + digest.encode() + short(label) + struct.pack('<HHB', width, height, flags)
+        for name, version, digest, label, width, height, flags in entries)
+
+
+def app_of(entry):
+    *fields, flags = entry
+    return desktop.App(*fields, bool(flags & 1), bool(flags & 2))
+
+
+def index_entry(chunk):
+    raw = hashlib.sha256(chunk).digest()
+    return raw + bytes.fromhex(package(f'rbt-os.boot.{raw[:26].hex()}', (), 'data', chunk, version='1')[1])
+
+
+def boot_envelope(manifest, image, version=2, index=None, length=None):
+    """Encode a boot.manifest. `index` replaces the right list of entries."""
+    if index is None:
+        chunks = [image[at:at + desktop.CHUNK] for at in range(0, len(image), desktop.CHUNK)]
+        index = [index_entry(chunk) for chunk in chunks] if version == 2 else []
+    return (b'RBT-BOOT:' + struct.pack('<I', version) + hashlib.sha256(manifest).digest()
+            + hashlib.sha256(image).digest() + struct.pack('<I', len(image) if length is None else length)
+            + b''.join(index))
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -193,6 +244,18 @@ class Fixture(unittest.TestCase):
         path.write_bytes(data)
         return path
 
+    def patch(self, patcher):
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def use_build(self):
+        """Make scripts run the build in the temporary directory, not the one in the checkout."""
+        def run(args, **options):
+            if args[:len(DOTNET_RUN)] == DOTNET_RUN:
+                args = ['dotnet', DLL, *args[len(DOTNET_RUN):]]
+            return real_run(args, **options)
+        self.patch(mock.patch.object(subprocess, 'run', run))
+
     def art(self, prism=PRISM):
         """Create a --desktop-art directory with this prism.rbta, or without one if it is None."""
         directory = Path(tempfile.mkdtemp(dir=self.root))
@@ -204,15 +267,17 @@ class Fixture(unittest.TestCase):
 
 
 class PackageReleaseTest(Fixture):
-    """tools/package-release publish-boot."""
+    """tools/package-release publish-boot, with --legacy-boot unless `indexed`."""
 
-    def cli(self, *rest, generation='7', command='publish-boot'):
+    def cli(self, *rest, generation='7', command='publish-boot', indexed=False, image=efi(0)):
         self.out = Path(tempfile.mkdtemp(dir=self.root)) / 'release'
         keys = [self.keys / 'package.pem']
-        image = []
+        contents, image = image, []
         if command == 'publish-boot':
             keys.append(self.keys / 'boot.pem')
-            image.append(self.file('desktop.efi', efi(0)))
+            image.append(self.file('desktop.efi', contents))
+            if not indexed:
+                image.append('--legacy-boot')
         args = ['dotnet', DLL, command, self.out, *keys, desktop.TARGET, generation, *image, *rest]
         return real_run(list(map(str, args)), capture_output=True, text=True)
 
@@ -232,6 +297,44 @@ class PackageReleaseTest(Fixture):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(message, result.stderr)
         self.assertFalse(self.out.exists(), 'a refused release wrote files')
+
+    def release(self, *rest, **options):
+        """Publish; return the fully verified release."""
+        result = self.cli(*rest, **options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with mock.patch.object(desktop, 'KEYS', self.keys):
+            return desktop.Release(self.out, 7)
+
+    def test_envelopes(self):
+        image = bytes(2 * desktop.CHUNK) + efi(1)  # Two equal chunks, then a short one.
+        for indexed in (False, True):
+            with self.subTest(indexed=indexed):
+                release = self.release('--userspace', self.inputs['--userspace'], indexed=indexed, image=image)
+                self.assertEqual(release.indexed, indexed)
+                manifest = (self.out / 'manifest').read_bytes()
+                self.assertEqual((self.out / 'boot.manifest').read_bytes(),
+                                 boot_envelope(manifest, image, version=2 if indexed else 1))
+                version = content(userspace()) if indexed else '7'
+                digest = package('rbt-init', ('init.rbu',), 'init.rbu', userspace(), version=version)[1]
+                self.assertEqual(release.refs, {'rbt-init': (version, digest)})
+                self.assertEqual(release.apps, [])
+
+    def test_indexed_apps(self):
+        zeta, alpha = bundle((30, 4, 5)), bundle((40, 4, 5))
+        release = self.release(
+            '--package-version', 'zeta:2.1-rc:1', '--app', f"zeta:Zeta:320:240:mono+render:{self.file('z:1', zeta)}",
+            '--notes-rbo', self.inputs['--notes-rbo'], '--app', f"Alpha:A & b:1280:800:sans:{self.file('a', alpha)}",
+            '--package-version', 'pkg-notes:3', f'policy:1.0:{self.policy}', indexed=True)
+        entries = [app_entry('zeta', zeta, 'Zeta', 320, 240, 3, '2.1-rc:1'),
+                   app_entry('Alpha', alpha, 'A & b', 1280, 800), notes_entry(bundle(), version='3')]
+        data = catalog(*entries)
+        self.assertEqual(release.apps, [app_of(entry) for entry in entries])
+        self.assertEqual(release.assets['rbt-apps'], ('apps.bin', desktop.sha256(data), False))
+        self.assertEqual(release.refs, {
+            **{name: (version, digest) for name, version, digest, *_ in entries},
+            'policy': ('1.0', package('policy', (), 'policy.rbo', self.policy.read_bytes(), version='1.0')[1]),
+            'rbt-apps': (content(data), package('rbt-apps', (), 'apps.bin', data, version=content(data))[1])})
+        self.refused('--app', f'one:One:400:300:mono:{self.policy}', message='cannot be used with')
 
     def test_one_executable(self):
         # The version is the canonical decimal generation, not the argument's text.
@@ -429,6 +532,197 @@ class ParsePackageTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'bad manifest entry'):
                     desktop.parse_manifest(manifest(name, limit + 1), 2)
 
+    def test_manifest_versions(self):
+        def manifest(name, version, length=100):
+            return b''.join((b'RBT-RELEASE:', struct.pack('<Iq', 1, 2), b'\x0b', desktop.TARGET.encode(),
+                             struct.pack('<I', 1), bytes([len(name)]), name.encode(),
+                             bytes([len(version)]), version.encode(), b'0' * 64, struct.pack('<I', length)))
+        for version in ('2', '1.4.0-rc.1+b7', 'a:b', '~' * 32):
+            self.assertEqual(desktop.parse_packages(manifest('other', version), 2, indexed=True),
+                             [desktop.Package('other', version, '0' * 64, 100)])
+        for name, version in (('other', ''), ('other', '1/2'), ('other', '1\\2'), ('other', '1 2'), ('other', '1\n'),
+                              ('other', '1' * 33), ('rbt-os.meta', '1'), ('..', '1')):
+            with self.subTest(name, version=version), self.assertRaisesRegex(RuntimeError, 'bad manifest entry'):
+                desktop.parse_packages(manifest(name, version), 2, indexed=True)
+        with self.assertRaisesRegex(RuntimeError, 'bad manifest entry'):  # Version 1 stays strict.
+            desktop.parse_manifest(manifest('other', '1.0'), 2)
+        # Any name an app can have may need the larger limit; read_packages then holds it to its role.
+        for name, mib in (('other', 9), ('pkg-notes', 2), ('rbt-init', 2), ('rbt-apps', 2), ('o.ther', 2)):
+            with self.subTest(name):
+                desktop.parse_packages(manifest(name, '1', mib << 20), 2, indexed=True)
+                with self.assertRaisesRegex(RuntimeError, 'bad manifest entry'):
+                    desktop.parse_packages(manifest(name, '1', (mib << 20) + 1), 2, indexed=True)
+
+    def test_package_digest(self):
+        for executable in (False, True):
+            self.assertEqual(desktop.package_digest('a', '1.0', 'x', b'data', executable),
+                             package('a', ('x',) if executable else (), 'x', b'data', version='1.0')[1])
+
+
+class EnvelopeTest(unittest.TestCase):
+    """publish_desktop.parse_envelope and check_image, on envelopes of both versions."""
+
+    MANIFEST = b'manifest'
+    IMAGE = bytes(2 * desktop.CHUNK) + b'tail'
+
+    def parse(self, data):
+        return desktop.parse_envelope(data, self.MANIFEST, 'g2')
+
+    def check(self, data, image=IMAGE):
+        desktop.check_image(self.parse(data), lambda i: image[i * desktop.CHUNK:(i + 1) * desktop.CHUNK], 'g2')
+
+    def test_accepted(self):
+        for version, size in ((1, 81), (2, 81 + 3 * 64)):
+            data = boot_envelope(self.MANIFEST, self.IMAGE, version)
+            self.assertEqual(len(data), size)
+            self.assertEqual(self.parse(data).indexed, version == 2)
+            self.check(data)
+
+    def test_refused(self):
+        def envelope(**options):
+            return boot_envelope(self.MANIFEST, self.IMAGE, **options)
+
+        full, tail = index_entry(bytes(desktop.CHUNK)), index_entry(b'tail')
+        other = index_entry(b'other')
+        for label, data in {
+            'empty': b'',
+            'magic': b'X' + envelope()[1:],
+            'version 0': envelope(version=0),
+            'version 3': envelope(version=3),
+            'truncated v1': envelope(version=1)[:-1],
+            'trailing v1': envelope(version=1) + b'\0',
+            'v1 with an index': envelope(version=1, index=[full, full, tail]),
+            'v2 without an index': envelope(index=[]),
+            'truncated index': envelope()[:-1],
+            'missing entry': envelope(index=[full, full]),
+            'extra entry': envelope(index=[full, full, tail, other]),
+            'no image': envelope(length=0),
+            'large image': envelope(length=desktop.MAX_EFI + 1),
+            'other manifest': boot_envelope(b'other', self.IMAGE),
+            'one name, two packages': envelope(index=[full, full[:32] + other[32:], tail]),
+            'one package, two names': envelope(index=[full, other[:32] + full[32:], tail]),
+            'one entry, two lengths': envelope(index=[full, other, full]),
+        }.items():
+            with self.subTest(label), self.assertRaises(RuntimeError):
+                self.parse(data)
+
+    def test_wrong_image(self):
+        full, tail, other = index_entry(bytes(desktop.CHUNK)), index_entry(b'tail'), index_entry(b'other')
+        for label, last in {'chunk': other, 'raw digest': other[:32] + tail[32:],
+                            'package digest': tail[:32] + other[32:]}.items():
+            with self.subTest(label), self.assertRaisesRegex(RuntimeError, 'does not match its index entry'):
+                self.check(boot_envelope(self.MANIFEST, self.IMAGE, index=[full, full, last]))
+        for version in (1, 2):
+            data = boot_envelope(self.MANIFEST, self.IMAGE, version)
+            for image in (self.IMAGE[:-1], self.IMAGE[:-1] + b'x', b'x' + self.IMAGE[1:]):
+                with self.subTest(version), self.assertRaises(RuntimeError):
+                    self.check(data, image)
+
+
+class CatalogTest(unittest.TestCase):
+    """The app catalog, alone and against the packages of a release."""
+
+    ONE, TWO = bundle((10, 4, 5)), bundle((20, 4, 5))
+
+    def setUp(self):
+        self.one = app_entry('one', self.ONE, 'One', 240, 180, 1)
+        self.two = app_entry('two', self.TWO, 'Two', 1280, 800, 2, '0.1')
+        self.notes = notes_entry(bundle())
+
+    def test_codec(self):
+        for entries in ([self.one], [self.one, self.two, self.notes], [self.two, self.one]):
+            data, apps = catalog(*entries), [app_of(entry) for entry in entries]
+            self.assertEqual(desktop.decode_catalog(data), apps)
+            self.assertEqual(desktop.encode_catalog(apps), data)
+        digests = set()
+        for flags in range(4):
+            data = catalog((*self.one[:-1], flags))
+            app, = desktop.decode_catalog(data)
+            self.assertEqual((app.mono, app.render), (bool(flags & 1), bool(flags & 2)))
+            digests.add(desktop.sha256(data))
+        self.assertEqual(len(digests), 4)
+
+    def test_bad_catalogs(self):
+        good, name, version, digest = catalog(self.one, self.two), *self.one[:3]
+        cases = {'empty': b'', 'magic': b'RBA2' + good[4:], 'truncated': good[:-1], 'trailing': good + b'\0',
+                 'no apps': catalog(), 'duplicate': catalog(self.one, self.one),
+                 'seven apps': catalog(*((f'a{i}', *self.one[1:]) for i in range(7)))}
+        for flags in (4, 7, 0x80, 0xFF):
+            cases[f'flags {flags}'] = catalog((*self.one[:-1], flags))
+        for bad in ('', '-a', '_a', 'a.b', 'rbt-one', 'a' * 57):
+            cases[f'id {bad}'] = catalog((bad, *self.one[1:]))
+        for bad in ('', 'a:b', 'a\n', 'a' * 33):
+            cases[f'label {bad!r}'] = catalog((name, version, digest, bad, 400, 300, 0))
+        for size in ((239, 300), (1281, 300), (400, 179), (400, 801)):
+            cases[f'size {size}'] = catalog((name, version, digest, 'One', *size, 0))
+        cases['version'] = catalog((name, '1/2', *self.one[2:]))
+        cases['digest'] = catalog((name, version, 'A' * 64, *self.one[3:]))
+        for label, data in cases.items():
+            with self.subTest(label), self.assertRaises((RuntimeError, ValueError)):
+                desktop.decode_catalog(data)
+
+    def read(self, *parts, indexed=True):
+        """Read a release of these parts: name, entrypoints, file name, contents and version."""
+        packages, blobs = [], {}
+        for name, entrypoints, filename, data, version in sorted(parts):
+            blobs[name], digest = package(name, entrypoints, filename, data, version=version)
+            packages.append(desktop.Package(name, version, digest, len(blobs[name])))
+        return desktop.read_packages(packages, lambda found: blobs[found.name], indexed)
+
+    def test_release(self):
+        def app(entry, data):
+            return entry[0], ('app.rbo',), 'app.rbo', data, entry[1]
+
+        def listing(*entries, **changes):
+            data = catalog(*entries)
+            part = dict(name='rbt-apps', entrypoints=(), filename='apps.bin', data=data, version=content(data))
+            return tuple((part | changes).values())
+
+        one, two, notes = app(self.one, self.ONE), app(self.two, self.TWO), app(self.notes, bundle())
+        plain = ('plain', (), 'x.rbo', b'x', '1.0')
+        entries = self.two, self.one, self.notes
+        assets, apps = self.read(one, two, notes, plain, listing(*entries))
+        self.assertEqual(apps, [app_of(entry) for entry in entries])
+        self.assertEqual({name for name, (_, _, executable) in assets.items() if executable}, {'one', 'two', 'pkg-notes'})
+        self.assertEqual(self.read(plain), ({'plain': ('x.rbo', desktop.sha256(b'x'), False)}, []))
+
+        def as_notes(**changes):
+            fields = dict(label='Notes', width=540, height=380, flags=0) | changes
+            return *self.notes[:3], *fields.values()
+
+        for label, parts in {
+            'app without a catalog': [one],
+            'Notes without a catalog': [notes],
+            'app not listed': [one, two, listing(self.one)],
+            'Notes not listed': [one, notes, listing(self.one)],
+            'listed but absent': [one, listing(self.one, self.two)],
+            'listed but plain': [(*one[:1], (), *one[2:]), listing(self.one)],
+            'plain with its exact ref listed': [plain, listing(
+                ('plain', '1.0', package('plain', (), 'x.rbo', b'x', version='1.0')[1], 'Plain', 400, 300, 0))],
+            'other version': [one, listing(app_entry('one', self.ONE, 'One', 240, 180, 1, 'other'))],
+            'other contents': [one, listing(app_entry('one', self.TWO, 'One', 240, 180, 1, self.one[1]))],
+            'other app under its digest': [one, two, listing(self.one, (*self.two[:2], self.one[2], *self.two[3:]))],
+            'Notes first': [one, notes, listing(self.notes, self.one)],
+            'Notes label': [notes, listing(as_notes(label='Other'))],
+            'Notes size': [notes, listing(as_notes(width=541))],
+            'Notes render': [notes, listing(as_notes(flags=2))],
+            'catalog version': [one, listing(self.one, version='1')],
+            'catalog entrypoint': [one, listing(self.one, entrypoints=('apps.bin',))],
+            'catalog path': [one, listing(self.one, filename='Apps.bin')],
+            'plain package as catalog': [listing(self.one, filename='x.rbo')],
+        }.items():
+            with self.subTest(label), self.assertRaises(RuntimeError):
+                self.read(*parts)
+        # A listed package must be an app, whatever else is signed.
+        image = ('one', ('app.rbo',), 'app.rbo', COMPOSITOR, '1')
+        with self.assertRaisesRegex(RuntimeError, 'not an RBP1 file'):
+            self.read(image, listing(app_entry('one', COMPOSITOR, 'One', 400, 300, version='1')))
+        # Version 1 has no catalog, so it neither needs nor accepts one.
+        self.assertEqual(self.read(notes, indexed=False)[1], [])
+        for parts in ([one], [one, listing(self.one)], [notes, listing(self.notes)]):
+            with self.assertRaises(RuntimeError):
+                self.read(*parts, indexed=False)
+
 
 class PublishDesktopTest(Fixture):
     """publish_desktop.py, with its fixed paths in the temporary directory."""
@@ -436,19 +730,10 @@ class PublishDesktopTest(Fixture):
     def setUp(self):
         super().setUp()
         releases = self.root / 'releases'
-        patch = mock.patch.multiple(
+        self.patch(mock.patch.multiple(
             desktop, SHARE=self.root, KEYS=self.keys, RELEASES=releases, GENERATIONS=releases / 'generations',
-            CURRENT=releases / 'current', BOOTSTRAP=self.root / 'bootstrap.sha256')
-        patch.start()
-        self.addCleanup(patch.stop)
-
-        def run(args, **options):  # Use the build in the temporary directory, not the one in the checkout.
-            if args[:len(DOTNET_RUN)] == DOTNET_RUN:
-                args = ['dotnet', DLL, *args[len(DOTNET_RUN):]]
-            return real_run(args, **options)
-        patch = mock.patch.object(subprocess, 'run', run)
-        patch.start()
-        self.addCleanup(patch.stop)
+            CURRENT=releases / 'current', BOOTSTRAP=self.root / 'bootstrap.sha256'))
+        self.use_build()
 
     def main(self, *args):
         """Run the command line; return its output, or raise SystemExit."""
@@ -458,8 +743,9 @@ class PublishDesktopTest(Fixture):
             desktop.main()
         return output.getvalue()
 
-    def publish(self, generation, *args):
-        image = self.file(f'{generation}.efi', efi(generation))
+    def publish(self, generation, *args, tag=None):
+        """Publish with an EFI of its own, or with that of generation `tag`."""
+        image = self.file(f'{generation}.efi', efi(generation if tag is None else tag))
         bootstrap = ['--bootstrap-sha256', '0' * 64] if generation == 2 else []
         return self.main('publish', generation, image, '--sha256', desktop.sha256(image.read_bytes()),
                          *bootstrap, *args)
@@ -474,7 +760,16 @@ class PublishDesktopTest(Fixture):
             self.assertIn(code, str(caught.exception.code))
         self.assertFalse(os.path.lexists(desktop.CURRENT))
 
+    def release(self, generation):
+        return desktop.Release(desktop.GENERATIONS / str(generation), generation)
+
     def test_publish_and_verify(self):
+        self.publish_and_verify(legacy=False)
+
+    def test_publish_and_verify_legacy(self):
+        self.publish_and_verify(legacy=True)
+
+    def publish_and_verify(self, legacy):
         app = self.file('app.rbo', bundle())
         policy = ['--asset', f'policy:{self.policy}']
         plain = {'policy': ('policy.rbo', desktop.sha256(self.policy.read_bytes()), False)}
@@ -489,12 +784,152 @@ class PublishDesktopTest(Fixture):
         releases.append(([*policy, *(arg for kind in KINDS for arg in ('--asset', f'{kind[1]}:{app}'))],
                          plain | {kind[1]: ('app.rbo', desktop.sha256(bundle()), False) for kind in KINDS}, ''))
         for generation, (args, assets, suffix) in enumerate(releases, 2):
+            apps = []
+            if legacy:
+                args = ['--legacy-boot', *args]
+            elif assets.get('pkg-notes', (None, None, False))[2]:
+                apps = [app_of(notes_entry(bundle()))]
+                listed = catalog(notes_entry(bundle()))
+                assets = assets | {'rbt-apps': ('apps.bin', desktop.sha256(listed), False)}
             line = (f'generation={generation} packages={len(assets)} '
                     f'efi={desktop.sha256(efi(generation))}{suffix}\n')
             self.assertEqual(self.publish(generation, *args), f'published {line}')
             self.assertEqual(self.main('verify', generation), f'verified {line}')
-            release = desktop.Release(desktop.GENERATIONS / str(generation), generation)
-            self.assertEqual(release.assets, assets)
+            release = self.release(generation)
+            self.assertEqual((release.assets, release.apps, release.indexed), (assets, apps, not legacy))
+            self.assertEqual({name: version for name, (version, _) in release.refs.items()},
+                             {name: str(generation) if legacy else digest[:24]
+                              for name, (_, digest, _) in assets.items()})
+
+    def test_apps_and_versions(self):
+        folder = self.root / 'a:b'
+        folder.mkdir()
+        zeta, alpha = bundle((30, 4, 5)), bundle((1, 1, desktop.MAX_OBJECT), b'RBP1')  # Over 2 MiB.
+        files = {folder / 'zeta:1.rbo': zeta, folder / 'alpha.rbo': alpha, folder / 'policy.rbo': self.policy.read_bytes()}
+        for path, data in files.items():
+            path.write_bytes(data)
+        zeta_file, alpha_file, policy_file = files
+        args = ['--app', f'zeta:Zeta:320:240:mono+render:{zeta_file}', '--notes-rbo', self.inputs['--notes-rbo'],
+                '--package-version', 'zeta:2.1-rc:1', '--app', f'Alpha_2:Alpha & co:1280:800:sans+render:{alpha_file}',
+                '--asset', f'policy:{policy_file}', '--package-version', 'policy:1.0']
+        entries = [app_entry('zeta', zeta, 'Zeta', 320, 240, 3, '2.1-rc:1'),
+                   app_entry('Alpha_2', alpha, 'Alpha & co', 1280, 800, 2), notes_entry(bundle())]
+        data = catalog(*entries)
+        self.assertIn(' packages=5 ', self.publish(2, *args))
+        self.assertIn(' packages=5 ', self.main('verify', 2))
+        first = self.release(2)
+        self.assertEqual(first.apps, [app_of(entry) for entry in entries])
+        self.assertEqual(first.refs, {
+            **{name: (version, digest) for name, version, digest, *_ in entries},
+            'policy': ('1.0', package('policy', (), 'policy.rbo', self.policy.read_bytes(), version='1.0')[1]),
+            'rbt-apps': (content(data), package('rbt-apps', (), 'apps.bin', data, version=content(data))[1])})
+        for path, original in files.items():
+            self.assertTrue(path.read_bytes() == original, f'{path} changed')
+
+        # Order and a render request change the catalog and nothing else.
+        plain = [arg.replace('mono+render', 'mono') if isinstance(arg, str) else arg for arg in args]
+        self.publish(3, *plain, tag=2)
+        self.publish(4, *args[6:8], *args[:6], *args[8:], tag=2)
+        for generation, order in ((3, ['zeta', 'Alpha_2', 'pkg-notes']), (4, ['Alpha_2', 'zeta', 'pkg-notes'])):
+            release = self.release(generation)
+            self.assertEqual([app.name for app in release.apps], order)
+            self.assertEqual({name for name in first.refs if first.refs[name] != release.refs[name]}, {'rbt-apps'})
+        self.assertFalse(self.release(3).apps[0].render)
+
+    def test_repeated_efi(self):
+        def fails(message, generation, *args):
+            with self.assertRaises(SystemExit) as caught:
+                self.publish(generation, *args, tag=2)
+            self.assertIn(message, str(caught.exception.code))
+            self.assertEqual(desktop.current_generation(), generation - 1)
+
+        policy, notes = ['--asset', f'policy:{self.policy}'], ['--notes-rbo', self.inputs['--notes-rbo']]
+        self.publish(2, *policy)
+        fails('generation 2 already has this EFI and these packages', 3, *policy)
+        fails('generation 2 already has this EFI', 3, '--legacy-boot', *notes)
+        self.publish(3, *policy, *notes, tag=2)
+        fails('generation 2 already has this EFI and these packages', 4, *policy)
+        fails('generation 3 already has this EFI and these packages', 4, *notes, *policy)
+        self.publish(4, *policy, '--package-version', 'policy:2', tag=2)
+        self.publish(5, '--legacy-boot', *policy)  # The other version may follow, with an EFI of its own.
+        self.assertFalse(self.release(5).indexed)
+
+    def test_bootstrap_efi(self):
+        image = self.file('bootstrap.efi', efi(9))
+        digest = desktop.sha256(image.read_bytes())
+        for mode in ([], ['--legacy-boot']):
+            with self.assertRaises(SystemExit) as caught:
+                self.main('publish', 2, image, '--sha256', digest, '--bootstrap-sha256', digest, *mode,
+                          '--asset', f'policy:{self.policy}')
+            self.assertIn('bootstrap generation already has this EFI', str(caught.exception.code))
+
+    def test_tampered(self):
+        """Every signed file, object and chunk is covered by verify."""
+        self.publish(2, '--notes-rbo', self.inputs['--notes-rbo'])
+        root = desktop.GENERATIONS / '2'
+        paths = [root / name for name in ('manifest', 'manifest.sig', 'boot.manifest', 'boot.sig', 'boot/0')]
+        for path in paths + sorted((root / 'objects').iterdir()):
+            data = path.read_bytes()
+            for label, bad in {'changed': data[:-1] + bytes([data[-1] ^ 1]), 'longer': data + b'\0'}.items():
+                with self.subTest(path.relative_to(root), label=label):
+                    path.write_bytes(bad)
+                    with self.assertRaises(SystemExit) as caught:
+                        self.main('verify', 2)
+                    self.assertIn('error: ', str(caught.exception.code))
+            path.write_bytes(data)
+        self.main('verify', 2)
+
+    def test_bad_apps(self):
+        path = self.file('app.rbo', bundle())
+
+        def app(name='one', fields='One:400:300:mono'):
+            return ['--app', f'{name}:{fields}:{path}']
+
+        for message, args in (
+                ('expected ID:LABEL', ['--app', f'one:400:300:mono:{path}']),
+                ('expected ID:LABEL', ['--app', 'one:One:400:300:mono:']),
+                ('published by --notes-rbo', app('pkg-notes')),
+                ('reserved app ID', app('rbt-init')),
+                ('reserved app ID', app('')),
+                ('reserved app ID', app('o.ne')),
+                ('invalid app label', app(fields=':400:300:mono')),
+                ('invalid app label', app(fields='a' * 33 + ':400:300:mono')),
+                ('invalid app size', app(fields='One:239:300:mono')),
+                ('invalid app size', app(fields='One:400:801:mono')),
+                ('invalid app size', app(fields='One:+400:300:mono')),
+                *(('app font must be', app(fields=f'One:400:300:{font}'))
+                  for font in ('', 'serif', 'render', '+render', 'mono+render+render', 'sans+gpu', 'Mono')),
+                ('duplicate app ID', app() + app()),
+                ('both name one', app() + ['--asset', f'one:{self.policy}']),
+                ('more than 6 apps', sum((app(f'a{i}') for i in range(7)), [])),
+                ('more than 6 apps', sum((app(f'a{i}') for i in range(6)), ['--notes-rbo', path])),
+                ('reserved', ['--asset', f'rbt-apps:{self.policy}']),
+                ('reserved', ['--asset', f'rbt-os.meta:{self.policy}']),
+                ('No such file', ['--app', f'one:One:400:300:mono:{self.root}/absent'])):
+            with self.subTest(args=args):
+                self.refused(message, *args)
+        self.refused(2, '--app')
+        for label, data in bad_bundles(b'RBP1', b'RMC1').items():
+            with self.subTest(label):
+                self.refused('RBP1', '--app', f"one:One:400:300:mono:{self.file('bad', data)}")
+        large = self.file('large', bytes(desktop.MAX_APP + 1))
+        self.refused('size is not in', '--app', f'one:One:400:300:mono:{large}')
+
+    def test_bad_versions(self):
+        policy = ['--asset', f'policy:{self.policy}']
+        for message, versions in (
+                ('expected NAME:VERSION', ['policy']), ('expected NAME:VERSION', ['policy:']),
+                ('expected NAME:VERSION', ['policy:1/2']), ('expected NAME:VERSION', ['policy:' + '1' * 33]),
+                ('only once for policy', ['policy:1', 'policy:1']),
+                ('no option given here', ['pkg-notes:1']), ('no option given here', ['rbt-apps:1']),
+                ('cannot hold a colon', ['policy:1:2'])):
+            with self.subTest(versions=versions):
+                self.refused(message, *policy, *(arg for version in versions for arg in ('--package-version', version)))
+        self.refused('no option given here', '--notes-rbo', self.inputs['--notes-rbo'], '--package-version', 'rbt-apps:1')
+        self.refused(2, *policy, '--package-version')
+        self.refused(2, *policy, '--legacy-boot', '--legacy-boot')
+        self.refused(2, *policy, '--legacy-boot', '--package-version', 'policy:1')
+        self.refused(2, '--legacy-boot', '--app', f"one:One:400:300:mono:{self.inputs['--notes-rbo']}")
 
     def test_large_compositor(self):
         path = self.file('large.rmc', LARGE_COMPOSITOR)
@@ -547,6 +982,97 @@ class PublishDesktopTest(Fixture):
             with self.subTest(option, label='size'):
                 large = self.file('large', bytes(desktop.EXECUTABLES[name].max_file + 1))
                 self.refused('size is not in', option, large)
+
+
+class InstalledFixtureTest(Fixture):
+    """How test_installed_boot.py publishes and validates its releases. Nothing is booted."""
+
+    def setUp(self):
+        super().setUp()
+        self.use_build()
+        self.image = self.file('desktop.efi', bytes(2 * desktop.CHUNK) + efi(1))
+
+    def fixture(self):
+        out = Path(tempfile.mkdtemp(dir=self.root))
+        for role in desktop.ROLES:
+            shutil.copyfile(self.keys / f'{role}.pub', out / f'{role}.pub')
+        return out
+
+    def publish(self, out, generation, *extra, version=None, userspace_file=None, indexed=True):
+        args = ['--notes-rbo', self.inputs['--notes-rbo'],
+                '--userspace', userspace_file or self.inputs['--userspace'], *extra]
+        if indexed:
+            args += ['--package-version', f'pkg-notes:{version or generation}']
+        return installed.publish(out, self.keys, generation, self.image, *args, indexed=indexed)
+
+    def app(self, label='One', font='mono+render'):
+        return '--app', f"one:{label}:400:300:{font}:{self.inputs['--notes-rbo']}"
+
+    def test_generations(self):
+        out = self.fixture()
+        first, second = (self.publish(out, generation, *self.app()) for generation in (1, 2))
+        loaded = installed.load_generations(out)
+        self.assertEqual((loaded.generation, loaded.indexed, loaded.closure), (1, True, first.closure))
+        ours, theirs = installed.package_objects(first), installed.package_objects(second)
+        self.assertEqual(ours.keys(), {'one', 'pkg-notes', 'rbt-apps', 'rbt-init'})
+        self.assertEqual({name for name in ours if ours[name] != theirs[name]}, {'pkg-notes', 'rbt-apps'})
+        _, apps = installed.load_packages(second)
+        self.assertEqual(apps, [app_of(app_entry('one', bundle(), 'One', 400, 300, 3)),
+                                app_of(notes_entry(bundle(), version='2'))])
+
+    def test_explicit_notes_version(self):
+        out = self.fixture()
+        for generation in (1, 2):
+            self.publish(out, generation, version='1.5')
+        packages = installed.release_packages(installed.load_generations(out))
+        self.assertEqual({package.name: package.version for package in packages}['pkg-notes'], '1.5')
+
+    def test_other_differences(self):
+        other = self.file('other.rbu', userspace(code=10))
+        for label, first, second in (
+                ('userspace', {}, dict(userspace_file=other)),
+                ('app label', dict(extra=self.app()), dict(extra=self.app(label='Two'))),
+                ('app render', dict(extra=self.app()), dict(extra=self.app(font='mono'))),
+                ('app only in g2', {}, dict(extra=self.app())),
+                ('unexpected package', *[dict(extra=(f'policy:1:{self.policy}',))] * 2),
+                ('envelope', {}, dict(indexed=False))):
+            with self.subTest(label):
+                out = self.fixture()
+                for generation, options in ((1, first), (2, second)):
+                    options = dict(options)
+                    self.publish(out, generation, *options.pop('extra', ()), **options)
+                with self.assertRaises(RuntimeError):
+                    installed.load_generations(out)
+
+    def test_legacy(self):
+        out = self.fixture()
+        for generation in (1, 2):
+            release = self.publish(out, generation, indexed=False)
+            self.assertFalse(release.indexed)
+            self.assertEqual({package.version for package in installed.release_packages(release)}, {str(generation)})
+        self.assertEqual(installed.package_objects(installed.load_generations(out)).keys(), {'pkg-notes', 'rbt-init'})
+
+    def test_tampered(self):
+        for indexed in (False, True):
+            out = self.fixture()
+            self.publish(out, 1, indexed=indexed)
+            root = out / 'g1'
+            for name, message in (('manifest', 'bad signature'), ('manifest.sig', 'bad signature'),
+                                  ('boot.manifest', 'bad signature'), ('boot.sig', 'bad signature'),
+                                  ('boot/1', 'does not match its index entry' if indexed else 'do not match')):
+                with self.subTest(name, indexed=indexed):
+                    data = (root / name).read_bytes()
+                    (root / name).write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        installed.BootRelease(root, 1)
+                    (root / name).write_bytes(data)
+            installed.BootRelease(root, 1)
+            with self.assertRaisesRegex(RuntimeError, 'wrong boot release'):
+                installed.BootRelease(root, 2)
+            for role, other in (('package', 'boot'), ('boot', 'package')):  # Swapped, not equal, keys.
+                shutil.copyfile(self.keys / f'{role}.pub', out / f'{other}.pub')
+            with self.assertRaisesRegex(RuntimeError, 'bad signature'):
+                installed.BootRelease(root, 1)
 
 
 if __name__ == '__main__':

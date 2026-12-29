@@ -287,6 +287,7 @@ services/storage/block_lease.fs
 services/storage/block_pool.fs
 services/storage/block_provider.fs
 user/packages/packages.fs
+user/packages/SignedApps.fs
 user/packages/package_release.fs
 user/packages/GenerationPackages.fs
 # screen recording (track E): encoder protocol, H.264 backends, capture stub, encoder service, MP4, recorder

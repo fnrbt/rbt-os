@@ -1,8 +1,8 @@
 module GenerationRead
 
-// Lends the userspace image of an open OS generation, and its Notes and
-// compositor bundles and desktop paintings if there are any, over one Wire
-// connection.
+// Lends the userspace image of an open OS generation, and its authorized apps
+// with their catalog, compositor bundle, desktop paintings and font pack if there
+// are any, over one Wire connection.
 //
 // A Server belongs to the proc that opened it and never leaves its heap. The
 // launcher in that same proc bridges the port into a process or VM. Whoever owns
@@ -13,7 +13,8 @@ module GenerationRead
 // malformed, out of turn or from another peer closes the connection. What a
 // client receives is data: nothing here seals or mints code.
 
-// Userspace and Notes. The compositor may be up to CompositImage.maxBytes.
+// Userspace. Apps may be up to SignedApps.maxAppBytes, and the compositor up to
+// CompositImage.maxBytes.
 [<Literal>]
 let private MaxAssetBytes = 2097152
 
@@ -28,8 +29,6 @@ let private UserspacePackage = "rbt-init"
 let private UserspaceAsset = "init.rbu"
 [<Literal>]
 let private NotesPackage = "pkg-notes"
-[<Literal>]
-let private NotesAsset = "app.rbo"
 [<Literal>]
 let private CompositorPackage = "rbt-compositor"
 [<Literal>]
@@ -46,6 +45,18 @@ let private paintings : (string * string)[] =
 [<Literal>]
 let private PaintingBytes = 4096000
 
+/// The only other data ever lent: the desktop's RBTF font pack.
+[<Literal>]
+let private FontPackage = "rbt-fonts"
+[<Literal>]
+let private FontAsset = "fonts.rbtf"
+/// The smallest pack: its header and one face, with a one-letter family.
+[<Literal>]
+let private MinFontPackBytes = 37
+/// GuestDesktop budgets pages for a pack of this size.
+[<Literal>]
+let private MaxFontPackBytes = 1572864
+
 /// Every envelope starts with four little-endian int32 words.
 [<Literal>]
 let private HeaderBytes = 16
@@ -54,7 +65,7 @@ let private UserspaceMagic = 0x31554252 // "RBU1"
 [<Literal>]
 let private UserspaceVersion = 1
 [<Literal>]
-let private NotesMagic = 0x31504252 // "RBP1"
+let private AppMagic = 0x31504252 // "RBP1"
 [<Literal>]
 let private CompositorMagic = 0x31434D52 // "RMC1"
 
@@ -209,17 +220,36 @@ let private paintingScopes (os: InstalledDeployment.OsGeneration) : GenerationPa
         | _ -> ()
     scopes
 
+/// The scope of the font pack, which is as optional as a painting.
+let private fontScope (os: InstalledDeployment.OsGeneration) : GenerationPackages.PackageScope[] =
+    let found = try GenerationLoader.fontPackRef os with ex -> None
+    match found with
+    | Some package when package.Name = FontPackage -> optionalScope found FontAsset
+    | _ -> [||]
+
+/// The scopes of the apps and, in a v2 generation, of their catalog.
+let private appScopes (catalog: Packages.PackageRef option) (apps: GenerationLoader.App[]) : GenerationPackages.PackageScope[] =
+    let bundles =
+        Array.map
+            (fun (entry: GenerationLoader.App) ->
+                let scope : GenerationPackages.PackageScope = { Package = entry.Package; Paths = [| SignedApps.appAsset |] }
+                scope)
+            apps
+    Array.append (optionalScope catalog SignedApps.assetName) bundles
+
 /// Serve a generation's authenticated packages to one client, and return what
-/// admitted them: the RBU1 image, and the refs of the Notes and compositor
-/// bundles, None where absent or invalid. Paintings are lent as plain data and
-/// are not reported here. GenerationLoader runs once per package,
-/// and the server's scopes are exactly the packages it admitted. The server does
-/// not hold the image. The generation is borrowed. None, with nothing left
-/// allocated, if it is closed, its userspace image is not valid, or endpoints are
-/// unavailable.
+/// admitted them: the RBU1 image, the authorized apps in display order, and the
+/// ref of the compositor bundle, None if absent or invalid. There are no apps, and
+/// neither they nor their catalog are lent, unless all of them are valid; so the
+/// digest of the returned apps is that of the lent catalog. A v1 generation has no
+/// catalog and only its Notes. Paintings and the font pack are lent as plain data
+/// and are not reported here. GenerationLoader runs once per package, and the
+/// server's scopes are exactly the packages it admitted. The server does not hold
+/// the image. The generation is borrowed. None, with nothing left allocated, if it
+/// is closed, its userspace image is not valid, or endpoints are unavailable.
 let openWithImages
     (os: InstalledDeployment.OsGeneration)
-    : (Server * byte[] * Packages.PackageRef option * Packages.PackageRef option) option =
+    : (Server * byte[] * GenerationLoader.App[] * Packages.PackageRef option) option =
     let admitted =
         try
             match InstalledDeployment.closure os with
@@ -228,27 +258,31 @@ let openWithImages
                 match GenerationLoader.userspace os with
                 | None -> None
                 | Some (init, image) ->
-                    let notes = refOf (GenerationLoader.notes os)
+                    let (catalog, apps) =
+                        match GenerationLoader.admittedApps os with
+                        | None -> (None, [||])
+                        | Some found -> found
                     let compositor = refOf (GenerationLoader.compositor os)
                     let userspace : GenerationPackages.PackageScope = { Package = init; Paths = [| UserspaceAsset |] }
-                    let optional = Array.append (optionalScope notes NotesAsset) (optionalScope compositor CompositorAsset)
-                    let scopes = Array.append (Array.append [| userspace |] optional) (paintingScopes os)
+                    let optional = Array.append (appScopes catalog apps) (optionalScope compositor CompositorAsset)
+                    let data = Array.append (paintingScopes os) (fontScope os)
+                    let scopes = Array.append (Array.append [| userspace |] optional) data
                     // One limit covers every scope, so it is the compositor's;
                     // GenerationLoader has already held the others to smaller sizes.
                     match GenerationPackages.createServer grant scopes CompositImage.maxBytes buffers with
-                    | GenerationPackages.Ok source -> Some (source, image, notes, compositor)
+                    | GenerationPackages.Ok source -> Some (source, image, apps, compositor)
                     | GenerationPackages.Err _ -> None
         with ex -> None
     match admitted with
     | None -> None
-    | Some (source, image, notes, compositor) ->
+    | Some (source, image, apps, compositor) ->
         let opened =
             openServer
                 (fun frame -> GenerationPackages.serveFrame source WireIpc.discard frame)
                 (fun () -> GenerationPackages.closeServer source)
         match opened with
         | None -> None
-        | Some server -> Some (server, image, notes, compositor)
+        | Some server -> Some (server, image, apps, compositor)
 
 /// openWithImages for callers that need only the server.
 let openPort (os: InstalledDeployment.OsGeneration) : Server option =
@@ -376,22 +410,13 @@ let private validBundle (magic: int) (bytes: byte[]) : bool =
         guest > 0 && stubs > 0 && runtime > 0
         && int64 guest + int64 stubs + int64 runtime = int64 (bytes.Length - HeaderBytes)
 
-/// A generation number: a positive int64 in canonical decimal.
-let private validVersion (version: string) : bool =
-    let mutable ok = version.Length >= 1 && version.Length <= 19 && version.[0] <> '0'
-    let mutable i = 0
-    while ok && i < version.Length do
-        let c = int version.[i]
-        if c < 48 || c > 57 then ok <- false
-        i <- i + 1
-    ok
-
 /// The manifest check of GenerationLoader, as far as a client can see it.
 /// Provenance and filtered dependencies are not reported; the digest covers the
-/// latter.
+/// latter. The version may be any valid one: GenerationLoader has applied the rule
+/// of the generation, and the digest covers it.
 let private validManifest (name: string) (path: string) (maxBytes: int) (m: GenerationPackages.PackageMetadata) : bool =
     m.Ref.Name = name
-    && validVersion m.Ref.Version
+    && Packages.isValidRef m.Ref
     && m.Dependencies.Length = 0
     && m.Entrypoints.Length = 1
     && m.Entrypoints.[0] = path
@@ -421,13 +446,16 @@ let private readImage
     if ok then Some image else None
 
 /// Fetch the single asset `path` of package `name`, blocking on the transport.
-/// The result matches the digest of the returned ref, but that ref comes from the
-/// peer too: it is only as trustworthy as the connection, and gives no authority
-/// to mint code. The guest must authenticate it separately.
-let private receiveAsset
+/// `accepts` must bound the size of the asset, and `digestOf` gives the package
+/// digest for a version and contents. The result matches the digest of the
+/// returned ref, but that ref comes from the peer too: it is only as trustworthy
+/// as the connection, and gives no authority to mint code. The guest must
+/// authenticate it separately.
+let private receiveChecked
     (name: string)
     (path: string)
-    (maxBytes: int)
+    (accepts: GenerationPackages.PackageMetadata -> bool)
+    (digestOf: string -> byte[] -> string)
     (valid: byte[] -> bool)
     (transport: Wire.Transport)
     : (Packages.PackageRef * byte[]) option =
@@ -440,15 +468,31 @@ let private receiveAsset
             match GenerationPackages.manifest client package with
             | GenerationPackages.Err _ -> None
             | GenerationPackages.Ok metadata ->
-                if not (validManifest name path maxBytes metadata) then None
+                if not (accepts metadata) then None
                 else
                     match readImage client package path metadata.Assets.[0].Size with
                     | None -> None
                     | Some image ->
                         if not (valid image) then None
-                        elif Packages.singleEntrypointDigest name package.Version path image <> package.DigestHex then None
+                        elif digestOf package.Version image <> package.DigestHex then None
                         else Some (package, image)
     with ex -> None
+
+/// receiveChecked for an image: `path` is also the package's only entrypoint.
+let private receiveAsset
+    (name: string)
+    (path: string)
+    (maxBytes: int)
+    (valid: byte[] -> bool)
+    (transport: Wire.Transport)
+    : (Packages.PackageRef * byte[]) option =
+    receiveChecked
+        name
+        path
+        (fun metadata -> validManifest name path maxBytes metadata)
+        (fun version image -> Packages.singleEntrypointDigest name version path image)
+        valid
+        transport
 
 // The transport is borrowed. Calls on one transport may follow each other but
 // must not overlap.
@@ -457,24 +501,58 @@ let private receiveAsset
 let receive (transport: Wire.Transport) : (Packages.PackageRef * byte[]) option =
     receiveAsset UserspacePackage UserspaceAsset MaxAssetBytes validUserspace transport
 
-/// Fetch the pkg-notes RBP1 bundle. None if it is absent or invalid.
+/// Fetch the RBP1 bundle of app `name`. None if it is absent or invalid. The caller
+/// must still compare the ref with an authenticated catalog or digest.
+let receiveApp (transport: Wire.Transport) (name: string) : (Packages.PackageRef * byte[]) option =
+    if not (SignedApps.isValidId name) then None
+    else receiveAsset name SignedApps.appAsset SignedApps.maxAppBytes (validBundle AppMagic) transport
+
+/// receiveApp for pkg-notes, which generations of either version may lend.
 let receiveNotes (transport: Wire.Transport) : (Packages.PackageRef * byte[]) option =
-    receiveAsset NotesPackage NotesAsset MaxAssetBytes (validBundle NotesMagic) transport
+    receiveApp transport NotesPackage
 
 /// Fetch the rbt-compositor RMC1 bundle. None if it is absent or invalid.
 let receiveCompositor (transport: Wire.Transport) : (Packages.PackageRef * byte[]) option =
     receiveAsset CompositorPackage CompositorAsset CompositImage.maxBytes (validBundle CompositorMagic) transport
 
-/// The manifest of a painting: one plain asset of the exact size, and nothing
-/// that could be run.
-let private validPainting (name: string) (path: string) (m: GenerationPackages.PackageMetadata) : bool =
+/// The manifest of a data package: one plain asset of `minBytes` to `maxBytes`, and
+/// nothing that could be run.
+let private validData
+    (name: string)
+    (path: string)
+    (minBytes: int)
+    (maxBytes: int)
+    (m: GenerationPackages.PackageMetadata)
+    : bool =
     m.Ref.Name = name
-    && validVersion m.Ref.Version
+    && Packages.isValidRef m.Ref
     && m.Dependencies.Length = 0
     && m.Entrypoints.Length = 0
     && m.Assets.Length = 1
     && m.Assets.[0].Path = path
-    && m.Assets.[0].Size = PaintingBytes
+    && m.Assets.[0].Size >= minBytes
+    && m.Assets.[0].Size <= maxBytes
+
+/// Fetch the app catalog, in display order. None if it is absent, as in a v1
+/// generation, or not exactly a canonical catalog package. The caller must still
+/// compare GenerationLoader.catalogDigest of the result with its boot commitment.
+let appRefs (transport: Wire.Transport) : GenerationLoader.App[] option =
+    let name = SignedApps.packageName
+    let path = SignedApps.assetName
+    let received =
+        receiveChecked
+            name
+            path
+            (fun metadata -> validData name path SignedApps.minCatalogBytes SignedApps.maxCatalogBytes metadata)
+            (fun version bytes -> Packages.singleAssetDigest name version path bytes)
+            (fun _ -> true) // decoded below
+            transport
+    match received with
+    | None -> None
+    | Some (package, bytes) ->
+        match SignedApps.decode bytes with
+        | Some apps when package.Version = SignedApps.version apps -> Some apps
+        | _ -> None
 
 /// Copy all of `bytes` to `offset` of a held buffer, which may be scattered.
 let private copyToBuffer (h: int) (offset: int) (bytes: byte[]) : bool =
@@ -490,21 +568,23 @@ let private copyToBuffer (h: int) (offset: int) (bytes: byte[]) : bool =
             at <- at + count
     ok
 
-/// Read a painting straight into a private buffer, one chunk at a time.
-let private readPainting
+/// Read an asset of `size` bytes, which the caller has bounded, straight into a
+/// private buffer, one chunk at a time.
+let private readData
     (client: GenerationPackages.Client)
     (package: Packages.PackageRef)
     (path: string)
+    (size: int)
     : FrozenBuf =
-    let h = bufAllocPrivate (PaintingBytes * 1<bytes>)
+    let h = bufAllocPrivate (size * 1<bytes>)
     if h = 0 then noFrozenBuf
     else
         let mutable frozen = noFrozenBuf
         try
             let mutable ok = true
             let mutable at = 0
-            while ok && at < PaintingBytes do
-                let count = min GenerationPackages.MaxReadBytes (PaintingBytes - at)
+            while ok && at < size do
+                let count = min GenerationPackages.MaxReadBytes (size - at)
                 match GenerationPackages.read client package path (int64 at) count with
                 | GenerationPackages.Ok bytes when bytes.Length = count ->
                     if copyToBuffer h at bytes then at <- at + count else ok <- false
@@ -515,26 +595,42 @@ let private readPainting
             if frozen = noFrozenBuf then bufRelease h
         frozen
 
+/// Fetch the single asset `path` of data package `package`. The caller releases the
+/// buffer. noFrozenBuf if it is absent or invalid. The serving side checks the
+/// package digest; it is not checked again here, so the data is only as trustworthy
+/// as the connection.
+let private receiveData
+    (transport: Wire.Transport)
+    (package: string)
+    (path: string)
+    (minBytes: int)
+    (maxBytes: int)
+    : FrozenBuf =
+    // Transport can raise; that is a failure like any other.
+    try
+        let client = GenerationPackages.createClient buffers (GenerationPackages.frameExchange transport)
+        match GenerationPackages.resolve client package with
+        | GenerationPackages.Err _ -> noFrozenBuf
+        | GenerationPackages.Ok found ->
+            match GenerationPackages.manifest client found with
+            | GenerationPackages.Ok metadata when validData package path minBytes maxBytes metadata ->
+                readData client found path metadata.Assets.[0].Size
+            | _ -> noFrozenBuf
+    with ex -> noFrozenBuf
+
+/// Fetch the font pack, of at most 1.5 MiB. The caller releases the buffer.
+/// noFrozenBuf if it is absent or invalid. Only its size is checked here;
+/// Fonts.openCatalog checks the format.
+let fontPack (transport: Wire.Transport) : FrozenBuf =
+    receiveData transport FontPackage FontAsset MinFontPackBytes MaxFontPackBytes
+
 /// Fetch the painting `name`: "prism.rbta", "sumi.rbta" or "solstice.rbta". The
 /// caller releases the buffer. noFrozenBuf if the name is not one of these, or the
-/// painting is absent or invalid. The serving side checks the package digest; it
-/// is not checked again here, so the pixels are only as trustworthy as the
-/// connection.
+/// painting is absent or invalid.
 let painting (transport: Wire.Transport) (name: string) : FrozenBuf =
     let mutable package = ""
     for i = 0 to paintings.Length - 1 do
         let (candidate, path) = paintings.[i]
         if path = name then package <- candidate
     if package = "" then noFrozenBuf
-    else
-        // Transport can raise; that is a failure like any other.
-        try
-            let client = GenerationPackages.createClient buffers (GenerationPackages.frameExchange transport)
-            match GenerationPackages.resolve client package with
-            | GenerationPackages.Err _ -> noFrozenBuf
-            | GenerationPackages.Ok found ->
-                match GenerationPackages.manifest client found with
-                | GenerationPackages.Ok metadata when validPainting package name metadata ->
-                    readPainting client found name
-                | _ -> noFrozenBuf
-        with ex -> noFrozenBuf
+    else receiveData transport package name PaintingBytes PaintingBytes

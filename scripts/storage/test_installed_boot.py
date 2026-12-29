@@ -31,15 +31,24 @@ for two offline cold boots of generation 1: one changes a Notes counter, the nex
 Generation mode: boot a version 2 disk whose Notes comes only from its signed OS generation:
      python3 scripts/storage/test_installed_boot.py prepare-generation SELECTOR_EFI DESKTOP_EFI
          NOTES_RBO INIT_RBU OUTDIR [--compositor FILE] [--gpu-worker FILE]
-         [--desktop-art DIR] [--retain-candidate]
+         [--desktop-art DIR] [--desktop-fonts FILE] [--retain-candidate]
+         [--app ID:LABEL:WIDTH:HEIGHT:sans|mono[+render]:FILE ...] [--package-version NAME:VERSION ...]
      tools/build/b run python3 scripts/storage/test_installed_boot.py run-generation OUTDIR
 OUTDIR must not exist. It gets package.pub, boot.pub, the signed releases g1/ and g2/, each with
-its own pkg-notes and rbt-init, and disk.raw with g1 installed. --compositor also publishes FILE,
+pkg-notes and rbt-init, and disk.raw with g1 installed. --compositor also publishes FILE,
 the same one, in both releases as rbt-compositor. --gpu-worker likewise adds rbt-gpu-worker, and
---desktop-art adds rbt-art-prism, rbt-art-sumi and rbt-art-solstice from DIR. Every package's
-version is its generation. --retain-candidate also preloads g2 into the disk's package store as
-the update candidate. The one offline boot must open the Notes window from g1, at version 1, and
+--desktop-art adds rbt-art-prism, rbt-art-sumi and rbt-art-solstice from DIR. --desktop-fonts adds
+rbt-fonts from FILE, a font pack from scripts/mk_font_pack.py --desktop. Each --app adds an app, in
+display order before Notes. The boot envelopes are version 2, and a package's version comes from its
+contents or from --package-version. Only pkg-notes has its generation as version, unless given
+another, so the releases differ in Notes and the app catalog, rbt-apps, and share every other
+package. Fixtures from before that, with version 1 envelopes and every package versioned by its
+generation, still run. --retain-candidate also preloads g2 into the disk's package store as
+the update candidate. The one offline boot must open the Notes window from g1, at its version, and
 leave the boot record alone. No Notes seed file exists in OUTDIR or is given to QEMU. Needs Pillow.
+
+The other modes sign version 1 envelopes, which the kernels they start from need. Loading any release
+checks both of its signatures, so every command also needs OpenSSL 3.
 
 Every boot shares one private copy of the disk image, the only disk; OUTDIR and LEGACY_RAW are
 never modified.
@@ -48,27 +57,26 @@ from contextlib import ExitStack, chdir, contextmanager
 from pathlib import Path
 import argparse
 import filecmp
-import hashlib
 import os
 import re
 import shutil
 import signal
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
 import time
 
 from installed_disk import PENDING, STABLE, TRIED, Slot, build, read_state, verify_slot
-from publish_desktop import parse_manifest
+from publish_desktop import (CATALOG_PACKAGE, NOTES_PACKAGE, chunk_count, check_image, package_refs, parse_apps,
+                             parse_envelope, parse_packages, parse_versions, read_packages)
+import publish_desktop
 from qemu_session import qmp_session
 from test_package_boot import (BOOT_SECONDS, PANIC, READY, REPO, SETTLE_SECONDS, SPKI_PREFIX, TARGET,
                                check, host_files, load_release, serving, stop)
 
 GENERATIONS = (2, 3, 4)
 BUILDS = {1: 'A', 2: 'B', 3: 'A', 4: 'A'}  # EFI identity by generation, in dual-image mode.
-CHUNK = 1 << 20
 LEGACY_BYTES = 723 << 20  # The whole disk, with the old 16 MiB application pool.
 GENERATION_BYTES = 2435 << 20  # The whole version 2 disk.
 GENERATION_PACKAGES = {'pkg-notes', 'rbt-init'}  # Required in every release of a generation fixture.
@@ -78,8 +86,8 @@ OPTIONAL_PACKAGES = {
     '--compositor': {COMPOSITOR},
     '--gpu-worker': {'rbt-gpu-worker'},
     '--desktop-art': {'rbt-art-prism', 'rbt-art-sumi', 'rbt-art-solstice'},
+    '--desktop-fonts': {'rbt-fonts'},
 }
-ENVELOPE = struct.Struct('<9sI32s32sI')  # magic, version, closure, EFI digest, EFI length
 METADATA = {'/boot.manifest', '/boot.sig', '/manifest', '/manifest.sig'}
 UPDATE_SECONDS = 300  # Boot plus a whole EFI download and slot write.
 FAILED = '[HOME-UPDATE] update failed'
@@ -104,8 +112,35 @@ def regular(path):
 
 # ---- releases ---------------------------------------------------------------
 
+def key_directory(root):
+    """Return the directory holding package.pub and boot.pub for the release in `root`.
+
+    A fixture keeps them beside its releases. Those of publish_desktop.py have their own directory.
+    """
+    published = root.parent.resolve() == publish_desktop.GENERATIONS.resolve()
+    return publish_desktop.KEYS if published else root.parent
+
+
+def check_signature(public, message, signature, label):
+    """Check an Ed25519 signature with the raw public key in the file `public`."""
+    key = regular(public).read_bytes()
+    check(len(key) == 32, f'{public}: not a raw 32-byte public key')
+    with tempfile.TemporaryDirectory() as temporary:
+        paths = [Path(temporary) / name for name in ('key', 'message', 'signature')]
+        for path, data in zip(paths, (SPKI_PREFIX + key, message, signature)):
+            path.write_bytes(data)
+        result = subprocess.run(['openssl', 'pkeyutl', '-verify', '-rawin', '-pubin', '-keyform', 'DER',
+                                 '-inkey', paths[0], '-in', paths[1], '-sigfile', paths[2]],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    check(result.returncode == 0, f'{label}: bad signature')
+
+
 class BootRelease:
-    """A validated release. Serves only known paths and reads EFI chunks on demand."""
+    """A release with a validated envelope, signatures and EFI image, of either envelope version.
+
+    Serves only known paths and reads EFI chunks on demand. package_objects checks the package manifest,
+    and load_generations the packages themselves.
+    """
 
     def __init__(self, root, generation):
         for name in METADATA:
@@ -113,24 +148,24 @@ class BootRelease:
         self.files = load_release(root)
         for name in ('/boot.manifest', '/boot.sig'):
             self.files[name] = (root / name[1:]).read_bytes()
-        manifest, envelope = self.files['/manifest'], self.files['/boot.manifest']
+        manifest, data = self.files['/manifest'], self.files['/boot.manifest']
         check(len(self.files['/boot.sig']) == 64, f'{root}: boot signature is not 64 bytes')
-        check(len(envelope) == ENVELOPE.size, f'{root}: bad boot.manifest length')
-        magic, version, self.closure, self.digest, self.length = ENVELOPE.unpack(envelope)
-        self.generation = int.from_bytes(manifest[16:24], 'little')
-        check((magic, version, self.generation) == (b'RBT-BOOT:', 1, generation), f'{root}: wrong boot release')
-        check(self.closure == hashlib.sha256(manifest).digest(), f'{root}: boot.manifest pins another manifest')
+        keys = key_directory(root)
+        check((keys / 'package.pub').read_bytes() != (keys / 'boot.pub').read_bytes(),
+              f'{keys}: the package and boot keys must differ')
+        check_signature(keys / 'package.pub', manifest, self.files['/manifest.sig'], f'{root}/manifest')
+        check_signature(keys / 'boot.pub', data, self.files['/boot.sig'], f'{root}/boot.manifest')
 
-        count = -(-self.length // CHUNK)
+        envelope = parse_envelope(data, manifest, root)
+        self.indexed, self.closure, self.digest, self.length, _ = envelope
+        self.generation = int.from_bytes(manifest[16:24], 'little')
+        check(self.generation == generation, f'{root}: wrong boot release')
+
+        count = chunk_count(self.length)
         check({item.name for item in (root / 'boot').iterdir()} == {str(i) for i in range(count)},
               f'{root}: unexpected set of boot chunks')
         self.chunks = {f'/boot/{i}': regular(root / 'boot' / str(i)) for i in range(count)}
-        digest = hashlib.sha256()
-        for i, path in enumerate(self.chunks.values()):
-            size = min(CHUNK, self.length - i * CHUNK)
-            check(path.stat().st_size == size, f'{path}: wrong chunk length')
-            digest.update(path.read_bytes())
-        check(digest.digest() == self.digest, f'{root}: boot chunks do not match boot.manifest')
+        check_image(envelope, lambda i: self.chunks[f'/boot/{i}'].read_bytes(), root)
 
     def get(self, path):  # The lookup ReleaseServer's handler makes.
         chunk = self.chunks.get(path)
@@ -175,12 +210,18 @@ def new_fixture(out):
     print(f'Prepared {out}')
 
 
-def publish(out, keys, generation, efi, *packages):
-    """Sign a release into its own directory in `out`, and return it validated."""
+def publish(out, keys, generation, efi, *packages, indexed=False):
+    """Sign a release into its own directory in `out`, and return it validated.
+
+    Its envelope is version 1, for disks whose kernel accepts nothing else, unless it is to be `indexed`.
+    """
     root = out / f'g{generation}'
     tool('dotnet', 'run', '--project', 'tools/package-release', '--', 'publish-boot',
-         root, keys / 'package.pem', keys / 'boot.pem', TARGET, generation, efi, *packages)
-    return BootRelease(root, generation)
+         root, keys / 'package.pem', keys / 'boot.pem', TARGET, generation, efi,
+         *(() if indexed else ('--legacy-boot',)), *packages)
+    release = BootRelease(root, generation)
+    check(release.indexed == indexed, f'{root}: wrong boot envelope version')
+    return release
 
 
 def prepare(selector, desktop, out, candidate=None, notes=None):
@@ -208,11 +249,18 @@ def prepare(selector, desktop, out, candidate=None, notes=None):
 
 
 def prepare_generation(selector, desktop, notes, userspace, out, retain_candidate=False, compositor=None,
-                       gpu_worker=None, desktop_art=None):
+                       gpu_worker=None, desktop_art=None, desktop_fonts=None, app_specs=(), version_specs=()):
+    """Create the version 2 fixture. `app_specs` and `version_specs` are operands of --app and --package-version."""
     selector, desktop, notes, userspace = (
         regular(path.absolute()) for path in (selector, desktop, notes, userspace))
     packages = ['--notes-rbo', notes, '--userspace', userspace]
-    expected = set(GENERATION_PACKAGES)
+    expected = GENERATION_PACKAGES | {CATALOG_PACKAGE}
+    apps, versions = parse_apps(app_specs), parse_versions(version_specs)
+    for app, path in apps:
+        packages += ['--app', publish_desktop.app_spec(app, regular(Path(path).absolute()))]
+        expected.add(app.name)
+    for name, version in versions.items():
+        packages += ['--package-version', f'{name}:{version}']
     if compositor:
         packages += ['--compositor', regular(compositor.absolute())]
         expected |= OPTIONAL_PACKAGES['--compositor']
@@ -224,13 +272,22 @@ def prepare_generation(selector, desktop, notes, userspace, out, retain_candidat
         check(desktop_art.is_dir(), f'{desktop_art}: not a directory')
         packages += ['--desktop-art', desktop_art]
         expected |= OPTIONAL_PACKAGES['--desktop-art']
+    if desktop_fonts:
+        packages += ['--desktop-fonts', regular(desktop_fonts.absolute())]
+        expected |= OPTIONAL_PACKAGES['--desktop-fonts']
+    unknown = versions.keys() - (expected - {CATALOG_PACKAGE})
+    check(not unknown, f'--package-version names packages that are not published: {sorted(unknown)}')
     out = out.absolute()
     with new_fixture(out) as tmp:
         for generation in (1, 2):
-            publish(out, tmp, generation, desktop, *packages)
+            # Notes reports its version on the serial line, which tells the generations apart.
+            salt = () if NOTES_PACKAGE in versions else ('--package-version', f'{NOTES_PACKAGE}:{generation}')
+            publish(out, tmp, generation, desktop, *packages, *salt, indexed=True)
         release = load_generations(out)
-        found = package_objects(release).keys()  # load_generations requires the same names in g2.
-        check(found == expected, f'{out}: published packages are {sorted(found)}, expected {sorted(expected)}')
+        refs = package_refs(release_packages(release))  # load_generations requires the same names in g2.
+        check(refs.keys() == expected, f'{out}: published packages are {sorted(refs)}, expected {sorted(expected)}')
+        for name, version in ({NOTES_PACKAGE: '1'} | versions).items():
+            check(refs[name][0] == version, f'{out}: {name} has version {refs[name][0]}, expected {version}')
         tool(sys.executable, 'scripts/storage/installed_disk.py', '--signed-generation', selector,
              out / 'g1', out / 'package.pub', out / 'boot.pub', out / 'disk.raw',
              *(('--retain-candidate', out / 'g2') if retain_candidate else ()))
@@ -258,25 +315,57 @@ def check_installed(disk):
     verify_slots(disk, state)
 
 
+def release_packages(release):
+    """Return each Package of the manifest, with its actual version."""
+    return parse_packages(release.files['/manifest'], release.generation, release.indexed)
+
+
 def package_objects(release):
     """Return {package name: object path} from the manifest, which must list exactly the release's objects."""
-    packages = {name: f'/objects/{digest}'
-                for name, digest, _ in parse_manifest(release.files['/manifest'], release.generation)}
+    packages = {package.name: f'/objects/{package.digest}' for package in release_packages(release)}
     objects = {path for path in release.files if path.startswith('/objects/')}
     check(set(packages.values()) == objects, f'generation {release.generation}: objects do not match the manifest')
     return packages
 
 
+def load_packages(release):
+    """Validate every package. Return their assets by name, and the apps of the catalog in order."""
+    return read_packages(release_packages(release), lambda package: release.files[f'/objects/{package.digest}'],
+                         release.indexed)
+
+
+def check_shared(out, first, second, ours, theirs):
+    """Require two version 2 releases to differ in nothing but the version of Notes and so the catalog."""
+    changed = {name for name in ours if ours[name] != theirs[name]}
+    # With an explicit version, Notes is the same package too.
+    check(changed in (set(), {NOTES_PACKAGE, CATALOG_PACKAGE}),
+          f'{out}: g1 and g2 may differ only in {NOTES_PACKAGE} and {CATALOG_PACKAGE}, not in {sorted(changed)}')
+    (assets, apps), (other_assets, other_apps) = load_packages(first), load_packages(second)
+    for name in assets.keys() - {CATALOG_PACKAGE}:
+        check(assets[name] == other_assets[name], f'{out}: g1 and g2 hold different files in {name}')
+    check(apps and apps[-1].name == NOTES_PACKAGE, f'{out}: the app catalog does not end with {NOTES_PACKAGE}')
+    # read_packages has matched each entry to its package, and the entry of Notes to its fixed metadata.
+    check(apps[:-1] == other_apps[:-1] and other_apps[-1].name == NOTES_PACKAGE,
+          f'{out}: g1 and g2 list different apps')
+    return {app.name for app in apps}
+
+
 def load_generations(out):
-    """Return g1 of a generation fixture, after checking that g2 is a separate release."""
+    """Return g1 of a generation fixture, after checking how g2 differs from it."""
     check(not os.path.lexists(out / 'notes.rbo'), f'{out}: a generation fixture must not hold a Notes seed')
     first, second = (BootRelease(out / f'g{generation}', generation) for generation in (1, 2))
-    # A package's version is its generation, so the releases have no object in common.
+    check(first.indexed == second.indexed, f'{out}: g1 and g2 have different boot envelope versions')
     ours, theirs = package_objects(first), package_objects(second)
     check(ours.keys() == theirs.keys(),
           f'{out}: g1 and g2 hold different packages: {sorted(ours)} and {sorted(theirs)}')
-    check(not set(ours.values()) & set(theirs.values()), f'{out}: g1 and g2 must each hold their own packages')
     allowed = set(GENERATION_PACKAGES)
+    if first.indexed:
+        allowed |= check_shared(out, first, second, ours, theirs) | {CATALOG_PACKAGE}
+    else:
+        # A package's version is its generation, so the releases have no object in common.
+        check(not set(ours.values()) & set(theirs.values()), f'{out}: g1 and g2 must each hold their own packages')
+        for release in (first, second):
+            load_packages(release)
     for option, names in OPTIONAL_PACKAGES.items():
         present = names & ours.keys()
         check(not present or present == names,
@@ -379,7 +468,7 @@ def check_started(serial, version):
 
 
 def boot(root, label, active, states, record, release=None, action=None, marker=None, ui=False,
-         build=None, notes=None, click=False, generation=False, demo_probe=True):
+         build=None, notes=None, click=False, generation=False, demo_probe=True, notes_version=None):
     """Cold boot the shared disk, stop QEMU, then check the disk.
 
     `active` is the generation that must run, `states` its (trial, high, state) reports and
@@ -387,7 +476,8 @@ def boot(root, label, active, states, record, release=None, action=None, marker=
     `build` is the EFI identity to require, if any. `notes` starts Notes instead of the
     desktop and names its screenshots; the result is then what notes_card returns.
     `generation` means a version 2 disk: Notes gets no seed, so it must come from the signed
-    generation `active`, and there is no demo.bin to probe. `demo_probe=False` likewise skips
+    generation `active`, and there is no demo.bin to probe. It must then report `notes_version`,
+    or `active` if that is None. `demo_probe=False` likewise skips
     the probe, for version 1 releases without the demo package.
     """
     print(f'== {label}', flush=True)
@@ -465,7 +555,7 @@ def boot(root, label, active, states, record, release=None, action=None, marker=
             else:
                 check(paths == release.paths(), f'missing requests: {sorted(release.paths() - paths)}')
         if notes and generation:
-            check_started(serial, active)
+            check_started(serial, active if notes_version is None else notes_version)
         check_disk(disk, before, record, release, refused)
     except Exception as error:
         if serial.exists():
@@ -499,15 +589,16 @@ def run_generation(out):
     for name in inputs:
         regular(out / name)
     release = load_generations(out)
+    version, _ = package_refs(release_packages(release))[NOTES_PACKAGE]
     host_files()
     with private_copy(source, out, inputs) as root:
         disk = root / 'disk.raw'
         before = check_generation(disk, release)
         boot(root, '01-generation-notes', 1, [(0, 1, 'ready')], (1, 0, STABLE),
-             marker=PERSISTENT, notes='generation-notes', generation=True)
+             marker=PERSISTENT, notes='generation-notes', generation=True, notes_version=version)
         after = check_generation(disk, release)
         check(after == before, f'the boot changed the boot record: {before} -> {after}')
-    print('PASS: signed generation 1 booted offline; Notes version 1 started from it; boot record unchanged')
+    print(f'PASS: signed generation 1 booted offline; Notes version {version} started from it; boot record unchanged')
 
 
 def run(out, legacy=None):
@@ -605,6 +696,14 @@ def main():
     command.add_argument('--desktop-art', type=Path, metavar='DIR',
                          help='also publish rbt-art-prism, rbt-art-sumi and rbt-art-solstice of both '
                               'generations from DIR')
+    command.add_argument('--desktop-fonts', type=Path, metavar='FILE',
+                         help='also publish this RBTF font pack as rbt-fonts of both generations')
+    command.add_argument('--app', action='append', default=[], metavar='APP',
+                         help=f'{publish_desktop.APP_SPEC}: also publish FILE as an app of both generations, listed '
+                              'before Notes; repeatable, in display order')
+    command.add_argument('--package-version', action='append', default=[], metavar='NAME:VERSION',
+                         help='version of a package in both generations, instead of one from its contents, or for '
+                              'pkg-notes the generation; repeatable')
     command.add_argument('--retain-candidate', action='store_true',
                          help='also preload generation 2 on the disk as the update candidate')
     command = commands.add_parser('run-generation', help='start Notes from the signed generation, on a copy')
@@ -614,7 +713,8 @@ def main():
         prepare(args.selector, args.desktop, args.out, args.candidate, args.notes)
     elif args.command == 'prepare-generation':
         prepare_generation(args.selector, args.desktop, args.notes, args.userspace, args.out,
-                           args.retain_candidate, args.compositor, args.gpu_worker, args.desktop_art)
+                           args.retain_candidate, args.compositor, args.gpu_worker, args.desktop_art,
+                           args.desktop_fonts, args.app, args.package_version)
     elif args.command == 'run-generation':
         run_generation(args.out)
     elif args.command == 'run-legacy':

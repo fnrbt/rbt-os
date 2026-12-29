@@ -14,7 +14,7 @@ open System.Threading
 
 let private usage = """Usage:
   package-release publish DIR PRIVATE.pem TARGET GENERATION NAME:VERSION:FILE [NAME:VERSION:FILE ...]
-  package-release publish-boot DIR PACKAGE_PRIVATE.pem BOOT_PRIVATE.pem desktop-dev GENERATION EFI [--notes-rbo FILE] [--compositor FILE] [--gpu-worker FILE] [--userspace FILE] [--desktop-art DIR] [NAME:VERSION:FILE ...]
+  package-release publish-boot DIR PACKAGE_PRIVATE.pem BOOT_PRIVATE.pem desktop-dev GENERATION EFI [--legacy-boot] [--package-version NAME:VERSION ...] [--app ID:LABEL:WIDTH:HEIGHT:mono|sans[+render]:FILE ...] [--notes-rbo FILE] [--compositor FILE] [--gpu-worker FILE] [--userspace FILE] [--desktop-art DIR] [--desktop-fonts FILE] [NAME:VERSION:FILE ...]
   package-release pull IMAGE PUBLIC.pem TARGET BASE_URL
   package-release status IMAGE TARGET
   package-release rollback IMAGE TARGET
@@ -22,32 +22,58 @@ let private usage = """Usage:
 publish       Package each FILE and write a signed release to DIR.
 publish-boot  Also publish EFI (at most 256 MiB), bound to the release by a
               second signature. The two keys must be different. At least one
-              package is required.
+              package is required. The boot envelope is version 2, which also
+              signs an index of the EFI's 1 MiB chunks. The options may be given
+              anywhere after EFI. A package made by one of them has as its version
+              the first 24 hex digits of its file's SHA-256, so it stays the same
+              package in every release until the file changes.
+  --package-version NAME:VERSION
+              Give package NAME, which another option makes, this version
+              instead. Accepted once for each such package. The version of a
+              NAME:VERSION:FILE package is always the one in its argument.
+  --legacy-boot
+              Write a version 1 boot envelope, without an index, and give every
+              package made by an option the version GENERATION, for systems that
+              accept nothing else. Not allowed with --package-version or --app.
+  --app ID:LABEL:WIDTH:HEIGHT:mono|sans[+render]:FILE
+              Authorize FILE, an RBP1 app bundle of at most 8 MiB, as executable:
+              package it as ID, with the single asset and entrypoint app.rbo, and
+              list it in the signed app catalog, the package rbt-apps. FILE is
+              everything after the fifth colon. ID is 1 to 56 letters, digits, '-'
+              and '_', starting with a letter or digit and not with rbt-. LABEL is
+              1 to 32 printable ASCII characters. WIDTH is 240 to 1280 and HEIGHT
+              180 to 800. +render after the font signs a request for GPU
+              rendering, which by itself grants nothing. May be repeated; the
+              catalog keeps the order given and holds at most 6 apps.
   --notes-rbo FILE
-              Authorize FILE, an RBP1 app bundle, as executable: package it as
-              pkg-notes, version GENERATION, with the single asset and
-              entrypoint app.rbo.
+              Likewise authorize FILE, of at most 2 MiB, as pkg-notes, listed last
+              in the catalog as Notes:540:380:sans. With --legacy-boot there is no
+              catalog.
   --compositor FILE
               Likewise authorize FILE, an RMC1 compositor image, as
-              rbt-compositor, version GENERATION, with the single asset and
-              entrypoint Composit.rbo.
+              rbt-compositor, with the single asset and entrypoint
+              Composit.rbo.
   --gpu-worker FILE
               Likewise authorize FILE, a static x86-64 ELF64 executable, as
-              rbt-gpu-worker, version GENERATION, with the single asset and
-              entrypoint worker.elf.
+              rbt-gpu-worker, with the single asset and entrypoint worker.elf.
   --userspace FILE
               Likewise authorize FILE, an RBU1 userspace image, as rbt-init,
-              version GENERATION, with the single asset and entrypoint init.rbu.
+              with the single asset and entrypoint init.rbu.
               Both signatures cover the exact bytes given to these options, so
-              give them only code you trust to run. Each is accepted once,
-              anywhere after EFI. NAME:VERSION:FILE packages are never
-              executable, whatever their name or contents.
+              give them only code you trust to run. Each but --app is accepted
+              once.
+              NAME:VERSION:FILE packages are never executable, whatever their
+              name or contents.
   --desktop-art DIR
               Package prism.rbta, sumi.rbta and solstice.rbta from DIR as
-              rbt-art-prism, rbt-art-sumi and rbt-art-solstice, version
-              GENERATION, none of them executable. All three are required, each
-              1280x800 opaque BGRA pixels (4096000 bytes). Other files in DIR
-              are ignored. Accepted once, anywhere after EFI.
+              rbt-art-prism, rbt-art-sumi and rbt-art-solstice, none of them
+              executable. All three are required, each 1280x800 opaque BGRA
+              pixels (4096000 bytes). Other files in DIR are ignored. Accepted
+              once.
+  --desktop-fonts FILE
+              Package FILE, an RBTF version 1 font pack of at most 1.5 MiB from
+              scripts/mk_font_pack.py --desktop, as rbt-fonts, with the single
+              asset fonts.rbtf. It is not executable. Accepted once.
 pull          Verify and activate a release; creates a 512 MiB sparse IMAGE if absent.
 status        Print the generation high-water mark and active packages.
 rollback      Reactivate the previous release locally.
@@ -247,10 +273,11 @@ let private parseGeneration (text: string) : int64 =
     | true, value when value > 0L -> value
     | _ -> failwith "GENERATION must be a positive integer"
 
-/// Publish the package objects and sign their manifest without writing it.
+/// Publish the package objects and sign their manifest without writing it. Once the
+/// artifacts are published, `catalogOf` may make one more from their refs.
 let private prepareRelease
     (dir: string) (privatePem: string) (target: string) (generation: int64)
-    (artifacts: Artifact list) : SignedRelease =
+    (artifacts: Artifact list) (catalogOf: Packages.PackageRef[] -> Artifact option) : SignedRelease =
     let artifacts =
         artifacts
         |> List.toArray
@@ -262,7 +289,12 @@ let private prepareRelease
     // is written last.
     let objects = Path.Combine(dir, "objects")
     Directory.CreateDirectory objects |> ignore
-    let refs, lengths = artifacts |> Array.map (publishArtifact objects) |> Array.unzip
+    let published = artifacts |> Array.map (publishArtifact objects)
+    let catalog = published |> Array.map fst |> catalogOf |> Option.map (publishArtifact objects)
+    let refs, lengths =
+        Array.append published (Option.toArray catalog)
+        |> Array.sortWith (fun (a, _) (b, _) -> String.CompareOrdinal(a.Name, b.Name))
+        |> Array.unzip
     let manifest =
         match PackageRelease.encode target generation refs lengths with
         | Some bytes -> bytes
@@ -278,7 +310,7 @@ let private writeRelease (dir: string) (release: SignedRelease) =
 
 let private publish (dir: string) (privatePem: string) (target: string) (generationText: string) (specs: string list) =
     let generation = parseGeneration generationText
-    let release = prepareRelease dir privatePem target generation (List.map (parseArtifact MaxObjectBytes) specs)
+    let release = prepareRelease dir privatePem target generation (List.map (parseArtifact MaxObjectBytes) specs) (fun _ -> None)
     writeRelease dir release
     printfn "published generation=%d packages=%d" release.Generation release.Packages
 
@@ -289,8 +321,8 @@ let private BootTarget = "desktop-dev"
 // Mirrors the private guest bound in PackageRelease.
 let private MaxBootPackages = 128
 
-// Raw and encoded limit of every boot package but an authorized compositor or
-// GPU worker, and the desktop art.
+// Raw and encoded limit of every boot package but an --app, an authorized
+// compositor or GPU worker, and the desktop art.
 let private MaxBootObjectBytes = 2 * 1024 * 1024
 
 // Mirrors the raw limit in GenerationLoader. The encoded limit is the guest's
@@ -365,9 +397,11 @@ type private ExecutableKind =
       MaxObjectBytes: int
       IsValid: byte[] -> bool }
 
-/// The only ways to publish an executable package.
+let private NotesFlag = "--notes-rbo"
+
+/// The only ways to publish an executable package, apart from --app.
 let private executableKinds : ExecutableKind list =
-    [ { Flag = "--notes-rbo"
+    [ { Flag = NotesFlag
         Package = "pkg-notes"
         Entrypoint = "app.rbo"
         Format = "RBP1 bundle"
@@ -396,6 +430,81 @@ let private executableKinds : ExecutableKind list =
         MaxObjectBytes = MaxBootObjectBytes
         IsValid = isUserspaceImage } ]
 
+let private AppFlag = "--app"
+
+/// An app to authorize and list in the catalog.
+type private AppSpec =
+    { Id: string
+      Label: string
+      Width: int
+      Height: int
+      Mono: bool
+      /// A signed request for GPU rendering, not a grant.
+      Render: bool
+      Path: string }
+
+let private appKind (id: string) : ExecutableKind =
+    { Flag = AppFlag
+      Package = id
+      Entrypoint = SignedApps.appAsset
+      Format = "RBP1 bundle"
+      MaxFileBytes = SignedApps.maxAppBytes
+      MaxObjectBytes = PackageRelease.MaxBootObjectBytes
+      IsValid = isSegmented 0x31504252 } // "RBP1"
+
+/// The catalog entry of --notes-rbo, whose file executableKinds handles.
+let private notesSpec (path: string) : AppSpec =
+    { Id = "pkg-notes"; Label = "Notes"; Width = 540; Height = 380; Mono = false; Render = false; Path = path }
+
+let private AppOperand = "ID:LABEL:WIDTH:HEIGHT:mono|sans[+render]:FILE"
+
+let private parseApp (text: string) : AppSpec =
+    match text.Split(':', 6) with
+    | [| id; label; widthText; heightText; font; path |] when path <> "" ->
+        let pixels (value: string) : int =
+            match Int32.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture) with
+            | true, count -> count
+            | _ -> failwithf "invalid app size: %s" text
+        let width, height = pixels widthText, pixels heightText
+        if not (SignedApps.isValidId id) then failwithf "invalid or reserved app ID: %s" text
+        if not (SignedApps.isValidLabel label) then failwithf "invalid app label: %s" text
+        if not (SignedApps.isValidSize width height) then failwithf "invalid app size: %s" text
+        let mono, render =
+            match font with
+            | "sans" -> false, false
+            | "mono" -> true, false
+            | "sans+render" -> false, true
+            | "mono+render" -> true, true
+            | _ -> failwithf "app font must be mono or sans, optionally with +render: %s" text
+        { Id = id; Label = label; Width = width; Height = height; Mono = mono; Render = render; Path = path }
+    | _ -> failwithf "expected %s, got %s" AppOperand text
+
+/// The catalog package that lists `apps` in order, given the refs of all other
+/// packages of the release. None without apps.
+let private catalogArtifact (apps: AppSpec list) (refs: Packages.PackageRef[]) : Artifact option =
+    let entry (spec: AppSpec) : SignedApps.App =
+        { Package = refs |> Array.find (fun package -> package.Name = spec.Id)
+          Label = spec.Label
+          Width = spec.Width
+          Height = spec.Height
+          Mono = spec.Mono
+          Render = spec.Render }
+    if apps.IsEmpty then None
+    else
+        let entries = apps |> List.map entry |> List.toArray
+        match SignedApps.encode entries with
+        | None -> failwith "app catalog rejected"
+        | Some data ->
+            let catalog : Artifact =
+                { Name = SignedApps.packageName
+                  Version = SignedApps.version entries
+                  FilePath = SignedApps.assetName
+                  FileName = SignedApps.assetName
+                  Checked = Some data
+                  Executable = false
+                  MaxObjectBytes = MaxBootObjectBytes }
+            Some catalog
+
 let private DesktopArtFlag = "--desktop-art"
 
 /// The packages of --desktop-art and their single assets.
@@ -409,33 +518,140 @@ let private DesktopArtBytes = 1280 * 800 * 4
 // Encoded limit: the pixels plus packaging.
 let private MaxDesktopArtObjectBytes = 4 * 1024 * 1024
 
-/// Split the arguments after EFI into options, as flag and path, and specs.
-let private parseBootArgs (args: string list) : (string * string) list * string list =
-    let flags = DesktopArtFlag :: (executableKinds |> List.map (fun kind -> kind.Flag))
-    let operand flag = if flag = DesktopArtFlag then "DIR" else "FILE"
-    let rec loop (options: (string * string) list) (specs: string list) (rest: string list) =
+let private DesktopFontsFlag = "--desktop-fonts"
+
+// Mirrors the raw limit in GenerationLoader. The encoded one is MaxBootObjectBytes.
+let private MaxDesktopFontsBytes = 3 * 512 * 1024
+
+/// An RBTF version 1 pack, as Fonts.openCatalog reads it, but also exactly as long
+/// as its faces, each a TrueType or PCF file, and without two faces of the same
+/// family, weight and slant, of which a guest would never select the second.
+let private isFontPack (bytes: byte[]) : bool =
+    let u16 (at: int) = int (BinaryPrimitives.ReadUInt16LittleEndian(ReadOnlySpan<byte>(bytes, at, 2)))
+    let u32 (at: int) = BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan<byte>(bytes, at, 4))
+    let isFontMagic (at: int) =
+        match u32 at with
+        | 0x00000100u // TrueType, big-endian 0x00010000
+        | 0x65757274u // "true"
+        | 0x70636601u -> true // PCF
+        | _ -> false
+    let lower (b: byte) = if b >= 65uy && b <= 90uy then b + 32uy else b
+    let rec faces (left: int) (at: int) (seen: Set<string>) =
+        if left = 0 then at = bytes.Length
+        elif bytes.Length - at < 12 then false
+        else
+            let generic, italic, weight = bytes.[at], bytes.[at + 1], u16 (at + 2)
+            let familyLength, dataLength = u16 (at + 4), u32 (at + 8)
+            let family = at + 12
+            if generic > 3uy || italic > 1uy || weight < 1 || weight > 1000 || u16 (at + 6) <> 0
+               || familyLength < 1 || familyLength > 256 || familyLength > bytes.Length - family then false
+            else
+                let data = family + familyLength
+                if dataLength < 12u || dataLength > 2097152u || int dataLength > bytes.Length - data
+                   || not (isFontMagic data) then false
+                else
+                    let name : byte[] = Array.sub bytes family familyLength |> Array.map lower
+                    let key = $"{Convert.ToHexString name}:{weight}:{italic}"
+                    not (seen.Contains key) && faces (left - 1) (data + int dataLength) (seen.Add key)
+    bytes.Length >= 12
+    && u32 0 = 0x46544252u // "RBTF"
+    && u32 4 = 1u
+    && u32 8 >= 1u && u32 8 <= 64u
+    && faces (int (u32 8)) 12 Set.empty
+
+let private FontsPackage = "rbt-fonts"
+
+let private LegacyBootFlag = "--legacy-boot"
+let private PackageVersionFlag = "--package-version"
+
+/// The arguments of publish-boot after EFI. Options are those that make packages,
+/// as flag and path, except --app. Apps are the operands of --app in order, with
+/// distinct ids. Overrides are the --package-version operands, as name and
+/// version; their names are distinct.
+type private BootArgs =
+    { Options: (string * string) list
+      Apps: AppSpec list
+      Overrides: (string * string) list
+      IsLegacy: bool
+      Specs: string list }
+
+/// Parse NAME:VERSION. Only its form is checked, not whether NAME is published.
+let private parseOverride (text: string) : string * string =
+    match text.Split(':', 2) with
+    | [| name; version |] ->
+        let package : Packages.PackageRef = { Name = name; Version = version; DigestHex = String('0', 64) }
+        if not (Packages.isValidRef package) then failwithf "invalid package name or version: %s" text
+        name, version
+    | _ -> failwithf "expected NAME:VERSION, got %s" text
+
+let private parseBootArgs (args: string list) : BootArgs =
+    let flags =
+        [ PackageVersionFlag; AppFlag; DesktopArtFlag; DesktopFontsFlag ]
+        @ (executableKinds |> List.map (fun kind -> kind.Flag))
+    let operand flag =
+        if flag = DesktopArtFlag then "DIR"
+        elif flag = PackageVersionFlag then "NAME:VERSION"
+        elif flag = AppFlag then AppOperand
+        else "FILE"
+    let has (key: string) (pairs: (string * string) list) = pairs |> List.exists (fun (other, _) -> other = key)
+    let rec loop (parsed: BootArgs) (rest: string list) : BootArgs =
         match rest with
-        | [] -> List.rev options, List.rev specs
+        | [] ->
+            { parsed with
+                Options = List.rev parsed.Options
+                Apps = List.rev parsed.Apps
+                Specs = List.rev parsed.Specs }
+        | flag :: tail when flag = LegacyBootFlag ->
+            if parsed.IsLegacy then failwithf "%s may be given only once" flag
+            loop { parsed with IsLegacy = true } tail
         | flag :: tail when List.contains flag flags ->
-            if options |> List.exists (fun (other, _) -> other = flag) then
-                failwithf "%s may be given only once" flag
+            if has flag parsed.Options then failwithf "%s may be given only once" flag
             match tail with
-            | path :: tail when path <> "" && path.[0] <> '-' -> loop ((flag, path) :: options) specs tail
+            | value :: tail when value <> "" && value.[0] <> '-' ->
+                if flag = PackageVersionFlag then
+                    let name, version = parseOverride value
+                    if has name parsed.Overrides then failwithf "%s may be given only once for %s" flag name
+                    loop { parsed with Overrides = (name, version) :: parsed.Overrides } tail
+                elif flag = AppFlag then
+                    let app = parseApp value
+                    if parsed.Apps |> List.exists (fun other -> other.Id = app.Id) then
+                        failwithf "duplicate app ID: %s" app.Id
+                    loop { parsed with Apps = app :: parsed.Apps } tail
+                else loop { parsed with Options = (flag, value) :: parsed.Options } tail
             | _ -> failwithf "%s requires a %s" flag (operand flag)
         | arg :: tail ->
             for flag in flags do
                 if arg.StartsWith(flag + "=", StringComparison.Ordinal) then
                     failwithf "use %s %s, not %s" flag (operand flag) arg
-            loop options (arg :: specs) tail
-    loop [] [] args
+            loop { parsed with Specs = arg :: parsed.Specs } tail
+    let parsed = loop { Options = []; Apps = []; Overrides = []; IsLegacy = false; Specs = [] } args
+    if parsed.IsLegacy && not parsed.Overrides.IsEmpty then
+        failwithf "%s cannot be used with %s" PackageVersionFlag LegacyBootFlag
+    if parsed.IsLegacy && not parsed.Apps.IsEmpty then
+        failwithf "%s cannot be used with %s" AppFlag LegacyBootFlag
+    parsed
+
+/// The names of the packages that an option makes.
+let private optionPackages (flag: string) : string list =
+    if flag = DesktopArtFlag then List.map fst desktopArt
+    elif flag = DesktopFontsFlag then [ FontsPackage ]
+    else executableKinds |> List.filter (fun kind -> kind.Flag = flag) |> List.map (fun kind -> kind.Package)
+
+/// The default version of a package made by an option: 24 lowercase hex digits of
+/// the SHA-256 of its file alone, so that it changes with the file and with
+/// nothing else.
+let private contentVersion (data: byte[]) : string =
+    Convert.ToHexString(SHA256.HashData(data), 0, 12).ToLowerInvariant()
+
+// Below, `versionOf name data` is the version of package `name` holding `data`.
 
 /// Read an authorized file once, so that the bytes checked are the bytes signed.
-let private executableArtifact (generation: int64) (kind: ExecutableKind) (path: string) : Artifact =
+let private executableArtifact (versionOf: string -> byte[] -> string) (kind: ExecutableKind) (path: string) : Artifact =
     let data = readArtifact kind.MaxFileBytes kind.Package path
     if not (kind.IsValid data) then
         failwithf "package %s: not a well-formed %s: %s" kind.Package kind.Format path
     { Name = kind.Package
-      Version = string generation
+      Version = versionOf kind.Package data
       FilePath = path
       FileName = kind.Entrypoint
       Checked = Some data
@@ -444,29 +660,45 @@ let private executableArtifact (generation: int64) (kind: ExecutableKind) (path:
 
 /// Read one --desktop-art file by name, without listing `dir`. Its package is an
 /// ordinary one but for its size.
-let private artArtifact (generation: int64) (dir: string) (name: string, fileName: string) : Artifact =
+let private artArtifact (versionOf: string -> byte[] -> string) (dir: string) (name: string, fileName: string) : Artifact =
     let path = Path.Combine(dir, fileName)
     let data = readArtifact DesktopArtBytes name path
     let isOpaque () = seq { 3 .. 4 .. data.Length - 1 } |> Seq.forall (fun i -> data.[i] = 255uy)
     if data.Length <> DesktopArtBytes || not (isOpaque ()) then
         failwithf "package %s: not 1280x800 opaque BGRA pixels: %s" name path
     { Name = name
-      Version = string generation
+      Version = versionOf name data
       FilePath = path
       FileName = fileName
       Checked = Some data
       Executable = false
       MaxObjectBytes = MaxDesktopArtObjectBytes }
 
+/// Read the --desktop-fonts file once. Its package is an ordinary one.
+let private fontsArtifact (versionOf: string -> byte[] -> string) (path: string) : Artifact =
+    let name = FontsPackage
+    let data = readArtifact MaxDesktopFontsBytes name path
+    if not (isFontPack data) then
+        failwithf "package %s: not a well-formed RBTF font pack: %s" name path
+    { Name = name
+      Version = versionOf name data
+      FilePath = path
+      FileName = "fonts.rbtf"
+      Checked = Some data
+      Executable = false
+      MaxObjectBytes = MaxBootObjectBytes }
+
 let private publicKeyBytes (privatePem: string) : byte[] =
     withTempDir (fun dir -> File.ReadAllBytes(exportPublicKey dir false privatePem))
 
-/// Write boot/0, boot/1, ... holding one chunk in memory; returns the EFI's SHA-256.
-let private writeBootChunks (dir: string) (efi: FileStream) (length: int) : byte[] =
+/// Write boot/0, boot/1, ... holding one chunk in memory. Returns the EFI's SHA-256
+/// and, if `isIndexed`, the commitment to each chunk in order.
+let private writeBootChunks (dir: string) (efi: FileStream) (length: int) (isIndexed: bool) : byte[] * byte[][] =
     let chunks = Path.Combine(dir, "boot")
     Directory.CreateDirectory chunks |> ignore
     use hash = IncrementalHash.CreateHash HashAlgorithmName.SHA256
     let full = Array.zeroCreate<byte> (min length PackageRelease.BootChunkBytes)
+    let commitments = ResizeArray<byte[]>()
     let mutable written = 0
     let mutable index = 0
     while written < length do
@@ -474,22 +706,44 @@ let private writeBootChunks (dir: string) (efi: FileStream) (length: int) : byte
         let chunk = if size = full.Length then full else Array.zeroCreate<byte> size
         efi.ReadExactly(chunk, 0, size)
         hash.AppendData(chunk, 0, size)
+        if isIndexed then
+            match PackageRelease.chunkCommitment chunk with
+            | Some entry -> commitments.Add entry
+            | None -> failwithf "cannot index EFI chunk %d" index
         writeAtomic (Path.Combine(chunks, string index)) chunk true
         written <- written + size
         index <- index + 1
     if efi.ReadByte() >= 0 then failwith "EFI file grew while it was being published"
-    hash.GetHashAndReset()
+    hash.GetHashAndReset(), commitments.ToArray()
 
 let private publishBoot
     (dir: string) (packagePem: string) (bootPem: string) (target: string)
     (generationText: string) (efiPath: string) (args: string list) =
     // Reject bad arguments before writing anything.
     if target <> BootTarget then failwithf "boot releases require target %s" BootTarget
-    let options, specs = parseBootArgs args
-    let pathOf flag = options |> List.tryPick (fun (other, path) -> if other = flag then Some path else None)
-    let artDir = pathOf DesktopArtFlag
-    let optionPackages = if artDir.IsSome then options.Length - 1 + desktopArt.Length else options.Length
-    let count = specs.Length + optionPackages
+    let parsed = parseBootArgs args
+    let find (key: string) (pairs: (string * string) list) : string option =
+        pairs |> List.tryPick (fun (other, value) -> if other = key then Some value else None)
+    let pathOf flag = find flag parsed.Options
+    // The apps of the catalog, in order. A version 1 release has no catalog.
+    let listed =
+        if parsed.IsLegacy then []
+        else parsed.Apps @ (pathOf NotesFlag |> Option.map notesSpec |> Option.toList)
+    if listed.Length > SignedApps.maxApps then
+        failwithf "boot releases allow at most %d apps, got %d" SignedApps.maxApps listed.Length
+    for id, uses in listed |> List.countBy (fun app -> app.Id) do
+        if uses > 1 then failwithf "duplicate app ID: %s" id
+    let made =
+        (parsed.Options |> List.collect (fun (flag, _) -> optionPackages flag))
+        @ (parsed.Apps |> List.map (fun app -> app.Id))
+    let plain = List.map (parseArtifact MaxBootObjectBytes) parsed.Specs
+    if not parsed.IsLegacy && plain |> List.exists (fun a -> a.Name = SignedApps.packageName) then
+        failwithf "package name %s is reserved for the app catalog" SignedApps.packageName
+    for name, _ in parsed.Overrides do
+        if not (List.contains name made) then
+            failwithf "%s %s: no option given here makes that package" PackageVersionFlag name
+    let count = plain.Length + made.Length + (if listed.IsEmpty then 0 else 1)
+    if count = 0 then failwith "boot releases require at least one package"
     if count > MaxBootPackages then
         failwithf "boot releases allow at most %d packages, got %d" MaxBootPackages count
     if publicKeyBytes packagePem = publicKeyBytes bootPem then
@@ -501,19 +755,30 @@ let private publishBoot
     let length = int efi.Length
 
     let generation = parseGeneration generationText
-    let plain = List.map (parseArtifact MaxBootObjectBytes) specs
+    let versionOf (name: string) (data: byte[]) : string =
+        if parsed.IsLegacy then string generation
+        else
+            match find name parsed.Overrides with
+            | Some version -> version
+            | None -> contentVersion data
+    let apps = parsed.Apps |> List.map (fun app -> executableArtifact versionOf (appKind app.Id) app.Path)
     let executables =
         executableKinds
-        |> List.choose (fun kind -> pathOf kind.Flag |> Option.map (executableArtifact generation kind))
+        |> List.choose (fun kind -> pathOf kind.Flag |> Option.map (executableArtifact versionOf kind))
     let art =
-        match artDir with
-        | Some artDir -> List.map (artArtifact generation artDir) desktopArt
+        match pathOf DesktopArtFlag with
+        | Some artDir -> List.map (artArtifact versionOf artDir) desktopArt
         | None -> []
+    let fonts = pathOf DesktopFontsFlag |> Option.map (fontsArtifact versionOf) |> Option.toList
 
-    let release = prepareRelease dir packagePem target generation (executables @ art @ plain)
-    let digest = writeBootChunks dir efi length
+    let artifacts = apps @ executables @ art @ fonts @ plain
+    let release = prepareRelease dir packagePem target generation artifacts (catalogArtifact listed)
+    let digest, commitments = writeBootChunks dir efi length (not parsed.IsLegacy)
+    let encoded =
+        if parsed.IsLegacy then PackageRelease.encodeBoot release.Manifest length digest
+        else PackageRelease.encodeBootIndexed release.Manifest length digest commitments
     let envelope =
-        match PackageRelease.encodeBoot release.Manifest length digest with
+        match encoded with
         | Some bytes -> bytes
         | None -> failwith "boot release rejected"
     let signature = sign bootPem envelope

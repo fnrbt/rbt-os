@@ -4,11 +4,15 @@
   publish_desktop.py publish GENERATION EFI --sha256 EXPECTED [--bootstrap-sha256 HASH]
                              [--asset NAME:FILE.rbo ...] [--notes-rbo FILE] [--compositor FILE]
                              [--gpu-worker FILE] [--userspace FILE] [--desktop-art DIR]
+                             [--desktop-fonts FILE] [--legacy-boot]
+                             [--app ID:LABEL:WIDTH:HEIGHT:sans|mono[+render]:FILE ...]
+                             [--package-version NAME:VERSION ...]
   publish_desktop.py verify GENERATION
 
-At least one --asset, --desktop-art or executable is required. These options authorize FILE as executable,
-each as the only asset and entrypoint of one package:
+At least one --asset, --app, --desktop-art, --desktop-fonts or executable is required. These options
+authorize FILE as executable, each as the only asset and entrypoint of one package:
 
+  --app         RBP1 app bundle                 ID              app.rbo
   --notes-rbo   RBP1 app bundle                 pkg-notes       app.rbo
   --compositor  RMC1 compositor image           rbt-compositor  Composit.rbo
   --gpu-worker  static x86-64 ELF64 executable  rbt-gpu-worker  worker.elf
@@ -17,16 +21,28 @@ each as the only asset and entrypoint of one package:
 Both signatures cover those exact bytes, so give them only code you trust to run. An --asset is never
 executable, whatever its name or contents.
 
+The apps and then Notes, at most 6 in all, are listed in the signed catalog, the package rbt-apps, in the
+order given. +render signs a request for GPU rendering, which by itself grants nothing.
+
+A release has a version 2 boot envelope, which signs an index of the EFI's chunks. The version of a package
+is then the first 24 hex digits of its file's SHA-256, unless --package-version gives another, so a package
+stays the same until its file changes. An EFI may be released again with different packages. --legacy-boot
+writes a version 1 envelope instead, for systems that accept nothing else: every package has the generation
+as its version, there is no catalog, and neither --app nor --package-version is allowed.
+
 --desktop-art releases prism.rbta, sumi.rbta and solstice.rbta from DIR (see scripts/mk_desktop_art.py) as
 the non-executable packages rbt-art-prism, rbt-art-sumi and rbt-art-solstice. All three are required; other
 files in DIR are ignored.
+
+--desktop-fonts releases FILE, a font pack from scripts/mk_font_pack.py --desktop, as fonts.rbtf in the
+non-executable package rbt-fonts.
 
 KEYS must already hold package.pem and boot.pem (private), *.public.pem (public) and *.pub (raw
 32-byte public keys, as given to the guest); this tool never creates keys and only OpenSSL and
 tools/package-release open the private ones. RELEASES/current is a symlink to generations/N.
 Generation 1 is installed locally, so the first published generation is 2. Publishing it requires
 --bootstrap-sha256, the digest of the generation 1 EFI, which is kept in BOOTSTRAP so that no
-release can repeat that EFI.
+release, of either envelope version, can repeat that EFI.
 """
 from collections import namedtuple
 from contextlib import contextmanager
@@ -57,21 +73,30 @@ TARGET = 'desktop-dev'
 ROLES = ('package', 'boot')
 SPKI_PREFIX = bytes.fromhex('302a300506032b6570032100')  # Ed25519 SubjectPublicKeyInfo
 ENVELOPE = struct.Struct('<9sI32s32sI')  # magic, version, closure, EFI digest, EFI length
-BLOB = struct.Struct('<4sIIIII')  # magic, version, provenance, payload length, assets, CRC-32
+INDEX_ENTRY = 64  # A version 2 envelope adds one per chunk: raw SHA-256, then package digest.
+CHUNK_PREFIX = 'rbt-os.boot.'  # Of a chunk's package name, before 26 bytes of the raw digest in hex.
+RESERVED_PREFIX = 'rbt-os.'  # No package of a version 2 release may use it.
+BLOB= struct.Struct('<4sIIIII')  # magic, version, provenance, payload length, assets, CRC-32
 CHUNK = 1 << 20
 MAX_EFI = 256 * CHUNK
+MAX_ENVELOPE = ENVELOPE.size + 256 * INDEX_ENTRY
 MAX_OBJECT = 2 * CHUNK  # Raw and encoded limit of every package without a limit below.
 MAX_COMPOSITOR = 8 * CHUNK  # Raw, as in GenerationLoader.
 MAX_COMPOSITOR_OBJECT = 9 * CHUNK  # Encoded, as in PackageRelease.
 MAX_WORKER = 8 * CHUNK  # Raw.
 MAX_WORKER_OBJECT = 9 * CHUNK  # Encoded, as in PackageRelease.
+MAX_APP = 8 * CHUNK  # Raw, as in SignedApps.
+MAX_APP_OBJECT = 9 * CHUNK  # Encoded, as in PackageRelease.
 ART_PIXELS = 1280 * 800
 ART_BYTES = 4 * ART_PIXELS  # Raw and exact.
 MAX_ART_OBJECT = 4 * CHUNK  # Encoded.
+MAX_FONTS = 3 * CHUNK // 2  # Raw, as in GenerationLoader. The encoded limit is MAX_OBJECT.
 MAX_MANIFEST = 1 << 18
 MAX_PACKAGES = 128
 MARKER = '[INSTALLED-EFI]'  # Printed only by diagnostic EFI images.
 NAME = re.compile(r'(?!\.\.?\Z)[A-Za-z0-9._-]{1,64}')
+VERSION = re.compile(r'[!-.0-\[\]-~]{1,32}')  # Printable ASCII but space, / and \, as in Packages.
+VERSION_DIGITS = 24  # Of the file's SHA-256, in a default version.
 RBO = re.compile(r'[A-Za-z0-9._-]{1,251}\.rbo')
 RBO_MAGICS = (b'RBP1', b'RBTAOTM1')  # App and policy formats.
 
@@ -83,6 +108,25 @@ def check(condition, message):
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def content_version(data):
+    """Return the default version of a package made from the file `data` in a version 2 release."""
+    return sha256(data)[:VERSION_DIGITS]
+
+
+def package_digest(name, version, filename, data, executable=False):
+    """Return the canonical digest of a package with one asset and no dependencies, as in Packages.fs."""
+    def framed(part):
+        return len(part).to_bytes(4, 'little') + part
+
+    none, one = (count.to_bytes(4, 'little') for count in (0, 1))
+    path = framed(filename.encode('ascii'))
+    return sha256(b''.join((
+        framed(b'RBTPKG1'), framed(name.encode('ascii')), framed(version.encode('ascii')),
+        none,  # dependencies
+        one + path if executable else none,  # entrypoints
+        one, path, framed(data))))
 
 
 # ---- files ------------------------------------------------------------------
@@ -201,8 +245,60 @@ class Cursor:
         check(self.pos == len(self.data), 'trailing data')
 
 
+Envelope = namedtuple('Envelope', 'indexed closure digest length index')  # Raw digests; one index entry per chunk.
+Package = namedtuple('Package', 'name version digest length')
+
+
+def chunk_count(length):
+    return -(-length // CHUNK)
+
+
+def chunk_length(length, index):
+    return min(CHUNK, length - index * CHUNK)
+
+
+def parse_envelope(data, manifest, label):
+    """Validate a version 1 or 2 boot.manifest, as PackageRelease does, and that it pins `manifest`."""
+    check(ENVELOPE.size <= len(data) <= MAX_ENVELOPE, f'{label}: bad boot.manifest length')
+    magic, version, closure, digest, length = ENVELOPE.unpack_from(data)
+    check(magic == b'RBT-BOOT:' and version in (1, 2) and 0 < length <= MAX_EFI, f'{label}: bad boot.manifest')
+    count = chunk_count(length) if version == 2 else 0
+    check(len(data) == ENVELOPE.size + count * INDEX_ENTRY, f'{label}: bad boot.manifest length')
+    index = [data[at:at + INDEX_ENTRY] for at in range(ENVELOPE.size, len(data), INDEX_ENTRY)]
+    seen = {}  # Entries that share a package name or package digest must be equal, for equal lengths.
+    for i, entry in enumerate(index):
+        chunk = entry, chunk_length(length, i)
+        for key in (('name', entry[:26]), ('digest', entry[32:])):
+            check(seen.setdefault(key, chunk) == chunk, f'{label}: conflicting boot.manifest index entries')
+    check(closure == hashlib.sha256(manifest).digest(), f'{label}: boot.manifest pins another manifest')
+    return Envelope(version == 2, closure, digest, length, index)
+
+
+def chunk_commitment(data):
+    """Return the index entry of one EFI chunk, as PackageRelease.chunkCommitment does."""
+    raw = hashlib.sha256(data).digest()
+    return raw + bytes.fromhex(package_digest(CHUNK_PREFIX + raw[:26].hex(), '1', 'data', data))
+
+
+def check_image(envelope, read_chunk, label):
+    """Check every chunk, which `read_chunk(i)` returns, and the whole EFI against the envelope."""
+    whole = hashlib.sha256()
+    for i in range(chunk_count(envelope.length)):
+        chunk = read_chunk(i)
+        check(len(chunk) == chunk_length(envelope.length, i), f'{label}/boot/{i}: wrong chunk length')
+        if envelope.indexed:
+            check(chunk_commitment(chunk) == envelope.index[i], f'{label}/boot/{i}: does not match its index entry')
+        whole.update(chunk)
+    check(whole.digest() == envelope.digest, f'{label}: boot chunks do not match boot.manifest')
+
+
 def parse_manifest(data, generation):
-    """Return (name, digest, length) for each package."""
+    """Return (name, digest, length) for each package of a version 1 release, all versioned by generation."""
+    return [(name, digest, length) for name, _, digest, length in parse_packages(data, generation, indexed=False)]
+
+
+def parse_packages(data, generation, indexed):
+    """Return each Package. Its version is the generation, or any valid one if the envelope is `indexed`."""
     cursor = Cursor(data)
     check(cursor.take(12) == b'RBT-RELEASE:' and cursor.int(4) == 1, 'not a v1 release manifest')
     check(cursor.int(8) == generation, f'manifest is not generation {generation}')
@@ -213,10 +309,14 @@ def parse_manifest(data, generation):
     for _ in range(count):
         name, version = cursor.text(1), cursor.text(1)
         digest, length = cursor.take(64).decode('ascii'), cursor.int(4)
-        check(NAME.fullmatch(name) and version == str(generation) and re.fullmatch('[0-9a-f]{64}', digest)
-              and BLOB.size < length <= object_limit(name), f'bad manifest entry {name!r}')
-        check(not packages or packages[-1][0] < name, 'manifest entries are not strictly sorted')
-        packages.append((name, digest, length))
+        if indexed:
+            valid = VERSION.fullmatch(version) and not name.startswith(RESERVED_PREFIX)
+        else:
+            valid = version == str(generation)
+        check(valid and NAME.fullmatch(name) and re.fullmatch('[0-9a-f]{64}', digest)
+              and BLOB.size < length <= object_limit(name, indexed), f'bad manifest entry {name!r}')
+        check(not packages or packages[-1].name < name, 'manifest entries are not strictly sorted')
+        packages.append(Package(name, version, digest, length))
     cursor.end()
     return packages
 
@@ -267,9 +367,33 @@ def check_art(data, label):
           f'{label}: not 1280x800 opaque BGRA pixels')
 
 
+def check_fonts(data, label):
+    """Check an RBTF version 1 font pack, as package-release does.
+
+    TrueType or PCF faces must exactly fill the file, and no two may share family, weight and slant.
+    """
+    check(12 <= len(data) <= MAX_FONTS and data[:4] == b'RBTF', f'{label}: not an RBTF font pack')
+    version, count = struct.unpack_from('<II', data, 4)
+    check(version == 1 and 1 <= count <= 64, f'{label}: bad RBTF version or face count')
+    at, seen = 12, set()
+    for _ in range(count):
+        check(len(data) - at >= 12, f'{label}: truncated RBTF font pack')
+        generic, italic, weight, family_size, pad, size = struct.unpack_from('<BBHHHI', data, at)
+        at += 12
+        check(generic <= 3 and italic <= 1 and 1 <= weight <= 1000 and pad == 0 and 1 <= family_size <= 256
+              and 12 <= size <= MAX_OBJECT, f'{label}: bad RBTF face header')
+        check(family_size + size <= len(data) - at, f'{label}: truncated RBTF font pack')
+        face = data[at:at + family_size].lower(), weight, italic
+        check(face not in seen, f'{label}: duplicate RBTF face')
+        seen.add(face)
+        at += family_size
+        check(data[at:at + 4] in (b'\0\1\0\0', b'true', b'\1fcp'), f'{label}: RBTF face is not TrueType or PCF')
+        at += size
+    check(at == len(data), f'{label}: trailing data in RBTF font pack')
+
+
 Executable = namedtuple('Executable', 'option entrypoint format check max_file max_object')
-# The only packages that may be executable, each through its own option alone. They are in name order, like
-# a manifest, so that publish and verify report them alike.
+# The only packages that may be executable, each through its own option alone, besides those of --app.
 EXECUTABLES = {
     'pkg-notes': Executable('--notes-rbo', 'app.rbo', 'RBP1 bundle', partial(check_segments, 'RBP1'),
                             MAX_OBJECT, MAX_OBJECT),
@@ -285,20 +409,113 @@ DESKTOP_ART = {
     'rbt-art-solstice': 'solstice.rbta',
     'rbt-art-sumi': 'sumi.rbta',
 }
+# The package of --desktop-fonts and its single asset, never executable.
+FONTS_PACKAGE, FONTS_ASSET = 'rbt-fonts', 'fonts.rbtf'
 
 
-def object_limit(name):
-    """Return the largest encoded size for `name`. parse_package holds plain packages to MAX_OBJECT."""
+# ---- apps -------------------------------------------------------------------
+
+# A package that the signed catalog of a version 2 release lists. Its name is the app's ID.
+APP_KIND = Executable('--app', 'app.rbo', 'RBP1 bundle', partial(check_segments, 'RBP1'), MAX_APP, MAX_APP_OBJECT)
+APP_SPEC = 'ID:LABEL:WIDTH:HEIGHT:sans|mono[+render]:FILE'
+APP_ID = re.compile(r'(?!rbt-)[A-Za-z0-9][A-Za-z0-9_-]{0,55}')
+APP_LABEL = re.compile(r'[ -9;-~]{1,32}')
+APP_FONTS = {'sans': (False, False), 'mono': (True, False), 'sans+render': (False, True), 'mono+render': (True, True)}
+MAX_APPS = 6
+MAX_CATALOG = 1157  # 5 + 6 * 192
+CATALOG_PACKAGE, CATALOG_ASSET = 'rbt-apps', 'apps.bin'
+NOTES_PACKAGE = 'pkg-notes'
+
+# `render` only records a request for GPU rendering.
+App = namedtuple('App', 'name version digest label width height mono render')
+NOTES_APP = App(NOTES_PACKAGE, '', '', 'Notes', 540, 380, False, False)  # As --notes-rbo lists it, without its ref.
+
+
+def check_app(app):
+    """Check everything but the app's ref."""
+    check(APP_ID.fullmatch(app.name), f'invalid or reserved app ID {app.name!r}')
+    check(APP_LABEL.fullmatch(app.label), f'{app.name}: invalid app label {app.label!r}')
+    check(240 <= app.width <= 1280 and 180 <= app.height <= 800, f'{app.name}: invalid app size')
+
+
+def encode_catalog(apps):
+    """Encode valid apps as SignedApps does."""
+    def short(value):
+        return bytes([len(value)]) + value.encode('ascii')
+
+    return b'RBA1' + bytes([len(apps)]) + b''.join(
+        short(app.name) + short(app.version) + app.digest.encode('ascii') + short(app.label)
+        + struct.pack('<HHB', app.width, app.height, app.mono | app.render << 1) for app in apps)
+
+
+def decode_catalog(data):
+    """Return the apps of a canonical catalog, in display order."""
+    check(len(data) <= MAX_CATALOG, 'app catalog is too large')
+    cursor = Cursor(data)
+    check(cursor.take(4) == b'RBA1', 'not an app catalog')
+    count = cursor.int(1)
+    check(1 <= count <= MAX_APPS, 'bad app count')
+    apps = []
+    for _ in range(count):
+        name, version, digest = cursor.text(1), cursor.text(1), cursor.take(64).decode('ascii')
+        label, width, height, flags = cursor.text(1), cursor.int(2), cursor.int(2), cursor.int(1)
+        check(flags <= 3, f'{name!r}: unknown app flags {flags}')
+        app = App(name, version, digest, label, width, height, bool(flags & 1), bool(flags & 2))
+        check_app(app)
+        check(VERSION.fullmatch(version) and re.fullmatch('[0-9a-f]{64}', digest), f'{name}: bad app version or digest')
+        check(all(other.name != name for other in apps), f'duplicate app ID {name}')
+        apps.append(app)
+    cursor.end()
+    return apps
+
+
+def parse_apps(specs):
+    """Return (App without its ref, path) for each --app, in order. The path may contain colons."""
+    apps = []
+    for spec in specs:
+        fields = spec.split(':', 5)
+        check(len(fields) == 6 and fields[5], f'expected {APP_SPEC}, got {spec!r}')
+        name, label, width, height, font, path = fields
+        check(name != NOTES_PACKAGE, f'{NOTES_PACKAGE} is published by {EXECUTABLES[NOTES_PACKAGE].option}, not --app')
+        check(all(re.fullmatch('[0-9]{1,9}', size) for size in (width, height)), f'{name}: invalid app size')
+        check(font in APP_FONTS, f'{name}: app font must be one of {", ".join(APP_FONTS)}')
+        app = App(name, '', '', label, int(width), int(height), *APP_FONTS[font])
+        check_app(app)
+        check(all(other.name != name for other, _ in apps), f'duplicate app ID {name}')
+        apps.append((app, path))
+    check(len(apps) <= MAX_APPS, f'more than {MAX_APPS} apps')
+    return apps
+
+
+def app_spec(app, path):
+    """Return the --app operand for package-release."""
+    font = next(font for font, flags in APP_FONTS.items() if flags == (app.mono, app.render))
+    return f'{app.name}:{app.label}:{app.width}:{app.height}:{font}:{path}'
+
+
+# ---- packages ---------------------------------------------------------------
+
+def object_limit(name, indexed=False):
+    """Return the largest encoded size for `name`, which in an `indexed` release may be that of an app.
+
+    parse_package holds plain packages to MAX_OBJECT.
+    """
     if name in DESKTOP_ART:
         return MAX_ART_OBJECT
-    return EXECUTABLES[name].max_object if name in EXECUTABLES else MAX_OBJECT
+    if name in EXECUTABLES:
+        return EXECUTABLES[name].max_object
+    return MAX_APP_OBJECT if indexed and APP_ID.fullmatch(name) else MAX_OBJECT
 
 
-def parse_package(blob, name, version, digest):
+def parse_package(blob, name, version, digest, role=None):
     """Validate a package holding exactly one asset; return its file name, contents and executability.
 
     Only a package in EXECUTABLES may declare an entrypoint, which must be the one listed there and
-    its one asset. The asset of any other package must be an .rbo file, or the DESKTOP_ART of that name.
+    its one asset. The asset of any other package must be an .rbo file, or the DESKTOP_ART of that name,
+    or the font pack of FONTS_PACKAGE.
+
+    `role` is 'app' for a package that the catalog lists, which must be an executable app, and
+    'catalog' for the catalog itself.
     """
     payload = blob[BLOB.size:]
     check(BLOB.unpack_from(blob) == (b'RBTP', 1, 0, len(payload), 1, zlib.crc32(payload)), f'{name}: bad package header')
@@ -313,13 +530,22 @@ def parse_package(blob, name, version, digest):
     filename, data = cursor.text(4), cursor.take(cursor.int(4))
     cursor.end()
     check(data, f'{name}: package asset is empty')
-    if entrypoint is None and filename == DESKTOP_ART.get(name):
+    check(role != 'app' or entrypoint is not None, f'{name}: the catalog lists a package that is not executable')
+    if role == 'catalog':
+        check(entrypoint is None and (name, filename) == (CATALOG_PACKAGE, CATALOG_ASSET),
+              f'{name}: not an app catalog package')
+        decode_catalog(data)
+        check(version == content_version(data), f'{name}: version is not that of the catalog')
+    elif entrypoint is None and filename == DESKTOP_ART.get(name):
         check_art(data, name)
     elif entrypoint is None:
         check(len(blob) <= MAX_OBJECT, f'{name}: package without an entrypoint exceeds {MAX_OBJECT} bytes')
-        check(RBO.fullmatch(filename), f'{name}: package asset is not an .rbo file')
+        if (name, filename) == (FONTS_PACKAGE, FONTS_ASSET):
+            check_fonts(data, name)
+        else:
+            check(RBO.fullmatch(filename), f'{name}: package asset is not an .rbo file')
     else:
-        kind = EXECUTABLES.get(name)
+        kind = EXECUTABLES.get(name, APP_KIND if role == 'app' else None)
         check(kind and entrypoint == filename == kind.entrypoint,
               f'{name}: package may not declare entrypoint {entrypoint!r}')
         check(len(data) <= kind.max_file, f'{name}: {filename} exceeds {kind.max_file} bytes')
@@ -333,19 +559,59 @@ def check_art_set(assets):
     check(not found or found == set(DESKTOP_ART), f'incomplete desktop art: only {", ".join(sorted(found))}')
 
 
+def package_refs(packages):
+    """Return {package name: (version, package digest)}."""
+    return {package.name: (package.version, package.digest) for package in packages}
+
+
+def read_packages(packages, read_object, indexed):
+    """Validate every package of a release, which `read_object(package)` returns encoded.
+
+    Return {package name: (file name, SHA-256 of the file, executable)} and the apps of the catalog in
+    order. Only an `indexed` release has a catalog. It must list exactly the executable apps, each by its
+    exact ref, with Notes last as --notes-rbo lists it.
+    """
+    def load(package, role):
+        blob = read_object(package)
+        check(len(blob) == package.length, f'{package.name}: wrong object length')
+        return parse_package(blob, package.name, package.version, package.digest, role)
+
+    refs = package_refs(packages)
+    catalog, apps = None, []
+    for package in packages:
+        if indexed and package.name == CATALOG_PACKAGE:
+            catalog = load(package, 'catalog')
+            apps = decode_catalog(catalog[1])
+    for app in apps:
+        check(refs.get(app.name) == (app.version, app.digest), f'{app.name}: the catalog lists another package')
+        if app.name == NOTES_PACKAGE:
+            check(app is apps[-1] and app._replace(version='', digest='') == NOTES_APP,
+                  f'{app.name}: wrong position or metadata in the catalog')
+    listed = {app.name for app in apps}
+    assets = {}
+    for package in packages:
+        name = package.name
+        if indexed and name == CATALOG_PACKAGE:
+            filename, data, executable = catalog
+        else:
+            filename, data, executable = load(package, 'app' if name in listed else None)
+        check(not indexed or name != NOTES_PACKAGE or executable == (name in listed),
+              f'{name}: executable but not in the catalog')
+        assets[name] = filename, sha256(data), executable
+    check_art_set(assets)
+    return assets, apps
+
+
 def read_signed(root, generation):
-    """Check the signed files only; return the packages and the EFI's SHA-256 and length."""
+    """Check the signed files only; return the packages and the Envelope."""
     private_dir(root)
-    manifest, envelope = read(root / 'manifest', MAX_MANIFEST), read(root / 'boot.manifest', ENVELOPE.size)
+    manifest, envelope = read(root / 'manifest', MAX_MANIFEST), read(root / 'boot.manifest', MAX_ENVELOPE)
     for role, message, signature in (('package', 'manifest', 'manifest.sig'), ('boot', 'boot.manifest', 'boot.sig')):
         check(len(read(root / signature, 64)) == 64, f'{root / signature}: not 64 bytes')
         check_signature(role, root / message, root / signature)
 
-    check(len(envelope) == ENVELOPE.size, f'{root}: bad boot.manifest length')
-    magic, version, closure, efi, length = ENVELOPE.unpack(envelope)
-    check((magic, version) == (b'RBT-BOOT:', 1) and 0 < length <= MAX_EFI, f'{root}: bad boot.manifest')
-    check(closure.hex() == sha256(manifest), f'{root}: boot.manifest pins another manifest')
-    return parse_manifest(manifest, generation), efi.hex(), length
+    envelope = parse_envelope(envelope, manifest, root)
+    return parse_packages(manifest, generation, envelope.indexed), envelope
 
 
 class Release:
@@ -355,24 +621,16 @@ class Release:
         self.root = root
         self.paths = ['manifest', 'manifest.sig', 'boot.manifest', 'boot.sig']  # Every file, for fsync.
         self.expect('.', {*self.paths, 'objects', 'boot'})
-        packages, self.efi, length = read_signed(root, generation)
-        self.expect('objects', {digest for _, digest, _ in packages})
-        self.assets = {}  # Package name -> (file name, SHA-256 of the file, executable).
-        for name, digest, size in packages:
-            blob = self.read(f'objects/{digest}', object_limit(name))
-            check(len(blob) == size, f'{name}: wrong object length')
-            filename, data, executable = parse_package(blob, name, str(generation), digest)
-            self.assets[name] = filename, sha256(data), executable
-        check_art_set(self.assets)
+        packages, envelope = read_signed(root, generation)
+        self.efi, self.indexed = envelope.digest.hex(), envelope.indexed
+        self.refs = package_refs(packages)  # Package name -> (version, package digest).
+        self.expect('objects', {package.digest for package in packages})
+        # Package name -> (file name, SHA-256 of the file, executable), and the apps in catalog order.
+        self.assets, self.apps = read_packages(
+            packages, lambda package: self.read(f'objects/{package.digest}', package.length), self.indexed)
 
-        count = -(-length // CHUNK)
-        self.expect('boot', {str(i) for i in range(count)})
-        whole = hashlib.sha256()
-        for i in range(count):
-            chunk = self.read(f'boot/{i}', CHUNK)
-            check(len(chunk) == min(CHUNK, length - i * CHUNK), f'{root}/boot/{i}: wrong chunk length')
-            whole.update(chunk)
-        check(whole.hexdigest() == self.efi, f'{root}: boot chunks do not match boot.manifest')
+        self.expect('boot', {str(i) for i in range(chunk_count(envelope.length))})
+        check_image(envelope, lambda i: self.read(f'boot/{i}', CHUNK), root)
 
     def expect(self, directory, names):
         path = private_dir(self.root / directory)
@@ -384,8 +642,9 @@ class Release:
 
 
 def executable_note(assets):
-    """Result-line suffix naming each executable package; empty for a release without any."""
-    return ''.join(f' executable={name}:{digest}' for name, (_, digest, executable) in assets.items() if executable)
+    """Result-line suffix naming each executable package in name order; empty for a release without any."""
+    return ''.join(f' executable={name}:{digest}'
+                   for name, (_, digest, executable) in sorted(assets.items()) if executable)
 
 
 def current_generation():
@@ -429,6 +688,17 @@ def parse_assets(specs):
     return assets
 
 
+def parse_versions(specs):
+    """Return {package name: version} for each --package-version. A version may contain colons."""
+    versions = {}
+    for spec in specs:
+        name, _, version = spec.partition(':')
+        check(NAME.fullmatch(name) and VERSION.fullmatch(version), f'expected NAME:VERSION, got {spec!r}')
+        check(name not in versions, f'--package-version may be given only once for {name}')
+        versions[name] = version
+    return versions
+
+
 def check_bootstrap(bootstrap, expected):
     """Refuse the bootstrap EFI, whose digest is given on the first publish and retained after it."""
     if os.path.lexists(BOOTSTRAP):
@@ -440,18 +710,37 @@ def check_bootstrap(bootstrap, expected):
     check(bootstrap != expected, 'the bootstrap generation already has this EFI')
 
 
-def publish(generation, efi, expected, bootstrap, specs, executables, art=None):
+def publish(generation, efi, expected, bootstrap, specs, executables, art=None, fonts=None, app_specs=(),
+            version_specs=(), legacy=False):
     """Publish `specs` as plain assets and `executables`, paths by EXECUTABLES name, as executable.
 
-    `art` is the directory of the DESKTOP_ART files, if they are to be published.
+    `art` is the directory of the DESKTOP_ART files and `fonts` the font pack, if they are to be published.
+    `app_specs` and `version_specs` are the operands of --app and --package-version. `legacy` publishes a
+    version 1 envelope, which allows neither.
     """
-    assets = parse_assets(specs)
+    check(not legacy or not (app_specs or version_specs), '--legacy-boot allows neither --app nor --package-version')
+    assets, apps, versions = parse_assets(specs), parse_apps(app_specs), parse_versions(version_specs)
     for name in executables:
         check(name not in assets, f'{EXECUTABLES[name].option} and --asset both name {name}')
+    for app, _ in apps:
+        check(app.name not in assets, f'--app and --asset both name {app.name}')
+    has_catalog = not legacy and bool(apps or NOTES_PACKAGE in executables)
+    check(len(apps) + (NOTES_PACKAGE in executables) <= MAX_APPS, f'more than {MAX_APPS} apps, with Notes')
+    if not legacy:
+        for name in assets:
+            check(name != CATALOG_PACKAGE and not name.startswith(RESERVED_PREFIX), f'package name {name} is reserved')
     art_files = {} if art is None else {name: Path(art) / filename for name, filename in DESKTOP_ART.items()}
     for name in art_files:
         check(name not in assets, f'--desktop-art and --asset both name {name}')
-    count = len(assets) + len(executables) + len(art_files)
+    check(fonts is None or FONTS_PACKAGE not in assets, f'--desktop-fonts and --asset both name {FONTS_PACKAGE}')
+    made = {*assets, *executables, *art_files, *(app.name for app, _ in apps)}
+    if fonts is not None:
+        made.add(FONTS_PACKAGE)
+    for name, version in versions.items():
+        check(name in made, f'--package-version {name}: no option given here makes that package')
+        # package-release takes these as NAME:VERSION:FILE.
+        check(name not in assets or ':' not in version, f'--package-version {name}: an asset version cannot hold a colon')
+    count = len(made) + has_catalog
     check(1 <= count <= MAX_PACKAGES, f'expected 1..{MAX_PACKAGES} packages, got {count}')
     RELEASES.mkdir(mode=0o700, parents=True, exist_ok=True)
     with locked(fcntl.LOCK_EX):
@@ -463,9 +752,12 @@ def publish(generation, efi, expected, bootstrap, specs, executables, art=None):
               '--bootstrap-sha256 is required for generation 2 and not accepted after it')
         check_bootstrap(bootstrap, expected)
         check_keys(signing=True)
+        repeated = {}  # Generation with this EFI -> its package refs.
         for old in range(2, generation):
-            _, old_efi, _ = read_signed(GENERATIONS / str(old), old)
-            check(old_efi != expected, f'generation {old} already has this EFI')
+            old_packages, envelope = read_signed(GENERATIONS / str(old), old)
+            if envelope.digest.hex() == expected:
+                check(not legacy, f'generation {old} already has this EFI')
+                repeated[old] = package_refs(old_packages)
 
         with tempfile.TemporaryDirectory(prefix='.stage-', dir=RELEASES) as temporary:
             # Sign private snapshots, so inputs cannot change after they are checked.
@@ -476,22 +768,40 @@ def publish(generation, efi, expected, bootstrap, specs, executables, art=None):
             image = stage / 'desktop.efi'
             image.write_bytes(data)
             del data
-            snapshots, packages = {}, []
+            snapshots, refs, packages = {}, {}, ['--legacy-boot'] if legacy else []
+
+            def expect(name, filename, data, executable=False):
+                """Record what the release must hold for one package; return its version."""
+                version = str(generation) if legacy else versions.get(name, content_version(data))
+                snapshots[name] = filename, sha256(data), executable
+                refs[name] = version, package_digest(name, version, filename, data, executable)
+                return version
+
+            for name, version in versions.items():
+                if name not in assets:
+                    packages += ['--package-version', f'{name}:{version}']
             for name, path in assets.items():
                 data = read_input(path, MAX_OBJECT)
                 check(data.startswith(RBO_MAGICS), f'{path}: not an RBP1 or RBTAOTM1 file')
                 copy = stage / 'assets' / name / os.path.basename(path)
                 copy.parent.mkdir(parents=True)
                 copy.write_bytes(data)
-                snapshots[name] = copy.name, sha256(data), False
-                packages.append(f'{name}:{generation}:{copy}')
+                packages.append(f'{name}:{expect(name, copy.name, data)}:{copy}')
+            for app, path in apps:
+                data = read_input(path, APP_KIND.max_file)
+                APP_KIND.check(data, path)
+                copy = stage / 'apps' / app.name / APP_KIND.entrypoint
+                copy.parent.mkdir(parents=True)
+                copy.write_bytes(data)
+                expect(app.name, APP_KIND.entrypoint, data, executable=True)
+                packages += [APP_KIND.option, app_spec(app, copy)]
             for name, path in executables.items():
                 kind = EXECUTABLES[name]
                 data = read_input(path, kind.max_file)
                 kind.check(data, path)
                 copy = stage / kind.entrypoint
                 copy.write_bytes(data)
-                snapshots[name] = kind.entrypoint, sha256(data), True
+                expect(name, kind.entrypoint, data, executable=True)
                 packages += [kind.option, str(copy)]
             if art_files:
                 copies = stage / 'art'
@@ -500,8 +810,24 @@ def publish(generation, efi, expected, bootstrap, specs, executables, art=None):
                     data = read_input(path, ART_BYTES)
                     check_art(data, path)
                     (copies / path.name).write_bytes(data)
-                    snapshots[name] = path.name, sha256(data), False
+                    expect(name, path.name, data)
                 packages += ['--desktop-art', str(copies)]
+            if fonts is not None:
+                data = read_input(fonts, MAX_FONTS)
+                check_fonts(data, fonts)
+                copy = stage / FONTS_ASSET
+                copy.write_bytes(data)
+                expect(FONTS_PACKAGE, FONTS_ASSET, data)
+                packages += ['--desktop-fonts', str(copy)]
+            catalog = []  # package-release lists Notes after the apps.
+            if has_catalog:
+                entries = [app for app, _ in apps] + ([NOTES_APP] if NOTES_PACKAGE in executables else [])
+                for app in entries:
+                    version, digest = refs[app.name]
+                    catalog.append(app._replace(version=version, digest=digest))
+                expect(CATALOG_PACKAGE, CATALOG_ASSET, encode_catalog(catalog))
+            for old, old_refs in repeated.items():
+                check(old_refs != refs, f'generation {old} already has this EFI and these packages')
 
             out = stage / 'release'
             subprocess.run(['dotnet', 'run', '--project', 'tools/package-release', '--', 'publish-boot', str(out),
@@ -509,7 +835,10 @@ def publish(generation, efi, expected, bootstrap, specs, executables, art=None):
                             *packages], cwd=REPO, stdin=subprocess.DEVNULL, check=True)
             release = Release(out, generation)
             check(release.efi == expected, 'published EFI does not match --sha256')
+            check(release.indexed != legacy, 'published boot envelope has the wrong version')
             check(release.assets == snapshots, 'published packages do not match the given assets')
+            check(release.refs == refs, 'published packages have the wrong versions or digests')
+            check(release.apps == catalog, 'published app catalog does not match the given apps')
 
             for path in (*release.paths, 'objects', 'boot', '.'):
                 fsync(out / path)
@@ -575,6 +904,15 @@ def main():
                              help=f'authorize this exact {kind.format} to run, as {name}; at most once')
     command.add_argument('--desktop-art', action='append', default=[], metavar='DIR',
                          help=f'publish {", ".join(DESKTOP_ART.values())} from DIR, never executable; at most once')
+    command.add_argument('--desktop-fonts', action='append', default=[], metavar='FILE',
+                         help=f'publish this RBTF font pack as {FONTS_PACKAGE}, never executable; at most once')
+    command.add_argument(APP_KIND.option, action='append', default=[], metavar='APP',  # Brackets can break usage.
+                         help=f'{APP_SPEC}: authorize this exact RBP1 bundle to run, as package ID, and list it in '
+                              'the app catalog; repeatable, in display order')
+    command.add_argument('--package-version', action='append', default=[], metavar='NAME:VERSION',
+                         help='version of a package made here, instead of one from its contents; repeatable')
+    command.add_argument('--legacy-boot', action='count', default=0,
+                         help='write a version 1 envelope, with every package versioned by generation')
     command = commands.add_parser('verify', help='check the current generation')
     command.add_argument('generation', type=generation_number, metavar='GENERATION')
     args = parser.parse_args()
@@ -590,13 +928,22 @@ def main():
             parser.error('--desktop-art may be given only once')
         if '' in args.desktop_art:  # It would mean the current directory.
             parser.error('--desktop-art requires a DIR')
-        if not args.asset and not executables and not args.desktop_art:
-            options = ', '.join(kind.option for kind in EXECUTABLES.values())
-            parser.error(f'at least one --asset, {options} or --desktop-art is required')
+        if len(args.desktop_fonts) > 1:
+            parser.error('--desktop-fonts may be given only once')
+        if '' in args.desktop_fonts:
+            parser.error('--desktop-fonts requires a FILE')
+        if args.legacy_boot > 1:
+            parser.error('--legacy-boot may be given only once')
+        if args.legacy_boot and (args.app or args.package_version):
+            parser.error('--legacy-boot allows neither --app nor --package-version')
+        if not (args.asset or args.app or executables or args.desktop_art or args.desktop_fonts):
+            options = ', '.join(kind.option for kind in (APP_KIND, *EXECUTABLES.values()))
+            parser.error(f'at least one --asset, {options}, --desktop-art or --desktop-fonts is required')
     try:
         if args.command == 'publish':
             publish(args.generation, args.efi, args.sha256, args.bootstrap_sha256, args.asset, executables,
-                    *args.desktop_art)
+                    art=next(iter(args.desktop_art), None), fonts=next(iter(args.desktop_fonts), None),
+                    app_specs=args.app, version_specs=args.package_version, legacy=bool(args.legacy_boot))
         else:
             verify(args.generation)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
