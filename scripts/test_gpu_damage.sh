@@ -553,10 +553,11 @@ let showAt sid frame =
     check (receiveAt wall 10 sid frame = 1) "guest frame refused"
     check (wall.FlatScenes &&& (1 <<< sid) = 0) "new frame kept the old flat mask"
 // The CPU desktop with the slices over it, whichever of them drew a pixel.
-let screen () =
+let screenOf state =
     let out = Array.init (canvasW * canvasH) (fun i -> kRd32 canvas (i * 4<bytes>))
-    eachSlicePixel wall (fun x y value -> out.[y * canvasW + x] <- value)
+    eachSlicePixel state (fun x y value -> out.[y * canvasW + x] <- value)
     out
+let screen () = screenOf wall
 let wanted windows =
     let out = Array.zeroCreate<int> (canvasW * canvasH)
     for x, rows, first in windows do
@@ -633,7 +634,12 @@ printfn "PASS: slice overflow, CPU repair from retained frames, mask resets, mov
 
 // Generations: production creates, shows and destroys the slots of a nested desktop,
 // picks the stamp and writes the frame. Production receives it in an outer desktop.
-let nestedParent = parentSurface -1
+let mutable sceneNeed = 0
+let nestedParent =
+    { parentSurface (-1) with
+        EnsureScene = (fun _ need ->
+            sceneNeed <- need
+            need > 0) }
 let nested = sceneState (Some nestedParent) None
 let outer = sceneState None (Some worker)
 gpuSurfSet outer 0 4 nested.Width
@@ -646,20 +652,36 @@ let showApp sid (app: SceneSource) =
     bufRetain app.SceneBuffer
     gpuSurfShowWith nested false 0 [||] false 0L sid app.SceneBuffer app.SceneStride 0 0 0 0 kptrNull
 let showGeneration sid = kRd64 nested.Surfaces (gpuSurfOff sid gpuSurfSceneShow)
-// The frame for this window, and the stamp which its receiver reads.
-let emit sid =
+let outerBase = nested.Width * nested.Height * 4
+let markerBytes = outerBase + gpuSceneHeader
+// The frame of this kind for this window, and the stamp which its receiver reads.
+let emitAs expected sid =
     nestedParent.SceneSid <- sid
     match gpuCollectScene nested nestedParent with
     | None -> failwith "nested scene not collected"
     | Some source ->
         let frame = bufAllocTry (gpuSceneBytes nested sid)
-        gpuWriteScene frame (nested.Width * nested.Height * 4) nested.Width nested.Height source false nested.Images
+        // The base is the nested desktop, with a matte of 2 where the application shows.
+        gpuRepaintAll nested
+        for i in 0 .. outerBase / 4 - 1 do bufWr32 frame (i * 4) (kRd32 canvas (i * 4<bytes>))
+        let items = Slices.items nested.Images
+        for i in 0 .. Slices.count nested.Images - 1 do
+            let field n = items.[i * Slices.Fields + n]
+            for y in field 4 .. field 4 + field 6 - 1 do
+                for x in field 3 .. field 3 + field 5 - 1 do bufWr32 frame ((y * nested.Width + x) * 4) 2
+        bufFill frame markerBytes (bufCap frame - markerBytes) 0x5A
+        gpuWriteScene frame outerBase nested.Width nested.Height source false nested.Images
+        check (bufLen frame = sceneNeed) "frame length is not the reserved length"
+        if expected = 3 then
+            check (bufLen frame = markerBytes) "marker does not end with its header"
+            check ((bufOf frame).Bytes.[markerBytes ..] |> Array.forall ((=) 0x5Auy)) "marker wrote application pixels"
         let struct (kind, aw, ah, mark, _) = gpuReadScene frame nested.Width nested.Height
         let generation = showGeneration sid
-        check (kind = 1 && aw = 5 && ah = 4 && generation > 0L) "emitted scene has no generation"
+        check (kind = expected && aw = 5 && ah = 4 && generation > 0L) "emitted scene has no generation"
         // Only a generation whose low word is zero travels without a stamp.
         check (mark = (if generation &&& 0xFFFFFFFFL = 0L then 0L else generation)) "stamp is not the slot's generation"
         struct (frame, mark)
+let emit sid = emitAs 1 sid
 // Send window 0. The outer desktop must then show this first pixel.
 let sendNested uploads reuses (first: char) msg =
     let struct (frame, mark) = emit 0
@@ -728,6 +750,114 @@ reopenAt 0x400000000L appB
 check (sendNested 8 5 'A' "zero low word reused the old image" = 0L) "zero low word has a stamp"
 check (sendNested 9 5 'A' "zero low word reused its own image" = 0L) "zero low word gained a stamp"
 printfn "PASS: scene generations, sibling shows, replacement, slot reuse and stamp rollover"
+
+// Covered applications: nested window 1 is opaque and moves over all of window 0. The
+// outer desktop keeps the image of window 0 without drawing it.
+let refs h = (bufOf h).Refs
+let dormant () = gpuSurfGet outer 0 gpuSurfDormant
+let liveImages () = buffers |> Seq.filter (fun b -> b.ImageW > 0 && b.Refs > 0) |> Seq.length
+let liveBefore = liveImages ()
+let foregroundAt x = gpuSurfSet nested 1 2 x
+let revealedRows = [ for i in 0 .. 5 .. 15 -> lower.Substring(i, 5) + "..." + lower.Substring(i, 5).ToUpperInvariant() ]
+let coveredRows = [ for i in 0 .. 5 .. 15 -> lower.Substring(i, 5).ToUpperInvariant() + "........" ]
+// Send window 0 and compare what the outer screen shows of both windows.
+let deliver kind uploads reuses msg =
+    let struct (frame, _) = emitAs kind 0
+    check (receiveAt outer 10 0 frame = 1) (msg + ": frame refused")
+    check (outer.SceneUploads = uploads && outer.SceneReuses = reuses) (msg + ": wrong uploads or reuses")
+    gpuRepaintAll outer
+    gpuCollectImages outer |> ignore
+    let pixels = screenOf outer
+    let rows =
+        [ for y in 0 .. 3 ->
+            System.String(Array.init 13 (fun x ->
+                match pixels.[y * canvasW + x] with
+                | 0 -> '.'
+                | value -> char value)) ]
+    check (rows = (if kind = 3 then coveredRows else revealedRows)) (msg + ": wrong pixels")
+    if kind = 3 then
+        check (outer.Inherited.[0].Length = 0 && outer.PixelScenes = 0) (msg + ": covered image still drawn")
+    else check (dormant () = 0 && refs outer.Inherited.[0].[0] = 1) (msg + ": wrong image references")
+// Cover the image shown now. It must stay, with one reference.
+let cover uploads reuses msg =
+    let image = outer.Inherited.[0].[0]
+    foregroundAt 0
+    deliver 3 uploads reuses msg
+    check (dormant () = image && refs image = 1) (msg + ": covered image not kept")
+    image
+let reveal uploads reuses msg =
+    foregroundAt 8
+    deliver 1 uploads reuses msg
+
+// The last generation above has no stamp, so its covered frame is the base alone.
+foregroundAt 0
+nestedParent.SceneSid <- 0
+check ((gpuCollectScene nested nestedParent).IsNone && nestedParent.SceneSid = 0) "unstamped window sent a marker"
+showApp 0 appA
+reveal 10 5 "first appearance"
+let coveredImage = cover 10 5 "covered"
+deliver 3 10 5 "covered again"
+check (dormant () = coveredImage && refs coveredImage = 1) "consecutive marker lost the image"
+reveal 10 6 "revealed"
+check (outer.Inherited.[0].[0] = coveredImage) "reveal shows another image"
+
+// Revoked while covered: released by the next marker, or by the reveal itself.
+for i, again in [0, true; 1, false] do
+    let lost = cover (10 + i) 6 "covered before revocation"
+    (bufOf lost).Revoked <- true
+    if again then
+        deliver 3 (10 + i) 6 "covered after revocation"
+        check (dormant () = 0 && refs lost = 0) "marker kept a revoked image"
+    reveal (11 + i) 6 "revealed after revocation"
+    check (refs lost = 0) "reveal kept a revoked image"
+
+// After each of these a marker finds no image, and is accepted without one.
+let losses =
+    [ "new stamp", (fun () -> showApp 0 appA)
+      "new size", (fun () ->
+        let struct (frame, _) = emitAs 3 0
+        bufWr32 frame (outerBase + 4 * 4) (4 ||| (5 <<< 16))
+        check (receiveAt outer 10 0 frame = 1 && dormant () = 0) "image kept at another size")
+      "ordinary frame", (fun () ->
+        check (receiveAt outer 10 0 (bufAllocTry outerBase) = 1 && dormant () = 0) "ordinary frame kept the image")
+      "slot reuse", (fun () ->
+        gpuSurfSet outer 0 0 1
+        gpuSurfSet outer 0 7 1
+        check (gpuSurfDestroy outer 1 0 = 1 && dormant () = 0) "destroyed slot kept the image"
+        LeaseClient.slot <- 0
+        check (gpuSurfCreate outer 1 0 0 nested.Width nested.Height = 0) "outer slot not reused") ]
+for i, (what, lose) in List.indexed losses do
+    let lost = cover (12 + i) 6 what
+    lose ()
+    deliver 3 (12 + i) 6 (what + ", cold marker")
+    check (dormant () = 0 && refs lost = 0) (what + ": covered image not released")
+    reveal (13 + i) 6 (what + ", revealed")
+
+// No rectangles are valid only with a stamp, no lease and no pixels. A refused marker
+// leaves the kept image alone.
+let heldImage = cover 16 6 "covered before malformed markers"
+let struct (marker, _) = emitAs 3 0
+let markerWords = [ for i in [1; 2; 3; 4; 5; 6; 7; 511] -> i, bufRd32 marker (outerBase + i * 4) ]
+let writeMarker length changes =
+    bufSetLen marker length
+    for i, value in markerWords @ ((2, length) :: changes) do bufWr32 marker (outerBase + i * 4) value
+for what, length, changes in
+    [ "version 1", markerBytes, [1, 1; 7, 0; 511, 0]
+      "lease", markerBytes, [1, 1; 6, 9; 7, 0; 511, 0]
+      "stamped lease", markerBytes, [6, 9]
+      "payload", markerBytes + 5 * 4 * 4, []
+      "negative count", markerBytes, [5, -1]
+      "empty application", markerBytes, [4, 0] ] do
+    writeMarker length changes
+    let struct (kind, _, _, _, _) = gpuReadScene marker nested.Width nested.Height
+    check (kind = -1) (what + ": malformed marker")
+    check (receiveAt outer 10 0 marker = 0 && refs marker = 1) (what + ": malformed marker shown")
+    check (dormant () = heldImage && refs heldImage = 1) (what + ": malformed marker dropped the image")
+writeMarker markerBytes []
+check (receiveAt outer 10 0 marker = 1 && dormant () = heldImage) "restored marker refused"
+reveal 16 7 "revealed after malformed markers"
+check (outer.Inherited.[0].[0] = heldImage && liveImages () = liveBefore) "covered images leaked"
+printfn "PASS: covered markers, dormant reuse, revocation, invalidation and malformed markers"
 
 // A resize which glides withholds CONFIGURE until its deadline or the end of the glide.
 let gliding = sceneState None None
