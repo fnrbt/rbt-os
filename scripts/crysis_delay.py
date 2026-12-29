@@ -1,7 +1,11 @@
 """Static evidence for delay-only providers behind the Crysis DX9 system closure.
 
 PYTHONPATH=user/nt/modules:<pefile dir> python3 -B scripts/crysis_delay.py \
-    dx9.json inventory.json stock.sha256 stock_dir candidate.sha256 [extra.dll|extra.drv ...]
+    dx9.json inventory.json stock.sha256 stock_dir candidate.sha256 [extra.dll|extra.drv ...] \
+    [--extra-sha256 extras.sha256 ...] [--max-delay-depth N]
+
+--max-delay-depth adds a recursive_delay section: every delay import of every image reached,
+followed for at most N rounds. A slot's depth is one more than that of its consumer.
 
 Parses PEs only; nothing is executed. Runtime demand is unknown and no output is approval.
 """
@@ -43,6 +47,8 @@ def sha256(path):
 
 
 def add_file(layer, path, label, expected=None):
+    if label == 'experimental' and path.suffix.lower() not in ('.dll', '.drv'):
+        raise ValueError(f'extra is not a .dll or .drv: {path}')
     path = path.parent.resolve() / path.name
     name = closure._module(path.name)
     if name in layer:
@@ -53,8 +59,9 @@ def add_file(layer, path, label, expected=None):
     layer[name] = {'path': str(path), 'sha256': digest, 'layer': label}
 
 
-def read_layer(manifest, label, root=None):
-    layer = {}
+def read_layer(manifest, label, root=None, layer=None):
+    """Verify a sha256sum manifest, adding to layer if one is given."""
+    layer = {} if layer is None else layer
     for line in Path(manifest).read_text().splitlines():
         match = DIGEST_LINE.fullmatch(line)
         if not match:
@@ -64,6 +71,17 @@ def read_layer(manifest, label, root=None):
             raise ValueError(f'invalid {label} path {match[2]!r}')
         add_file(layer, path if root is None else Path(root) / path, label, match[1])
     return layer
+
+
+def read_extras(manifests, paths, selected):
+    extras = {}
+    for manifest in manifests:
+        read_layer(manifest, 'experimental', layer=extras)
+    for path in map(Path, paths):
+        add_file(extras, path, 'experimental')
+    if collisions := sorted(extras.keys() & selected.keys()):
+        raise ValueError(f'extras collide with selected files: {collisions}')
+    return extras
 
 
 class Planner(closure._Planner):
@@ -122,6 +140,12 @@ class Planner(closure._Planner):
             seen.add((module, ordinal))
             module, symbol = target
 
+    def resolution(self, pair):
+        entry = {'target': self.target(pair), 'chain': self.chain(*pair)}
+        if entry['target'] is None:
+            entry['blocker'] = self.blockers[self.results[pair]['blocker']]
+        return entry
+
     def reach(self, start):
         seen, pending = set(), [start]
         while pending:
@@ -161,6 +185,115 @@ class Planner(closure._Planner):
             'address_failures': {name: self.blockers[self.address_failure[name]]
                                  for name in sorted(reached & self.address_failure.keys())},
         }
+
+
+class RecursivePlanner(Planner):
+    """Also request the delay imports of each newly loaded image, for at most max_depth rounds.
+
+    Delay slots stay unbound; the synthetic root requests their exports instead.
+    """
+    def __init__(self, files, requests, max_depth):
+        self.max_depth = max_depth
+        super().__init__(files, requests)
+
+    def discover(self, roots):
+        self.depth, self.slots = {}, []  # Image name -> depth, and the processed delay slots.
+        self.batches = [[]]  # New pairs requested at each depth.
+        self.pending = None  # The unprocessed (slots, new pairs) if truncated.
+        requested = set(self.requests)
+        super().discover(roots)
+        for depth in range(1, self.max_depth + 2):
+            frontier = [name for name in self.real() if name not in self.depth]
+            self.depth.update(dict.fromkeys(frontier, depth - 1))
+            slots = [{'provider': patch['provider'], 'symbol': patch['symbol'],
+                      'consumer': name, 'iat_rva': patch['iat_rva'], 'depth': depth}
+                     for name in frontier for patch in self.images[name].record['delay_imports']]
+            batch = sorted({(slot['provider'], slot['symbol']) for slot in slots} - requested,
+                           key=pair_key)
+            if batch and depth > self.max_depth:
+                self.pending = slots, batch
+                return
+            # Without new pairs nothing more can load, so this is a fixpoint even past max_depth.
+            self.slots += slots
+            self.batches.append(batch)
+            if not batch:
+                return
+            requested.update(batch)
+            self.requests = [*self.requests, *batch]
+            # Only the root is read again. Real images and followed forwarders are kept.
+            del self.images[ROOT]
+            super().discover(roots)
+
+
+def changed_targets(baseline, planner, pairs):
+    return [{'provider': pair[0], 'symbol': pair[1], 'before': baseline.target(pair),
+             'after': planner.target(pair)}
+            for pair in pairs if baseline.target(pair) != planner.target(pair)]
+
+
+def count_unresolved(unresolved):
+    return sum(len(slots) for groups in unresolved.values() for slots in groups.values())
+
+
+def delay_counts(slots):
+    pairs = {(slot['provider'], slot['symbol']): slot for slot in slots}
+    return {label: {
+        'total': len(rows),
+        'resolved': sum(row['target'] is not None for row in rows),
+        'forwarded': sum('forwarder' in row['chain'][0] for row in rows),
+        'ordinal': sum(isinstance(row['symbol'], int) for row in rows),
+    } for label, rows in (('iat_slots', slots), ('pairs', pairs.values()))}
+
+
+def recursive_delay(files, base_pairs, max_depth, baseline):
+    """Report the bounded delay closure of base_pairs; baseline is their plan without extras."""
+    planner = RecursivePlanner(files, base_pairs, max_depth)
+    images, unresolved = planner.real(), planner.unresolved()
+    slots = [{**slot, **planner.resolution((slot['provider'], slot['symbol']))}
+             for slot in planner.slots]
+
+    delays = {(slot['consumer'], slot['provider']) for slot in slots if slot['provider'] in images}
+    edges = {name: planner.edges[name] & images.keys() for name in images}
+    for consumer, provider in delays:
+        edges[consumer].add(provider)
+    cycles = [group for group in closure._load_groups(edges)
+              if len(group) > 1 or group[0] in edges[group[0]]]
+
+    pending = None
+    if planner.pending:
+        pending_slots, pairs = planner.pending
+        pending = {'depth': max_depth + 1, 'slots': pending_slots,
+                   'consumers': sorted({slot['consumer'] for slot in pending_slots}),
+                   'new_pairs': [{'provider': p, 'symbol': s} for p, s in pairs]}
+    last = max([0, *planner.depth.values(), *(slot['depth'] for slot in slots)])
+    return {
+        'max_depth': max_depth,
+        'termination': 'truncated' if pending else 'fixpoint',
+        'clean': not pending and not planner.blockers,
+        'runtime_demand': 'unknown', 'approval': False,
+        'pending_frontier': pending,
+        'images': {name: {**files[name], 'depth': planner.depth[name]} for name in images},
+        'counts': {
+            **delay_counts(slots), 'real_images': len(images),
+            'requested_pairs': len(planner.results),
+            'unresolved_eager_iat_slots': count_unresolved(unresolved)},
+        'depths': [{
+            'depth': depth,
+            'new_images': [name for name in images if planner.depth[name] == depth],
+            'new_pairs': len(planner.batches[depth]),
+            **delay_counts([slot for slot in slots if slot['depth'] == depth]),
+        } for depth in range(last + 1)],
+        'slots': slots,
+        'unresolved_eager': unresolved,
+        'blockers': planner.blockers,
+        'baseline_targets_changed': changed_targets(baseline, planner, base_pairs),
+        'module_cycles': [
+            {'modules': group,
+             'delay_edges': sorted([a, b] for a, b in delays if a in group and b in group)}
+            for group in cycles],
+        'forwarder_cycles': [blocker for blocker in planner.blockers
+                             if blocker['kind'] == 'forwarder-cycle'],
+    }
 
 
 def normalized(path):
@@ -236,13 +369,7 @@ def analyze(args):
 
     selected = read_layer(args.stock_sha256, 'stock', args.stock_dir)
     selected.update(read_layer(args.candidate_sha256, 'candidate'))
-    extras = {}
-    for extra in map(Path, args.extra):
-        if extra.suffix.lower() not in ('.dll', '.drv'):
-            raise ValueError(f'extra is not a .dll or .drv: {extra}')
-        add_file(extras, extra, 'experimental')
-    if collisions := sorted(extras.keys() & selected.keys()):
-        raise ValueError(f'extras collide with selected files: {collisions}')
+    extras = read_extras(args.extra_sha256, args.extra, selected)
     files = {**selected, **dict(sorted(extras.items()))}
 
     base_pairs = sorted({(closure._module(provider), symbol)
@@ -269,11 +396,7 @@ def analyze(args):
     for provider, consumers in delayed.items():
         symbols = []
         for pair in (pair for pair in delay_pairs if pair[0] == provider):
-            target = combined.target(pair)
-            entry = {'symbol': pair[1], 'target': target, 'chain': combined.chain(*pair)}
-            if target is None:
-                entry['blocker'] = combined.blockers[combined.results[pair]['blocker']]
-            symbols.append(entry)
+            symbols.append({'symbol': pair[1], **combined.resolution(pair)})
         resolved = {entry['symbol'] for entry in symbols if entry['target']}
         slots = [slot for group in consumers.values() for slot in group]
         gaps = combined.gaps(provider, unresolved)
@@ -312,7 +435,7 @@ def analyze(args):
     def total(key):
         return sum(provider['counts'][key] for provider in providers)
 
-    return {
+    report = {
         'status': {'evidence': 'static-only', 'runtime_demand': 'unknown', 'approval': False,
                    'experimental_files': 'unapproved system evidence only'},
         'inputs': {key: sha256(getattr(args, key))
@@ -330,13 +453,9 @@ def analyze(args):
             'requested_pairs': len(combined.results),
             'resolved_pairs': sum(combined.target(pair) is not None for pair in combined.results),
             'real_images': len(images),
-            'baseline_targets_changed': [
-                {'provider': pair[0], 'symbol': pair[1], 'before': baseline.target(pair),
-                 'after': combined.target(pair)}
-                for pair in base_pairs if baseline.target(pair) != combined.target(pair)],
+            'baseline_targets_changed': changed_targets(baseline, combined, base_pairs),
             'new_images': {name: files[name] for name in new},
-            'unresolved_eager_iat_slots': sum(len(slots) for groups in unresolved.values()
-                                              for slots in groups.values()),
+            'unresolved_eager_iat_slots': count_unresolved(unresolved),
             'unresolved_eager': unresolved,
             'blockers': combined.blockers,
             'secondary_delay_edges': secondary,
@@ -344,15 +463,29 @@ def analyze(args):
         'inventory_edge_classes': edge_summary,
         'experimental_files': extras,
     }
+    if args.extra_sha256:
+        report['inputs']['extra_sha256'] = [sha256(path) for path in args.extra_sha256]
+    if args.max_delay_depth is not None:
+        report['recursive_delay'] = recursive_delay(files, base_pairs, args.max_delay_depth, baseline)
+    return report
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description='Static Crysis delay-import evidence (JSON).')
     for name in ('dx9', 'inventory', 'stock_sha256', 'stock_dir', 'candidate_sha256'):
         parser.add_argument(name)
     parser.add_argument('extra', nargs='*', help='unapproved experimental .dll or .drv')
+    parser.add_argument('--extra-sha256', action='append', default=[], metavar='FILE',
+                        help='sha256sum manifest of more extras, with absolute paths; repeatable')
+    parser.add_argument('--max-delay-depth', type=int, choices=range(1, 17), metavar='N',
+                        help='add the recursive delay closure, for at most N (1 to 16) rounds')
+    return parser.parse_intermixed_args(argv)
+
+
+def main():
+    args = parse_args()
     try:
-        report = analyze(parser.parse_args())
+        report = analyze(args)
     except (OSError, ValueError) as error:
         sys.exit(f'crysis_delay: {error}')
     json.dump(report, sys.stdout, indent=2, sort_keys=True)
