@@ -460,12 +460,43 @@ VOID NTAPI RbtDesktopSafePoint(VOID)
     desktop_safe_point(TRUE);
 }
 
+/* KiSwapContextResume counts each time this thread is switched to. */
+static ULONG desktop_switches(VOID)
+{
+    return *(volatile ULONG *)&KeGetCurrentThread()->ContextSwitches;
+}
+
+/* This thread's priority if it may give up its turn here: at a user stop, free to
+ * switch, at its own unboosted dynamic priority, with no successor selected. Else
+ * zero. Only reads, and cannot dispatch. */
+static ULONG desktop_turn(PKTRAP_FRAME trap)
+{
+    PKTHREAD thread = KeGetCurrentThread();
+    const LONG priority = thread->Priority;
+    if (desktop.State != DESKTOP_OPEN || KeGetCurrentIrql() != PASSIVE_LEVEL || __readgsbyte(0xc0) ||
+        KeAreApcsDisabled() || KeIsAttachedProcess()) return 0;
+    if (thread->TrapFrame != trap || !KiUserTrap(trap)) return 0;
+    if (priority <= 0 || priority >= LOW_REALTIME_PRIORITY || priority != thread->BasePriority ||
+        thread->PriorityDecrement || KeGetCurrentPrcb()->NextThread) return 0;
+    return (ULONG)priority;
+}
+
+/* The ready priorities from this one up. Bit zero is this one. */
+static ULONG desktop_peers(ULONG priority)
+{
+    return *(volatile ULONG *)&KeGetCurrentPrcb()->ReadySummary >> priority;
+}
+
 /* Called once by a client's own thread for each run that has ended, so that no
  * client is running. Delivers the time that passed meanwhile, which also ends
  * the thread's quantum so that its peers run, and then pumps if that is due.
  * trap is the thread's linked user trap frame. stamp is the host's clock at the
  * stop, if nothing has dispatched since, or DESKTOP_NOW. Can switch threads. As
- * in the pump, time stops once the desktop is closing. */
+ * in the pump, time stops once the desktop is closing.
+ *
+ * NT lets a waiter of equal priority run only when this thread's quantum ends. If
+ * these ticks woke the first such peer, and nothing was dispatched, yield to it
+ * now, once. Peers that were ready before get their turn from the quantum. */
 VOID NTAPI RbtDesktopCollected(PKTRAP_FRAME trap, ULONG stamp)
 {
     /* Byte 0xc0 of the PCR is the hosted interrupt mask (interrupts.c). */
@@ -473,7 +504,17 @@ VOID NTAPI RbtDesktopCollected(PKTRAP_FRAME trap, ULONG stamp)
         exit_instance(116);
     if (desktop.State == DESKTOP_OPEN) {
         desktop_advance(stamp == DESKTOP_NOW ? desktop_clock() : stamp);
+        ULONG turn = desktop.Owed ? desktop_turn(trap) : 0, before = 0;
+        if (turn) {
+            before = desktop_switches();
+            if (desktop_peers(turn)) turn = 0;
+        }
         desktop_ticks(trap);
+        if (turn && desktop_switches() == before && desktop_turn(trap) == turn && desktop_peers(turn) == 1) {
+            NtYieldExecution();
+            /* As after any switch, deliver what a preempted thread still owes. */
+            desktop_ticks(trap);
+        }
     }
     /* Another thread may have pumped, or closed the desktop, during those ticks.
      * Decide only now, and by the clock as it is: do not sample it again. */
