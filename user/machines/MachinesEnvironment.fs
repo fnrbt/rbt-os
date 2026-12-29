@@ -125,6 +125,10 @@ let internal refusal (runs: struct (string * Isolation)[]) (disk: string option)
 let internal grantsRender (available: bool) isolation (requested: unit -> bool) =
     available && (isolation = Managed || isolation = FullKernel) && requested ()
 
+/// The host CPU of a guest's first vCPU, by hv_compose's rule: leave CPU 0 to the
+/// VMM and devices only when all vCPUs can still run at once.
+let internal guestCpu vcpus online = if vcpus < online then 1 else 0
+
 /// Visit every run once, whatever happened to the others. visit may remove its
 /// own run, and returns true if the set of event sources has changed.
 let internal sweep (runs: ResizeArray<'T>) (visit: 'T -> bool) =
@@ -466,7 +470,8 @@ let private vm root generation width height ports (apps: GenerationLoader.App[])
                 | Some sealedBoot ->
                     let sized = HvBoot.hvNativeViewport sealedBoot (ShellWire.encodeViewport width height)
                     let program: Launch.Program<_> = { Image = sized;Needs = needsOf ports; MinimumIsolation = 2 }
-                    Launch.launch (HvVmm.nativeLauncher 0) program child
+                    let cpu = guestCpu (HvBoot.hvConcurrentVcpus sized) rtOnlineCpus
+                    Launch.launch (HvVmm.nativeLauncher cpu) program child
             HvBoot.hvReleaseBootMedia boot.Media
             stepOf worker
 

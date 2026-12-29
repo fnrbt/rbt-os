@@ -82,6 +82,11 @@ grantsRender true Userspace ask |> ignore
 equal "the generation is not read in vain" 0 asked
 equal "the generation is asked once" (true, 1) (grantsRender true FullKernel ask, asked)
 
+// The vCPU leaves CPU 0 to the devices only if a CPU is spare.
+equal "UP has only CPU 0" 0 (guestCpu 1 1)
+equal "SMP reserves CPU 0" [| 1; 1; 1 |] (Array.map (guestCpu 1) [| 2; 4; 16 |])
+equal "no spare CPU" [| 0; 0 |] [| guestCpu 2 2; guestCpu 4 2 |]
+
 // Every run advances once per tick, also when others retire during it.
 let ticking = ResizeArray [ 1; 2; 3; 4 ]
 let visited = ResizeArray<int>()
