@@ -14,8 +14,11 @@ BROWSER = (1480, 872)
 
 def dinah(image, enabled):
     x, y = DINAH
-    strip, check = ((92, 154, 232), (248, 250, 253)) if enabled else ((82, 97, 116), (44, 46, 52))
-    return image.getpixel((x + 104, y + 3)) == strip and image.getpixel((x + 32, y + 68)) == check
+    strip = (92, 154, 232) if enabled else (82, 97, 116)
+    # Inside the mark of the normal client's 1x checkbox and of the timer's 2x one.
+    marks = {image.getpixel((x + 32, y + 68)), image.getpixel((x + 34, y + 68))}
+    return (image.getpixel((x + 104, y + 3)) == strip
+            and ((248, 250, 253) in marks if enabled else marks == {(44, 46, 52)}))
 
 
 def browser(image, moved):

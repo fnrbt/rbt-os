@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Check stopped NT runs with verify WORKDIR or verify-recovery WORKDIR after a power cut."""
 from bisect import bisect_right
-from collections import defaultdict, deque
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import fcntl
 import hashlib
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -17,7 +19,8 @@ import zlib
 
 # The drivers run under python3 -I, which leaves this directory out.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from nt_profile_media import DESKTOP_BLOCKS, format_volumes, partition_sectors, read_trailer
+from nt_profile_media import (BLOCK_SECTORS, DESKTOP_BLOCKS, NotFound, format_volumes, list_files, partition_sectors,
+                              read_trailer)
 
 
 SECTOR = 512
@@ -41,7 +44,6 @@ LINUX_DATA = '0FC63DAF-8483-4772-8E79-3D69D8477DE4'
 VOLUMES = (('A', 2048, 0x4E54000A, 10), ('B', 69632, 0x4E54000B, 11))
 IMAGE = 'nt-disks.raw'
 BASELINE = 'nt-disks.before.sha256'
-BASELINE_HIVES = 'nt-disks.before.hives'
 TRACE = 'nt-disks.trace'
 FLUSH = 'pci_nvme_flush_ns'
 OTHER_MUTATIONS = ('pci_nvme_copy', 'pci_nvme_dsm_deallocate', 'pci_nvme_format_set')
@@ -154,11 +156,6 @@ def check_media(image):
 # ---------------------------------------------------------------------------
 # Verification
 # ---------------------------------------------------------------------------
-
-from concurrent.futures import ThreadPoolExecutor
-from itertools import groupby
-
-from nt_profile_media import BLOCK_SECTORS, NotFound, list_files
 
 CHUNK = 1024 * 1024
 COWFS_SECTORS = DESKTOP_BLOCKS * BLOCK_SECTORS

@@ -23,6 +23,7 @@ from nt_lifecycle import HomeDesktop, HomeProfiles, Lifecycle, ShellActivation, 
 
 
 NAME = 'cedar'
+BRANCH_NAME = 'maple'
 APP = 'org.reactos.notepad', 'Notepad'  # Package 0, so the first application of an NT machine.
 PIN = f'{APP[1]} - {NAME} (NT)'  # MachineServer.fs: pinLabel, for a machine without a mark.
 
@@ -42,6 +43,13 @@ STOP = '1', 'tab'
 RESET = '3', 'tab', 'ret'  # Reset, Delete. The confirmation starts on Cancel.
 DELETE = '3', 'tab', 'tab', 'ret'
 CONFIRM = 'tab',
+# MachinesNt.fs: vmActions. An idle machine has a sixth tab, Snapshots. Without a snapshot it
+# offers Snapshot, Branch. With one: Snapshot, Rollback, Branch, Branch snapshot, Delete snapshot.
+# Only the first Snapshot destroys nothing, and so needs neither a form nor a confirmation.
+FIRST_SNAPSHOT = '6', 'tab'
+ROLLBACK = '6', 'tab', 'tab', 'ret'
+BRANCH_SNAPSHOT = '6', 'tab', 'tab', 'tab', 'tab'
+SELECT_BRANCH = 'down',  # From NAME: machines are listed in the order of their creation.
 REFRESH = 'f5'
 SELECT_LAST = 'end',  # Disposable machines come last, and those of Virtual machines after those of Linux.
 # MachinesView.fs: layout. The list of machines and their states, in a window of this size.
@@ -56,9 +64,15 @@ PINS = re.compile(rb'\[PINS\] ([^\n]+)\n')
 # DesktopHome.fs: delegateMachines, then the number of providers.
 GRANT = re.compile(rb'\[MACHINES\] (delegated [^\n]+|providers ready count=\d+)\n')
 MACHINE = re.compile(rb'\[MACHINES-NT\] ([^\n]+)\n')
+# MachinesNt.fs: branchOff. The root that was copied, then the new machine's ID.
+BRANCHED = re.compile(rb'\[MACHINES-NT\] branched (\S+) to (m\d+)\n')
+# The volumes of a profile outside the branch store. No machine made now may have any.
 VOLUME = re.compile(rb'\[NT-(?:PROFILE|FILES)\] (?:provisioned|reopened) ([^\n]+)\n')
+# NtBranches.fs: openStoreAt, once the store is open. MachinesNt.fs: acquire, for each lease of a root.
+STORE = re.compile(rb'\[NT-BRANCH\] store ([^\n]+)\n')
+ROOT = re.compile(rb'\[NT-BRANCH\] acquired ([^\n ]+) root=([^\n ]+)\n')
 TROUBLE = re.compile(rb'[^\n]*(?:\[machines\] rejected|\[MACHINES\] (?:cannot|no durable|no memory|invalid|window lane)|'
-                     rb'\[MACHINES-NT\] (?:ignored|not fully)|\[PINS\] (?:could not|saved pins are|removed \(unavailable)|'
+                     rb'\[MACHINES-NT\] (?:ignored|not fully|branch store unavailable)|\[NT\] cannot lease|\[PINS\] (?:could not|saved pins are|removed \(unavailable)|'
                      rb'\[WINDOW\][^\n]*FAIL)[^\n]*\n')
 # Nothing but Machines and its own Notepad may start, and Notepad gets no grant.
 STRAY = re.compile(rb'[^\n]*(?:\[APP-MGR\] (?:launched|queued launch|waking|waiting for lazy|opened default profile)|'
@@ -248,6 +262,17 @@ class Machines(ShellActivation):
         """Refresh until the window looks exactly like picture, itself taken after a refresh."""
         self.until(f'{name} to match its earlier picture', lambda: same(picture, self.refresh(name)), 20)
 
+    def rested(self, name):
+        """The window after a refresh, once another refresh leaves it the same."""
+        last = self.refresh(name)
+
+        def again():
+            nonlocal last
+            prior, last = last, self.refresh(name)
+            return same(prior, last) and last
+
+        return self.until(f'{name} to rest', again, 20)
+
     def loaded(self, shot):
         """Panes, text and a selected machine. The last appears only with a catalog."""
         colors = {color: count for count, color in shot.getcolors(1 << 20)}
@@ -321,14 +346,25 @@ class Machines(ShellActivation):
         self.check_hive(b'loaded', b'saved')
 
     def volume(self):
-        """The one private volume this boot opened, and its machine's opaque ID."""
-        found = self.PROFILE.findall(self.log)
-        if (len(found) != 1 or found[0][0] != self.durable or
-                not (match := re.fullmatch(rb'nt:%s/(m[^\s/]+)' % re.escape(APP[0].encode()), found[0][1]))):
-            raise RuntimeError(f'expected one {self.durable} volume of a private machine, found {found}')
-        if others := set(VOLUME.findall(self.log)) - {found[0][1]}:
-            raise RuntimeError(f'volumes of another profile were opened: {others}')
-        return found[0][1].decode('ascii'), match[1].decode('ascii')
+        """The one profile that leased roots in this boot, its machine's opaque ID, and its latest root."""
+        self.storage()
+        found = ROOT.findall(self.log)
+        profiles = {profile for profile, _ in found}
+        if (len(profiles) != 1 or
+                not (match := re.fullmatch(rb'nt:%s/(m\d+)' % re.escape(APP[0].encode()), found[0][0]))):
+            raise RuntimeError(f'expected roots of one app in one private machine, found {found}')
+        # A disposable copy would be '-t<number>'.
+        if bad := [root for _, root in found if not re.fullmatch(rb'%s-[1-9]\d*' % match[1], root)]:
+            raise RuntimeError(f"{bad} are not the own roots of {match[1]}")
+        return found[-1][0].decode('ascii'), match[1].decode('ascii'), found[-1][1].decode('ascii')
+
+    def storage(self):
+        """The branch store was opened once, as this boot should, and no profile has volumes of its own."""
+        wanted = [self.durable] if self.stored else []
+        if (found := STORE.findall(self.log)) != wanted:
+            raise RuntimeError(f'expected branch store records {wanted}, found {found}')
+        if found := VOLUME.findall(self.log) + self.PROFILE.findall(self.log):
+            raise RuntimeError(f'volumes outside the branch store were used: {found}')
 
     def finish(self, launches, *events):
         """Exactly these launches, machine events and pin records happened in this boot."""
@@ -339,11 +375,14 @@ class Machines(ShellActivation):
             raise RuntimeError(f'expected {self.opens} launches of Machines, found {found}')
         if (found := MACHINE.findall(self.log)) != [event.encode() for event in events]:
             raise RuntimeError(f'expected machine events {events}, found {found}')
+        self.storage()
+        if len(found := ROOT.findall(self.log)) != launches:
+            raise RuntimeError(f'expected one root for each of {launches} launches, found {found}')
         if launches:
             self.volume()
-        elif (found := VOLUME.findall(self.log)) or len(self.viewports(self.idle)) != self.opens + self.consoles:
+        elif len(self.viewports(self.idle)) != self.opens + self.consoles:
             raise RuntimeError(f'expected {self.opens} Machines and {self.consoles} console windows: '
-                               f'{self.viewports(self.idle)}, volumes {found}')
+                               f'{self.viewports(self.idle)}')
 
     def run(self):
         try:
@@ -384,7 +423,7 @@ class Seed(Machines):
 
         self.opener = self.open_pin
         self.start_notepad(0)
-        profile, machine = self.volume()
+        profile, machine, root = self.volume()
         note = self.compose(self.NOTE)
         self.save(note)
         self.keep(self.EVIDENCE, note)
@@ -393,12 +432,13 @@ class Seed(Machines):
         # A Stop waits for Reopen, so that it cannot affect what the cold boot has to prove.
         self.finish(1, f'opened {machine}')
         with open(self.proof('machines.json'), 'x', encoding='ascii') as file:
-            json.dump({'profile': profile, 'machine': machine}, file)
+            json.dump({'profile': profile, 'machine': machine, 'root': root}, file)
 
 
 class Reopen(Machines):
     durable = b'reopened'
-    SUMMARY = f'the pin of {NAME} reopened its note after a cold boot; Stop, unpin, Reset and Delete then worked'
+    SUMMARY = (f'the pin of {NAME} reopened its note after a cold boot; Stop, unpin, Snapshot, Branch snapshot, '
+               'Rollback, Reset and Delete then worked')
 
     def story(self):
         known = json.loads(self.proof('machines.json').read_text(encoding='ascii'))
@@ -408,9 +448,11 @@ class Reopen(Machines):
 
         self.opener = self.open_pin
         self.start_notepad(1)  # Saved when Seed closed its only Notepad.
-        if (found := self.volume()) != (known['profile'], known['machine']):
+        original = known['profile'], known['machine'], known['root']
+        if (found := self.volume()) != original:
             raise RuntimeError(f'the pin opened {found}, not {known}')
-        self.reopen(self.recall(self.EVIDENCE))
+        note = self.recall(self.EVIDENCE)
+        self.reopen(note)
         self.close(0)
 
         if same(listed, self.open_machines('machines', self.pinned)):
@@ -420,10 +462,14 @@ class Reopen(Machines):
         self.press('start', *FIRST_APP_OPEN)
         self.opener = lambda: self.command('started', covered=True)
         self.start_notepad(2)
+        if (found := self.volume()) != original:
+            raise RuntimeError(f'Machines opened {found}, not {known}')
         self.stop(stopped)
+        generation = 2 + any(step == b'saved' for _, step, _, _ in self.HIVE.findall(self.log, self.started))
         self.press('unpin', *FIRST_APP_PIN)
         self.command('pin-removed')
         self.pins('saved', 'removed')
+        branch = self.snapshots(known, stopped, note, generation)
         self.close_machines('machines-closed')
 
         # Reset keeps the machine, but its new generation revokes the pin.
@@ -450,8 +496,61 @@ class Reopen(Machines):
         self.open_machines('emptied', self.original)
         self.at_rest('emptied-refreshed', listed)
         self.close_machines('emptied-closed')
-        self.finish(2, *(f'{event} {known["machine"]}'
-                         for event in ('opened', 'opened', 'stopped', 'reset', 'deleted')))
+        machine = known['machine']
+        self.finish(3, *(f'{event} {machine}' for event in ('opened', 'opened', 'stopped', 'snapshot of')), *branch,
+                    *(f'{event} {machine}' for event in ('rolled back', 'opened', 'stopped', 'reset', 'deleted')))
+
+    def snapshots(self, known, stopped, note, generation):
+        """Snapshot the stopped machine, copy that to a machine of its own, delete the copy and roll back.
+
+        Return the machine events of the copy."""
+        self.press('snapshot', *FIRST_SNAPSHOT)
+        self.command('snapshot-saved')
+        self.press('snapshot-overview', '1')
+        kept = self.rested('snapshot-kept')  # The Overview now mentions the snapshot.
+        if same(kept, stopped):
+            raise RuntimeError(f'the snapshot of {NAME} is not shown')
+
+        self.press('branch', *BRANCH_SNAPSHOT)
+        form = self.press('branch-form', 'ret')
+        self.type_text(BRANCH_NAME)
+        self.settled('branch-named', form)
+        start = self.command('branched')
+        records = BRANCHED.findall(self.log, start)
+        if len(records) != 1:
+            raise RuntimeError(f'expected one new branch, found {records}')
+        source, branch = (value.decode('ascii') for value in records[0])
+        machine, root = known['machine'], known['root']
+        if not re.fullmatch(rf'{machine}-[1-9]\d*', source) or source == root or branch == machine:
+            raise RuntimeError(f'{branch} was copied from {source}, not from a snapshot of {root}')
+        self.press('branch-overview', '1')
+        if same(kept.crop(LIST), self.rested('branch-listed').crop(LIST)):
+            raise RuntimeError(f'{BRANCH_NAME} is not listed')
+
+        self.press('branch-select', *SELECT_BRANCH)
+        self.press('branch-delete', *DELETE)
+        self.press('branch-delete-confirm', *CONFIRM)
+        self.command('branch-deleted')
+        self.press('branch-gone', *SELECT_NAMED)
+        self.press('branch-gone-overview', '1')
+        self.at_rest('branch-gone-listed', kept)
+
+        self.press('rollback', *ROLLBACK)
+        self.press('rollback-confirm', *CONFIRM)
+        self.command('rolled-back')
+        self.press('rollback-overview', '1')
+        self.at_rest('rollback-stopped', kept)  # The snapshot stays.
+
+        # The machine has a new root now, with what the snapshot holds.
+        self.press('rolled-back-start', *FIRST_APP_OPEN)
+        self.opener = lambda: self.command('rolled-back-started', covered=True)
+        self.start_notepad(generation)
+        profile, owner, current = self.volume()
+        if (profile, owner) != (known['profile'], machine) or current in (root, source):
+            raise RuntimeError(f'after the rollback {owner} opened {current}; it had {root} and its snapshot is {source}')
+        self.reopen(note)
+        self.stop(kept)
+        return f'branched {source} to {branch}', f'deleted {branch}'
 
     def stop(self, stopped):
         """Stop the running machine in Machines, which is behind its Notepad."""

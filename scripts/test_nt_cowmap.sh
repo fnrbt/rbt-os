@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Boot one isolated NT desktop under KVM and wait for the program that uses its W:. Builds nothing.
-#   OS_EFI=... ENGINE_PAGES=.../engine.pages bash scripts/test_nt_cowmap.sh deny|allow|oracle|consumer
+#   OS_EFI=... ENGINE_PAGES=.../engine.pages bash scripts/test_nt_cowmap.sh deny|allow|bootscan|oracle|consumer
 # The program and its arguments are packaged in ENGINE_PAGES; the mode must match them:
 #   deny      cowmap.exe deny: no execute grant. Needs "[COWMAP] deny PASS".
 #   allow     cowmap.exe allow: the only mode with opt/fsc/nt-cow-exec. Needs "[COWMAP] allow PASS".
+#   bootscan  cowmap.exe bootscan, without the grant: it searches the boot volume. Package
+#             it with the settings that "cowmap_probe.sh OUT bootscan" prints, whose
+#             RBT_NT_DATA names two of three sibling files. Needs "[COWMAP] bootscan PASS".
 #   oracle    coworacle.exe, without the grant. Needs "COWDIFF END".
 #   consumer  any program, without the grant. Needs logon.c to report that the one
 #             program it launched exited with status 0.
@@ -17,13 +20,13 @@
 # Optional: QEMU_BIN, WORKDIR (parent of the private work directory, default .cache),
 #   TIMEOUT (seconds from QEMU's start, default 120), MEMORY (MiB, default 2048).
 # A standalone host needs only this file and hostfiles.sh, with QEMU_BIN set. Where
-# tools/build/b exists, it gives a VM slot first. Then this takes /tmp/vst-qemu.lock
-# itself (240 s wait, exit 3): the caller must not hold it.
+# tools/build/b exists, it gives a VM slot first. Then this takes /tmp/vst-nt.lock
+# itself (300 s wait, exit 3): the caller must not hold it.
 set -euo pipefail
 export LC_ALL=C
 root=$(cd "$(dirname "$0")/.." && pwd)
 usage() { echo "test_nt_cowmap.sh: $1" >&2; exit 2; }
-[[ $# == 1 ]] || usage 'need one mode: deny, allow, oracle or consumer'
+[[ $# == 1 ]] || usage 'need one mode: deny, allow, bootscan, oracle or consumer'
 mode=$1
 grant=()
 log_line='^\[COMP-LOG\] [0-9]+: '
@@ -33,6 +36,7 @@ case $mode in
     deny)     want=$log_line'\[COWMAP\] deny PASS$' ;;
     allow)    want=$log_line'\[COWMAP\] allow PASS$'; other=deny
               grant=(-fw_cfg name=opt/fsc/nt-cow-exec,string=1) ;;
+    bootscan) want=$log_line'\[COWMAP\] bootscan PASS$'; other='(deny|allow)' ;;
     oracle)   want=$log_line'COWDIFF END$' ;;
     consumer) want= ;;
     *) usage "unknown mode: $mode" ;;
@@ -51,6 +55,10 @@ bad+='|\] 10: Desktop: no external program'
 efi=${OS_EFI:-${B_PIN_EFI:?set OS_EFI or use the pinned EFI}}
 pages=$(realpath -e -- "${ENGINE_PAGES:?set ENGINE_PAGES to the engine.pages file}")
 [[ -f $pages && -s $pages ]] || usage "missing or empty: $pages"
+# The text of BootScan-Hidden.dat, which cowmap_probe.sh writes.
+if [[ $mode == bootscan ]] && grep -aqF 'cowmap bootscan: this file was never granted' "$pages"; then
+    usage 'BootScan-Hidden.dat must not be granted'
+fi
 seconds=${TIMEOUT:-120}
 mem=${MEMORY:-2048}
 [[ $seconds =~ ^[1-9][0-9]*$ ]] || usage 'TIMEOUT must be a positive integer'
@@ -83,11 +91,11 @@ log=$work/serial.log
 
 if [[ -x $root/tools/build/b ]]; then
     "$root/tools/build/b" vm hold --pid "$BASHPID" --kvm --weight 2 --mem "$mem" \
-        --max "$((seconds + 240))" --tag "nt-cowmap $mode"
+        --max "$((seconds + 300))" --tag "nt-cowmap $mode"
 fi
-[[ -e /tmp/vst-qemu.lock ]] || : >> /tmp/vst-qemu.lock
-exec {lock}< /tmp/vst-qemu.lock
-flock -w 240 -E 3 "$lock" || { echo 'FAIL: /tmp/vst-qemu.lock is busy' >&2; exit 3; }
+[[ -e /tmp/vst-nt.lock ]] || : >> /tmp/vst-nt.lock
+exec {lock}< /tmp/vst-nt.lock
+flock -w 300 -E 3 "$lock" || { echo 'FAIL: /tmp/vst-nt.lock is busy' >&2; exit 3; }
 
 # SIGTERM lets QEMU finish its disk requests. The serial pipe ends when it exits, and
 # after 10 s it is killed. It also dies with this script, even if that is killed.

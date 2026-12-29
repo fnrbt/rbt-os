@@ -15,9 +15,10 @@
 # NT_DOCUMENTS=1 exercises Clipboard Viewer (F4), Notepad Save As/Open (F7)
 # and D:\notes.txt (F9). In the common file list Ctrl+C copies the selected
 # name and Delete asks before permanent removal. The proof deletes only
-# desktop 0's snapshot.clp after F12 and checks both final DEFAULT hives.
-# Each flat D: holds four files up to 8 KiB. Both tests require NT_DISKS=1 to check
-# checkpoint persistence across F12; add NT_RECOVERY=1 WINAPPS=1 for cold boot.
+# desktop 0's snapshot.clp after F12 and checks the final files on both D: volumes.
+# D: is a private CowFs volume on each NT disk; the DEFAULT hive's Documents key is
+# only read, to import the files of older versions once. Both tests require NT_DISKS=1
+# to check persistence across F12; add NT_RECOVERY=1 WINAPPS=1 for cold boot.
 # LINUX_DESKTOP=1 checks the same xterm shell and Xorg scanout after each restart.
 # HOME_DESKTOP=1 adds Home, Dinah and the browser to that Linux run. Supply
 # HOME_RBO, WISP_UNIT and either BROWSER_IMAGE or a listening BROWSER_SOCKET.

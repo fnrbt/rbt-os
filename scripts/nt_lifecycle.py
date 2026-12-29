@@ -332,6 +332,9 @@ class HomeProfiles(HomeDesktop):
                         rb'RBT documents: mount failed|\[HOME\] (?:unavailable|runner:|cannot install|child limit)|'
                         rb'profile has no durable storage|BlockPool unavailable|BlockPool init failed|'
                         rb'BlockPool ready \(temporary)[^\n]*\n')
+    # The classic dialog's viewport size, and its File Name edit there, as captured.
+    DIALOG = 419, 316
+    FIELD = 13, 50, 146, 68
     durable = None  # What this boot's first private launch does to each volume.
     fresh = False
     main = None
@@ -408,10 +411,36 @@ class HomeProfiles(HomeDesktop):
 
         return self.pad('notepad-typed', steady)
 
+    def name_field(self, image, view):
+        """The File Name edit of the dialog at view, if the scanout shows it there."""
+        # Scale by the width alone: Notepad's hook may add rows at the bottom,
+        # which make a dialog taller without moving this field.
+        left, top, w, _ = view
+        x, y, right, bottom = (round(n * w / self.DIALOG[0]) for n in self.FIELD)
+        box = left + x, top + y, left + right, top + bottom
+        if box[0] < 8 or box[1] < 0 or box[2] + 8 > image.width or box[3] > image.height:
+            raise RuntimeError(f'the file name field {box} of dialog {view} is off screen')
+        # White paper, but for a short name that may be selected. The dialog's
+        # face on both sides tells it from the document's paper.
+        middle = (box[1] + box[3]) // 2
+        row = image.crop((box[0] - 8, middle, box[2] + 8, middle + 1)).convert('L')
+        paper = image.crop((box[0] + 3, box[1] + 3, box[2] - 3, box[3] - 3)).convert('L')
+        if (max(row.getpixel((0, 0)), row.getpixel((row.width - 1, 0))) < 250 and
+                paper.histogram()[255] > paper.width * paper.height // 2):
+            return box
+
+    def retitled(self, before, image):
+        """Whether the main window, active in both images, shows another title."""
+        x, y, w, _ = self.main
+        # Home centers the text, clear of the frame's buttons.
+        return (active(before, (x, y)) and active(image, (x, y)) and
+                changed(before, image, (x + 50, y - 17, x + w - 50, y - 4)) is not None)
+
     def file_dialog(self, name, key, answer='ret'):
         """Ctrl+S or Ctrl+O, then D:\\runner.txt in the dialog's file name field.
 
-        Enter commits that name; Escape cancels the dialog with it still typed.
+        Enter commits that name, which must change Notepad's title; Escape
+        cancels the dialog with it still typed.
         """
         name = f'{name}-{self.generations[0]}'
         x, y, right, bottom = self.paper
@@ -431,10 +460,15 @@ class HomeProfiles(HomeDesktop):
                 raise RuntimeError(f'{name}: dialog {large[-1]} does not overlap the paper {self.paper}')
             delta = changed(before, image, blank)
             if (delta and delta[2] - delta[0] >= .9 * (blank[2] - blank[0]) and
-                    delta[3] - delta[1] >= .9 * (blank[3] - blank[1])):
-                return (left, top, min(left + w, image.width), min(top + h, image.height)), blank
+                    delta[3] - delta[1] >= .9 * (blank[3] - blank[1]) and
+                    (field := self.name_field(image, large[-1]))):
+                return (left, top, min(left + w, image.width), min(top + h, image.height)), blank, field
 
-        dialog, blank = self.witness(name + '-dialog', opened, 10)
+        dialog, blank, field = self.witness(name + '-dialog', opened, 10)
+        # A dialog can open inactive, above all after a cancelled one, and then
+        # get no keys. Click its field, as a user would.
+        self.click(((field[0] + field[2]) // 2, (field[1] + field[3]) // 2))
+        self.move(self.PARKED)
         self.pause(.35)
         unnamed = self.capture()
         self.key('home')
@@ -451,7 +485,8 @@ class HomeProfiles(HomeDesktop):
                      delta[2] - delta[0] >= 40)
         self.key(answer)
         self.witness(name + '-dismissed', lambda image: active(image, self.origin(0)) and
-                     self.edit_paper(image, 1) == self.paper and not changed(before, image, blank), 10)
+                     self.edit_paper(image, 1) == self.paper and not changed(before, image, blank) and
+                     (answer != 'ret' or self.retitled(before, image)), 10)
         self.only_process()
 
     def save(self, ink):
@@ -477,7 +512,10 @@ class HomeProfiles(HomeDesktop):
             raise RuntimeError(f'{text!r} is not distinguishable from an earlier note')
         self.save(ink)
         # New discards the text without asking only if the save succeeded.
+        saved = self.capture()
         self.chord('ctrl', 'n')
+        # Else opening the same name again could show no change of title.
+        self.witness(f'notepad-untitled-{self.generations[0]}', lambda image: self.retitled(saved, image))
         self.reopen(ink)
         self.close(0)
         return ink
