@@ -19,6 +19,7 @@ extern BOOLEAN NTAPI RtlIsNameInExpression(PUNICODE_STRING, PUNICODE_STRING, BOO
 
 C_ASSERT(sizeof(RBT_FILE) == 112);
 C_ASSERT(FIELD_OFFSET(RBT_MEDIA, Files) == 8);
+C_ASSERT(sizeof(RBT_MEDIA) == 8 + 109 * 112);
 
 enum {
     VolumeRoot,
@@ -58,6 +59,11 @@ typedef struct {
     ULONG DirectoryMask;
     RBT_VOLUME_NODE Nodes[];
 } RBT_VOLUME;
+
+/* DEVICE_OBJECT.Size is a USHORT that covers the device and its extension. Leave
+ * room to align the extension's end to 16 bytes. */
+C_ASSERT(sizeof(DEVICE_OBJECT) + sizeof(RBT_VOLUME) +
+         (VolumeDirectoryCount + RBT_FILE_MAX) * sizeof(RBT_VOLUME_NODE) + 15 <= 0xffff);
 
 /* The search of one directory file object, in nonpaged pool from create to close.
  * Duplicates of a handle share it, and separate opens each have their own. Only
@@ -722,7 +728,7 @@ BOOLEAN NTAPI RbtStartVolume(const RBT_MEDIA *media)
     UNICODE_STRING driverName = RTL_CONSTANT_STRING(L"\\Driver\\RbtBootVolume");
     ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
 
-    /* RBT_BOOT_MEDIA spans two immutable pages, asserted in volume.h. */
+    /* RBT_BOOT_MEDIA has two immutable pages, or three if Count needs them. */
     if (!media || media->Count > RBT_FILE_MAX || media->Reserved)
         return FALSE;
 

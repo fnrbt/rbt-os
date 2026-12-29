@@ -10,8 +10,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+import bootmedia
 from closure import plan_closure
-from native import MEDIA_FILE_MAX, ntdll_path, pack_native
+from native import ntdll_path, pack_native
 from compose import (BASE, ENGINE_FILES, ENGINE_FILES_END, ENGINE_IMAGE_END, ENGINE_IMAGE_START, PAGE,
                      NLS_INPUTS, emit, link, layout)
 
@@ -252,11 +253,7 @@ def launch_inputs(cache, images, pages, stage, media, session):
                 if os.getenv('RBT_NT_DESKTOP_SPLIT') == '1' else 0)
     struct.pack_into('<IQQQQQQQ', inventory, 0x1fc, int(session), probe, rl_enable, rl_selftest, rl_composite,
                      rl_pack, rl_resolve, rl_input)  # rl_resolve is at 0x228, rl_input at 0x230.
-    # RBT_MEDIA in volume.h: an 8-byte header and 112-byte records, in two pages.
-    if len(media) > min(8 + MEDIA_FILE_MAX * 112, 2 * PAGE):
-        raise ValueError(f'volume directory of {len(media)} bytes exceeds {MEDIA_FILE_MAX} files or two pages')
-    for offset in (0, PAGE):
-        pages[INVENTORY + 2 * PAGE + offset] = (1, media[offset:offset + PAGE].ljust(PAGE, b'\0'))
+    bootmedia.map_directory(media, pages)
     pages[INVENTORY] = (1, inventory)
     pages[CLOCK] = (3, bytes(PAGE))
 
@@ -265,6 +262,8 @@ def launch_inputs(cache, images, pages, stage, media, session):
         if len(data) != size:
             raise ValueError(f'{path}: unexpected NLS size ({len(data)}, expected {size})')
         for start in range(0, size, PAGE):
+            if offset + start in pages:
+                raise ValueError(f'{path}: overlaps the mapped page at RVA {offset + start:#x}')
             pages[offset + start] = (1, data[start:start + PAGE].ljust(PAGE, b'\0'))
 
 

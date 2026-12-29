@@ -41,6 +41,8 @@ import struct
 import subprocess
 import sys
 
+import bootmedia
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 KEY = 'opt/fsc/home-nt'
@@ -66,9 +68,6 @@ FILES_START, FILES_END = 0xc000000, 0x10000000
 SYSTEM_START, SYSTEM_END = 0x1900000, 0x4000000  # Image windows in volume.c.
 EXTERNAL_START, EXTERNAL_END = 0x10200000, 0x3fc00000
 UNIT = 0x10000
-MEDIA, MEDIA_PAGES = 0xe02000, 2  # RBT_BOOT_MEDIA in volume.h.
-BOOT_FILE = struct.Struct('<IIII96s')  # Offset, size, image RVA, zero, UTF-16 name.
-BOOT_FILE_MAX = 65
 PE_SIZE = 24 + 60  # The PE header through SizeOfImage.
 
 
@@ -301,13 +300,20 @@ class Image:
 
 def boot_files(image):
     """Return the boot volume's files as {lower-case name: (offset, size, image RVA)}."""
-    data = image.read(MEDIA, MEDIA_PAGES * PAGE, READ_ONLY)
-    count, reserved = struct.unpack_from('<II', data)
-    end = 8 + count * BOOT_FILE.size
-    if not 1 <= count <= BOOT_FILE_MAX or reserved or any(data[end:]):
+    start = bootmedia.HEADER.size
+    count, reserved = bootmedia.HEADER.unpack(image.read(bootmedia.ADDRESS, start, READ_ONLY))
+    if not 1 <= count <= bootmedia.FILE_MAX or reserved:
+        raise ValueError('malformed boot volume directory')
+    length = bootmedia.page_count(count) * PAGE
+    if any(image.kind(bootmedia.ADDRESS + at) is not None
+           for at in range(length, bootmedia.PAGES_MAX * PAGE, PAGE)):
+        raise ValueError('malformed boot volume directory: a page that it does not need')
+    data = image.read(bootmedia.ADDRESS, length, READ_ONLY)
+    end = start + count * bootmedia.RECORD.size
+    if any(data[end:]):
         raise ValueError('malformed boot volume directory')
     files, images = {}, set()
-    for offset, size, rva, reserved, encoded in BOOT_FILE.iter_unpack(data[8:end]):
+    for offset, size, rva, reserved, encoded in bootmedia.RECORD.iter_unpack(data[start:end]):
         name, _, rest = encoded.decode('utf-16-le').partition('\0')
         key = name.lower()
         if (not name or not name.isascii() or not name.isprintable() or 2 * len(name) == len(encoded)

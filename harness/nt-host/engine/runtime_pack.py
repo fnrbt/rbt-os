@@ -207,7 +207,9 @@ def check_veneers(stage, records, pages):
 def check_grants(media, paths, external, restamped, records, pages):
     """Compare every raw boot file with its source. Return the external files and slots."""
     count, reserved = struct.unpack_from('<II', media)
-    check(native.MEDIA_FILE_MAX == 65 and 8 + 112 * native.MEDIA_FILE_MAX <= 2 * PAGE, 'wrong boot file limit')
+    check(native.MEDIA_FILE_MAX == 109 and 8 + 112 * native.MEDIA_FILE_MAX <= 3 * PAGE, 'wrong boot file limit')
+    check(count - len(external) == native.MEDIA_FILE_MAX - native.desktop_external_capacity(),
+          'desktop_external_capacity disagrees with the packed files')
     check(count == len(paths) <= native.MEDIA_FILE_MAX and not reserved and len(media) == 8 + 112 * count,
           'wrong boot file count')
     check(len({name.casefold() for name in paths}) == count, 'boot file names collide')

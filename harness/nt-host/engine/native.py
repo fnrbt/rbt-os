@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 import pefile
 
+import bootmedia
 from closure import IMAGE_ALIGNMENT, bind_iat, plan_closure
 from compose import (BASE, ENGINE_FILES, ENGINE_FILES_END, ENGINE_IMAGE_END, ENGINE_IMAGE_START,
                      NLS_INPUTS, PAGE, layout)
@@ -38,9 +39,8 @@ KBDUS_BASE_MIN = BASE + 0x2400000 + IMAGE_ALIGNMENT
 # window bounds an image's size; its raw file must still fit the file aperture.
 EXTERNAL_BASE = BASE + ENGINE_IMAGE_START
 EXTERNAL_LIMIT = BASE + ENGINE_IMAGE_END
-# volume.h's RBT_FILE_MAX. A record's 48 UTF-16 units include the terminator.
-MEDIA_FILE_MAX = 65
-MEDIA_NAME_MAX = 47
+MEDIA_FILE_MAX = bootmedia.FILE_MAX  # volume.h's RBT_FILE_MAX.
+MEDIA_NAME_MAX = bootmedia.NAME_MAX
 
 # CSRSRV and BASESRV keep their native-profile placements. WINSRV is the
 # next ServerDLL, followed on the boot device by its eager dependencies.
@@ -792,6 +792,24 @@ def _stage_gui(out, stage, session_image, desktop_out, sources, reserved=()):
     return files, external, records
 
 
+def _fixed_file_count(session, desktop, applications=0, launches=0):
+    """Count the boot volume files that _pack_gui writes besides the external ones."""
+    count = len(GUI_ARTIFACTS) + len(NLS_INPUTS) + session  # A session adds csrss.exe.
+    if desktop:
+        # Two more are KBDUS and rbtlogon.exe.
+        count += 2 + len(DESKTOP_EXTRAS) + applications + len(FONTS) + launches
+    return count
+
+
+def desktop_external_capacity() -> int:
+    """Return how many files one external program may bring to the desktop.
+
+    That is its EXE, private DLLs and data files together. Its launch record is
+    already counted.
+    """
+    return MEDIA_FILE_MAX - _fixed_file_count(True, True, launches=1)
+
+
 def _pack_gui(cache, out, pages, gui_entry, session_image, desktop_out):
     from app import LAUNCH_FILE, PEER_FILE, external_selections, launch_record
     from veneers import bind_services
@@ -806,6 +824,12 @@ def _pack_gui(cache, out, pages, gui_entry, session_image, desktop_out):
     data_files = tuple(file for item in selections for file in item.data)
     if sources and desktop_out is None:
         raise ValueError('external images require the desktop profile')
+    applications = () if sources else tuple(Path(path).name for path in APPLICATIONS)
+    # Check this before staging anything: the images can be large.
+    count = (_fixed_file_count(session_image is not None, desktop_out is not None, len(applications),
+                               len(selections)) + len(sources) + len(data_files))
+    if count > MEDIA_FILE_MAX:
+        raise ValueError(f'{count} boot volume files exceed the limit of {MEDIA_FILE_MAX}')
     with TemporaryDirectory(prefix='.native-', dir=Path.cwd()) as directory:
         stage = Path(directory)
         files, external, records = _stage_gui(out, stage, session_image, desktop_out, sources,
@@ -813,12 +837,6 @@ def _pack_gui(cache, out, pages, gui_entry, session_image, desktop_out):
         if proof:
             _check_independent(external, records)
         _check_data(data_files, records)
-        applications = () if external else tuple(Path(path).name for path in APPLICATIONS)
-        count = len(files) + len(NLS_INPUTS) + (session_image is not None) + len(data_files)
-        if desktop_out is not None:
-            count += 1 + len(FONTS) + len(applications) + len(external) + len(selections)
-        if count > MEDIA_FILE_MAX:
-            raise ValueError(f'{count} boot volume files exceed the limit of {MEDIA_FILE_MAX}')
         media = bytearray(struct.pack('<II', count, 0))
         offset = ENGINE_FILES
         for name in files:
@@ -906,6 +924,7 @@ def _pack_gui(cache, out, pages, gui_entry, session_image, desktop_out):
                 target = patch['target']
                 if not _page_kind(pages, target['va']):
                     raise ValueError(f"{name}: unmapped export {target['module']}!{patch['symbol']}")
+        bootmedia.file_count(media)  # The records must match the count made before staging.
         return bytes(media)
 
 

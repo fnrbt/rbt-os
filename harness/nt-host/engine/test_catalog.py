@@ -14,6 +14,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import app
+import bootmedia
 import catalog
 
 GOOD = [('org.example.one', 'One', 2), ('org.example.two', 'Two', 3)]
@@ -66,6 +67,17 @@ def program_files(rva=RVA):
             ('App.exe', portable(rva), rva), ('rbtlaunch.bin', launch('App.exe'), 0)]
 
 
+def many_files(count):
+    """Pad program_files() to count, keeping the EXE and its launch record last."""
+    files = program_files()
+    padding = [(f'data{number}.bin', b'data', 0) for number in range(count - len(files))]
+    return [*files[:2], *padding, *files[2:]]
+
+
+def directory(records):
+    return struct.pack('<II', len(records), 0) + b''.join(records)
+
+
 def program_pages(files, records=None):
     """Return {RVA: (tag kind, bytes)} for a boot volume and its external images."""
     pages, made, offset = {0x1000: (2, b''), 0x20000: (2, b'')}, [], 0xc000000
@@ -76,9 +88,7 @@ def program_pages(files, records=None):
             offset += 4096
         if rva >= 0x10200000:
             pages[rva & -4096], pages[(rva & -4096) + 4096] = (1, b''), (2, b'')
-    records = made if records is None else records
-    media = (struct.pack('<II', len(records), 0) + b''.join(records)).ljust(8192, b'\0')
-    pages[0xe02000], pages[0xe03000] = (1, media[:4096]), (1, media[4096:])
+    bootmedia.map_directory(directory(made if records is None else records), pages)
     return pages
 
 
@@ -439,19 +449,19 @@ class CatalogTests(unittest.TestCase):
         def changed(*replacement):
             return program_pages(files, [*records[:2], *replacement, records[3]])
 
-        def directory(data):
+        def patched(data):
             return {**base, 0xe02000: (1, data + media[len(data):])}
 
         for name, pages, message in (
                 ('no directory', {rva: page for rva, page in base.items() if rva != 0xe02000}, 'not mapped'),
                 ('half a directory', {rva: page for rva, page in base.items() if rva != 0xe03000}, 'not mapped'),
                 ('writable directory', {**base, 0xe02000: (3, media)}, 'not mapped'),
-                ('no files', directory(bytes(4)), 'malformed boot volume'),
-                ('66 files', directory(struct.pack('<I', 66)), 'malformed boot volume'),
-                ('huge count', directory(b'\xff' * 4), 'malformed boot volume'),
-                ('uncounted file', directory(struct.pack('<I', 3)), 'malformed boot volume'),
-                ('reserved header', directory(struct.pack('<II', 4, 1)), 'malformed boot volume'),
-                ('counted blank', directory(struct.pack('<I', 5)), 'invalid boot file name'),
+                ('no files', patched(bytes(4)), 'malformed boot volume'),
+                ('110 files', patched(struct.pack('<I', 110)), 'malformed boot volume'),
+                ('huge count', patched(b'\xff' * 4), 'malformed boot volume'),
+                ('uncounted file', patched(struct.pack('<I', 3)), 'malformed boot volume'),
+                ('reserved header', patched(struct.pack('<II', 4, 1)), 'malformed boot volume'),
+                ('counted blank', patched(struct.pack('<I', 5)), 'invalid boot file name'),
                 ('reserved field', changed(boot_record(*exe, 'App.exe', 1)), 'invalid boot file record'),
                 ('unaligned file', changed(boot_record(exe[0] + 1, *exe[1:], 'App.exe')), 'invalid boot file record'),
                 ('file outside', changed(boot_record(0x1000, *exe[1:], 'App.exe')), 'invalid boot file record'),
@@ -472,6 +482,76 @@ class CatalogTests(unittest.TestCase):
                 ('EXE in a system image', changed(boot_record(*exe[:2], 0x2100000, 'App.exe')),
                  'external programs are'),
                 ('unmapped file', changed(boot_record(0xcf00000, *exe[1:], 'App.exe')), 'not mapped')):
+            with self.subTest(name):
+                self.assert_bad_image(program_image(pages), message)
+
+    def test_directory_pages(self):
+        """Up to 73 files keep the two-page layout. Record 74 adds the third page."""
+        records = [boot_record(0xc000000 + 4096 * number, 1, 0, f'f{number}') for number in range(110)]
+        self.assertEqual(bootmedia.FILE_MAX, 109)
+        for count, size in ((0, 2), (1, 2), (65, 2), (73, 2), (74, 3), (109, 3)):
+            with self.subTest(count=count):
+                media, pages = directory(records[:count]), {}
+                bootmedia.map_directory(media, pages)
+                self.assertEqual(sorted(pages), [0xe02000, 0xe03000, 0xe04000][:size])
+                self.assertEqual({kind for kind, _ in pages.values()}, {1})
+                self.assertEqual(b''.join(pages[rva][1] for rva in sorted(pages)), media.ljust(size * 4096, b'\0'))
+
+        good = directory(records[:74])
+        for name, media, message in (
+                ('110 files', directory(records), 'exceed the limit of 109'),
+                ('huge count', b'\xff' * 4 + good[4:], 'exceed the limit of 109'),
+                ('no header', good[:7], 'no header'),
+                ('reserved header', good[:4] + b'\1' + good[5:], 'malformed'),
+                ('truncated', good[:-1], 'malformed'),
+                ('uncounted record', good + records[74], 'malformed')):
+            with self.subTest(name):
+                pages = {}
+                with self.assertRaisesRegex(ValueError, message):
+                    bootmedia.map_directory(media, pages)
+                self.assertEqual(pages, {})
+        # A small directory reserves the third page too.
+        for count in (1, 74):
+            for rva in (0xe02000, 0xe03000, 0xe04000):
+                with self.subTest(count=count, rva=hex(rva)):
+                    pages = {rva: (1, bytes(4096))}
+                    with self.assertRaisesRegex(ValueError, 'overlaps the mapped page'):
+                        bootmedia.map_directory(directory(records[:count]), pages)
+                    self.assertEqual(list(pages), [rva])
+
+    def test_selector_large_volume(self):
+        for count in (65, 73, 74, 75, 109):
+            with self.subTest(count=count):
+                pages = program_pages(many_files(count))
+                self.assertEqual(0xe04000 in pages, count > 73)
+                out = self.publish_programs(program_image(pages))
+                self.assertEqual(catalog.selector(out, '0', 'nt:org.example.p0'),
+                                 struct.pack('<H', RVA >> 16) + b'nt:org.example.p0')
+
+    def test_selector_third_page(self):
+        small, large = (program_pages(many_files(count)) for count in (73, 109))
+        first, third = large[0xe02000][1], large[0xe04000][1]
+
+        def without(pages, rva):
+            return {at: page for at, page in pages.items() if at != rva}
+
+        def recount(pages, count):
+            return {**pages, 0xe02000: (1, struct.pack('<I', count) + pages[0xe02000][1][4:])}
+
+        for name, pages, message in (
+                ('missing', without(large, 0xe04000), 'not mapped'),
+                ('executable', {**large, 0xe04000: (2, third)}, 'not mapped'),
+                ('writable', {**large, 0xe04000: (3, third)}, 'not mapped'),
+                ('second page missing', without(large, 0xe03000), 'not mapped'),
+                ('blank', {**large, 0xe04000: (1, b'')}, 'invalid boot file name'),
+                ('tail', {**large, 0xe04000: (1, third[:-1] + b'x')}, 'malformed boot volume'),
+                ('uncounted record', recount(large, 108), 'malformed boot volume'),
+                ('110 files', recount(large, 110), 'malformed boot volume'),
+                ('reserved header', {**large, 0xe02000: (1, first[:4] + b'\1' + first[5:])}, 'malformed boot volume'),
+                ('not needed', {**small, 0xe04000: (1, b'')}, 'does not need'),
+                ('needed by the count alone', recount(small, 74), 'not mapped'),
+                ('tail of two pages', {**small, 0xe03000: (1, small[0xe03000][1][:-1] + b'x')},
+                 'malformed boot volume')):
             with self.subTest(name):
                 self.assert_bad_image(program_image(pages), message)
 
