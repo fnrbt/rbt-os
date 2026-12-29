@@ -52,7 +52,7 @@ fi
 build_bin() {
     local src="$1"
     local dst="$2"
-    gcc "${CFLAGS[@]}" "${LINK_FLAGS[@]}" "$GUEST_DIR/$src" -o "$WORK/$dst"
+    gcc "${CFLAGS[@]}" "${@:3}" "${LINK_FLAGS[@]}" "$GUEST_DIR/$src" -o "$WORK/$dst"
     install -m755 "$WORK/$dst" "$STAGE/bin/$dst"
     if [[ ${#LINK_FLAGS[@]} == 0 ]]; then install_libs "$WORK/$dst"; fi
 }
@@ -81,7 +81,7 @@ install_libs() {
     done <<<"$deps"
 }
 build_bin rbt_guest_launch.c rbt-guest-launch
-build_bin rbt_wl_shim.c rbt-wl-shim
+build_bin rbt_wl_shim.c rbt-wl-shim -DRBT_WL_PASTE
 build_bin rbt_portal_shim.c rbt-portal-shim
 build_bin rbt_system_linux_agent.c rbt-system-linux-agent
 build_bin rbt_guest_probe.c rbt-guest-probe
@@ -90,7 +90,7 @@ build_bin rbt_guest_probe.c rbt-guest-probe
 BB_BIN="$(command -v busybox)"
 install -m755 "$BB_BIN" "$STAGE/bin/busybox"
 install_libs "$BB_BIN"
-for app in sh mount umount mkdir ls cat echo poweroff sleep dmesg insmod chmod; do
+for app in sh mount umount mkdir ls cat echo poweroff sleep dmesg insmod chmod rm; do
     if [[ ! -e $STAGE/bin/$app && ! -L $STAGE/bin/$app ]]; then
         ln -s /bin/busybox "$STAGE/bin/$app"
     fi
@@ -154,6 +154,90 @@ for m in vsock.ko vmw_vsock_virtio_transport_common.ko vmw_vsock_virtio_transpor
     fi
 done
 
+# rbt.component-exchange=1 only opts this guest into starting its local portal
+# transport. It is not authority: the host worker enforces the actual grant.
+# Ambiguous kind or exchange options leave the portal off.
+parse_options() {
+    mode=probe
+    x11=0
+    portal=0
+    export RBT_LINUX_KIND=ephemeral
+    kind_count=0
+    exchange_count=0
+    exchange=
+    for opt in "$@"; do
+        case "$opt" in
+            rbt.session=1) mode=session ;;
+            rbt.kind=*) RBT_LINUX_KIND=${opt#rbt.kind=}; kind_count=$((kind_count + 1)) ;;
+            rbt.x11=1) x11=1 ;;
+            rbt.component-exchange|rbt.component-exchange=*)
+                exchange=${opt#rbt.component-exchange}
+                exchange_count=$((exchange_count + 1)) ;;
+        esac
+    done
+    if [ "$mode" = session ] && [ "$RBT_LINUX_KIND" = component ] &&
+       [ "$kind_count" = 1 ] && [ "$exchange_count" = 1 ] && [ "$exchange" = "=1" ]; then
+        portal=1
+    fi
+}
+
+# The socket file appears at bind(), before listen(). Wait for the kernel to
+# report it as accepting (__SO_ACCEPTCON), without consuming a connection.
+portal_ready() {
+    [ -S "$portal_socket" ] || return 1
+    while read -r p_num p_refs p_proto p_flags p_type p_state p_inode p_path; do
+        if [ "$p_flags" = 00010000 ] && [ "$p_path" = "$portal_socket" ]; then return 0; fi
+    done </proc/net/unix
+    return 1
+}
+
+# Only called after with_portal saw the path vacant and started its own child.
+portal_stop() {
+    kill "$portal_pid" 2>/dev/null
+    wait "$portal_pid" 2>/dev/null
+    if [ -S "$portal_socket" ]; then rm -f "$portal_socket"; fi
+    unset RBT_PORTAL_SOCKET
+}
+
+# with_portal CLIENT COMMAND [ARG...]: run COMMAND, with the portal client
+# listening for its whole lifetime if parse_options approved one.
+with_portal() {
+    portal_client=$1
+    shift
+    unset RBT_PORTAL_SOCKET
+    if [ "$portal" != 1 ]; then
+        "$@"
+        return $?
+    fi
+    case "$(ls -ld "$XDG_RUNTIME_DIR")" in
+        drwx------*) ;;
+        *) echo "[LINUX-GUEST-INIT] portal needs a private runtime directory"; return 1 ;;
+    esac
+    portal_socket=$XDG_RUNTIME_DIR/rbt-portal.sock
+    if [ -e "$portal_socket" ] || [ -L "$portal_socket" ]; then
+        echo "[LINUX-GUEST-INIT] stale portal socket: $portal_socket"
+        return 1
+    fi
+    "$portal_client" --listen "$portal_socket" &
+    portal_pid=$!
+    portal_tries=50
+    until portal_ready; do
+        portal_tries=$((portal_tries - 1))
+        if [ "$portal_tries" -le 0 ] || ! kill -0 "$portal_pid" 2>/dev/null; then
+            echo "[LINUX-GUEST-INIT] portal client did not become ready"
+            portal_stop
+            return 1
+        fi
+        # Fractional sleep is a BusyBox build option.
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    export RBT_PORTAL_SOCKET="$portal_socket"
+    "$@"
+    portal_status=$?
+    portal_stop
+    return "$portal_status"
+}
+
 session() {
     export XDG_RUNTIME_DIR=/run/rbt
     mkdir -p /dev/shm "$XDG_RUNTIME_DIR" || return 1
@@ -192,22 +276,13 @@ session() {
             echo "[LINUX-GUEST-INIT] rbt.x11=1 requires INCLUDE_XWAYLAND=1"
             return 1
         }
-        /bin/rbt-guest-launch --x11 -- "$@"
+        with_portal /bin/rbt-portal-shim /bin/rbt-guest-launch --x11 -- "$@"
     else
-        /bin/rbt-guest-launch -- "$@"
+        with_portal /bin/rbt-portal-shim /bin/rbt-guest-launch -- "$@"
     fi
 }
 
-mode=probe
-x11=0
-export RBT_LINUX_KIND=ephemeral
-for opt in $(cat /proc/cmdline); do
-    case "$opt" in
-        rbt.session=1) mode=session ;;
-        rbt.kind=*) RBT_LINUX_KIND=${opt#rbt.kind=} ;;
-        rbt.x11=1) x11=1 ;;
-    esac
-done
+parse_options $(cat /proc/cmdline)
 if [ "$mode" = session ]; then
     session
 else

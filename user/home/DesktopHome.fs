@@ -1636,47 +1636,6 @@ type private HomeArgs =
       /// which owns it from here on and closes it; no client ever holds it.
       MachineRenders: Render.Factory option }
 
-let private waylandWindowProc (gpuPort: GpuPort, id: int64, x: int, y: int, w: int, h: int) =
-    bufCapStrict ()
-    match RawSurface.openClientAt gpuPort x y w h with
-    | None ->
-        putS "[WAYLAND-WIN] FAIL openClient\n"
-        hvWaylandBridgeOpenFailed id
-    | Some surface ->
-        let mutable last = -1L
-        let mutable running = true
-        let mutable frames = 0
-        putS "[WAYLAND-WIN] ready "; putd w; putS "x"; putd h; nl ()
-        while running do
-            let struct (epoch, windows, sequence) = hvWaylandBridgeState id
-            let mutable pressure = Never
-            if epoch < 0L then running <- false
-            elif epoch <> last then
-                let buffers = bufGeneration ()
-                let messages = msgGeneration ()
-                let mutable copied = last
-                let submitted = RawSurface.presentWith surface (fun buf _ ->
-                    copied <- hvWaylandBridgeBlitToBuf id last buf w h
-                    copied <> last)
-                if submitted then
-                    last <- copied
-                    frames <- frames + 1
-                    if frames <= 2 then
-                        putS "[WAYLAND-WIN] frame seq="; putd (int last); nl ()
-                else pressure <- Choose (BuffersChanged buffers, MessagesChanged messages)
-            if running then
-                let wake = Choose (hvWaylandBridgeChanged windows sequence, pressure)
-                syncUntil (Choose (RawSurface.inputReady surface, wake)) deadlineNever |> ignore
-                let ev = RawSurface.tryPoll surface
-                match ev.Scalar with
-                | -1 | 0x06000000 ->
-                    hvWaylandBridgePushInput id 0x06000000
-                    running <- false
-                | 0 -> ()
-                | s -> hvWaylandBridgePushInput id s
-        RawSurface.retire surface
-        putS "[WAYLAND-WIN] closed\n"
-
 let openWaylandWindow width height () : GpuServerPort option =
     match hvWaylandBridgeTryPopOpen () with
     | Some (id, wlW, wlH, wlTitle, label, accent) ->
@@ -1692,12 +1651,7 @@ let openWaylandWindow width height () : GpuServerPort option =
             hvWaylandBridgeOpenFailed id
             None
         else
-            let pid =
-                spawnWithWiring "wayland-window" 0 (heapSize 8388608L<bytes>) 65536L<bytes>
-                    (fun child ->
-                        let moved = gpuMovePort clientPort child
-                        if gpuPortAvailable moved then Some (moved, id, wx, wy, safeW, safeH) else None)
-                    waylandWindowProc endpointAbort
+            let pid = hvWaylandWindowSpawn true clientPort id wx wy safeW safeH
             if int64 pid <> 0L then
                 putS "[DESKTOP-HOME] attached real Wayland window title="; putS wlTitle; putS " origin="; putd wx; putS ","; putd wy; putS " "; putd safeW; putS "x"; putd safeH; nl ()
                 Some serverPort

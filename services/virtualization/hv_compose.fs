@@ -454,6 +454,14 @@ let linuxUsesGpu installation =
     | Some (spec: Linux) -> spec.Boot.GpuMode > 0
     | None -> false
 
+/// The host-named ComponentId of a primary component explicitly opted in to the
+/// scoped exchange. None for every other installation, and never for a sibling.
+let componentExchange installation : string option =
+    match installation with
+    | Some (spec: Linux) when spec.Boot.ComponentExchange && spec.Boot.LinuxKind = ComponentLinux ->
+        Some spec.Boot.ComponentId
+    | _ -> None
+
 let linuxMarking installation kind =
     match installation with
     | Some (spec: Linux) -> (HvManager.defaultLinux { spec.Boot with LinuxKind = kind }).Marking
@@ -491,39 +499,41 @@ let closeLinux installation =
         hvReleaseBootMedia spec.Boot.Media
     | None -> ()
 
-type private Binding = {
+// The System Linux fixture's one explicitly delegated document. There is no
+// clipboard role here: clipboard text moves only through a Paste client.
+type private Document = {
     Target: CapRpc.Value
     Read: int
     Write: int
-    Name: string
-    Slot: int
 }
 
-let private binding environment name slot =
-    match CapRpc.byName environment "resolve" (CapRpc.Text name) with
+let private documentSlot = 2
+
+let private bindDocument environment =
+    match CapRpc.byName environment "resolve" (CapRpc.Text "document") with
     | CapRpc.Remote _ as target ->
         match CapRpc.lookup target "read", CapRpc.lookup target "write" with
         | Some rd, Some wr when rd.Input = CapRpc.wordKind && rd.Output = CapRpc.bytesKind &&
                                 wr.Input = CapRpc.bytesKind && wr.Output = CapRpc.wordKind ->
-            Some { Target = target; Read = rd.Id; Write = wr.Id; Name = name; Slot = slot }
+            Some { Target = target; Read = rd.Id; Write = wr.Id }
         | _ ->
             CapRpc.release target |> ignore
             None
     | _ -> None
 
-// The launch supervisor alone resolves the two optional roles. No guest
+// The launch supervisor alone resolves the optional document. No guest
 // data is interpreted as a service name, a path, an RPC method or a handle.
-let private exchange (peer: VmLink) (b: Binding) =
+let private exchange (peer: VmLink) (b: Document) =
     let report direction n =
         putcLineAcquire ()
-        putS "[LINUX] "; putS b.Name; putS direction; putd n; nl ()
+        putS "[LINUX] document"; putS direction; putd n; nl ()
         putcLineRelease ()
     if peer.Connected then
         match CapRpc.invoke b.Target b.Read (CapRpc.Word 0L) with
         | CapRpc.Bytes bytes ->
             let n = bufFrozenLength bytes
             let allowed = n > 0 && n <= int hvExchangeLimit
-            let sent = allowed && bufFrozenSend4 peer.Requests (int hvExchangeSync) b.Slot bytes 0
+            let sent = allowed && bufFrozenSend4 peer.Requests (int hvExchangeSync) documentSlot bytes 0
             bufFrozenRelease bytes
             if sent then
                 let result = syncUntil (endpointRecvEvent peer.Replies) (deadlineInMs 6000L<ms>)
@@ -533,7 +543,7 @@ let private exchange (peer: VmLink) (b: Binding) =
                     let struct (ok, slot, handle, _) = endpointTryRead3 peer.Replies
                     let data = if ok = 1 then bufFrozenReceive peer.Replies handle else noFrozenBuf
                     let size = bufFrozenLength data
-                    if slot = b.Slot && size > 0 && size <= int hvExchangeLimit then
+                    if slot = documentSlot && size > 0 && size <= int hvExchangeLimit then
                         match CapRpc.invoke b.Target b.Write (CapRpc.Bytes data) with
                         | CapRpc.Word count when count = int64 size -> report " from Linux bytes=" size
                         | _ -> report " refused bytes=" size
@@ -544,37 +554,104 @@ let private exchange (peer: VmLink) (b: Binding) =
             elif allowed then vmLinkClose peer
         | _ -> ()
 
-let private desktop (boot: HvBootInput, disk, network, graphics, environment, cancel) =
+// The only launch whose supervisor may hold clipboard authority. An exchange
+// boot without an agent delegates its lane to the portal in HvManager instead.
+let private pasteRoute (boot: HvBootInput) =
+    boot.ComponentExchange && boot.Agent && boot.LinuxKind = ComponentLinux && boot.LinuxX11 && boot.Managed = 0
+
+// Wait for the trusted chooser. HvManager is not watching its events during
+// this callback, so watch cancellation here, but leave the word for it.
+let private choosePaste (peer: VmLink) (client: Paste.Client) cancel : byte[] option =
+    match Paste.request client with
+    | None -> None
+    | Some ticket ->
+        let limit = deadlineInMs 25000L<ms>
+        let gone = Choose (EndpointReadable cancel, ReceiverClosed peer.Requests)
+        let mutable chosen = None
+        let mutable waiting = true
+        while waiting do
+            match Paste.poll ticket with
+            | Paste.Delivered bytes ->
+                chosen <- Some bytes
+                waiting <- false
+            | Paste.Cancelled -> waiting <- false
+            | Paste.Pending ->
+                let ended = syncUntil gone (deadlineEarliest (deadlineInMs 20L<ms>) limit) <> NOT_READY
+                if ended then vmLinkClose peer
+                if ended || deadlinePassed limit then
+                    Paste.cancel ticket
+                    waiting <- false
+        chosen
+
+// Answer one request with exactly the chosen text, or with no data.
+let private deliverPaste (peer: VmLink) token (chosen: byte[] option) =
+    let data =
+        match chosen with
+        | Some bytes when bytes.Length <= int hvExchangeLimit && Paste.validText bytes -> CapRpc.freezeBytes bytes
+        | _ -> noFrozenBuf
+    let sent =
+        if data = noFrozenBuf then endpointTrySend4 peer.Requests (int hvPasteDeliver) token 0 0 = 1
+        else bufFrozenSend4 peer.Requests (int hvPasteDeliver) token data 0
+    bufFrozenRelease data
+    let result = if sent then syncUntil (endpointRecvEvent peer.Replies) (deadlineInMs 6000L<ms>) else NOT_READY
+    if result <> hvExchangeImported && result <> vmDenied then vmLinkClose peer
+
+// HvManager consumed hvExchangeReady; the rest of its frame is kind, handle
+// and token. Contents are never logged, kept or compared with an older copy.
+let private pasteEvent (peer: VmLink) (client: Paste.Client) cancel =
+    let struct (status, kind, handle, token) = endpointTryRead3 peer.Replies
+    if status = 1 && (kind = 1 || kind = 2) && token > 0 then
+        let data = bufFrozenReceive peer.Replies handle
+        let size = bufFrozenLength data
+        let text = if size > 0 && size <= int hvExchangeLimit then CapRpc.frozenToBytes data else None
+        bufFrozenRelease data
+        match text with
+        | Some bytes -> Paste.offer client (kind = 2) bytes |> ignore
+        | None -> vmLinkClose peer
+    elif status = 1 && kind = 3 && handle = 0 && token > 0 then
+        let chosen = choosePaste peer client cancel
+        if peer.Connected then deliverPaste peer token chosen
+    else vmLinkClose peer
+
+let private desktop (boot: HvBootInput, disk, network, display, environment, cancel, documents: CapRpc.Worker option) =
     bufCapStrict ()
+    // Other routes keep their port whole: a portal may still need its lane.
+    let struct (graphics, lane) = if pasteRoute boot then gpuSplitPaste display else struct (display, None)
+    let paste = Option.map PasteWire.connect lane
     let start lease =
-        let bindings =
+        let document =
             match environment with
-            | Some env when boot.Agent -> [| binding env "clipboard" 1; binding env "document" 2 |]
-            | _ -> [||]
+            | Some env when boot.Agent && boot.LinuxKind = SystemLinux -> bindDocument env
+            | _ -> None
         let run agent tick =
             let machine: HvManager.Machine =
                 let number = linuxNumber boot.LinuxKind
                 { Number = number; Linux = HvManager.defaultLinux boot
                   Placement = placement boot number; Disk = Option.map hvDiskForChild lease
                   Network = network; Graphics = graphics; Agent = agent }
-            HvManager.desktop boot machine cancel tick
+            HvManager.desktop boot machine cancel tick documents
         let ok =
             if not boot.Agent then run None None
             else
                 let struct (peer, server) = vmLinkOpen ()
-                let refresh () =
-                    for b in bindings do Option.iter (exchange peer) b
-                let changes = if Array.exists Option.isSome bindings then Some (peer, refresh) else None
-                let ok = peer.Connected && run (Some (HvAgentDesktop, Some server)) changes
+                let changes =
+                    match paste, document with
+                    | Some client, _ -> Some (peer, fun () -> pasteEvent peer client cancel)
+                    | None, Some b -> Some (peer, fun () -> exchange peer b)
+                    | None, None -> None
+                let ok = peer.Connected && run (Some (HvAgentDesktop paste.IsSome, Some server)) changes
                 vmLinkClose peer
                 ok
-        for b in bindings do Option.iter (fun value -> CapRpc.release value.Target |> ignore) b
+        Option.iter (fun (b: Document) -> CapRpc.release b.Target |> ignore) document
         ok
     let ok =
         if not (hvTakeBootMedia boot.Media) then false
         else
             let result =
                 match disk with
+                // An opted-in agent boot off pasteRoute, or without its Paste grant.
+                // Without an agent, HvManager checks the lane still in the port.
+                | _ when boot.ComponentExchange && boot.Agent && paste.IsNone -> false
                 | None -> start None
                 | Some grant ->
                     match hvDiskOpen grant with
@@ -584,13 +661,16 @@ let private desktop (boot: HvBootInput, disk, network, graphics, environment, ca
                         hvDiskClose lease && clean
             hvReleaseBootMedia boot.Media
             result
+    Option.iter Paste.close paste
     Option.iter (fun route -> CapRpc.release route |> ignore) environment
     putS (if ok then "[LINUX] retired\n" else "[LINUX] launch or retirement failed\n")
 
 // Shared by launchLinux and homeAppliance, which decide whether to launch and with
 // which boot value: spec.Boot, or one derived from it that shares its media. The
-// caller still owns client and environment if this returns zero.
-let private spawnLinux (spec: Linux) (slot: LaunchSlot) (disks: HvBootDisks) (boot: HvBootInput) client environment =
+// caller still owns client and environment if this returns zero. It always keeps
+// teardown authority over documents; only the client route moves.
+let private spawnLinux (spec: Linux) (slot: LaunchSlot) (disks: HvBootDisks) (boot: HvBootInput) client environment
+                       (documents: CapRpc.Worker option) =
     cancelLinux slot
     let kind = boot.LinuxKind
     let primary = kind = spec.Boot.LinuxKind
@@ -614,11 +694,15 @@ let private spawnLinux (spec: Linux) (slot: LaunchSlot) (disks: HvBootDisks) (bo
                 let port = ndMovePort spec.Network.[spec.Next] child true
                 spec.Next <- spec.Next + 1
                 port
-        if gpuPortAvailable display <> (boot.GpuMode > 0) || int64 rx = 0L || env.IsSome <> environment.IsSome ||
+        let route = Option.bind (fun w -> CapRpc.tryWireClient w child true) documents
+        // An exchange component without a GPU still gets one mapped Wayland window.
+        // Share the media last: every earlier failure then has no share to reclaim.
+        if gpuPortAvailable display <> (boot.GpuMode > 0 || boot.ComponentExchange) || int64 rx = 0L ||
+           env.IsSome <> environment.IsSome || route.IsSome <> documents.IsSome ||
            (networked && not (ndPortValid net)) || not (hvShareBootMedia boot.Media child) then None
         else
             shared <- child
-            Some (boot, disk, net, display, env, rx)
+            Some (boot, disk, net, display, env, rx, route)
     let id =
         if int64 ctl = 0L then 0L<procidentity>
         else spawnWithEndpointWiring "linux" 0 (heapSize 1048576L<bytes>) 131072L<bytes> wire desktop
@@ -630,11 +714,14 @@ let private spawnLinux (spec: Linux) (slot: LaunchSlot) (disks: HvBootDisks) (bo
     id
 
 // One active launch per role. Network registrations are one-use and are
-// not inherited by siblings spawned from a System installation.
-let launchLinux installation kind client environment =
+// not inherited by siblings spawned from a System installation. Documents go
+// only to an opted-in primary component; the caller still stops their worker.
+let launchLinux installation kind client environment (documents: CapRpc.Worker option) =
     let id =
         match installation with
-        | Some spec when linuxAvailable installation kind && (kind = SystemLinux || Option.isNone environment) ->
+        | Some spec when linuxAvailable installation kind && (kind = SystemLinux || Option.isNone environment) &&
+                         (Option.isNone documents ||
+                          (kind = ComponentLinux && spec.Boot.LinuxKind = ComponentLinux && spec.Boot.ComponentExchange)) ->
             let slot = spec.Slots.[linuxNumber kind]
             match spec.Provision with
             | Installed disks when (int64 slot.Current = 0L || rtProcRetired slot.Current) &&
@@ -642,7 +729,7 @@ let launchLinux installation kind client environment =
                 let boot: HvBootInput =
                     if kind = spec.Boot.LinuxKind then spec.Boot
                     else { hvLinuxSibling spec.Boot kind with GpuMode = spec.Boot.GpuMode }
-                spawnLinux spec slot disks boot client environment
+                spawnLinux spec slot disks boot client environment documents
             | _ -> 0L<procidentity>
         | _ -> 0L<procidentity>
     if int64 id = 0L then
@@ -678,7 +765,7 @@ let homeAppliance (installation: Linux option) : HomeAppliance option =
                     | Installed _ ->
                         // applianceInstall made ComponentLinux the kind of spec.Boot.
                         let boot: HvBootInput = { spec.Boot with PresentationId = presentation }
-                        spawnLinux spec spec.Slots.[linuxNumber ComponentLinux] disks boot gpuNoPort None
+                        spawnLinux spec spec.Slots.[linuxNumber ComponentLinux] disks boot gpuNoPort None None
                     | _ -> 0L<procidentity>
             Some { ApplianceId = spec.Boot.ComponentId; StartOnce = start }
         | _ -> None

@@ -83,6 +83,7 @@ void WINAPI SetLastError(DWORD error)
 #ifdef APP_DESKTOP
 int WinWidth = 800, WinHeight = 600;
 #include "apps/window.h"
+void AppClipboardPaste(UINT units);
 #else
 enum { ClassAtom = 1 };
 
@@ -301,6 +302,12 @@ again:
 #ifdef APP_DESKTOP
         msg->message = LOWORD(response);
         msg->wParam = HIWORD(response);
+        // Only the host's own reply is an approved paste. A WM_PASTE that the
+        // app posts comes from the queue above.
+        if (msg->message == WM_PASTE) {
+            AppClipboardPaste((UINT)msg->wParam);
+            goto again;
+        }
         if (msg->message == WM_SIZE) {
             WinWidth = LOWORD(msg->lParam);
             WinHeight = HIWORD(msg->lParam);

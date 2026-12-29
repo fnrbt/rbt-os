@@ -11,7 +11,11 @@ printf '#load "%s"\n' "$PWD/lib/protocols/Wire.fs" "$PWD/lib/protocols/Graphics.
     "$PWD/lib/protocols/LeaseClient.fs" "$PWD/lib/protocols/FrameClient.fs" "$PWD/lib/protocols/Presentation.fs" \
     "$PWD/../rbt-composit/src/Motion.fs" "$PWD/../rbt-composit/src/PrismLayout.fs" \
     "$PWD/lib/graphics/RelativePointer.fs" "$PWD/drivers/input/touchscreen.fs" \
-    "$PWD/lib/graphics/TouchSeat.fs" "$PWD/services/input/SourceSeat.fs" "$PWD/services/input/SeatClient.fs"
+    "$PWD/lib/graphics/TouchSeat.fs" "$PWD/services/input/SourceSeat.fs" "$PWD/services/input/SeatClient.fs" \
+    "$PWD/../rbt-renderer/PixelRaster.fs" "$PWD/../rbt-renderer/Types.fs" \
+    "$PWD/lib/graphics/font.fs" "$PWD/lib/graphics/app_canvas.fs" "$PWD/lib/storage/VfsScope.fs" \
+    "$PWD/lib/protocols/Powerbox.fs" "$PWD/lib/protocols/Paste.fs" "$PWD/services/storage/PasteService.fs" \
+    "$PWD/user/apps/PastePanel.fs" "$PWD/services/input/PasteDesktop.fs"
 cat <<'FS'
 [<Measure>] type bytes
 type KPtr = int
@@ -359,9 +363,19 @@ module Server = SceneClient
 module Scene = Composit.ScenePolicy
 module PrismLayout = Composit.PrismLayout
 module PrismMotion = Composit.Motion
+// A client's clipboard channel without its endpoints. The chooser and its service are real.
+module PasteWire =
+    type Server = { mutable Ended: bool; mutable Revoked: int }
+    let server () : Server = { Ended = false; Revoked = 0 }
+    let closed (server: Server) = server.Ended
+    let invalidate (server: Server) = server.Revoked <- server.Revoked + 1
 FS
-# The scene format, the committed child, the parent and the release of a lease.
+# The clipboard session and its end of focus, the scene format, the committed child, the
+# parent and the release of a lease.
 sed -n 's/^type private /type /
+/^type PasteAccess /,/^$/p
+/^type PasteSession /,/^$/p
+/^let private gpuPasteLeave /,/^$/p
 /^let private gpuDropLease /,/^$/p
 /^let private gpuSceneMagic /,/Event option }/p' services/graphics/gpu_comp.fs
 cat <<'FS'
@@ -372,7 +386,8 @@ type RenderSession = { mutable Serving: bool; mutable Leases: RenderLease[] }
 type GpuServerPort =
     { Grant: Grant; CanPresentCandidates: bool; AppTitle: string; Marking: struct (string * string) option
       RenderApp: RenderGuest.Delegation option }
-type GpuServerClient = { Port: GpuServerPort; Render: RenderSession option }
+type GpuServerClient =
+    { Port: GpuServerPort; Render: RenderSession option; Paste: PasteSession option; mutable Retired: bool }
 type PrismOutput =
     { On: bool; mutable Reduced: bool; mutable Live: int; mutable Moving: int
       mutable LaunchHeld: int; mutable LaunchSent: int; mutable ConfigHeld: int; ConfigDue: Deadline[]
@@ -407,7 +422,7 @@ type GpuSurfaceState =
       Display: GraphicsCaps.IDisplay option; LookChanged: bool; mutable LookDamage: bool
       mutable Composes: int; mutable MaxSubmitUs: int64; mutable MaxPresentUs: int64
       Width: int; Height: int; Desktop: WM.Instance; Titles: string[]; Chrome: DesktopHost.Chrome option
-      ApplicationDesktop: bool; mutable FenceMask: int
+      Paste: PasteDesktop.State; ApplicationDesktop: bool; mutable FenceMask: int
       // The slot which has an input method panel, or -1.
       mutable Candidate: int
       Prism: PrismOutput; mutable Relative: RelativePointer.State; mutable WindowsChanged: bool
@@ -548,8 +563,10 @@ FS
 # a scene, submission, tokens, slots and shows, the delivery of controls, the end of a
 # contact, focus and hit tests, planned and direct changes of geometry, tiling, motion
 # and the CONFIGURE hold, drags, the pointer with its button, contacts, the whole receive
-# path with its grants, snaps, the parent's events and reply and the sender.
-sed -n '/^let private gpuDrawBox /,/^$/p
+# path with its grants, snaps, the parent's events and reply and the sender. The clipboard
+# follows the focus, the button and contacts. A panel is only its slot here, or -1.
+sed -n 's/state\.Candidate\.IsNone/state.Candidate < 0/
+/^let private gpuDrawBox /,/^$/p
 /^let private gpuPaintBox /,/^$/p
 /^let private gpuInvalidate /,/^$/p
 /^let private gpuSurfComposeBox /,/^$/p
@@ -602,6 +619,7 @@ sed -n '/^let private gpuDrawBox /,/^$/p
 /^let private gpuTypedMsg /,/^$/p
 /^let private gpuHasAdapter /,/^$/p
 /^let private gpuFocusReady /p
+/^let private gpuPasteFocus /,/^$/p
 /^let private gpuQueueFocus /,/^$/p
 /^let private gpuTouchSend /,/^$/p
 /^let private gpuTouchResetFocus /,/^$/p
@@ -618,6 +636,7 @@ sed -n '/^let private gpuDrawBox /,/^$/p
 /^let private shellCapturesAt /,/^$/p
 /^let private gpuWindowHit /,/^$/p
 /^let private gpuContentAt /,/^$/p
+/^let private gpuPasteRefresh /,/^$/p
 /^let private gpuRelativeCaptured /,/^$/p
 /^let private gpuWindowFullscreen /p
 /^let private gpuPrismMoves /,/^$/p
@@ -652,7 +671,9 @@ sed -n '/^let private gpuDrawBox /,/^$/p
 /^let private gpuSpineTabButton /,/^$/p
 /^let private gpuPanelButton /,/^$/p
 /^let private gpuWindowButton /,/^$/p
+/^let private gpuPointerButton /,/^$/p
 /^let private gpuTouchBusy /,/^$/p
+/^let private gpuPasteAllows /,/^$/p
 /^let private gpuTouchGrip /,/^$/p
 /^let private gpuTouchHold /,/^$/p
 /^let private gpuTouchDrag /,/^$/p
@@ -709,7 +730,7 @@ let prismOutput () : PrismOutput =
       ClickSid = -1; ClickMs = 0L; Reflow = false }
 let clientOf grant app render : GpuServerClient =
     { Port = { Grant = grant; CanPresentCandidates = false; AppTitle = "test"; Marking = None; RenderApp = app }
-      Render = render }
+      Render = render; Paste = None; Retired = false }
 let sceneSized w h (parent: ParentSurface option) lane : GpuSurfaceState =
     let surfaces = pageAllocK ()
     // As gpuSurfaceState: neither spare has a base yet.
@@ -724,6 +745,7 @@ let sceneSized w h (parent: ParentSurface option) lane : GpuSurfaceState =
       Drawing = Drawing.surface pixels w; Canvas = pixels; Hidden = 0; Display = None
       LookChanged = false; LookDamage = false; Composes = 0; MaxSubmitUs = 0L; MaxPresentUs = 0L
       Width = w; Height = h; Desktop = Actor.create (); Titles = Array.create gpuSurfMax ""; Chrome = None
+      Paste = PasteDesktop.create (fun () -> 0L)
       ApplicationDesktop = false; FenceMask = 0; Candidate = -1
       Prism = prismOutput (); Relative = RelativePointer.create 0; WindowsChanged = false; DragSid = -1; DragEdges = 0u; NextSerial = 0
       SceneUploads = 0; SceneReuses = 0; Released = 0; MaxWorkerUs = 0L; MaxPaintUs = 0L
@@ -2291,9 +2313,42 @@ let testTouchGlide () =
     settle state
     check (boxOf state 1 = (500, 100, 800, 400) && origin state 1 = (500, 100) && not (held state 1)) "floating bounds lost"
 
+// The clipboard follows the focus. A contact on any frame leaves it where it is, but counts
+// as a drag, during which no window may open the chooser.
+let testTouchPaste () =
+    let pair = openPair resizable
+    let binding = PasteDesktop.connect pair.Paste "test"
+    let access : PasteAccess = { Slot = -1; Client = Some (PasteService.client binding) }
+    let session : PasteSession = { Server = PasteWire.server (); Binding = binding; Access = access }
+    let client : GpuServerClient =
+        { Port = pair.Clients.[0].Port; Render = None; Paste = Some session; Retired = false }
+    let pair = { pair with Clients = [| client |] }
+    let a, b = finger pair 0 0 3, finger pair 1 0 3
+    gpuWindowFocus pair 1
+    gpuWindowFocus pair 0
+    check (access.Slot = 0 && gpuPasteAllows pair 0 && not (gpuPasteAllows pair 1)) "clipboard is not the focused window's"
+    let revoked = session.Server.Revoked
+    a TouchSeat.Down 200 86
+    check (not (gpuPasteAllows pair 0)) "chooser allowed over a held title"
+    b TouchSeat.Down 800 250
+    b TouchSeat.Move 830 260
+    a TouchSeat.Up 200 86
+    check (held pair 1 && WM.focused pair.Desktop = 0 && not (gpuPasteAllows pair 0)) "chooser allowed while another frame is resized"
+    b TouchSeat.Up 830 260
+    check (gpuPasteAllows pair 0 && access.Slot = 0 && session.Server.Revoked = revoked) "contacts on frames took the clipboard"
+    // Content takes the focus, and the clipboard with it. A cancel resets both.
+    a TouchSeat.Down 650 250
+    check (access.Slot = 1 && not (gpuPasteAllows pair 1)) "clipboard did not follow a contact"
+    let revoked = session.Server.Revoked
+    a TouchSeat.Cancel 650 250
+    check (access.Slot = 1 && session.Server.Revoked > revoked && gpuPasteAllows pair 1) "cancel kept the old ticket"
+    session.Server.Ended <- true
+    gpuWindowFocus pair 0
+    check (access.Slot = -1) "closed channel got the clipboard"
+
 for test in
     [ testTouchTitle; testTouchEdges; testTouchTogether; testTouchContent
-      testTouchButtons; testTouchInterrupted; testTouchPrism; testTouchGlide; testTouchSpine ] do
+      testTouchButtons; testTouchInterrupted; testTouchPrism; testTouchGlide; testTouchSpine; testTouchPaste ] do
     let mark = next
     test ()
     reclaim mark

@@ -771,6 +771,12 @@ let private mapScopeError (grant: VfsScope.Grant) (err: VfsScope.ScopeError) : i
     | VfsScope.NotDirectory -> ENOTDIR
     | VfsScope.NotEmpty -> ENOTEMPTY
     | VfsScope.BackendError -> EIO
+    | VfsScope.Changed -> ESTALE
+    | VfsScope.Conflict -> ESTALE
+    | VfsScope.Closed -> EBADF
+    | VfsScope.InvalidRange -> EINVAL
+    | VfsScope.Unsupported -> ENOSYS
+    | VfsScope.Uncertain -> EIO
 
 let private findClosureDir (dirs: ClosureDir[]) (path: string) : int =
     let mutable found = -1

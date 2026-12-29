@@ -1778,7 +1778,16 @@ type HvVsockSpec =
       WaylandBridge: KPtr
       // The xdg app_id a dedicated launch shows; empty for every other VM.
       // It filters presentation only. It never selects or authorizes a launch.
-      Presentation: string }
+      Presentation: string
+      // Graphics, without a clipboard lane, for the one window of an isolated
+      // single-application component. It moves to the vsock worker, which spends it
+      // on the guest's first toplevel. gpuNoPort for every other VM.
+      ScopedWindow: GpuPort
+      // Portal grants for one isolated, non-Android component VM as a whole; they
+      // identify no process inside it. Each is an idle route that moves to the
+      // vsock worker. None means no file or clipboard access.
+      Documents: CapRpc.Value option
+      PastePort: Wire.Channel<unit> option }
 
 // ============================================================================
 // Heap-isolated System Linux Port 5002 RPC Bridge (two kernel rings + KPtr
@@ -2177,6 +2186,9 @@ let private WLB_PIN = 92<bytes>
 let private WLB_PIN_STREAM = 96<bytes>
 let private WLB_PIN_SURFACE = 100<bytes>
 let private WLB_PIN_GENERATION = 104<bytes>
+// Set by the trusted worker for a dedicated launch that holds its own graphics
+// port. The desktop is never told of its window, and no app_id selects it.
+let private WLB_SCOPED = 112<bytes>
 let private wlUnpinned = 0
 let private wlPinned = 1
 let private wlStopped = 2 // final: nothing is shown or accepted again
@@ -2268,6 +2280,7 @@ let private wlBind (spec: HvVsockSpec) =
         let n = min 32 label.Length
         spinLockK (wlGate ())
         kWr32 root WLB_SYSTEM (if spec.SystemLinuxBridge <> kptrNull then 1 else 0)
+        kWr32 root WLB_SCOPED (if gpuPortAvailable spec.ScopedWindow then 1 else 0)
         kWr32 root WLB_ACCENT (int spec.Marking.AccentRgb)
         kWr32 root WLB_LABEL_LEN n
         for i = 0 to n - 1 do kWr8 root (WLB_LABEL + i * 1<bytes>) (int label.[i])
@@ -2282,16 +2295,48 @@ let private wlAdmits root sid (surface: uint32) (generation: int64) =
         (pin = wlPinned && kRd32 root WLB_PIN_STREAM = sid && uint32 (kRd32 root WLB_PIN_SURFACE) = surface &&
          kRd64 root WLB_PIN_GENERATION = generation)
 
+// wlGate held. Final, and asks the VM's owner only once.
+let private wlStop root =
+    let stop = kRd32 root WLB_STOP_RING
+    if stop <> 0 && kRd32 root WLB_PIN <> wlStopped then
+        kWr32 root WLB_PIN wlStopped
+        ringTryWriteWake stop wlStopWord |> ignore
+
 // wlGate held, ctl live. A dedicated root has no other live window than the
 // pinned one, so losing it ends the launch.
 let private wlReset root ctl =
     kWr64 ctl WLB_ID 0L
     kWr32 ctl WLB_OPEN_PENDING 0
     rtWatchChanged wlWindows
-    let stop = kRd32 root WLB_STOP_RING
-    if stop <> 0 && kRd32 root WLB_PIN = wlPinned then
-        kWr32 root WLB_PIN wlStopped
-        ringTryWriteWake stop wlStopWord |> ignore
+    if kRd32 root WLB_PIN = wlPinned then wlStop root
+
+// wlGate held. End a dedicated launch, even one that has shown nothing yet.
+let private wlEnd root =
+    for i = 0 to wlSlots - 1 do
+        let ctl = wlSlot root i
+        if kRd64 ctl WLB_ID <> 0L then wlReset root ctl
+    wlStop root
+
+// The window that a scoped root has pinned, looked up in that root alone:
+// struct (id, width, height). ID 0 means none yet, -1 that the launch is over.
+let private wlPinnedWindow root =
+    let mutable id = -1L
+    let mutable w = 0
+    let mutable h = 0
+    if root <> kptrNull then
+        spinLockK (wlGate ())
+        let pin = kRd32 root WLB_PIN
+        if kRd32 root WLB_SCOPED <> 0 && pin = wlUnpinned then id <- 0L
+        elif kRd32 root WLB_SCOPED <> 0 && pin = wlPinned then
+            for i = 0 to wlSlots - 1 do
+                let ctl = wlSlot root i
+                if kRd64 ctl WLB_ID <> 0L &&
+                   wlAdmits root (kRd32 ctl WLB_STREAM) (uint32 (kRd32 ctl WLB_SURFACE)) (kRd64 ctl WLB_GENERATION) then
+                    id <- kRd64 ctl WLB_ID
+                    w <- kRd32 ctl WLB_WIDTH
+                    h <- kRd32 ctl WLB_HEIGHT
+        spinUnlockK (wlGate ())
+    struct (id, w, h)
 
 let hvWaylandBridgeDestroy (root: KPtr) =
     if root <> kptrNull then
@@ -2424,10 +2469,12 @@ let private wlSelect root sid surface generation =
 
 let private hvWaylandBridgePublishFrame root (presentation: string) sid (fr: Wayland.CommittedFrame) =
     let dedicated = hvWaylandBridgeStopRing root <> 0
+    let scoped = dedicated && kRd32 root WLB_SCOPED <> 0
     // Other surfaces of a dedicated guest keep their protocol session. They
-    // just get no window, no pixels and no wake.
+    // just get no window, no pixels and no wake. A scoped launch takes the first
+    // toplevel, whatever it calls itself; wlRefuseOthers ends it on a second.
     let ctl =
-        if dedicated && (fr.AppId.Length = 0 || fr.AppId <> presentation) then kptrNull
+        if dedicated && not scoped && (fr.AppId.Length = 0 || fr.AppId <> presentation) then kptrNull
         else wlSelect root sid fr.SurfaceId fr.Generation
     let w = min fr.Width wlBridgeMaxW
     let h = min fr.Height wlBridgeMaxH
@@ -2466,12 +2513,13 @@ let private hvWaylandBridgePublishFrame root (presentation: string) sid (fr: Way
                 kWr32 ctl WLB_WIDTH w
                 kWr32 ctl WLB_HEIGHT h
                 if kRd64 ctl WLB_ID = 0L then
-                    let n = min title.Length wlBridgeMaxTitle
-                    for i = 0 to n - 1 do
-                        let ch = int title.[i]
-                        kWr8 ctl (WLB_TITLE_OFF + i * 1<bytes>) (if ch >= 32 && ch < 127 then ch else 63)
-                    kWr32 ctl WLB_TITLE_LEN n
-                    kWr32 ctl WLB_OPEN_PENDING 1
+                    if not scoped then
+                        let n = min title.Length wlBridgeMaxTitle
+                        for i = 0 to n - 1 do
+                            let ch = int title.[i]
+                            kWr8 ctl (WLB_TITLE_OFF + i * 1<bytes>) (if ch >= 32 && ch < 127 then ch else 63)
+                        kWr32 ctl WLB_TITLE_LEN n
+                        kWr32 ctl WLB_OPEN_PENDING 1
                     if dedicated then
                         kWr32 root WLB_PIN_STREAM sid
                         kWr32 root WLB_PIN_SURFACE (int fr.SurfaceId)
@@ -2479,7 +2527,7 @@ let private hvWaylandBridgePublishFrame root (presentation: string) sid (fr: Way
                         kWr32 root WLB_PIN wlPinned
                     rtWatchChanged wlWindows
                     kWr64 ctl WLB_ID (rtWatchGeneration wlWindows)
-                    wlNotifyOpen ()
+                    if not scoped then wlNotifyOpen ()
                 rtWatchChanged wlFrames
                 kWr64 ctl WLB_EPOCH (rtWatchGeneration wlFrames)
             spinUnlockK (wlGate ())
@@ -2559,19 +2607,84 @@ type HvFsSpec =
 let private hvVsockBounceOff = 512<bytes>
 let private hvVsockBounceCap = 3584
 
+// Shows one mapping of one guest window until either side ends it. It holds only
+// its graphics port and that mapping's ID, never a bridge pointer or a service.
+let private waylandWindowProc (gpuPort: GpuPort, id: int64, placed: bool, x: int, y: int, w: int, h: int) =
+    bufCapStrict ()
+    match (if placed then RawSurface.openClientAt gpuPort x y w h else RawSurface.openClient gpuPort w h) with
+    | None ->
+        putS "[WAYLAND-WIN] FAIL openClient\n"
+        hvWaylandBridgeOpenFailed id
+    | Some surface ->
+        let mutable last = -1L
+        let mutable running = true
+        let mutable frames = 0
+        putS "[WAYLAND-WIN] ready "; putd w; putS "x"; putd h; nl ()
+        while running do
+            let struct (epoch, windows, sequence) = hvWaylandBridgeState id
+            let mutable pressure = Never
+            if epoch < 0L then running <- false
+            elif epoch <> last then
+                let buffers = bufGeneration ()
+                let messages = msgGeneration ()
+                let mutable copied = last
+                let submitted = RawSurface.presentWith surface (fun buf _ ->
+                    copied <- hvWaylandBridgeBlitToBuf id last buf w h
+                    copied <> last)
+                if submitted then
+                    last <- copied
+                    frames <- frames + 1
+                    if frames <= 2 then
+                        putS "[WAYLAND-WIN] frame seq="; putd (int last); nl ()
+                else pressure <- Choose (BuffersChanged buffers, MessagesChanged messages)
+            if running then
+                let wake = Choose (hvWaylandBridgeChanged windows sequence, pressure)
+                syncUntil (Choose (RawSurface.inputReady surface, wake)) deadlineNever |> ignore
+                let ev = RawSurface.tryPoll surface
+                match ev.Scalar with
+                | -1 | 0x06000000 ->
+                    hvWaylandBridgePushInput id 0x06000000
+                    running <- false
+                | 0 -> ()
+                | s -> hvWaylandBridgePushInput id s
+        RawSurface.retire surface
+        putS "[WAYLAND-WIN] closed\n"
+
+/// Start the window worker for one mapping, or return zero; the caller then still
+/// closes the port and reports the failure. A placed window opens at x, y. Any
+/// other is placed by the compositor, and its port can never move again.
+let hvWaylandWindowSpawn (placed: bool) (port: GpuPort) (id: int64) (x: int) (y: int) (w: int) (h: int) : ProcIdentity =
+    spawnWithEndpointWiring "wayland-window" 0 (heapSize 8388608L<bytes>) 65536L<bytes>
+        (fun child ->
+            let moved = if placed then gpuMovePort port child else gpuBindPort port child
+            if gpuPortAvailable moved then Some (moved, id, placed, x, y, w, h) else None)
+        waylandWindowProc
+
 type private HvVsockStreamOut =
     { mutable Buf: byte[]
       mutable Off: int
       mutable Len: int }
 
+// The life of a scoped launch. It only ever moves down this list.
+type private HvScopedWindow =
+    | NotScoped
+    | AwaitingWindow
+    | Shown of int64 * ProcIdentity // the pinned window ID and its worker
+    | Ended // no grant, listener or window comes back
+
 type private HvVsockService =
     { Store: LinuxCompartments.Store
       WlMarking: HvVsock.Rwl1Marking
+      mutable Scoped: HvScopedWindow
+      mutable ScopedWindow: GpuPort // gpuNoPort once spent
+      // A device reset spares the private grants. True at first for a VM that has
+      // any, and false for good once a queue is set up: no guest packet can come
+      // before that.
+      mutable KeepGrants: bool
       Presentation: string
       Waylands: HvWayland.Session option[]
       WaylandBridge: KPtr
-      PortalDec: HvVsock.Rct1Decoder
-      Portal: LinuxCompartments.PortalSession
+      Portals: LinuxPortal.Session
       SystemLinuxDec: HvVsock.Rct1Decoder
       SystemLinux: LinuxCompartments.SystemLinuxSession
       Bridge: KPtr
@@ -2580,7 +2693,6 @@ type private HvVsockService =
       mutable ActiveWlSurf: uint32
       mutable ActiveWlGeneration: int64
       mutable WlKbdFocusedSurf: uint32
-      mutable LastPortalStream: int
       mutable LastSystemLinuxStream: int
       mutable SystemLinuxStream: int
       mutable BridgeInFlightSeq: int
@@ -2623,47 +2735,62 @@ let private hvVsockFlushStreamOut (mux: HvVsock.VsockMux) (svc: HvVsockService) 
                 st.Len <- 0
                 sending <- false
 
+// Whether this VM has either private grant profile: a scoped window, or a virtual
+// GPU with the portal.
+let private hvVsockHoldsGrants (spec: HvVsockSpec) : bool =
+    gpuPortAvailable spec.ScopedWindow || spec.Documents.IsSome || spec.PastePort.IsSome
+
 let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
     wlBind spec
     let store = LinuxCompartments.createStore ()
     LinuxCompartments.seedDefaultCompartments store
-    let provider = VfsScope.createMemProvider ()
-    match VfsScope.issueRootGrant provider 1L "" VfsScope.ReadWrite (256L * 1024L) 64 with
-    | VfsScope.Err _ -> None
-    | VfsScope.Ok grant ->
-        // Seed a readable demo file inside the portal's scoped VfsScope grant.
-        VfsScope.write grant "welcome.txt" (HvVsock.asciiToBytes "rbt-os portal VfsScope ready\n") |> ignore
-        let waylands = Array.zeroCreate<HvWayland.Session option> HvVsock.maxStreams
-        let outBufs = Array.zeroCreate<HvVsockStreamOut> HvVsock.maxStreams
-        for i = 0 to HvVsock.maxStreams - 1 do
-            outBufs.[i] <- { Buf = Array.zeroCreate<byte> 0; Off = 0; Len = 0 }
-        let compId = if spec.CompartmentId.Length > 0 then spec.CompartmentId else LinuxCompartments.SystemLinuxId
-        Some
-            { Store = store
-              WlMarking = spec.Marking
-              Presentation = spec.Presentation
-              Waylands = waylands
-              WaylandBridge = spec.WaylandBridge
-              PortalDec = HvVsock.createRct1Decoder 65536
-              Portal = LinuxCompartments.createPortalSession (LinuxCompartments.createPortalVfsFromScope grant)
-              SystemLinuxDec = HvVsock.createRct1Decoder 327680
-              SystemLinux = LinuxCompartments.createSystemLinuxSession store compId
-              Bridge = spec.SystemLinuxBridge
-              OutBufs = outBufs
-              ActiveWlStream = -1
-              ActiveWlSurf = 0u
-              ActiveWlGeneration = 0L
-              WlKbdFocusedSurf = 0u
-              LastPortalStream = -1
-              LastSystemLinuxStream = -1
-              SystemLinuxStream = -1
-              BridgeInFlightSeq = 0
-              BridgeInFlightStream = -1
-              WlPointerX = 0
-              WlPointerY = 0
-              WlEntered = false
-              WlSerial = 1u
-              WlTimeMs = 1u }
+    // Both conversions consume the moved grant. A refused one leaves no route.
+    let documents =
+        match spec.Documents with
+        | None -> None
+        | Some cap ->
+            match PowerboxRpc.client cap with
+            | VfsScope.Ok client -> Some client
+            | VfsScope.Err _ -> None
+    let paste =
+        match spec.PastePort with
+        | None -> None
+        | Some port ->
+            let client = PasteWire.connect port
+            // One transaction per stream, over a client that lasts until reset.
+            Some ((fun () -> LinuxPaste.openStream client), (fun () -> Paste.close client))
+    let waylands = Array.zeroCreate<HvWayland.Session option> HvVsock.maxStreams
+    let outBufs = Array.zeroCreate<HvVsockStreamOut> HvVsock.maxStreams
+    for i = 0 to HvVsock.maxStreams - 1 do
+        outBufs.[i] <- { Buf = Array.zeroCreate<byte> 0; Off = 0; Len = 0 }
+    let compId = if spec.CompartmentId.Length > 0 then spec.CompartmentId else LinuxCompartments.SystemLinuxId
+    Some
+        { Store = store
+          WlMarking = spec.Marking
+          Scoped = (if gpuPortAvailable spec.ScopedWindow then AwaitingWindow else NotScoped)
+          ScopedWindow = spec.ScopedWindow
+          KeepGrants = hvVsockHoldsGrants spec
+          Presentation = spec.Presentation
+          Waylands = waylands
+          WaylandBridge = spec.WaylandBridge
+          Portals = LinuxPortal.createSession documents paste
+          SystemLinuxDec = HvVsock.createRct1Decoder 327680
+          SystemLinux = LinuxCompartments.createSystemLinuxSession store compId
+          Bridge = spec.SystemLinuxBridge
+          OutBufs = outBufs
+          ActiveWlStream = -1
+          ActiveWlSurf = 0u
+          ActiveWlGeneration = 0L
+          WlKbdFocusedSurf = 0u
+          LastSystemLinuxStream = -1
+          SystemLinuxStream = -1
+          BridgeInFlightSeq = 0
+          BridgeInFlightStream = -1
+          WlPointerX = 0
+          WlPointerY = 0
+          WlEntered = false
+          WlSerial = 1u
+          WlTimeMs = 1u }
 
 let private hvVsockFailBridgeInFlight (svc: HvVsockService) (reasonJson: string) : unit =
     if svc.BridgeInFlightSeq > 0 then
@@ -2733,6 +2860,22 @@ let private wlRetireMissing root sid (srv: Wayland.WaylandServer option) =
             spinUnlockK (wlGate ())
             wlFree pixels
             wlFree spare
+
+// A scoped launch has one window. A second mapped toplevel, on any stream, ends
+// it. This reads the surfaces, since a guest can overflow the commit queue.
+let private wlRefuseOthers root sid (srv: Wayland.WaylandServer) =
+    if root <> kptrNull then
+        spinLockK (wlGate ())
+        if kRd32 root WLB_SCOPED <> 0 && kRd32 root WLB_PIN = wlPinned then
+            let mutable others = false
+            for i = 0 to srv.Surfaces.Length - 1 do
+                let s = srv.Surfaces.[i]
+                if s.InUse && s.ToplevelId <> 0u then
+                    match s.RawFrame with
+                    | Some raw -> if not (wlAdmits root sid s.SurfaceId raw.Generation) then others <- true
+                    | None -> ()
+            if others then wlEnd root
+        spinUnlockK (wlGate ())
 
 let private hvVsockResetWaylandStream (svc: HvVsockService) (sid: int) : unit =
     svc.Waylands.[sid] <- None
@@ -2829,6 +2972,7 @@ let private hvVsockFeedWayland (mux: HvVsock.VsockMux) (svc: HvVsockService) (si
                 nl ()
                 putcLineRelease ()
                 hvWaylandBridgePublishFrame svc.WaylandBridge svc.Presentation sid cf
+        wlRefuseOthers svc.WaylandBridge sid session.Protocol
         hvVsockFlushWaylandOut mux svc session sid
         true
     | Error err ->
@@ -2928,21 +3072,166 @@ let private hvVsockResetService (svc: HvVsockService) : unit =
     hvVsockFailBridgeInFlight svc "{\"ok\":false,\"error\":\"guest_agent_disconnected\"}"
     hvSystemLinuxBridgeSetConnected svc.Bridge (-1) 0
     hvVsockResetWayland svc
-    HvVsock.resetRct1Decoder svc.PortalDec
+    // Also drops grants no stream has used. A rebooted guest does not regain them.
+    LinuxPortal.reset svc.Portals
     HvVsock.resetRct1Decoder svc.SystemLinuxDec
     for i = 0 to svc.OutBufs.Length - 1 do
         svc.OutBufs.[i].Buf <- Array.zeroCreate<byte> 0
         svc.OutBufs.[i].Off <- 0
         svc.OutBufs.[i].Len <- 0
-    svc.LastPortalStream <- -1
     svc.LastSystemLinuxStream <- -1
     svc.SystemLinuxStream <- -1
+
+// End a scoped launch for good: close the unspent port, take the window from its
+// worker, ask for the VM to stop, and drop every grant, stream, queued reply and
+// listener. Does nothing for any other launch.
+let private hvVsockEndScoped (mux: HvVsock.VsockMux) (svc: HvVsockService) : unit =
+    match svc.Scoped with
+    | NotScoped | Ended -> ()
+    | _ ->
+        svc.Scoped <- Ended
+        let port = svc.ScopedWindow
+        svc.ScopedWindow <- gpuNoPort
+        gpuClosePort port
+        spinLockK (wlGate ())
+        wlEnd svc.WaylandBridge
+        spinUnlockK (wlGate ())
+        hvVsockResetService svc
+        HvVsock.resetAll mux
+
+// Bring a scoped launch up to date with its window. The first one spends the
+// graphics port, and only then can the guest reach the portal. False once the
+// launch is over; always true for any other launch.
+let private hvVsockCheckScoped (mux: HvVsock.VsockMux) (svc: HvVsockService) : bool =
+    match svc.Scoped with
+    | NotScoped -> true
+    | Ended -> false
+    | Shown (id, worker) ->
+        let struct (current, _, _) = wlPinnedWindow svc.WaylandBridge
+        if current = id && not (rtProcRetired worker) then true
+        else
+            hvVsockEndScoped mux svc
+            false
+    | AwaitingWindow ->
+        let struct (id, w, h) = wlPinnedWindow svc.WaylandBridge
+        if id = 0L then true
+        else
+            svc.KeepGrants <- false
+            let mutable shown = false
+            if id > 0L then
+                let port = svc.ScopedWindow
+                svc.ScopedWindow <- gpuNoPort
+                let worker = hvWaylandWindowSpawn false port id 0 0 (max 64 (min 996 w)) (max 64 (min 712 h))
+                if worker = 0L<procidentity> then gpuClosePort port
+                else
+                    svc.Scoped <- Shown (id, worker)
+                    shown <- HvVsock.listenPort mux HvVsock.VSOCK_PORT_PORTAL
+            if not shown then hvVsockEndScoped mux svc
+            shown
+
+// Wakes the vsock worker, with the word for a work batch, when the window of a
+// scoped launch may have gone. The epoch is read before the check, so a change
+// after the check still wakes.
+let private hvVsockScopedWatch (mux: HvVsock.VsockMux) (svc: HvVsockService) : Event =
+    let windows = rtWatchGeneration wlWindows
+    if not (hvVsockCheckScoped mux svc) then Never
+    else
+        match svc.Scoped with
+        | Shown (_, worker) -> Wrap (Choose (Retired worker, WatchChanged (rtWatchSet wlWindows, windows)), fun _ -> 0)
+        | _ -> Never
+
+// Unsent replies one portal stream may hold. The largest legitimate reply is a
+// 64 KiB paste in hex, which is just over 128 KiB with its framing.
+let private hvPortalOutCap = 196608
+
+let private hvVsockClosePortal (svc: HvVsockService) (sid: int) : unit =
+    LinuxPortal.closeSlot svc.Portals sid
+    let st = svc.OutBufs.[sid]
+    st.Buf <- Array.zeroCreate<byte> 0
+    st.Off <- 0
+    st.Len <- 0
+
+// End a portal slot whose connection is gone, so that a later connection in the
+// same mux slot inherits no decoder state, authority or output.
+let private hvVsockCheckPortal (mux: HvVsock.VsockMux) (svc: HvVsockService) (sid: int) : unit =
+    if LinuxPortal.isOpen svc.Portals sid &&
+       (HvVsock.streamState mux sid <> HvVsock.Connected ||
+        HvVsock.streamHostPort mux sid <> HvVsock.VSOCK_PORT_PORTAL) then
+        hvVsockClosePortal svc sid
+
+// False once bad framing or too much unread output has reset the stream.
+let private hvVsockFeedPortal (mux: HvVsock.VsockMux) (svc: HvVsockService) (sid: int) (rxBuf: byte[]) (got: int) : bool =
+    let st = svc.OutBufs.[sid]
+    let overflow = [| false |]
+    let emit (reply: byte[]) : unit =
+        if overflow.[0] || reply.Length > hvPortalOutCap - (st.Len - st.Off) then overflow.[0] <- true
+        else hvVsockQueueReply svc sid reply
+    let valid = LinuxPortal.feedSlot svc.Portals sid rxBuf 0 got emit
+    if valid && not overflow.[0] then true
+    else
+        hvVsockClosePortal svc sid
+        HvVsock.hostReset mux sid |> ignore
+        false
 
 let private hvVsockApplyListenPorts (mux: HvVsock.VsockMux) (ports: uint32[]) =
     for i = 0 to ports.Length - 1 do
         HvVsock.listenPort mux ports.[i] |> ignore
 
-let private hvVsockDrainTx (txq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (scratch: byte[]) =
+// A scoped guest finds only the Wayland port at first; hvVsockCheckScoped opens
+// the portal behind its window.
+let private hvVsockListen (mux: HvVsock.VsockMux) (svc: HvVsockService) (ports: uint32[]) =
+    match svc.Scoped with
+    | NotScoped -> hvVsockApplyListenPorts mux ports
+    | AwaitingWindow -> hvVsockApplyListenPorts mux [| HvVsock.VSOCK_PORT_WAYLAND |]
+    | Shown _ | Ended -> ()
+
+// The guest reset its device. Linux does so several times while probing, before it
+// sets up a queue, and that must not cost a VM its private grants. Any later reset
+// drops them all: a scoped launch ends, and any other guest gets its listeners back
+// without them.
+let private hvVsockResetDevice (mux: HvVsock.VsockMux) (svc: HvVsockService) (ports: uint32[]) =
+    if not svc.KeepGrants then
+        match svc.Scoped with
+        | NotScoped -> hvVsockResetService svc
+        | _ -> hvVsockEndScoped mux svc
+    HvVsock.resetAll mux
+    hvVsockListen mux svc ports
+
+// Take one queue setup message, for the queue views at the start of page, and
+// return its queue number. The first one makes every later device reset drop the
+// private grants, even if its geometry is refused, the queue is disabled again or
+// nothing is ever sent.
+let private hvVsockSetupQueue (svc: HvVsockService) (page: KPtr) (m: int) : int =
+    svc.KeepGrants <- false
+    let q = msgReadI64 m 0
+    if q >= 0 && q <= 2 then bqSetup (kAdd page ((q * BQ_SIZE) * 1<bytes>)) m
+    msgRelease m
+    q
+
+// End a scoped launch whose window's stream closed, even halfway. Other Wayland
+// streams of the guest may come and go.
+let private hvVsockCheckWayland (mux: HvVsock.VsockMux) (svc: HvVsockService) (sid: int) : unit =
+    match svc.Scoped with
+    | NotScoped | Ended -> ()
+    | _ ->
+        if svc.Waylands.[sid].IsSome &&
+           (HvVsock.streamState mux sid <> HvVsock.Connected ||
+            HvVsock.streamHostPort mux sid <> HvVsock.VSOCK_PORT_WAYLAND) then
+            hvVsockResetWaylandStream svc sid
+            hvVsockCheckScoped mux svc |> ignore
+
+// Take one guest packet. A later packet of its batch may reconnect in the same mux
+// slot, so end a lost stream now. A rejected packet does not say which stream it
+// reset.
+let private hvVsockGuestFrame (mux: HvVsock.VsockMux) (svc: HvVsockService) (frame: byte[]) (n: int) : unit =
+    let sid = HvVsock.handleGuestFrame mux frame 0 n
+    let first = if sid >= 0 then sid else 0
+    let last = if sid >= 0 then sid else HvVsock.maxStreams - 1
+    for i = first to last do
+        hvVsockCheckPortal mux svc i
+        hvVsockCheckWayland mux svc i
+
+let private hvVsockDrainTx (txq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (svc: HvVsockService) (scratch: byte[]) =
     let mutable used = false
     let mutable left = 64
     let maxFrame = HvVsock.hdrSize + HvVsock.maxPayloadBytes
@@ -2952,8 +3241,7 @@ let private hvVsockDrainTx (txq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (s
         if head < 0 then left <- 0
         else
             let n = vioReadChainBytes txq head bounce hvVsockBounceCap scratch maxFrame
-            if n >= HvVsock.hdrSize then
-                HvVsock.handleGuestFrame mux scratch 0 n |> ignore
+            if n >= HvVsock.hdrSize then hvVsockGuestFrame mux svc scratch n
             used <- bqPush txq head 0 || used
             left <- left - 1
     bqNoNotify txq 0
@@ -3017,7 +3305,9 @@ let private hvVsockPumpBridge (mux: HvVsock.VsockMux) (svc: HvVsockService) : un
                     putcLineRelease ()
 
 let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (rxBuf: byte[]) : unit =
+    let scoped = match svc.Scoped with NotScoped -> false | _ -> true
     for sid = 0 to HvVsock.maxStreams - 1 do
+        hvVsockCheckPortal mux svc sid
         match HvVsock.streamState mux sid with
         | HvVsock.Closed ->
             let st = svc.OutBufs.[sid]
@@ -3027,9 +3317,6 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
                 st.Len <- 0
             if svc.Waylands.[sid].IsSome then
                 hvVsockResetWaylandStream svc sid
-            if svc.LastPortalStream = sid then
-                HvVsock.resetRct1Decoder svc.PortalDec
-                svc.LastPortalStream <- -1
             if svc.LastSystemLinuxStream = sid then
                 HvVsock.resetRct1Decoder svc.SystemLinuxDec
                 svc.LastSystemLinuxStream <- -1
@@ -3047,35 +3334,16 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
                 if got <= 0 then
                     draining <- false
                 elif port = HvVsock.VSOCK_PORT_WAYLAND then
-                    draining <- hvVsockFeedWayland mux svc sid rxBuf got
+                    // What a half-closed stream left behind may not open a scoped
+                    // window. Ending the launch closes sid, so draining stops.
+                    if not scoped || HvVsock.streamState mux sid = HvVsock.Connected then
+                        draining <- hvVsockFeedWayland mux svc sid rxBuf got
+                        hvVsockCheckScoped mux svc |> ignore
                 elif port = HvVsock.VSOCK_PORT_PORTAL then
-                    if svc.LastPortalStream <> sid then
-                        HvVsock.resetRct1Decoder svc.PortalDec
-                        svc.LastPortalStream <- sid
-                    match HvVsock.rct1Feed svc.PortalDec rxBuf 0 got with
-                    | Ok frames ->
-                        for k = 0 to frames.Length - 1 do
-                            let fr = frames.[k]
-                            let allowWs = (fr.MsgType = HvVsock.RCT1_PORTAL_CLIPBOARD_SET || fr.MsgType = HvVsock.RCT1_PORTAL_FILE_SAVE)
-                            let replyOpt =
-                                match HvVsock.rct1ParseFlatStringJson fr.Payload allowWs with
-                                | Error err -> HvVsock.rct1EncodeErr err
-                                | Ok kv ->
-                                    let (ok, text) = LinuxCompartments.handlePortalRequest svc.Portal fr.MsgType kv
-                                    if ok then HvVsock.rct1EncodeOk text
-                                    else HvVsock.rct1EncodeErr text
-                            match replyOpt with
-                            | Some reply -> hvVsockQueueReply svc sid reply
-                            | None -> ()
-                    | Error err ->
-                        match HvVsock.rct1EncodeErr err with
-                        | Some reply -> hvVsockQueueReply svc sid reply
-                        | None -> ()
-                        hvVsockFlushStreamOut mux svc sid
-                        HvVsock.hostReset mux sid |> ignore
-                        HvVsock.resetRct1Decoder svc.PortalDec
-                        svc.LastPortalStream <- -1
-                        draining <- false
+                    // Bytes left by a half-closed stream are discarded: feeding
+                    // them would open its slot again.
+                    if HvVsock.streamState mux sid = HvVsock.Connected && hvVsockCheckScoped mux svc then
+                        draining <- hvVsockFeedPortal mux svc sid rxBuf got
                 elif port = HvVsock.VSOCK_PORT_SYSTEM_LINUX then
                     if svc.LastSystemLinuxStream <> sid then
                         HvVsock.resetRct1Decoder svc.SystemLinuxDec
@@ -3136,6 +3404,8 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
     hvVsockRefreshSystemLinuxStream mux svc
 
 let private hvVsockFlushRx (rxq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (svc: HvVsockService) (scratch: byte[]) =
+    // The window may have closed since a portal reply was queued.
+    hvVsockCheckScoped mux svc |> ignore
     let full = HvVsock.txQueueCount mux = HvVsock.maxTxQueue
     let mutable used = false
     let mutable go = true
@@ -3162,10 +3432,16 @@ let private hvVsockFlushRx (rxq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (s
         for sid = 0 to HvVsock.maxStreams - 1 do hvVsockFlushStreamOut mux svc sid
     used
 
-let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpec) =
-    // A filter without a dedicated bridge, or the reverse, is a composition error.
+// A dedicated bridge serves either a scoped window or an appliance's filter, never
+// both. Either one without that bridge, or the reverse, is a composition error.
+let private hvVsockBridgeMatches (spec: HvVsockSpec) : bool =
     let dedicated = hvWaylandBridgeStopRing spec.WaylandBridge <> 0
-    if spec.GuestCid <= HvVsock.VSOCK_CID_HOST || dedicated <> (spec.Presentation.Length <> 0) then
+    let scoped = gpuPortAvailable spec.ScopedWindow
+    let appliance = spec.Presentation.Length <> 0
+    not (scoped && appliance) && dedicated = (scoped || appliance)
+
+let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpec) =
+    if spec.GuestCid <= HvVsock.VSOCK_CID_HOST || not (hvVsockBridgeMatches spec) then
         vioBackendSend vmmRing slot VIO_CODE_FAILED
     else
         match hvVsockCreateService spec with
@@ -3174,6 +3450,7 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
         | Some svc ->
             let page = pageAllocK ()
             if kIsNull page then
+                LinuxPortal.reset svc.Portals
                 vioBackendSend vmmRing slot VIO_CODE_FAILED
             else
                 kZero page 4096<bytes>
@@ -3182,7 +3459,7 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                 let evq = kAdd page ((BQ_SIZE * 2) * 1<bytes>)
                 let bounce = kAdd page hvVsockBounceOff
                 let mux = HvVsock.createMux spec.GuestCid
-                hvVsockApplyListenPorts mux spec.ListenPorts
+                hvVsockListen mux svc spec.ListenPorts
                 let scratch = Array.zeroCreate<byte> (HvVsock.hdrSize + HvVsock.maxPayloadBytes)
                 let svcBuf = Array.zeroCreate<byte> 16384
                 let bridgeReqRing = hvSystemLinuxBridgeReqRing spec.SystemLinuxBridge
@@ -3197,21 +3474,17 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                 let mutable running = true
                 vioBackendSend vmmRing slot VIO_CODE_READY
                 while running do
+                    // Also while paused: a lost window ends the launch at once.
+                    let watch = hvVsockScopedWatch mux svc
                     let busy = paused = 0 && (txPending || (rxPending && HvVsock.txQueueCount mux > 0))
-                    let waitEvt = if paused <> 0 then cmdOnly elif busy then work else command
+                    let ready = if paused <> 0 then cmdOnly elif busy then work else command
+                    let waitEvt = match svc.Scoped with NotScoped -> ready | _ -> Choose (ready, watch)
                     let x = syncUntil waitEvt deadlineNever
                     let m = hvRingUnpack x
                     if m <> 0 then
-                        let q = msgReadI64 m 0
-                        if q = 0 then
-                            bqSetup rxq m
-                            rxPending <- true
-                        elif q = 1 then
-                            bqSetup txq m
-                            txPending <- true
-                        elif q = 2 then
-                            bqSetup evq m
-                        msgRelease m
+                        let q = hvVsockSetupQueue svc page m
+                        if q = 0 then rxPending <- true
+                        elif q = 1 then txPending <- true
                     elif x >= 0 && (x &&& 0xFFFF0000) = ckBridgeReqTag then
                         if paused = 0 then
                             hvVsockPumpBridge mux svc
@@ -3238,9 +3511,7 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                     elif x &&& 0xF000 = VIO_CODE_RESET then
                         rxPending <- false
                         txPending <- false
-                        hvVsockResetService svc
-                        HvVsock.resetAll mux
-                        hvVsockApplyListenPorts mux spec.ListenPorts
+                        hvVsockResetDevice mux svc spec.ListenPorts
                         kZero page 4096<bytes>
                         paused <- paused &&& ~~~VIO_PAUSE_VM
                         vioBackendSend vmmRing slot VIO_CODE_RESET_DONE
@@ -3264,7 +3535,7 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                     elif x = 0 && paused = 0 then
                         let mutable used = 0
                         if txPending then
-                            if hvVsockDrainTx txq bounce mux scratch then used <- used ||| 2
+                            if hvVsockDrainTx txq bounce mux svc scratch then used <- used ||| 2
                             txPending <- bqHasWork txq = 1
                         hvVsockPumpServices mux svc svcBuf
                         hvVsockPumpBridge mux svc
@@ -3276,6 +3547,7 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                             rxPending <- false
                         vioBackendQueuesUsed vmmRing slot used
                         yield_ ()
+                hvVsockEndScoped mux svc
                 hvVsockResetService svc
                 HvVsock.resetAll mux
                 pageFreeK page
@@ -3394,13 +3666,82 @@ let private hvFsProc (ring: int) (vmmRing: int) (slot: int) (spec: HvFsSpec) =
             pageFreeK page
             vioBackendSend vmmRing slot VIO_CODE_GONE
 
+// Move the window and portal grants to the reserved vsock worker. After None the
+// failed spawn destroys whatever had already moved.
+let private hvVsockMoveGrants (worker: ProcIdentity) (spec: HvVsockSpec) : HvVsockSpec option =
+    let mutable ok = true
+    let window =
+        if not (gpuPortAvailable spec.ScopedWindow) then gpuNoPort
+        else
+            // Still transferable: the worker binds it to the window it opens.
+            let moved = gpuMovePort spec.ScopedWindow worker
+            if not (gpuPortAvailable moved) then ok <- false
+            moved
+    let documents =
+        match spec.Documents with
+        | None -> None
+        | Some _ when not ok -> None
+        | Some route ->
+            let bound = CapRpc.bindRoot route worker
+            if bound.IsNone then ok <- false
+            bound
+    let paste =
+        match spec.PastePort with
+        | Some port when ok ->
+            let struct (tx, rx) = WireIpc.endpoints port
+            let movedTx = endpointMoveSend tx worker false
+            let movedRx = endpointMoveRecv rx worker false
+            if movedTx = 0L<sendendpoint> || movedRx = 0L<recvendpoint> then
+                ok <- false
+                None
+            else Some (WireIpc.pair<unit> movedTx movedRx)
+        | _ -> None
+    if ok then Some { spec with ScopedWindow = window; Documents = documents; PastePort = paste } else None
+
+// Grants never reach System Linux or an Android appliance, and come only in two
+// exact shapes. hvVsockBootAllowed checks the launch that carries them.
+let private hvVsockGrantsAllowed (spec: HvVsockSpec) : bool =
+    let ports = spec.ListenPorts
+    let scoped = gpuPortAvailable spec.ScopedWindow
+    let dedicated = hvWaylandBridgeStopRing spec.WaylandBridge <> 0
+    if not (hvVsockHoldsGrants spec) then true
+    elif spec.SystemLinuxBridge <> kptrNull || spec.Presentation.Length <> 0 ||
+         kIsNull spec.WaylandBridge || spec.Documents.IsNone then false
+    elif scoped then
+        dedicated && spec.PastePort.IsSome && ports.Length = 2 &&
+        ports.[0] = HvVsock.VSOCK_PORT_WAYLAND && ports.[1] = HvVsock.VSOCK_PORT_PORTAL
+    else
+        // A guest with a virtual GPU gets only the portal. There is no paste lane
+        // here if its clipboard agent has the supervisor's instead.
+        not dedicated && ports.Length = 1 && ports.[0] = HvVsock.VSOCK_PORT_PORTAL
+
+// Private grants go to a single boot of one opted-in, isolated component, whose
+// supervisor can stop it. Keep this in line with LinuxExchange.route: the display is
+// either the scoped window or a virtual GPU, and only a guest with a GPU may run the
+// clipboard agent, along with X11 and instead of the portal's paste lane.
+let private hvVsockBootAllowed (boot: HvBootInput) controlled (spec: HvVsockSpec) : bool =
+    let scoped = gpuPortAvailable spec.ScopedWindow
+    not (hvVsockHoldsGrants spec) ||
+    (controlled && boot.ComponentExchange && boot.LinuxKind = ComponentLinux &&
+     boot.ComponentId.Length <> 0 && spec.CompartmentId = boot.ComponentId &&
+     not boot.HomeAppliance && boot.PresentationId.Length = 0 && boot.Managed = 0 &&
+     boot.LinuxSession && hvLinuxTransport boot && boot.MaxBoots = 1 && boot.Repeats = 1 &&
+     boot.LinuxX11 = boot.Agent && boot.Agent = spec.PastePort.IsNone &&
+     (if scoped then boot.GpuMode = 0 && not boot.Agent else boot.GpuMode > 0))
+
 let private vmAddVsock (vm: KPtr) (spec: HvVsockSpec) =
-    let wire (worker: ProcIdentity) =
-        if spec.SystemLinuxBridge <> kptrNull then kWr64 spec.SystemLinuxBridge CKB_WORKER (int64 worker)
-        if spec.WaylandBridge <> kptrNull then kWr64 spec.WaylandBridge WLB_WORKER (int64 worker)
-        Some spec
+    let wire (worker: ProcIdentity) : HvVsockSpec option =
+        match hvVsockMoveGrants worker spec with
+        | None -> None
+        | Some moved ->
+            if spec.SystemLinuxBridge <> kptrNull then kWr64 spec.SystemLinuxBridge CKB_WORKER (int64 worker)
+            if spec.WaylandBridge <> kptrNull then kWr64 spec.WaylandBridge WLB_WORKER (int64 worker)
+            Some moved
     if spec.GuestCid <= HvVsock.VSOCK_CID_HOST then
         putS "[HV] virtio-vsock: invalid guest CID\n"
+        false
+    elif not (hvVsockGrantsAllowed spec) then
+        putS "[HV] virtio-vsock: portal grants refused\n"
         false
     elif not (vmStartBackendSized vm hvVsockSlot hvVsockId hvVsockIrq 3 0L "hv-vsock" 67108864L<bytes> wire
                 (fun (r, up, s) -> hvVsockProc r up hvVsockSlot s)) then false
@@ -5389,7 +5730,9 @@ let hvVmmProcEx (boot: HvBootInput) (placement: int array) (disk: HvDiskPort opt
                   (not desktop || vmAddDesktop vm graphics width height boot.PciProfile) &&
                   (not boot.Viommu || vmAddViommu vm) &&
                   (match sound with Some port -> vmAddSound vm port | None -> true) &&
-                  (boot.PciProfile || (match vsock with Some spec -> vmAddVsock vm spec | None -> true)) &&
+                  (boot.PciProfile || (match vsock with
+                                      | Some spec -> hvVsockBootAllowed boot (not standalone) spec && vmAddVsock vm spec
+                                      | None -> true)) &&
                   (boot.PciProfile || (match fs with Some spec -> vmAddFs vm spec | None -> true)) &&
                   hvAttachEdu vm edu boot.EduProbe) then
                 if boot.PciProfile then

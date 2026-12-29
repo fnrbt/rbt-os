@@ -68,11 +68,13 @@ type private RpcFdEntry = {
 
 let private mapScopeErrToCapRpc (e: ScopeError) : int =
     match e with
-    | Revoked | Denied | AlreadyExists -> CapRpc.denied
+    // A definite refusal: unsupported, or a failed precondition.
+    | Revoked | Denied | AlreadyExists | Unsupported | Changed | Conflict -> CapRpc.denied
     | NotFound -> CapRpc.unknown
     | QuotaExceeded | EntryLimitExceeded -> CapRpc.exhausted
-    | InvalidPath | IsDirectory | NotDirectory | NotEmpty -> CapRpc.badType
-    | BackendError -> CapRpc.closed
+    | InvalidPath | IsDirectory | NotDirectory | NotEmpty | InvalidRange -> CapRpc.badType
+    // Uncertain may have committed, so it must not read as a refusal.
+    | BackendError | Uncertain | Closed -> CapRpc.closed
 
 #if CAPRPC_HOST && !RBT
 let private vfsInt64ToDec (v: int64) : string =

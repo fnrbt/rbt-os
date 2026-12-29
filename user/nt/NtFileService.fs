@@ -4,7 +4,9 @@ module NtFileService
 // dispositions, links, streams, attributes, EAs, byte range locks, change
 // notification, oplocks, reparse points, sparse files and section pins.
 //
-// One Volume is the only writer of its CowFs volume, and all calls are serial.
+// One Volume is the only NT owner of its CowFs volume. Scoped CowFs providers may
+// use the same store, but each access asks the open table first (see permits), and
+// all calls, theirs included, are serial.
 // Each request is one CowFs transaction. The open table changes only after that
 // transaction commits, so a failed request leaves both as they were.
 //
@@ -603,6 +605,12 @@ let private scopeStatus (e: VfsScope.ScopeError) : uint32 =
     | VfsScope.NotDirectory -> NotADirectory
     | VfsScope.NotEmpty -> DirectoryNotEmpty
     | VfsScope.BackendError -> UnexpectedIoError
+    | VfsScope.Unsupported -> NotSupported
+    | VfsScope.Closed -> FileClosed
+    | VfsScope.InvalidRange -> InvalidParameter
+    | VfsScope.Uncertain -> UnexpectedIoError
+    | VfsScope.Changed -> 0xC0000059u // STATUS_REVISION_MISMATCH
+    | VfsScope.Conflict -> 0xC0190001u // STATUS_TRANSACTIONAL_CONFLICT
 
 let private take (w: Work) (fallback: 'a) (result: Result<'a, VfsScope.ScopeError>) : 'a =
     match result with
@@ -2917,7 +2925,58 @@ let private reap (v: Volume) : bool =
     if dead then settle v
     dead
 
-/// The volume must have no other user. now returns NT time.
+/// Whether a replaced or deleted entry could still be deleted or renamed through
+/// an active open. That goes by name, so it would hit whatever took the name since.
+let private mayUnlink (v: Volume) (file: int64) (stream: int64) : bool =
+    anyOpen v (fun o ->
+        let armed = o.OnClose || hasAny o.Uses ShareDelete
+        active o && o.File = file &&
+        (if stream = file then o.Linked && (o.LinkDoomed || (armed && not o.Named))
+         else o.Stream = stream && o.StreamLinked && (o.StreamDoomed || armed)))
+
+/// Whether a scoped CowFs provider may do something now. It counts as an open of
+/// its own which shares everything and lasts for this one operation, so it owns no
+/// lock. CowFs asks inside its transaction: only look at the tables here, and
+/// neither call CowFs nor ask after or clean up any client.
+let private permits (v: Volume) (file: int64) (stream: int64) (access: CowFs.Access) : bool =
+    let shared (rights: uint32) = not (clashes v 0UL file stream (usesOf rights) ShareAll)
+    // As in checkLocks, but without an owner to exempt.
+    let unlocked (offset: int64) (count: int64) (write: bool) =
+        count = 0L ||
+        not (anyLock v (fun held ->
+            held.LockStream = stream && (write || held.Alone) &&
+            overlaps held.From held.Span (uint64 offset) (uint64 count)))
+    // An oplock in the way refuses the access, even while it breaks: a break has
+    // side effects, and nothing here could wait for its acknowledgment.
+    let unlent (hits: Loan -> bool) =
+        let mutable i = 0
+        while i < v.Loans.Count && not (hits v.Loans.[i]) do i <- i + 1
+        i = v.Loans.Count
+    not v.Busy &&
+    (match access with
+     | CowFs.ReadData (offset, count) ->
+        not (streamDoomed v stream) && shared ReadData && unlocked offset count false &&
+        // As for an open to read, level 2 and filter oplocks may stay.
+        unlent (fun x -> x.Lender.Stream = stream && (x.Level = LevelOne || x.Level = LevelBatch))
+     | CowFs.WriteData (offset, count) ->
+        not (streamDoomed v stream) && not (streamImaged v stream) &&
+        shared WriteData && unlocked offset count true &&
+        unlent (fun x -> x.Lender.Stream = stream)
+     | CowFs.ReplaceEntry ->
+        // The root of a grant must stay where it is, as for NT clients.
+        not (stream = file && isScopeRoot v file) &&
+        not (if stream = file then fileImaged v file else streamImaged v stream) &&
+        shared Delete && not (mayUnlink v file stream) &&
+        // As in evict, a whole file takes all of its streams along.
+        unlent (fun x ->
+            x.Level <> LevelTwo &&
+            (if stream = file then x.Lender.File = file else x.Lender.Stream = stream))
+     // Here file is the directory. Its being open does not matter.
+     | CowFs.CreateEntry -> not (folderDoomed v file))
+
+/// The volume must have no other NT owner. Scoped CowFs providers may share it if
+/// their calls are serialized with those made here; from now on each of their
+/// operations must respect the open table. now returns NT time.
 let mount (cow: CowFs.Volume) (now: unit -> uint64) : Result<Volume, uint32> =
     let v : Volume =
         { Cow = cow; Clock = now; Bindings = ResizeArray<Binding>(); Opens = ResizeArray<Open>()
@@ -2926,7 +2985,10 @@ let mount (cow: CowFs.Volume) (now: unit -> uint64) : Result<Volume, uint32> =
           LastSerial = 0UL; Busy = false; Dirty = false }
     match act v always false (fun w -> infoOf w CowFs.rootId) with
     | Error status -> Error status
-    | Ok info -> if info.Directory then Ok v else Error FileCorrupt
+    | Ok info when not info.Directory -> Error FileCorrupt
+    | Ok _ ->
+        CowFs.setAccessPolicy cow (permits v)
+        Ok v
 
 let private admit (v: Volume) (b: Binding) (path: NtFileNames.Path) : Result<Client, uint32> =
     reap v |> ignore

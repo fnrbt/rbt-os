@@ -25,6 +25,11 @@ let vfsRangeHeader m op mount ino (offset: int64) flags =
     kWr64 (msgPayloadK m) 12<bytes> offset
     msgWriteI32 m 20 flags
 
+// Both connect requests share one reply: [1][pad][reqRing:i64][respRing:i64],
+// or [0]. The second kind of connection can only ever carry FS_DOCUMENTS.
+let private VFS_CONNECT = 14
+let private VFS_CONNECT_DOCUMENTS = 22
+
 // vfsRun: VFS process
 // fsReqRing/fsRespRing: rings to backend FS (JFS)
 // vfsReqRing/bootRespRing: boot client pair; its first reply is the backend's
@@ -59,11 +64,16 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
     // Slot zero is the boot pair. Rebuild the receive choice only when a
     // client connects; the Wrap identifies the response ring for each request.
     // Three catalogs with five private stores each, one external document.
-    let clientReq = Array.zeroCreate 19
+    // Delegated document connections have slots of their own. Slots fill in
+    // connection order; clientLane gives each its number within its class.
+    let clientReq = Array.zeroCreate fsDocumentLanes
     let clientResp = Array.zeroCreate clientReq.Length
+    let clientLane = Array.zeroCreate<int> clientReq.Length
     clientReq.[0] <- vfsReqRing
     clientResp.[0] <- bootRespRing
     let mutable clientCount = 1
+    let mutable ordinaryCount = 1
+    let mutable delegatedCount = 0
     let mutable slot = 0
     let rec clientEvent i =
         let e = Wrap (Recv clientReq.[i], fun msg -> slot <- i; msg)
@@ -253,6 +263,104 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
                 0
         if result > 0 then fsSendReply replyRing result
         else vfsStatus replyRing 0
+
+    // Consumes msg. The lane's registered reader is the authenticated sender,
+    // and the only process that may receive this reply.
+    let documentsCall lane replyRing msg size mountId =
+        let sender = ringReaderSerial replyRing
+        let framed = size = fsDocumentsBytes
+        // Take the grant of a mis-sized frame too, so refusing it frees the buf.
+        let h = if size >= 12 then msgReadI32 msg 8 else 0
+        let claimed = if framed then msgReadI32 msg 20 else 0
+        let held = h <> 0 && bufTakeFrom h sender = 1
+        if not held && claimed > 0 && claimed <> sender && procSerialAlive claimed <> 1 then
+            // Sent by an exited process before the lane was rebound. A reply
+            // would answer the new reader's next request instead.
+            if h <> 0 && bufTakeFrom h claimed = 1 then bufRelease h
+            msgRelease msg
+        else
+            let refuse m =
+                if ringReaderSerial replyRing = sender then
+                    msgWriteI32 m 0 0
+                    fsSendReply replyRing m
+                else msgRelease m
+            let n = if held then bufLen h else 0
+            let valid =
+                held && framed && mountId = 0 && bufRefs h = 1 && procSerialAlive sender = 1 &&
+                n > 0 && n <= MountedDocuments.maxFrame && msgReadI32 msg 12 = n
+            if valid then
+                msgWriteI32 msg 16 lane
+                msgWriteI32 msg 20 sender
+            let backend = ringReaderSerial fsReqRing
+            if not valid || fsTrySendBufTo fsReqRing backend msg h <> 1 then
+                if held then bufRelease h
+                refuse msg
+            else
+                let r = fsAwaitReply fsRespRing backend
+                if r <= 0 then
+                    if ringReaderSerial replyRing = sender then vfsStatus replyRing 0
+                else
+                    let answered = msgSize r = fsDocumentsBytes && msgReadI32 r 0 = 1
+                    let out = if answered then msgReadI32 r 8 else 0
+                    let owned = out <> 0 && bufTakeFrom out backend = 1
+                    let length = if owned then bufLen out else 0
+                    let whole =
+                        owned && bufRefs out = 1 && length > 0 &&
+                        length <= MountedDocuments.maxFrame && msgReadI32 r 4 = length
+                    if not whole || fsTrySendBufTo replyRing sender r out <> 1 then
+                        if owned then bufRelease out
+                        refuse r
+
+    // Consumes msg, a request a document-only connection may not make. Free a
+    // buf only if this sender granted it: any other handle it names is not its own.
+    let refuseDelegated replyRing msg op size =
+        let at =
+            if op = FS_PUT then 12
+            elif op = FS_PUT_AT then 16
+            elif op = 3 && size >= 24 && msgReadI32 msg 20 &&& FS_HANDLE_MODE <> 0 then 24
+            else 0
+        let h = if at <> 0 && size >= at + 4 then msgReadI32 msg at else 0
+        if h <> 0 && bufTakeFrom h (ringReaderSerial replyRing) = 1 then bufRelease h
+        msgRelease msg
+        vfsStatus replyRing 0
+
+    // Consumes msg. Each class of connection has its own limit, so neither can
+    // use up the other's slots.
+    let connectClient replyRing msg delegated =
+        let free = if delegated then delegatedCount < fsDelegatedLanes else ordinaryCount < fsOrdinaryLanes
+        let resp = msgAlloc 24
+        if resp > 0 then
+            let rq = if free then ringCreate 16 else 0
+            let rs = if rq <> 0 then ringCreate 16 else 0
+            if rs = 0 then
+                if rq <> 0 then ringFree rq
+                msgWriteI32 resp 0 0
+                msgWriteI32 resp 4 0
+                msgWriteI64 resp 8 0
+                msgWriteI64 resp 16 0
+                fsSendReply replyRing resp
+            else
+                ringSetReader rq
+                msgWriteI32 resp 0 1
+                msgWriteI32 resp 4 0
+                msgWriteI64 resp 8 rq
+                msgWriteI64 resp 16 rs
+                if ringTryWriteWake replyRing resp = 1 then
+                    clientReq.[clientCount] <- rq
+                    clientResp.[clientCount] <- rs
+                    if delegated then
+                        clientLane.[clientCount] <- fsOrdinaryLanes + delegatedCount
+                        delegatedCount <- delegatedCount + 1
+                    else
+                        clientLane.[clientCount] <- ordinaryCount
+                        ordinaryCount <- ordinaryCount + 1
+                    clientCount <- clientCount + 1
+                    requests <- clientEvent 0
+                else
+                    ringFree rs
+                    ringFree rq
+                    msgRelease resp
+        msgRelease msg
 
     // Caller owns [status][count][next cookie][264-byte entries...].
     let fsList (dirIno: int) cookie =
@@ -479,36 +587,11 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
             let op = if size >= 4 then msgReadI32 reqMsg 0 else 0
             let mountId = if size >= 8 then msgReadI32 reqMsg 4 else -1
             let mountValid = mountId >= 0 && mountId < mountCount
-            if op = 14 then
-                // VFS_CONNECT: [op] -> [1][pad][reqRing:i64][respRing:i64],
-                // or [0] when no slot or pair can be allocated.
-                let resp = msgAlloc 24
-                if resp > 0 then
-                    let rq = if clientCount < clientReq.Length then ringCreate 16 else 0
-                    let rs = if rq <> 0 then ringCreate 16 else 0
-                    if rs = 0 then
-                        if rq <> 0 then ringFree rq
-                        msgWriteI32 resp 0 0
-                        msgWriteI32 resp 4 0
-                        msgWriteI64 resp 8 0
-                        msgWriteI64 resp 16 0
-                        fsSendReply vfsRespRing resp
-                    else
-                        ringSetReader rq
-                        msgWriteI32 resp 0 1
-                        msgWriteI32 resp 4 0
-                        msgWriteI64 resp 8 rq
-                        msgWriteI64 resp 16 rs
-                        if ringTryWriteWake vfsRespRing resp = 1 then
-                            clientReq.[clientCount] <- rq
-                            clientResp.[clientCount] <- rs
-                            clientCount <- clientCount + 1
-                            requests <- clientEvent 0
-                        else
-                            ringFree rs
-                            ringFree rq
-                            msgRelease resp
-                msgRelease reqMsg
+            let lane = clientLane.[slot]
+            // First: a document-only connection reaches no other operation.
+            if lane >= fsOrdinaryLanes && op <> FS_DOCUMENTS then refuseDelegated vfsRespRing reqMsg op size
+            elif op = VFS_CONNECT || op = VFS_CONNECT_DOCUMENTS then
+                connectClient vfsRespRing reqMsg (op = VFS_CONNECT_DOCUMENTS)
             elif op = FS_GET then
                 // The backend reuses the request as its reply. Preserve the
                 // distinction between a missing name and a failed read.
@@ -542,6 +625,7 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
                     vfsStatus vfsRespRing 0
             elif op = FS_PUT_AT || op = FS_RENAME || op = FS_TRUNCATE || op = FS_SYNC then
                 rootMutation vfsRespRing reqMsg op size mountId
+            elif op = FS_DOCUMENTS then documentsCall lane vfsRespRing reqMsg size mountId
             elif op = 3 then
                 // Take the write grant even for an invalid mount so a rejected
                 // request cannot leave a pending grant behind.
@@ -855,11 +939,11 @@ let vfsFlush (call: int -> int) =
             msgRelease r
             ok
 
-let vfsConnect (rq: int) (rs: int) =
+let private vfsConnectAs (op: int) (rq: int) (rs: int) =
     let msg = msgAlloc 4
     if msg = 0 then struct (0, 0)
     else
-        msgWriteI32 msg 0 14
+        msgWriteI32 msg 0 op
         let r = vfsCall rq rs msg
         if r <= 0 then struct (0, 0)
         else
@@ -868,6 +952,11 @@ let vfsConnect (rq: int) (rs: int) =
                 else struct (0, 0)
             msgRelease r
             pair
+
+let vfsConnect (rq: int) (rs: int) = vfsConnectAs VFS_CONNECT rq rs
+
+// A connection on which VFS accepts FS_DOCUMENTS and refuses everything else.
+let vfsConnectDocuments (rq: int) (rs: int) = vfsConnectAs VFS_CONNECT_DOCUMENTS rq rs
 
 let private vfsTestByte i = 65 + i % 26
 

@@ -2288,10 +2288,7 @@ type PortalVfsOps =
       WriteFile: string -> byte[] -> LrResult<unit> }
 
 type PortalSession =
-    { Vfs: PortalVfsOps
-      mutable ClipboardMime: string
-      mutable ClipboardData: string
-      mutable LastUri: string
+    { mutable LastUri: string
       mutable RequestsOk: int
       mutable RequestsErr: int }
 
@@ -2339,71 +2336,6 @@ let private kvHasOnlyKeys (kv: (string * string)[]) (allowed: string[]) : bool =
         i <- i + 1
     ok
 
-let private asciiToBytesLocal (s: string) : byte[] =
-    let out = Array.zeroCreate<byte> s.Length
-    let mutable i = 0
-    while i < s.Length do
-        out.[i] <- byte (int s.[i] &&& 0xFF)
-        i <- i + 1
-    out
-
-let private bytesToJsonText (buf: byte[]) : LrResult<string> =
-    let n = buf.Length
-    let chars = Array.zeroCreate<char> n
-    let mutable i = 0
-    let mutable ok = true
-    while ok && i < n do
-        let b = int buf.[i] &&& 0xFF
-        if b = 0 || b = 127 || b >= 128 then ok <- false
-        elif b < 32 && b <> 9 && b <> 10 && b <> 13 then ok <- false
-        else chars.[i] <- char b
-        i <- i + 1
-    if ok then Ok (System.String(chars))
-    else Err "binary_content"
-
-let private hasCtlChars (s: string) (allowWs: bool) : bool =
-    let n = s.Length
-    let mutable bad = false
-    let mutable i = 0
-    while not bad && i < n do
-        let c = int s.[i]
-        if c = 0 || c = 127 || c >= 128 then bad <- true
-        elif c < 32 then
-            if not (allowWs && (c = 9 || c = 10 || c = 13)) then bad <- true
-        i <- i + 1
-    bad
-
-let validatePortalRelPath (path: string) : bool =
-    let n = path.Length
-    if n = 0 || n > 4096 || path.[0] = '/' || hasCtlChars path false then false
-    else
-        let mutable ok = true
-        let mutable segStart = 0
-        let mutable i = 0
-        while ok && i <= n do
-            let isEnd = (i = n)
-            let ch = if isEnd then '/' else path.[i]
-            if ch = '\\' then ok <- false
-            elif ch = '/' then
-                let segLen = i - segStart
-                if segLen = 0 then ok <- false
-                elif segLen = 2 && path.[segStart] = '.' && path.[segStart + 1] = '.' then ok <- false
-                elif segLen = 1 && path.[segStart] = '.' then ok <- false
-                segStart <- i + 1
-            i <- i + 1
-        ok
-
-let validatePortalDefaultName (name: string) : bool =
-    let n = name.Length
-    if n = 0 || n > 255 || hasCtlChars name false || name = "." || name = ".." then false
-    else
-        let mutable ok = true
-        let mutable i = 0
-        while ok && i < n do
-            if name.[i] = '/' || name.[i] = '\\' then ok <- false
-            i <- i + 1
-        ok
-
 let validatePortalUri (uri: string) : bool =
     let n = uri.Length
     if n = 0 || n > 2048 then false
@@ -2428,11 +2360,8 @@ let validatePortalUri (uri: string) : bool =
                     i <- i + 1
                 ok
 
-let createPortalSession (vfs: PortalVfsOps) : PortalSession =
-    { Vfs = vfs
-      ClipboardMime = "text/plain"
-      ClipboardData = ""
-      LastUri = ""
+let createPortalSession () : PortalSession =
+    { LastUri = ""
       RequestsOk = 0
       RequestsErr = 0 }
 
@@ -2454,80 +2383,10 @@ let private formatJsonStringArray (items: string[]) : string =
     acc + "]"
 
 let handlePortalRequest (sess: PortalSession) (msgType: uint16) (kv: (string * string)[]) : bool * string =
-    if msgType = 0x0101us then // RBT_CTL_PORTAL_FILE_OPEN (open / read / list)
-        if not (sess.Vfs.IsLive ()) then portalErr sess "revoked"
-        elif not (kvHasOnlyKeys kv [| "title"; "default_name"; "path"; "op" |]) then portalErr sess "unexpected_key"
-        else
-            match kvFind kv "title" with
-            | Some t when t.Length > 255 || hasCtlChars t false -> portalErr sess "invalid_title"
-            | _ ->
-                match kvFind kv "path" with
-                | Some path ->
-                    let op = match kvFind kv "op" with Some o -> o | None -> "open"
-                    let isRootList = (op = "list" && (path = "" || path = "."))
-                    if not isRootList && not (validatePortalRelPath path) then
-                        portalErr sess "invalid_path"
-                    elif op = "list" then
-                        let target = if isRootList then "" else path
-                        match sess.Vfs.ListDir target with
-                        | Ok entries ->
-                            portalOk sess ("{\"ok\":true,\"path\":\"" + jsonEscLocal target + "\",\"entries\":" + formatJsonStringArray entries + "}")
-                        | Err e -> portalErr sess e
-                    elif op = "read" then
-                        match sess.Vfs.ReadFile path with
-                        | Ok data ->
-                            match bytesToJsonText data with
-                            | Ok text ->
-                                portalOk sess ("{\"ok\":true,\"path\":\"" + jsonEscLocal path + "\",\"bytes\":" + intToDecimal data.Length + ",\"data\":\"" + jsonEscLocal text + "\"}")
-                            | Err e -> portalErr sess e
-                        | Err e -> portalErr sess e
-                    elif op = "open" then
-                        match sess.Vfs.Stat path with
-                        | Ok _ ->
-                            portalOk sess ("{\"path\":\"" + jsonEscLocal path + "\"}")
-                        | Err e -> portalErr sess e
-                    else
-                        portalErr sess "invalid_op"
-                | None ->
-                    match kvFind kv "default_name" with
-                    | Some dn ->
-                        if not (validatePortalDefaultName dn) then portalErr sess "invalid_default_name"
-                        else
-                            match sess.Vfs.Stat dn with
-                            | Ok _ -> portalOk sess ("{\"path\":\"" + jsonEscLocal dn + "\"}")
-                            | Err e -> portalErr sess e
-                    | None ->
-                        match sess.Vfs.ListDir "" with
-                        | Ok entries when entries.Length > 0 ->
-                            portalOk sess ("{\"path\":\"" + jsonEscLocal entries.[0] + "\"}")
-                        | Ok _ -> portalErr sess "not_found"
-                        | Err e -> portalErr sess e
-    elif msgType = 0x0102us then // RBT_CTL_PORTAL_FILE_SAVE (save / write)
-        if not (sess.Vfs.IsLive ()) then portalErr sess "revoked"
-        elif not (sess.Vfs.IsWritable ()) then portalErr sess "read_only"
-        elif not (kvHasOnlyKeys kv [| "title"; "default_name"; "path"; "data" |]) then portalErr sess "unexpected_key"
-        else
-            match kvFind kv "title" with
-            | Some t when t.Length > 255 || hasCtlChars t false -> portalErr sess "invalid_title"
-            | _ ->
-                match kvFind kv "path" with
-                | Some path ->
-                    if not (validatePortalRelPath path) then portalErr sess "invalid_path"
-                    else
-                        match kvFind kv "data" with
-                        | None -> portalErr sess "missing_data"
-                        | Some text ->
-                            let bytes = asciiToBytesLocal text
-                            match sess.Vfs.WriteFile path bytes with
-                            | Ok () ->
-                                portalOk sess ("{\"ok\":true,\"path\":\"" + jsonEscLocal path + "\",\"bytes\":" + intToDecimal bytes.Length + "}")
-                            | Err e -> portalErr sess e
-                | None ->
-                    match kvFind kv "default_name" with
-                    | Some dn ->
-                        if not (validatePortalDefaultName dn) then portalErr sess "invalid_default_name"
-                        else portalOk sess ("{\"path\":\"" + jsonEscLocal dn + "\"}")
-                    | None -> portalErr sess "missing_default_name"
+    // FILE_OPEN, FILE_SAVE, CLIPBOARD_GET and CLIPBOARD_SET carry no authority
+    // here. LinuxPortal routes them; a direct call fails whatever its payload.
+    if msgType = 0x0101us || msgType = 0x0102us || msgType = 0x0104us || msgType = 0x0105us then
+        portalErr sess "unsupported"
     elif msgType = 0x0103us then // RBT_CTL_PORTAL_OPEN_URI
         if not (kvHasOnlyKeys kv [| "uri" |]) then portalErr sess "unexpected_key"
         else
@@ -2536,20 +2395,6 @@ let handlePortalRequest (sess: PortalSession) (msgType: uint16) (kv: (string * s
                 sess.LastUri <- uri
                 portalOk sess ("{\"ok\":true,\"uri\":\"" + jsonEscLocal uri + "\"}")
             | _ -> portalErr sess "invalid_uri"
-    elif msgType = 0x0104us then // RBT_CTL_PORTAL_CLIPBOARD_GET
-        if kv.Length <> 0 then portalErr sess "unexpected_key"
-        else
-            portalOk sess ("{\"mime\":\"" + jsonEscLocal sess.ClipboardMime + "\",\"data\":\"" + jsonEscLocal sess.ClipboardData + "\"}")
-    elif msgType = 0x0105us then // RBT_CTL_PORTAL_CLIPBOARD_SET
-        if not (kvHasOnlyKeys kv [| "mime"; "data" |]) then portalErr sess "unexpected_key"
-        else
-            match kvFind kv "mime", kvFind kv "data" with
-            | Some mime, Some data when mime.Length > 0 && mime.Length <= 128 && not (hasCtlChars mime false)
-                                        && data.Length <= 262144 && not (hasCtlChars data true) ->
-                sess.ClipboardMime <- mime
-                sess.ClipboardData <- data
-                portalOk sess "{\"ok\":true}"
-            | _ -> portalErr sess "invalid_clipboard"
     else
         portalErr sess "bad_msg_type"
 
@@ -3367,7 +3212,8 @@ let syncNixClosuresLive (store: Store) (hook: SystemLinuxHook) (ids: string[]) :
 
 #if !HOST_TEST
 // ============================================================================
-// VfsScope.Grant adapter for PortalSession (live kernel / non-HOST_TEST)
+// VfsScope.Grant adapter for trusted Podman project builds (non-HOST_TEST).
+// PortalSession holds no filesystem authority and never uses it.
 // ============================================================================
 
 let private mapVfsScopeErrText (e: VfsScope.ScopeError) : string =
@@ -3383,6 +3229,12 @@ let private mapVfsScopeErrText (e: VfsScope.ScopeError) : string =
     | VfsScope.NotDirectory -> "not_directory"
     | VfsScope.NotEmpty -> "not_empty"
     | VfsScope.BackendError -> "io_error"
+    | VfsScope.Unsupported -> "unsupported"
+    | VfsScope.Changed -> "changed"
+    | VfsScope.Conflict -> "conflict"
+    | VfsScope.Uncertain -> "uncertain"
+    | VfsScope.Closed -> "closed"
+    | VfsScope.InvalidRange -> "invalid_range"
 
 let createPortalVfsFromScope (grant: VfsScope.Grant) : PortalVfsOps =
     { IsLive = fun () -> VfsScope.isLive grant

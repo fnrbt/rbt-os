@@ -2,6 +2,8 @@
 #load "../user/nt/status.fs"
 #load "../user/nt/objects.fs"
 #load "../lib/storage/VfsScope.fs"
+#load "../lib/protocols/Powerbox.fs"
+#load "../services/storage/PowerboxService.fs"
 #load "../user/nt/nt_vfs_bridge.fs"
 #load "../os/user_process.fs"
 #load "../user/nt/nt_cap_bridge.fs"
@@ -43,60 +45,6 @@ let toBytes (s: string) : byte[] =
 
 let ofBytes (b: byte[]) : string =
     System.Text.Encoding.ASCII.GetString(b)
-
-let makeMemoryBackingStore () : VfsScope.BackingStore =
-    let files = System.Collections.Generic.Dictionary<string, byte[]>()
-    let dirs = System.Collections.Generic.HashSet<string>()
-    dirs.Add("") |> ignore
-    let join (segs: string[]) = System.String.Join("/", segs)
-    {
-        Stat = fun segs ->
-            let p = join segs
-            if dirs.Contains p then
-                VfsScope.Ok ({ Kind = VfsScope.Dir; Size = 0L } : VfsScope.Stat)
-            elif files.ContainsKey p then
-                VfsScope.Ok ({ Kind = VfsScope.File; Size = int64 files.[p].Length } : VfsScope.Stat)
-            else VfsScope.Err VfsScope.NotFound
-        List = fun segs ->
-            let dir = join segs
-            let prefix = if dir = "" then "" else dir + "/"
-            let out = ResizeArray<VfsScope.DirEntry>()
-            for d in dirs do
-                if d <> "" && d.StartsWith prefix then
-                    let rest = d.Substring prefix.Length
-                    if rest.Length > 0 && not (rest.Contains "/") then
-                        out.Add ({ Name = rest; Kind = VfsScope.Dir; Size = 0L } : VfsScope.DirEntry)
-            for kv in files do
-                if kv.Key.StartsWith prefix then
-                    let rest = kv.Key.Substring prefix.Length
-                    if rest.Length > 0 && not (rest.Contains "/") then
-                        out.Add ({ Name = rest; Kind = VfsScope.File; Size = int64 kv.Value.Length } : VfsScope.DirEntry)
-            VfsScope.Ok (out.ToArray())
-        ReadFile = fun segs ->
-            let p = join segs
-            if dirs.Contains p then VfsScope.Err VfsScope.IsDirectory
-            elif files.ContainsKey p then VfsScope.Ok (Array.copy files.[p])
-            else VfsScope.Err VfsScope.NotFound
-        WriteFile = fun segs data ->
-            let p = join segs
-            if dirs.Contains p then VfsScope.Err VfsScope.IsDirectory
-            else
-                files.[p] <- Array.copy data
-                VfsScope.Ok ()
-        Delete = fun segs ->
-            let p = join segs
-            if files.Remove p then VfsScope.Ok ()
-            elif dirs.Contains p && p <> "" then
-                dirs.Remove p |> ignore
-                VfsScope.Ok ()
-            else VfsScope.Err VfsScope.NotFound
-        Mkdir = fun segs ->
-            let p = join segs
-            if dirs.Contains p || files.ContainsKey p then VfsScope.Err VfsScope.AlreadyExists
-            else
-                dirs.Add p |> ignore
-                VfsScope.Ok ()
-    }
 
 // ---------------------------------------------------------------------------
 // 1. Per-domain isolated NT Object Manager namespaces + explicit sharing
@@ -333,8 +281,12 @@ let testCapDevices () =
 let testPowerbox () =
     printfn "--- Test 4: Powerbox VfsScope Single-File Grants ---"
     let l = createLauncher ()
-    let store = makeMemoryBackingStore ()
-    let prov = VfsScope.createProvider store
+    let prov = VfsScope.createMemProvider ()
+    // The trusted host's own view, which outlives the grant the launcher uses.
+    let host =
+        match VfsScope.issueRootGrant prov 1L "" VfsScope.ReadOnly 8192L 16 with
+        | VfsScope.Ok g -> g
+        | VfsScope.Err e -> failwithf "issueRootGrant host failed: %A" e
     let vfsRW =
         match VfsScope.issueRootGrant prov 10L "" VfsScope.ReadWrite 8192L 16 with
         | VfsScope.Ok g -> g
@@ -379,28 +331,40 @@ let testPowerbox () =
     check "read granted file bytes" (rd.Status = success && ofBytes rd.Data = "quarterly-numbers")
     check "write on RO handle denied" ((writeMountedFile sApp hRead.Handle 0L (toBytes "hack")).Status = accessDenied)
 
-    // GetSaveFileName creates ONLY the chosen target file path.
-    let gSave = expectCapOk "powerboxSaveFile" (powerboxSaveFile l sApp vfsRW "docs/saved.txt" @"\??\Powerbox\saved.txt")
-    let hSave = openMountedFile sApp @"\??\Powerbox\saved.txt" NtVfsBridge.OpenReadWrite
-    check "open save target RW" (hSave.Status = success)
+    // GetSaveFileName creates ONLY the chosen target: write-only, published on close.
+    let savePath = @"\??\Powerbox\saved.txt"
+    expectCapOk "powerboxSaveFile" (powerboxSaveFile l sApp vfsRW "docs/saved.txt" savePath) |> ignore
+    check "save target denies OpenRead" ((openMountedFile sApp savePath NtVfsBridge.OpenRead).Status = accessDenied)
+    check "save target denies OpenReadWrite" ((openMountedFile sApp savePath NtVfsBridge.OpenReadWrite).Status = accessDenied)
+    let hSave = openMountedFile sApp savePath NtVfsBridge.OpenWriteTruncate
+    check "open save target write-only" (hSave.Status = success)
     let wr = writeMountedFile sApp hSave.Handle 0L (toBytes "saved-by-powerbox")
     check "write save target" (wr.Status = success && wr.BytesWritten = 17)
-    let rdSave = readMountedFile sApp hSave.Handle 0L 64
-    check "read back save target" (rdSave.Status = success && ofBytes rdSave.Data = "saved-by-powerbox")
-    // Verify backing store holds exact written bytes and secret key untouched.
-    check "backing store has saved.txt" (VfsScope.read vfsRW "docs/saved.txt" = VfsScope.Ok (toBytes "saved-by-powerbox"))
-    check "secret key untouched" (VfsScope.read vfsRW "docs/private.key" = VfsScope.Ok (toBytes "SUPER-SECRET-KEY"))
+    check "save target denies readback" ((readMountedFile sApp hSave.Handle 0L 64).Status = accessDenied)
+    check "save target absent before close" (VfsScope.read host "docs/saved.txt" = VfsScope.Err VfsScope.NotFound)
+    check "close publishes save target" (closeMountedFile sApp hSave.Handle = success)
+    check "host sees exact saved bytes" (VfsScope.read host "docs/saved.txt" = VfsScope.Ok (toBytes "saved-by-powerbox"))
+    check "secret key untouched" (VfsScope.read host "docs/private.key" = VfsScope.Ok (toBytes "SUPER-SECRET-KEY"))
 
     // Revoking Powerbox FileGrant immediately invalidates open handle.
     revokeFileGrant gOpen
     check "read after FileGrant revoke denied" ((readMountedFile sApp hRead.Handle 0L 64).Status = accessDenied)
     check "reopen after FileGrant revoke denied" ((openMountedFile sApp @"\??\Powerbox\report.txt" NtVfsBridge.OpenRead).Status = accessDenied)
 
-    // Revoking parent VfsScope.Grant immediately invalidates gSave open handle too!
+    // Revoking the parent VfsScope.Grant cuts off an open reader and an outstanding save.
+    let againPath = @"\??\Powerbox\again.txt"
+    let latePath = @"\??\Powerbox\late.txt"
+    expectCapOk "second read grant" (powerboxOpenFile l sApp vfsRW "docs/report.txt" againPath false) |> ignore
+    expectCapOk "outstanding save grant" (powerboxSaveFile l sApp vfsRW "docs/late.txt" latePath) |> ignore
+    let hAgain = openMountedFile sApp againPath NtVfsBridge.OpenRead
+    let hLate = openMountedFile sApp latePath NtVfsBridge.OpenWriteTruncate
+    check "outstanding handles open" (hAgain.Status = success && hLate.Status = success)
+    check "outstanding save staged" ((writeMountedFile sApp hLate.Handle 0L (toBytes "partial")).Status = success)
     VfsScope.revoke vfsRW
-    check "read after VfsScope revoke denied" ((readMountedFile sApp hSave.Handle 0L 64).Status = accessDenied)
-    check "write after VfsScope revoke denied" ((writeMountedFile sApp hSave.Handle 0L (toBytes "nope")).Status = accessDenied)
-    ignore gSave
+    check "read after VfsScope revoke denied" ((readMountedFile sApp hAgain.Handle 0L 64).Status = accessDenied)
+    check "write after VfsScope revoke denied" ((writeMountedFile sApp hLate.Handle 0L (toBytes "nope")).Status = accessDenied)
+    check "close after VfsScope revoke fails" (closeMountedFile sApp hLate.Handle <> success)
+    check "revoked save never committed" (VfsScope.read host "docs/late.txt" = VfsScope.Err VfsScope.NotFound)
 
     retireSession sApp success
     retireSession sOther success

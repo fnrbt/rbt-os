@@ -979,6 +979,25 @@ let powerboxSaveFile
         | NtCapBridge.CapErr e when e = NtCapBridge.statusObjectNameInvalid -> Error "invalid path"
         | NtCapBridge.CapErr _ -> Error "access denied"
 
+/// Mount \Device\RbtCap\Picker on one running session, backed by the trusted
+/// host's Powerbox client. Host only: the app gets opaque aliases for files the
+/// user approves, never the client or a VfsScope grant. `runModal` runs during the
+/// app's request and must answer the prompt. Without editOpen, Open is read-only.
+let bindPowerboxPicker
+    (mgr: SystemNtManager)
+    (sessionId: int)
+    (client: Powerbox.Client)
+    (editOpen: bool)
+    (runModal: unit -> unit)
+    : Result<unit, string> =
+    match findSessionWithInstance mgr sessionId with
+    | None -> Error "session not found"
+    | Some (_, _, sess) ->
+        let status = NtCapBridge.mountPowerboxPicker mgr.Launcher sess.CapSession client editOpen runModal
+        if status = success then Ok ()
+        elif status = nameCollision then Error "picker already bound"
+        else Error "access denied"
+
 /// Live-revoke a previously injected Powerbox single-file grant.
 let revokeFileGrant (grant: NtCapBridge.FileGrant) : unit =
     NtCapBridge.revokeFileGrant grant
@@ -1371,124 +1390,6 @@ let capRpcService (mgr: SystemNtManager) (defaultGrants: unit -> ServiceGrants) 
 // Deterministic KVM / Host boot probe
 // ----------------------------------------------------------------------------
 
-type private ProbeFile = {
-    mutable Active: bool
-    mutable Path: string
-    mutable IsDir: bool
-    mutable Data: byte[]
-}
-
-let private makeProbeBackingStore () : VfsScope.BackingStore =
-    let entries = Array.init 16 (fun _ -> { Active = false; Path = ""; IsDir = false; Data = [||] })
-    let join (segs: string[]) =
-        if segs.Length = 0 then ""
-        else
-            let mutable s = segs.[0]
-            let mutable i = 1
-            while i < segs.Length do
-                s <- s + "/" + segs.[i]
-                i <- i + 1
-            s
-    let find p =
-        let mutable idx = -1
-        let mutable i = 0
-        while i < entries.Length && idx < 0 do
-            if entries.[i].Active && entries.[i].Path = p then idx <- i
-            i <- i + 1
-        idx
-    let hasSlash (s: string) =
-        let mutable f = false
-        let mutable i = 0
-        while not f && i < s.Length do
-            if s.[i] = '/' then f <- true
-            i <- i + 1
-        f
-    let isChild (dir: string) (p: string) =
-        if dir = "" then p.Length > 0 && not (hasSlash p)
-        elif p.Length > dir.Length + 1 && p.Substring(0, dir.Length) = dir && p.[dir.Length] = '/' then
-            let rest = p.Substring(dir.Length + 1)
-            rest.Length > 0 && not (hasSlash rest)
-        else false
-    {
-        Stat = fun segs ->
-            let p = join segs
-            if p = "" then VfsScope.Ok ({ Kind = VfsScope.Dir; Size = 0L } : VfsScope.Stat)
-            else
-                let idx = find p
-                if idx < 0 then VfsScope.Err VfsScope.NotFound
-                else
-                    let e = entries.[idx]
-                    VfsScope.Ok ({ Kind = (if e.IsDir then VfsScope.Dir else VfsScope.File); Size = int64 e.Data.Length } : VfsScope.Stat)
-        List = fun segs ->
-            let dir = join segs
-            let mutable count = 0
-            let mutable i = 0
-            while i < entries.Length do
-                if entries.[i].Active && isChild dir entries.[i].Path then count <- count + 1
-                i <- i + 1
-            let out = Array.zeroCreate<VfsScope.DirEntry> count
-            let mutable k = 0
-            i <- 0
-            while i < entries.Length do
-                if entries.[i].Active && isChild dir entries.[i].Path then
-                    let e = entries.[i]
-                    let name = if dir = "" then e.Path else e.Path.Substring(dir.Length + 1)
-                    out.[k] <- ({ Name = name; Kind = (if e.IsDir then VfsScope.Dir else VfsScope.File); Size = int64 e.Data.Length } : VfsScope.DirEntry)
-                    k <- k + 1
-                i <- i + 1
-            VfsScope.Ok out
-        ReadFile = fun segs ->
-            let idx = find (join segs)
-            if idx < 0 then VfsScope.Err VfsScope.NotFound
-            elif entries.[idx].IsDir then VfsScope.Err VfsScope.IsDirectory
-            else VfsScope.Ok (Array.copy entries.[idx].Data)
-        WriteFile = fun segs data ->
-            let p = join segs
-            let idx = find p
-            if idx >= 0 then
-                if entries.[idx].IsDir then VfsScope.Err VfsScope.IsDirectory
-                else
-                    entries.[idx].Data <- Array.copy data
-                    VfsScope.Ok ()
-            else
-                let mutable free = -1
-                let mutable i = 0
-                while i < entries.Length && free < 0 do
-                    if not entries.[i].Active then free <- i
-                    i <- i + 1
-                if free < 0 then VfsScope.Err VfsScope.BackendError
-                else
-                    entries.[free].Active <- true
-                    entries.[free].Path <- p
-                    entries.[free].IsDir <- false
-                    entries.[free].Data <- Array.copy data
-                    VfsScope.Ok ()
-        Delete = fun segs ->
-            let idx = find (join segs)
-            if idx < 0 then VfsScope.Err VfsScope.NotFound
-            else
-                entries.[idx].Active <- false
-                entries.[idx].Path <- ""
-                entries.[idx].Data <- [||]
-                VfsScope.Ok ()
-        Mkdir = fun segs ->
-            let p = join segs
-            if find p >= 0 then VfsScope.Err VfsScope.AlreadyExists
-            else
-                let mutable free = -1
-                let mutable i = 0
-                while i < entries.Length && free < 0 do
-                    if not entries.[i].Active then free <- i
-                    i <- i + 1
-                if free < 0 then VfsScope.Err VfsScope.BackendError
-                else
-                    entries.[free].Active <- true
-                    entries.[free].Path <- p
-                    entries.[free].IsDir <- true
-                    entries.[free].Data <- [||]
-                    VfsScope.Ok ()
-    }
-
 let private makeMockNetBackend () : NetCap.NetBackend * (unit -> bool) * (unit -> int) =
     let mutable nextId = 10L
     let mutable closedCount = 0
@@ -1620,8 +1521,7 @@ let bootProbe () : bool =
                     hClip.Status = success && cDesc.Status = success && bytesToAscii cDesc.Data = "Clipboard/1"
 
                 // 4. Powerbox VfsScope single-file grant + traversal rejection + live revocation
-                let store = makeProbeBackingStore ()
-                let prov = VfsScope.createProvider store
+                let prov = VfsScope.createMemProvider ()
                 let pboxOk =
                     match VfsScope.issueRootGrant prov 1L "" VfsScope.ReadWrite 4096L 8 with
                     | VfsScope.Err _ -> false

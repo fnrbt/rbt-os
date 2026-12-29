@@ -601,4 +601,413 @@ do
         rootDisk.RawNames <- [ bad ]
         err (sprintf "root name %A" bad) BackendError (list g "")
 
+// Documents. The sources are real in-memory providers, which identify files and
+// directories; Disk above does not, and stands for a store without that support.
+
+/// Fresh in-memory provider with the given contents, plus a full grant on it.
+let memory dirs files =
+    let provider = createMemProvider ()
+    let g = full provider
+    for p in dirs do ok ("seed " + p) (mkdir g p)
+    for p, s in files do ok ("seed " + p) (write g p (bytes s))
+    provider, g
+
+/// The operation must fail; which error is VfsScope's choice.
+let fails label result =
+    match result with
+    | Ok _ -> failwithf "FAIL [%s]: expected an error, got Ok" label
+    | Err (_: ScopeError) -> passed <- passed + 1
+
+let andThen next result =
+    match result with
+    | Ok v -> next v
+    | Err e -> Err e
+
+/// Write from the start and commit. New contents are never shorter than the old.
+let fill (s: string) draft =
+    writeDraft draft 0L (bytes s)
+    |> andThen (fun _ -> commitDraft draft)
+    |> andThen (fun _ -> Ok ())
+let edit doc s = beginDraft doc |> andThen (fill s)
+let save target s = beginSave target |> andThen (fill s)
+let openEdit label g path = ok (label + " open") (openDocument g 1L path ReadWrite)
+let docText label doc = text (ok (label + " read") (readDocument doc 0L 1000))
+let dead label doc =
+    fails (label + " read") (readDocument doc 0L 1000)
+    fails (label + " edit") (edit doc "overwritten by a dead document")
+
+/// Replace an empty directory with a new one of the same name.
+let recreate label g path =
+    ok (label + " delete") (delete g path)
+    ok (label + " mkdir") (mkdir g path)
+
+// Edits and saves land in the source that owns the path, and nowhere else.
+do
+    let _, root = memory [ "m"; "c" ] [ "top", "top"; "m/f", "hidden" ]
+    let _, sub = memory [ "d" ] [ "f", "sub" ]
+    let g = full (mount "documents" root "m" sub)
+    let grafted = openEdit "graft" g "m/f"
+    let outside = openEdit "outside" g "top"
+    equal "graft document" "sub" (docText "graft" grafted)
+    equal "outside document" "top" (docText "outside" outside)
+    ok "edit graft" (edit grafted "sub edited")
+    ok "edit outside" (edit outside "top edited")
+    equal "graft edit" "sub edited" (readText "read" sub "f")
+    equal "outside edit" "top edited" (readText "read" root "top")
+    equal "shadowed file untouched" "hidden" (readText "read" root "m/f")
+
+    ok "save new" (openSaveTarget g 1L "m/d/new" CreateOnly |> andThen (fun t -> save t "created"))
+    ok "save over" (openSaveTarget g 1L "m/f" ReplaceExisting |> andThen (fun t -> save t "sub replaced"))
+    equal "created" "created" (readText "read" sub "d/new")
+    equal "replaced" "sub replaced" (readText "read" sub "f")
+    equal "shadowed file still untouched" "hidden" (readText "read" root "m/f")
+
+    let caps = ok "capabilities" (documentCapabilities g "m/f")
+    equal "graft capabilities" (true, true) (caps.ReadDocument, caps.EditDocument)
+
+    // Open documents do not loosen the boundary.
+    for move in [ rename; renameReplace ] do
+        err "document in" Denied (move g "top" "m/top")
+        err "document out" Denied (move g "m/f" "f")
+    err "document over graft file" Denied (renameReplace g "top" "m/f")
+    equal "sources kept" ("top edited", "sub replaced") (readText "read" root "top", readText "read" sub "f")
+
+// A document follows its file while that stays visible on the same side.
+do
+    let fresh () =
+        let _, root = memory [ "a"; "a/b"; "c" ] [ "top", "top" ]
+        let _, sub = memory [ "d" ] [ "f", "sub" ]
+        root, sub, full (mount "moves" root "a/b" sub)
+
+    let root, sub, g = fresh ()
+    let grafted = openEdit "graft" g "a/b/f"
+    let outside = openEdit "outside" g "top"
+    ok "move in subtree" (rename sub "f" "d/g")
+    ok "move in root" (rename root "top" "c/top")
+    ok "new file at old graft path" (write g "a/b/f" (bytes "other"))
+    ok "new file at old root path" (write g "top" (bytes "other"))
+    equal "graft followed" "sub" (docText "graft" grafted)
+    equal "outside followed" "top" (docText "outside" outside)
+    ok "edit moved graft" (edit grafted "sub moved")
+    ok "edit moved outside" (edit outside "top moved")
+    equal "moved graft edited" "sub moved" (readText "read" sub "d/g")
+    equal "moved outside edited" "top moved" (readText "read" root "c/top")
+    equal "old paths untouched" ("other", "other") (readText "read" sub "f", readText "read" root "top")
+
+    // Hidden beneath the graft, beside a visible file of the same name.
+    let root, sub, g = fresh ()
+    let doc = openEdit "to hide" g "top"
+    ok "hide" (rename root "top" "a/b/f")
+    ok "new file at old path" (write root "top" (bytes "other"))
+    dead "hidden" doc
+    equal "hidden file untouched" "top" (readText "read" root "a/b/f")
+    equal "visible namesake untouched" "sub" (readText "read" sub "f")
+    equal "old path untouched" "other" (readText "read" root "top")
+
+    // At the mount point, then at its ancestor.
+    let root, _, g = fresh ()
+    let doc = openEdit "to point" g "top"
+    ok "remove point" (delete root "a/b")
+    ok "move to point" (rename root "top" "a/b")
+    dead "at mount point" doc
+    equal "file at point untouched" "top" (readText "read" root "a/b")
+    ok "leave point" (rename root "a/b" "top")
+    ok "remove ancestor" (delete root "a")
+    ok "move to ancestor" (rename root "top" "a")
+    dead "at ancestor" doc
+    equal "file at ancestor untouched" "top" (readText "read" root "a")
+
+    // Saving never creates the reserved directories as files.
+    let root, _, g = fresh ()
+    for p in [ "a/b"; "a" ] do
+        fails ("save over " + p) (openSaveTarget g 1L p ReplaceExisting |> andThen (fun t -> save t "x"))
+        ok ("remove " + p) (delete root p)
+        fails ("save as " + p) (openSaveTarget g 1L p CreateOnly |> andThen (fun t -> save t "x"))
+        err (p + " not created") NotFound (stat root p)
+
+// Losing the anchor kills grafted documents for good. The folder view returns
+// with a new directory, documents opened before or after it do not.
+do
+    for silent in [ false; true ] do
+        let label = if silent then "silent" else "observed"
+        let _, root = memory [ "m" ] [ "top", "top" ]
+        let _, sub = memory [] [ "f", "sub" ]
+        let provider = mount label root "m" sub
+        let g = full provider
+        let doc = openEdit label g "m/f"
+        let outside = openEdit (label + " outside") g "top"
+        let target = ok "target" (openSaveTarget g 1L "m/new" CreateOnly)
+        if silent then recreate label root "m"
+        else
+            ok "delete anchor" (delete root "m")
+            dead "anchor missing" doc
+            err "folder missing" NotFound (read g "m/f")
+            ok "restore anchor" (mkdir root "m")
+        dead (label + " replaced") doc
+        fails (label + " save") (save target "x")
+        fails (label + " reopen") (openDocument g 1L "m/f" ReadOnly)
+        equal "folder view restored" "sub" (readText "read" g "m/f")
+        equal "subtree entries" [| "f" |] (names "list" sub "")
+        equal "nothing in the new directory" [||] (names "list" root "m")
+        ok "outside edit" (edit outside "top edited")
+        equal "outside unaffected" "top edited" (readText "read" root "top")
+        let again = full (mount "remount" root "m" sub)
+        ok "remounted edit" (edit (openEdit "remount" again "m/f") "sub edited")
+        equal "remounted" "sub edited" (readText "read" sub "f")
+
+    // The same for the directory the subtree grant is rooted at.
+    let _, root = memory [ "m" ] []
+    let _, parent = memory [ "s" ] [ "s/f", "sub" ]
+    let sub = ok "narrow" (narrow parent 2L "s" ReadWrite quota 100)
+    let doc = openEdit "subtree root" (full (mount "subtree root" root "m" sub)) "m/f"
+    ok "keep file" (rename parent "s/f" "kept")
+    recreate "subtree root" parent "s"
+    ok "return file" (rename parent "kept" "s/f")
+    dead "subtree root replaced" doc
+    equal "file untouched" "sub" (readText "read" parent "s/f")
+
+// A source without stable directories supports folders but no grafted documents.
+do
+    let _, memRoot = memory [ "m"; "c" ] [ "top", "top" ]
+    let _, memSub = memory [] [ "f", "sub" ]
+    let _, diskRoot = disk [ "m" ] []
+    let _, diskSub = disk [] [ "f", "sub" ]
+    let overDisk = full (mount "unstable root" diskRoot "m" memSub)
+    let ofDisk = full (mount "unstable subtree" memRoot "m" diskSub)
+    for g in [ overDisk; ofDisk ] do
+        err "unsupported open" Unsupported (openDocument g 1L "m/f" ReadOnly)
+        err "unsupported save" Unsupported (openSaveTarget g 1L "m/new" CreateOnly)
+        err "unsupported anchor" Unsupported (captureDirectory g "m")
+        err "unsupported ancestor anchor" Unsupported (captureDirectory g "")
+        equal "folder read" "sub" (readText "read" g "m/f")
+        ok "folder write" (write g "m/f" (bytes "sub"))
+    equal "outside anchor supported" true ((ok "capture outside" (captureDirectory ofDisk "c")) ())
+    ok "outside still supported" (edit (openEdit "outside" ofDisk "top") "top edited")
+    equal "outside edited" "top edited" (readText "read" memRoot "top")
+
+    // Nor through a further, fully supported layer placed inside.
+    let _, diskMiddle = disk [ "x" ] []
+    let middle = full (mount "unstable middle" memRoot "m" diskMiddle)
+    let g = full (mount "over unstable" middle "m/x" memSub)
+    err "unsupported beneath" Unsupported (openDocument g 1L "m/x/f" ReadOnly)
+
+// Anchors compose: a document needs every directory its route passes through.
+do
+    let fresh () =
+        let _, root = memory [ "a"; "a/b"; "c" ] [ "top", "top" ]
+        let _, one = memory [ "x"; "y" ] [ "one", "1" ]
+        let _, two = memory [] [ "two", "2" ]
+        let l1 = full (mount "layer 1" root "a/b" one)
+        root, one, two, l1
+
+    let root, one, two, l1 = fresh ()
+    let g = full (mount "layer 2" l1 "a/b/x" two)
+    let inner = openEdit "inner" g "a/b/x/two"
+    let middle = openEdit "middle" g "a/b/one"
+    let outer = openEdit "outer" g "top"
+    ok "edit inner" (edit inner "2 edited")
+    ok "edit middle" (edit middle "1 edited")
+    ok "edit outer" (edit outer "0 edited")
+    equal "nested edits" ("2 edited", "1 edited", "0 edited")
+        (readText "read" two "two", readText "read" one "one", readText "read" root "top")
+    ok "move in middle" (rename one "one" "y/one")
+    equal "middle followed" "1 edited" (docText "middle" middle)
+    ok "hide in middle" (rename one "y/one" "x/two")
+    dead "hidden by layer 2" middle
+    ok "unhide" (rename one "x/two" "one")
+    let middle = openEdit "middle again" g "a/b/one"
+    recreate "inner anchor" one "x"
+    dead "inner anchor replaced" inner
+    equal "middle survives" "1 edited" (docText "middle" middle)
+    recreate "outer anchor" root "a/b"
+    dead "outer anchor replaced" middle
+    equal "outer survives" "0 edited" (docText "outer" outer)
+    equal "contents kept" ("2 edited", "1 edited") (readText "read" two "two", readText "read" one "one")
+
+    // Replacing only the outermost directory reaches the innermost document.
+    let root, _, two, l1 = fresh ()
+    let inner = openEdit "deep loss" (full (mount "layer 2" l1 "a/b/x" two)) "a/b/x/two"
+    recreate "outermost" root "a/b"
+    dead "outermost replaced" inner
+
+    // Mounted at the first mount point, and above it.
+    let root, _, two, l1 = fresh ()
+    let at = openEdit "at" (full (mount "at" l1 "a/b" two)) "a/b/two"
+    let overAbove = full (mount "above" l1 "a" two)
+    let above = openEdit "above" overAbove "a/two"
+    recreate "shared point" root "a/b"
+    dead "at replaced point" at
+    dead "above replaced point" above
+    equal "above folder view kept" "2" (readText "read" overAbove "a/two")
+
+    // The captured anchors themselves. Ancestors of the mount point, up to the
+    // root, stand only while the graft does.
+    let root, one, _, l1 = fresh ()
+    let capture path = ok ("capture " + path) (captureDirectory l1 path)
+    let top, above, at, within, outside = capture "", capture "a", capture "a/b", capture "a/b/y", capture "c"
+    let state () = [ top (); above (); at (); within (); outside () ]
+    equal "all in place" [ true; true; true; true; true ] (state ())
+    recreate "within" one "y"
+    equal "directory in graft" [ true; true; true; false; true ] (state ())
+    recreate "at" root "a/b"
+    equal "mount point" [ false; false; false; false; true ] (state ())
+    for p in [ ""; "a"; "a/b"; "a/b/x" ] do
+        err (sprintf "no capture through a replaced point %A" p) Changed (captureDirectory l1 p)
+    equal "outside recaptured" true ((capture "c") ())
+    recreate "outside" root "c"
+    equal "outside" [ false; false; false; false; false ] (state ())
+
+    // Losing a nested mount point ends captures of every ancestor taken through
+    // the outer mount, whether the loss is observed or silent.
+    for silent in [ false; true ] do
+        let label = if silent then "nested silent" else "nested observed"
+        let root, one, two, l1 = fresh ()
+        let g = full (mount label l1 "a/b/x" two)
+        let capture grant path = ok (sprintf "%s capture %A" label path) (captureDirectory grant path)
+        let through = [ ""; "a"; "a/b"; "a/b/x" ]
+        let captured = through |> List.map (capture g)
+        let sibling, outside = capture g "a/b/y", capture g "c"
+        let below = [ ""; "a"; "a/b" ] |> List.map (capture l1)
+        let state anchors = anchors |> List.map (fun (standing: unit -> bool) -> standing ())
+        equal (label + " in place") [ true; true; true; true ] (state captured)
+        let lost what =
+            equal (label + what) [ false; false; false; false ] (state captured)
+            for p in through do
+                err (sprintf "%s%s recapture %A" label what p) Changed (captureDirectory g p)
+            equal (label + what + " outside") (true, true) (sibling (), outside ())
+            equal (label + what + " outside recaptured") [ true; true ]
+                (state [ capture g "a/b/y"; capture g "c" ])
+            equal (label + what + " layer below") [ true; true; true ] (state below)
+        if silent then recreate label one "x"
+        else
+            ok (label + " delete") (delete one "x")
+            lost " missing"
+            ok (label + " mkdir") (mkdir one "x")
+        lost " replaced"
+        equal (label + " folder view") "2" (readText "read" g "a/b/x/two")
+
+        // A new mount captures the new directory; the old captures stay dead.
+        let again = full (mount (label + " remount") l1 "a/b/x" two)
+        equal (label + " remounted") [ true; true; true; true ] (through |> List.map (capture again) |> state)
+        lost " after remount"
+
+        // Losing the outer mount point also ends what was only outside the inner.
+        recreate (label + " outer") root "a/b"
+        equal (label + " outer lost") [ false; false; false ] (state below)
+        equal (label + " outer lost outside") (false, true) (sibling (), outside ())
+
+// Editing needs write authority from the root at the mount point, the subtree,
+// and the grant on the composition.
+do
+    let rootProvider, root = memory [ "m" ] [ "top", "top" ]
+    let subProvider, sub = memory [] [ "f", "sub" ]
+    let readOnly provider = ok "read-only" (issueRootGrant provider 2L "" ReadOnly quota 1000)
+    let both = mount "both" root "m" sub
+    for label, g in
+        [ "read-only root", full (mount "root" (readOnly rootProvider) "m" sub)
+          "read-only subtree", full (mount "subtree" root "m" (readOnly subProvider))
+          "read-only composition", readOnly both ] do
+        let viewed = ok (label + " view") (openDocument g 1L "m/f" ReadOnly)
+        equal (label + " readable") "sub" (docText label viewed)
+        err (label + " edit") Denied (openDocument g 1L "m/f" ReadWrite |> andThen (fun d -> edit d "denied"))
+        err (label + " save") Denied (openSaveTarget g 1L "m/new" CreateOnly |> andThen (fun t -> save t "denied"))
+        let caps = ok (label + " capabilities") (documentCapabilities g "m/f")
+        equal (label + " capabilities") (true, false) (caps.ReadDocument, caps.EditDocument)
+    let viewed = ok "view" (openDocument (full both) 1L "m/f" ReadOnly)
+    fails "read-only document" (edit viewed "denied")
+    equal "subtree unchanged" ([| "f" |], "sub") (names "list" sub "", readText "read" sub "f")
+
+// Each lease on the route limits growth by itself, and a refusal changes nothing.
+do
+    let limited provider bytes = ok "limited" (issueRootGrant provider 3L "" ReadWrite bytes 1000)
+    for label, innerQuota, outerQuota, topQuota in
+        [ "inner source", 8L, quota, quota
+          "outer source", quota, 8L, quota
+          "composition", quota, quota, 8L ] do
+        let _, root = memory [ "a"; "a/b" ] []
+        let oneProvider, one = memory [ "x" ] [ "f", "12345" ]
+        let _, two = memory [] []
+        let l1 = limited (mount "inner" root "a/b" (limited oneProvider innerQuota)) outerQuota
+        let g = limited (mount "outer" l1 "a/b/x" two) topQuota
+        err (label + " edit") QuotaExceeded (edit (openEdit label g "a/b/f") "123456789")
+        equal (label + " unchanged") "12345" (readText "read" one "f")
+        err (label + " save") QuotaExceeded
+            (openSaveTarget g 1L "a/b/new" CreateOnly |> andThen (fun t -> save t "1234"))
+        equal (label + " no residue") [| "f"; "x" |] (names "list" one "")
+        equal (label + " root untouched") [||] (names "list" root "a/b")
+
+// Revocation ends exactly the documents that depend on the revoked grant.
+do
+    let _, root = memory [ "m" ] [ "top", "top" ]
+    let _, source = memory [ "s" ] [ "s/f", "sub" ]
+    let sub = ok "narrow source" (narrow source 2L "s" ReadWrite quota 100)
+    let g = full (mount "revocation" root "m" sub)
+    let child = ok "child" (narrow g 5L "m" ReadWrite quota 100)
+    let sibling = ok "sibling" (narrow g 6L "m" ReadWrite quota 100)
+    let viaParent = openEdit "parent" g "m/f"
+    let viaChild = openEdit "child" child "f"
+    let viaSibling = openEdit "sibling" sibling "f"
+    let direct = openEdit "direct" source "s/f"
+    equal "child document" "sub" (docText "child" viaChild)
+    revoke child
+    dead "revoked child" viaChild
+    equal "parent and sibling live" ("sub", "sub") (docText "parent" viaParent, docText "sibling" viaSibling)
+    revoke g
+    dead "revoked parent" viaParent
+    dead "child of revoked parent" viaSibling
+    equal "source document lives" "sub" (docText "direct" direct)
+
+    let other = openEdit "second" (full (mount "second" root "m" sub)) "m/f"
+    revoke sub
+    dead "revoked source" other
+    equal "source parent lives" "sub" (docText "direct" direct)
+    ok "source parent edits" (edit direct "sub edited")
+    equal "source edited" "sub edited" (readText "read" source "s/f")
+
+// Paths deeper than one path string: the components narrowed away come back
+// when a moved document is placed in the composition.
+do
+    let _, root = memory [ "a"; "a/b" ] []
+    let _, one = memory [] []
+    let deep count = String.Join("/", Array.create count "d")
+    for depth in 1 .. maxPathDepth do ok "deep mkdir" (mkdir one (deep depth))
+    let below = ok "below" (narrow one 2L "d" ReadWrite quota 1000)
+    ok "deep seed" (write below (deep (maxPathDepth - 1) + "/f") (bytes "deep"))
+    let g = full (mount "deep" root "a/b" one)
+    let inner = ok "inner" (narrow g 7L "a/b/d/d/d" ReadWrite quota 1000)
+    let doc = openEdit "deep" inner (deep (maxPathDepth - 3) + "/f")
+    ok "deep edit" (edit doc "deep edited")
+    equal "deep edited" "deep edited" (readText "read" below (deep (maxPathDepth - 1) + "/f"))
+    ok "deep move" (rename below (deep (maxPathDepth - 1) + "/f") "d/d/g")
+    equal "deep followed" "deep edited" (docText "deep" doc)
+    ok "deep moved edit" (edit doc "deep edited again")
+    equal "deep moved edited" "deep edited again" (readText "read" inner "g")
+    ok "leave the grant" (rename below "d/d/g" "g")
+    dead "outside the grant" doc
+    equal "outside the grant untouched" "deep edited again" (readText "read" one "d/g")
+
+// Folder policies of both sources carry through layers.
+do
+    let guarded refused dirs =
+        let provider, seed = memory dirs []
+        ignore seed
+        full (withFolderPolicy (fun segs -> String.Join("/", segs) <> refused) provider)
+    let root = guarded "closed" [ "closed"; "open"; "a" ]
+    let one = guarded "no" [ "no"; "yes"; "x" ]
+    let two = guarded "" [ "dir" ]
+    let l1 = full (mount "policy 1" root "a" one)
+    let allowed g path expected = equal ("grant folder " + path) expected (canGrantFolder g path)
+    for path, expected in [ "", true; "a", true; "a/yes", true; "a/no", false; "open", true; "closed", false ] do
+        allowed l1 path expected
+    let over = full (mount "policy over closed" root "closed" one)
+    allowed over "closed" false
+    allowed over "closed/yes" false
+    let g = full (mount "policy 2" l1 "a/x" two)
+    for path, expected in
+        [ "a/no", false; "a/yes", true; "closed", false; "open", true
+          "a/x", false; "a/x/dir", true
+          // Granting an ancestor would grant the refused subtree root too.
+          "a", false; "", false ] do
+        allowed g path expected
+
 printfn "PASS: VfsMount (%d checks)" passed

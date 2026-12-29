@@ -559,35 +559,8 @@ match HvVsock.rwl1Feed rwlSess wlRx 0 wlGot with
     checkEq "port 5000 active pools cleaned up" rwlSess.ActivePools 0
 | Result.Error e -> check (sprintf "port 5000 RWL1 error %A" e) false
 
-// Port 5001: Portal over scoped VFS (RW with quota + RO + revocation)
-let mutable portalLive = true
-let mutable portalWritable = true
-let portalFiles = System.Collections.Generic.Dictionary<string, byte[]>()
-portalFiles.["welcome.txt"] <- Encoding.ASCII.GetBytes("rbt-os portal VfsScope ready\n")
-let portalQuota = 64
-let mkPortalOps () : PortalVfsOps =
-    { IsLive = fun () -> portalLive
-      IsWritable = fun () -> portalWritable
-      Stat = fun p ->
-          if not portalLive then Err "revoked"
-          elif portalFiles.ContainsKey(p) then Ok (false, int64 portalFiles.[p].Length)
-          else Err "not_found"
-      ListDir = fun _ ->
-          if not portalLive then Err "revoked"
-          else Ok (portalFiles.Keys |> Seq.toArray)
-      ReadFile = fun p ->
-          if not portalLive then Err "revoked"
-          elif portalFiles.ContainsKey(p) then Ok portalFiles.[p]
-          else Err "not_found"
-      WriteFile = fun p data ->
-          if not portalLive then Err "revoked"
-          elif not portalWritable then Err "read_only"
-          elif data.Length > portalQuota then Err "quota_exceeded"
-          else
-              portalFiles.[p] <- data
-              Ok () }
-
-let portalSess = createPortalSession (mkPortalOps ())
+// Port 5001: the portal session has no file or clipboard authority; only URIs pass
+let portalSess = createPortalSession ()
 let portalDec = HvVsock.createRct1Decoder 4096
 let runPortal (msgType: uint16) (json: string) : bool * string =
     let raw = (HvVsock.rct1EncodeText msgType json).Value
@@ -598,37 +571,40 @@ let runPortal (msgType: uint16) (json: string) : bool * string =
         | Result.Error e -> (false, e)
     | _ -> (false, "decode_failed")
 
-let (pListOk, pListBody) = runPortal HvVsock.RCT1_PORTAL_FILE_OPEN "{\"op\":\"list\",\"path\":\"\"}"
-check "portal list ok" pListOk
-check "portal list includes welcome.txt" (pListBody.Contains("welcome.txt"))
-let (pReadOk, pReadBody) = runPortal HvVsock.RCT1_PORTAL_FILE_OPEN "{\"op\":\"read\",\"path\":\"welcome.txt\"}"
-check "portal read ok" pReadOk
-check "portal read body matches" (pReadBody.Contains("rbt-os portal VfsScope ready"))
-let (pOpenOk, pOpenBody) = runPortal HvVsock.RCT1_PORTAL_FILE_OPEN "{\"op\":\"open\",\"path\":\"welcome.txt\"}"
-check "portal open ok" pOpenOk
-checkEq "portal open body" pOpenBody "{\"path\":\"welcome.txt\"}"
-let (pWriteOk, _) = runPortal HvVsock.RCT1_PORTAL_FILE_SAVE "{\"path\":\"notes.txt\",\"data\":\"hello\"}"
-check "portal write ok" pWriteOk
-let (pQuotaOk, pQuotaErr) = runPortal HvVsock.RCT1_PORTAL_FILE_SAVE (sprintf "{\"path\":\"big.txt\",\"data\":\"%s\"}" (String('x', 80)))
-check "portal quota fails closed" (not pQuotaOk && pQuotaErr = "quota_exceeded")
-let (pTravOk, pTravErr) = runPortal HvVsock.RCT1_PORTAL_FILE_OPEN "{\"op\":\"read\",\"path\":\"../secret\"}"
-check "portal traversal fails closed" (not pTravOk && pTravErr = "invalid_path")
-let (pAbsOk, pAbsErr) = runPortal HvVsock.RCT1_PORTAL_FILE_OPEN "{\"op\":\"read\",\"path\":\"/etc/passwd\"}"
-check "portal absolute path fails closed" (not pAbsOk && pAbsErr = "invalid_path")
+// Every payload gets the same refusal: nothing in it may select a file, reach
+// the clipboard or be echoed back.
+let portalHostile =
+    [| HvVsock.RCT1_PORTAL_FILE_OPEN, "{}"
+       HvVsock.RCT1_PORTAL_FILE_OPEN, "{\"op\":\"list\",\"path\":\"\"}"
+       HvVsock.RCT1_PORTAL_FILE_OPEN, "{\"op\":\"list\",\"path\":\".\"}"
+       HvVsock.RCT1_PORTAL_FILE_OPEN, "{\"op\":\"read\",\"path\":\"welcome.txt\"}"
+       HvVsock.RCT1_PORTAL_FILE_OPEN, "{\"op\":\"open\",\"path\":\"welcome.txt\"}"
+       HvVsock.RCT1_PORTAL_FILE_OPEN, "{\"op\":\"read\",\"path\":\"../secret\"}"
+       HvVsock.RCT1_PORTAL_FILE_OPEN, "{\"op\":\"read\",\"path\":\"/etc/passwd\"}"
+       HvVsock.RCT1_PORTAL_FILE_OPEN, "{\"op\":\"read\",\"path\":\"..\\\\secret\"}"
+       HvVsock.RCT1_PORTAL_FILE_OPEN, "{\"title\":\"Open\"}"
+       HvVsock.RCT1_PORTAL_FILE_OPEN, "{\"title\":\"Open\\nFake prompt\"}"
+       HvVsock.RCT1_PORTAL_FILE_OPEN, "{\"title\":\"" + String('t', 300) + "\"}"
+       HvVsock.RCT1_PORTAL_FILE_OPEN, "{\"default_name\":\"welcome.txt\"}"
+       HvVsock.RCT1_PORTAL_FILE_OPEN, "{\"default_name\":\"../secret\"}"
+       HvVsock.RCT1_PORTAL_FILE_SAVE, "{}"
+       HvVsock.RCT1_PORTAL_FILE_SAVE, "{\"path\":\"notes.txt\",\"data\":\"hello\"}"
+       HvVsock.RCT1_PORTAL_FILE_SAVE, "{\"path\":\"../notes.txt\",\"data\":\"hello\"}"
+       HvVsock.RCT1_PORTAL_FILE_SAVE, "{\"path\":\"/etc/passwd\",\"data\":\"hello\"}"
+       HvVsock.RCT1_PORTAL_FILE_SAVE, "{\"title\":\"Save\",\"default_name\":\"notes.txt\"}"
+       HvVsock.RCT1_PORTAL_FILE_SAVE, "{\"title\":\"Save\\nFake prompt\",\"default_name\":\"notes.txt\"}"
+       HvVsock.RCT1_PORTAL_FILE_SAVE, "{\"default_name\":\"/etc/passwd\"}"
+       HvVsock.RCT1_PORTAL_CLIPBOARD_GET, "{}"
+       HvVsock.RCT1_PORTAL_CLIPBOARD_SET, "{\"mime\":\"text/plain\",\"data\":\"clip-hi\"}"
+       HvVsock.RCT1_PORTAL_CLIPBOARD_GET, "{}" |]
+for (msgType, json) in portalHostile do
+    checkEq (sprintf "portal 0x%04x fails closed: %s" msgType json) (runPortal msgType json) (false, "unsupported")
+checkEq "portal refusals counted" portalSess.RequestsErr portalHostile.Length
+checkEq "portal refusals never count as ok" portalSess.RequestsOk 0
 let (pUriOk, _) = runPortal HvVsock.RCT1_PORTAL_OPEN_URI "{\"uri\":\"https://example.org/docs\"}"
 check "portal https uri ok" pUriOk
 let (pBadUriOk, _) = runPortal HvVsock.RCT1_PORTAL_OPEN_URI "{\"uri\":\"file:///etc/passwd\"}"
 check "portal file uri rejected" (not pBadUriOk)
-let (pClipSetOk, _) = runPortal HvVsock.RCT1_PORTAL_CLIPBOARD_SET "{\"mime\":\"text/plain\",\"data\":\"clip-hi\"}"
-check "portal clipboard set ok" pClipSetOk
-let (pClipGetOk, pClipGetBody) = runPortal HvVsock.RCT1_PORTAL_CLIPBOARD_GET "{}"
-check "portal clipboard get ok" (pClipGetOk && pClipGetBody.Contains("clip-hi"))
-portalWritable <- false
-let (pRoOk, pRoErr) = runPortal HvVsock.RCT1_PORTAL_FILE_SAVE "{\"path\":\"ro.txt\",\"data\":\"x\"}"
-check "portal RO write fails closed" (not pRoOk && pRoErr = "read_only")
-portalLive <- false
-let (pRevOk, pRevErr) = runPortal HvVsock.RCT1_PORTAL_FILE_OPEN "{\"op\":\"read\",\"path\":\"welcome.txt\"}"
-check "portal revoked read fails closed" (not pRevOk && pRevErr = "revoked")
 
 // Builds must never turn an ID into an ambient path or transmit anything
 // before verifying authority. The project output is fixed, not guest-chosen.
@@ -638,8 +614,15 @@ let noSend _ _ = failwith "unauthorized project transmitted data"
 for badId in [""; "/etc"; ".."; "a/b"; "-v"; "proj;id"; "a\tbuild"] do
     expectErr "invalid build ID" (buildPodmanProject noProject noConnect noSend badId)
 expectErr "unknown build grant" (buildPodmanProject (fun _ -> None) noConnect noSend "absent")
-expectErr "revoked build grant" (buildPodmanProject (fun _ -> Some (mkPortalOps ())) noConnect noSend "dev")
-let buildGrant = { mkPortalOps () with IsLive = fun () -> true }
+let revokedGrant : PortalVfsOps =
+    { IsLive = fun () -> false
+      IsWritable = fun () -> false
+      Stat = fun _ -> Err "revoked"
+      ListDir = fun _ -> Err "revoked"
+      ReadFile = fun _ -> Err "revoked"
+      WriteFile = fun _ _ -> Err "revoked" }
+expectErr "revoked build grant" (buildPodmanProject (fun _ -> Some revokedGrant) noConnect noSend "dev")
+let buildGrant = { revokedGrant with IsLive = fun () -> true }
 expectErr "read only build grant" (buildPodmanProject (fun _ -> Some buildGrant) noConnect noSend "dev")
 let invalidSource =
     { buildGrant with

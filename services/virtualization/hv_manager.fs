@@ -17,29 +17,70 @@ let defaultLinux (boot: HvBootInput) =
     | ComponentLinux -> linuxSpec kind boot.ComponentId "Component Linux" 0x2563EBu
     | EphemeralLinux -> linuxSpec kind "ephemeral" "Ephemeral Linux" 0xD97706u
 
+// Without scoped authority; LinuxExchange.listenPorts covers a scoped launch.
 let private linuxPorts kind =
     match kind with
     | SystemLinux -> [| HvVsock.VSOCK_PORT_WAYLAND; HvVsock.VSOCK_PORT_PORTAL; HvVsock.VSOCK_PORT_SYSTEM_LINUX |]
     | ComponentLinux | EphemeralLinux -> [| HvVsock.VSOCK_PORT_WAYLAND |]
 
-// One bridge per worker lifetime (including guest resets). Only System
-// Linux can acquire either of the two privileged vsock services.
-let runGuest (boot: HvBootInput) (spec: LinuxSpec) cid placement disk record network graphics display edu sound control agent =
-    let run vsock fs = hvVmmProcEx boot placement disk record network graphics display edu sound control agent vsock fs
+// State this launch's facts to the scoped-authority policy. The supervisor asks
+// before any grant moves, and the VMM again for the endpoints that arrived.
+// graphics is the port without its paste lane.
+let private exchangeRoute (boot: HvBootInput) (spec: LinuxSpec) (graphics: GpuPort) (documents: 'Documents option)
+                          (paste: Wire.Channel<unit> option) (agent: (HvAgentGrant * VmServer option) option) =
+    let profile: LinuxExchange.Profile =
+        { OptedIn = boot.ComponentExchange
+          Target = boot.ComponentId; Machine = spec.Id
+          Component = (boot.LinuxKind = ComponentLinux && spec.Kind = ComponentLinux)
+          Appliance = boot.HomeAppliance; Presentation = boot.PresentationId
+          Session = boot.LinuxSession; X11 = boot.LinuxX11
+          GpuMode = boot.GpuMode; Transport = hvLinuxTransport boot
+          Managed = (boot.Managed <> 0); MaxBoots = boot.MaxBoots; Repeats = boot.Repeats
+          Agent = boot.Agent }
+    let endpoint: LinuxExchange.Agent<VmServer> option =
+        match agent with
+        | None -> None
+        | Some (HvAgentDesktop explicitPaste, server) -> Some { ExplicitPaste = explicitPaste; Server = server }
+        | Some (HvAgentProof _, server) -> Some { ExplicitPaste = false; Server = server }
+    let port = if gpuPortAvailable graphics then Some graphics else None
+    LinuxExchange.route profile port documents paste endpoint
+
+// One bridge per worker lifetime (including guest resets). Only System Linux
+// can acquire the System service. A component gets the portal only through
+// scoped, an accepted exchangeRoute that runExchange alone supplies. Its Display
+// then says who gets the graphics port, and the graphics argument is unused.
+let private runLinux (scoped: LinuxExchange.Route<GpuPort, CapRpc.Value, Wire.Channel<unit>, VmServer> option)
+                     (boot: HvBootInput) (spec: LinuxSpec) cid placement disk record network graphics display edu sound control agent =
+    let struct (gpu, window) =
+        match scoped with
+        | None -> struct (graphics, gpuNoPort)
+        | Some route ->
+            match route.Display with
+            | LinuxExchange.Display.Gpu port -> struct (port, gpuNoPort)
+            | LinuxExchange.Display.Window port -> struct (gpuNoPort, port)
+    let scopedWindow = gpuPortAvailable window
+    // A scoped guest with a virtual GPU has a private bridge that nothing can find.
+    let published = Option.isNone scoped || scopedWindow
+    let run vsock fs = hvVmmProcEx boot placement disk record network gpu display edu sound control agent vsock fs
     // The managed acceptance harness uses synthetic, disjoint proof data;
     // it never receives a Home clipboard or document route.
     let authorized =
-        match agent with
-        | None -> true
-        | Some (HvAgentDesktop, _) -> spec.Kind = SystemLinux
-        | Some (HvAgentProof _, _) -> spec.Kind = SystemLinux || boot.Managed <> 0
-    // Only the host's appliance flag selects the single-window lifecycle. The
-    // presentation just matches a guest app_id: refuse either without the other,
-    // and an appliance outside its one controlled component launch.
-    let dedicated = boot.HomeAppliance
+        if boot.ComponentExchange || Option.isSome scoped then
+            Option.isSome scoped && Option.isSome control
+        else
+            match agent with
+            | None -> true
+            | Some (HvAgentDesktop explicitPaste, _) -> not explicitPaste && spec.Kind = SystemLinux
+            | Some (HvAgentProof _, _) -> spec.Kind = SystemLinux || boot.Managed <> 0
+    // Only the host's appliance flag or a scoped window route selects the
+    // single-window lifecycle. The presentation just matches an appliance's guest
+    // app_id: refuse either without the other, and an appliance outside its one
+    // controlled component launch.
+    let appliance = boot.HomeAppliance
+    let dedicated = appliance || scopedWindow
     let presentable =
-        dedicated = (boot.PresentationId.Length <> 0) &&
-        (not dedicated ||
+        appliance = (boot.PresentationId.Length <> 0) &&
+        (not appliance ||
          (spec.Kind = ComponentLinux && boot.Managed = 0 && Option.isSome control && hvLinuxTransport boot))
     if not authorized || not presentable || boot.LinuxKind <> spec.Kind then false
     elif not (hvLinuxTransport boot) then run None None
@@ -54,14 +95,22 @@ let runGuest (boot: HvBootInput) (spec: LinuxSpec) cid placement disk record net
             else
                 let vsock: HvVsockSpec =
                     { GuestCid = cid
-                      ListenPorts = linuxPorts spec.Kind
+                      ListenPorts =
+                          (match scoped with
+                           | None -> linuxPorts spec.Kind
+                           | Some route ->
+                               LinuxExchange.listenPorts HvVsock.VSOCK_PORT_WAYLAND HvVsock.VSOCK_PORT_PORTAL route.Display)
                       CompartmentId = spec.Id; Marking = spec.Marking
                       SystemLinuxBridge = service; WaylandBridge = wl
-                      Presentation = boot.PresentationId }
+                      Presentation = boot.PresentationId
+                      ScopedWindow = window
+                      Documents = (match scoped with Some route -> Some route.Documents | None -> None)
+                      PastePort = (match scoped with Some route -> route.PastePort | None -> None) }
                 let launch fs =
                     if system then hvSystemLinuxBridgePublish service
-                    hvWaylandBridgePublish wl
-                    putS "[HV] wayland bridge published (port 5000) "; putS spec.Marking.Label; nl ()
+                    if published then
+                        hvWaylandBridgePublish wl
+                        putS "[HV] wayland bridge published (port 5000) "; putS spec.Marking.Label; nl ()
                     run (Some vsock) fs
                 if not system then launch None
                 else
@@ -73,6 +122,35 @@ let runGuest (boot: HvBootInput) (spec: LinuxSpec) cid placement disk record net
         hvWaylandBridgeDestroy wl
         hvSystemLinuxBridgeDestroy service
         ok
+
+/// Never carries scoped authority, so it refuses a ComponentExchange boot.
+let runGuest (boot: HvBootInput) (spec: LinuxSpec) cid placement disk record network graphics display edu sound control agent =
+    runLinux None boot spec cid placement disk record network graphics display edu sound control agent
+
+// Runs in the isolated VMM and owns every grant it is passed. An agent launch
+// left its paste lane with the supervisor; any other must still carry one. The
+// guest gets only the endpoints in the accepted route.
+let private runExchange (documents: CapRpc.Value option) (boot: HvBootInput) (spec: LinuxSpec) cid placement disk network port control agent =
+    let struct (graphics, paste) = gpuSplitPaste port
+    let ok =
+        match exchangeRoute boot spec graphics documents paste agent with
+        | None ->
+            putS "[HV] component exchange grants rejected\n"
+            false
+        | Some route ->
+            let supervised = Option.map (fun (server: VmServer) -> (HvAgentDesktop true, Some server)) route.Agent
+            runLinux (Some route) boot spec cid placement disk 0 network gpuNoPort None None None control supervised
+    // Tickets are single-use: closing one that has moved to a device worker is
+    // refused, so this only closes what the launch never handed on.
+    gpuClosePort graphics
+    match paste with
+    | Some lane ->
+        let struct (tx, rx) = WireIpc.endpoints lane
+        endpointCloseSend tx |> ignore
+        endpointCloseRecv rx |> ignore
+    | None -> ()
+    Option.iter (fun route -> CapRpc.release route |> ignore) documents
+    ok
 
 // A plan carries exactly one launch grant per machine. IDs are for logging
 // and selection within a connection, never a key into a host-wide table.
@@ -120,21 +198,36 @@ let private moveMachine (machine: Machine) child =
         Some { machine with Disk = disk; Network = network; Graphics = graphics; Agent = grant }
     | _ -> None
 
-let private runMachine (boot: HvBootInput, machine: Machine, port: VmServer) =
+let private runMachine (boot: HvBootInput, machine: Machine, documents: CapRpc.Worker option, port: VmServer) =
     let control = { Id = machine.Number; Port = port; State = vmCreated
                     Starting = true; MaxBoots = boot.MaxBoots; Abandoned = false; Retired = true
                     Await = 0<vmop>; Target = 0 }
     let ok =
         if not (hvTakeBootMedia boot.Media) then false
         else
+            let cid = 3UL + uint64 machine.Number
             let retired =
-                runGuest boot machine.Linux (3UL + uint64 machine.Number) machine.Placement machine.Disk 0
-                         machine.Network machine.Graphics None None None (Some control) machine.Agent
+                if boot.ComponentExchange then
+                    runExchange (Option.map CapRpc.remote documents) boot machine.Linux cid machine.Placement machine.Disk
+                                machine.Network machine.Graphics (Some control) machine.Agent
+                else
+                    runGuest boot machine.Linux cid machine.Placement machine.Disk 0
+                             machine.Network machine.Graphics None None None (Some control) machine.Agent
             hvReleaseBootMedia boot.Media
             retired
     vmReply port (if ok then vmExited elif control.Retired then vmRetiredFailed else vmFailed) |> ignore
 
-let private startMachine (boot: HvBootInput) (slot: Slot) =
+// Only desktop passes exchange or documents. Every other launch path refuses a
+// ComponentExchange boot here, before any grant moves.
+let private startMachine (boot: HvBootInput) (slot: Slot) exchange (documents: CapRpc.Worker option) =
+    let allowed =
+        if exchange <> boot.ComponentExchange then false
+        elif not exchange then Option.isNone documents
+        else
+            // Only looks at a whole lane, which still moves inside the port.
+            let struct (graphics, paste) = gpuSplitPaste slot.Config.Graphics
+            Option.isSome (exchangeRoute boot slot.Config.Linux graphics documents paste slot.Config.Agent)
+    if not allowed then putS "[HV] component exchange launch denied\n"
     let struct (peer, server) = vmLinkOpen ()
     let mutable shared = 0L<procidentity>
     let wire child =
@@ -142,12 +235,21 @@ let private startMachine (boot: HvBootInput) (slot: Slot) =
         | None -> None
         | Some bound ->
             match moveMachine slot.Config child with
-            | Some grant when hvShareBootMedia boot.Media child ->
-                shared <- child
-                Some (boot, grant, bound)
-            | _ -> None
+            | Some grant ->
+                // Transferable: the VMM binds the route to its vsock worker. A failed
+                // transfer fails the spawn; it never starts a VM without documents.
+                let route =
+                    match documents with
+                    | None -> Some None
+                    | Some worker -> Option.map Some (CapRpc.tryWireClient worker child true)
+                match route with
+                | Some wired when hvShareBootMedia boot.Media child ->
+                    shared <- child
+                    Some (boot, grant, wired, bound)
+                | _ -> None
+            | None -> None
     let identity =
-        if not peer.Connected then 0L<procidentity>
+        if not allowed || not peer.Connected then 0L<procidentity>
         else spawnWithEndpointWiring "hv-vmm" 0 (heapSize 1048576L<bytes>) 0L<bytes> wire runMachine
     if identity = 0L<procidentity> then
         if shared <> 0L<procidentity> then hvReclaimBootMedia boot.Media shared
@@ -186,7 +288,7 @@ type Instance = private Instance of Slot
 
 let startInstance boot machine =
     let slot = { Config = machine; State = vmCreated; Faulted = false; Owner = None }
-    slot.State <- startMachine boot slot
+    slot.State <- startMachine boot slot false None
     if slot.State = vmRunning then Some (Instance slot)
     else
         retireSlot slot |> ignore
@@ -210,7 +312,7 @@ let private consolePlacement (boot: HvBootInput) =
 // Exactly the profile hvConsoleBoot builds. Anything that selects a bridge, an
 // agent, a test device or another display belongs to a different launch path.
 let private consoleProfile (boot: HvBootInput) =
-    boot.Mode = 2 && boot.PciProfile && not (hvLinuxTransport boot) &&
+    boot.Mode = 2 && boot.PciProfile && not (hvLinuxTransport boot) && not boot.ComponentExchange &&
     boot.LinuxKind = ComponentLinux && not boot.LinuxSession && not boot.LinuxX11 &&
     boot.CpuCount >= 1 && boot.CpuCount <= 8 && boot.MaxBoots >= 1 && boot.Repeats = 1 &&
     boot.Managed = 0 && not boot.ManagedLifecycle && not boot.BridgeXhci && not boot.Viommu &&
@@ -235,7 +337,7 @@ let startConsole (boot: HvBootInput) (lease: HvDiskLease option) (graphics: GpuP
               Disk = Option.map hvDiskForChild lease; Network = ndNoPort
               Graphics = graphics; Agent = None }
         let slot = { Config = machine; State = vmCreated; Faulted = false; Owner = None }
-        slot.State <- startMachine boot slot
+        slot.State <- startMachine boot slot false None
         if slot.State = vmRunning then Ok (Instance slot)
         else Error (retireSlot slot)
 
@@ -265,9 +367,11 @@ let consoleState (Instance slot) : int =
 // A desktop owns one launch, not a management domain. Use the same
 // controlled worker and retirement fence, including for a private RAM
 // disk. In particular, never drain unrelated live applications' pools.
-let desktop boot machine cancel (exchange: (VmLink * (unit -> unit)) option) =
+// documents is the trusted supervisor's Powerbox client route, accepted only
+// with a ComponentExchange boot. It is consumed; teardown stays with its creator.
+let desktop (boot: HvBootInput) machine cancel (exchange: (VmLink * (unit -> unit)) option) (documents: CapRpc.Worker option) =
     let slot = { Config = machine; State = vmCreated; Faulted = false; Owner = None }
-    slot.State <- startMachine boot slot
+    slot.State <- startMachine boot slot boot.ComponentExchange documents
     let mutable healthy = slot.State = vmRunning
     match slot.Owner with
     | Some owner when healthy ->
@@ -298,6 +402,8 @@ let desktop boot machine cancel (exchange: (VmLink * (unit -> unit)) option) =
                 healthy <- state = vmExited
                 if state = vmExited || state = vmRetiredFailed then slot.State <- vmStopped
     | _ -> ()
+    // Closes a route that was refused before it moved, and nothing otherwise.
+    Option.iter (fun worker -> CapRpc.release (CapRpc.remote worker) |> ignore) documents
     retireSlot slot && healthy
 
 let private manage (domain: Domain) (server: VmServer) =
@@ -330,7 +436,7 @@ let private manage (domain: Domain) (server: VmServer) =
         elif inactive slot then vmDenied
         elif op = vmDestroy then release slot
         elif op = vmStartSlot && slot.State = vmCreated then
-            let result = startMachine domain.Boot slot
+            let result = startMachine domain.Boot slot false None
             slot.State <- result
             if result = vmFailed && Option.isNone slot.Owner then release slot |> ignore
             result

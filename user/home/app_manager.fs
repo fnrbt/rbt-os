@@ -335,7 +335,9 @@ let private submitLaunch queued (c: Client) (profileId: string) (handedWindow: G
                 gpuClosePort handedWindow
                 false
             else
-                let moved = gpuMovePort handedWindow c.Provider
+                // The launch record carries only the three window tickets, so a paste endpoint pair must not travel with the port.
+                let graphicsOnly = gpuWithoutPaste handedWindow
+                let moved = gpuMovePort graphicsOnly c.Provider
                 if not (gpuPortAvailable moved) then
                     msgRelease m
                     false

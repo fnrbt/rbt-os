@@ -1,0 +1,540 @@
+// The native editor and its trusted choosers, driven as a host drives them:
+// keys, pointer, focus, resize and presented frames in; pixels and file bytes out.
+// Files live in memory providers. Run from the repository root:
+//   dotnet fsi --exec user/apps/test_powerbox_editor.fsx [existing-private-output-directory]
+#load "../../../rbt-compiler/stdlib/Text.fs"
+#load "../../../rbt-wisp/editor/Rope.fs"
+#load "../../../rbt-wisp/editor/Editing.fs"
+#load "../../../rbt-wisp/editor/KeyMap.fs"
+#load "../../lib/graphics/font.fs"
+#load "../../lib/graphics/app_canvas.fs"
+#load "EditorHistory.fs"
+#load "EditorApp.fs"
+#load "../../lib/storage/VfsScope.fs"
+#load "../../lib/protocols/Powerbox.fs"
+#load "../../services/storage/PowerboxService.fs"
+#load "../../lib/protocols/Paste.fs"
+#load "../packages/OpenWith.fs"
+#load "PowerboxChooser.fs"
+#load "PowerboxEditor.fs"
+#load "../packages/OpenWithNative.fs"
+#load "OpenWithView.fs"
+#load "PasteView.fs"
+#load "NativeSession.fs"
+
+open System
+open System.IO
+open System.Text
+
+// ---- Output directory ---------------------------------------------------------
+
+let output =
+    match List.ofArray fsi.CommandLineArgs with
+    | [] | [ _ ] -> None
+    | [ _; path ] ->
+        let full = Path.TrimEndingDirectorySeparator (Path.GetFullPath path)
+        let checkout = Path.GetFullPath (Path.Combine (__SOURCE_DIRECTORY__, "..", ".."))
+        if not (Directory.Exists full) then failwithf "no such directory: %s" full
+        if (full + "/").StartsWith (checkout + "/", StringComparison.Ordinal) then
+            failwith "the output directory must be outside the checkout"
+        Some full
+    | _ -> failwith "expected at most one output directory"
+
+// ---- Window -------------------------------------------------------------------
+
+let keyEsc = 1
+let keyTab = 15
+let keyE = 18
+let keyO = 24
+let keyEnter = 28
+let keyS = 31
+let keyDown = 108
+let ctrl = 1
+let ctrlShift = 3
+
+let selectedRow = 0x24506A
+
+type Ink = { X: int; Y: int; Color: int; Words: string }
+
+/// One native window, its last painted frame and the text legible in it.
+type Window(name: string, session: NativeSession.State, width: int, height: int) =
+    let mutable w = width
+    let mutable h = height
+    let mutable pixels: int[] = [||]
+    let mutable inks: Ink[] = [||]
+
+    let lit (c: char) row col = (Font.fontGlyphs.[(int c &&& 127) * 16 + row] &&& (0x80 >>> col)) <> 0
+
+    // Text counts only if its glyphs survived everything painted afterwards. A
+    // caret may cover two columns of one character, so allow some loss.
+    let legible (ink: Ink) =
+        let mutable strokes = 0
+        let mutable kept = 0
+        let mutable gaps = 0
+        let mutable filled = 0
+        for i = 0 to ink.Words.Length - 1 do
+            for row = 0 to 15 do
+                for col = 0 to 7 do
+                    let x = ink.X + i * 8 + col
+                    let y = ink.Y + row
+                    let same = x >= 0 && x < w && y >= 0 && y < h && pixels.[y * w + x] = ink.Color
+                    if lit ink.Words.[i] row col then
+                        strokes <- strokes + 1
+                        if same then kept <- kept + 1
+                    else
+                        gaps <- gaps + 1
+                        if same then filled <- filled + 1
+        strokes > 0 && kept * 10 >= strokes * 6 && filled * 2 < gaps
+
+    member _.Width = w
+    member _.Height = h
+    member _.Pixels = pixels
+    member _.Pixel x y = pixels.[y * w + x]
+    member _.Inks = inks
+
+    /// Paint a frame which has not reached the screen yet.
+    member _.Paint () =
+        let frame = Array.create (w * h) -1
+        let drawn = ResizeArray<Ink>()
+        let fill x y width height color =
+            for py = max 0 y to min h (y + height) - 1 do
+                for px = max 0 x to min w (x + width) - 1 do
+                    frame.[py * w + px] <- color &&& 0xFFFFFF
+        let text x y color (words: string) =
+            drawn.Add { X = x; Y = y; Color = color &&& 0xFFFFFF; Words = words }
+            for i = 0 to words.Length - 1 do
+                for row = 0 to 15 do
+                    for col = 0 to 7 do
+                        if lit words.[i] row col then fill (x + i * 8 + col) (y + row) 1 1 color
+        let canvas: AppCanvas.Canvas = { Width = w; Height = h; Fill = fill; Text = text }
+        NativeSession.paint session canvas
+        if Array.contains -1 frame then failwithf "%s: part of the frame was not painted" name
+        pixels <- frame
+        inks <- drawn.ToArray () |> Array.filter legible
+
+    member this.Show () =
+        this.Paint ()
+        NativeSession.presented session
+
+    /// The host polls between frames. Waiting for a user may poll forever.
+    member _.Pump () =
+        for _ in 1 .. 4 do
+            if NativeSession.polling session then NativeSession.tick session |> ignore
+
+    member this.Settle () =
+        this.Pump ()
+        this.Show ()
+
+    member _.Send code value mods = NativeSession.key session code value mods |> ignore
+
+    /// Press and release with no frame in between or after.
+    member this.Strike code mods =
+        this.Send code 1 mods
+        this.Send code 0 mods
+
+    member this.Tap code mods =
+        this.Strike code mods
+        this.Settle ()
+
+    member _.Point x y down = NativeSession.pointer session x y down |> ignore
+
+    member _.Focus on = NativeSession.focus session on |> ignore
+
+    member _.Resize width height =
+        w <- width
+        h <- height
+        NativeSession.resize session
+
+    member _.Close () = NativeSession.close session
+
+    member _.Has words = inks |> Array.exists (fun ink -> ink.Words = words)
+    member _.Mentions (part: string) = inks |> Array.exists (fun ink -> ink.Words.Contains part)
+
+    member _.Fail (reason: string) : unit =
+        let seen = inks |> Array.map (fun ink -> sprintf "  %4d,%-4d %s" ink.X ink.Y ink.Words)
+        failwithf "%s: %s\nlegible text:\n%s" name reason (String.Join ("\n", seen))
+
+    member this.Check reason ok = if not ok then this.Fail reason
+    member this.Expect words = this.Check (sprintf "expected %A" words) (this.Has words)
+    member this.Refuse words = this.Check (sprintf "unexpected %A" words) (not (this.Has words))
+
+    /// The topmost text with exactly these words.
+    member this.Find words =
+        this.Expect words
+        inks |> Array.findBack (fun ink -> ink.Words = words)
+
+    member this.Click words =
+        let ink = this.Find words
+        this.Point (ink.X + 4) (ink.Y + 8) false
+        this.Point (ink.X + 4) (ink.Y + 8) true
+        this.Point (ink.X + 4) (ink.Y + 8) false
+        this.Settle ()
+
+    member this.Type (words: string) =
+        for c in words do
+            let row (keys: string) first =
+                let i = keys.IndexOf c
+                if i < 0 then None else Some (first + i)
+            match List.tryPick id [ row "qwertyuiop" 16; row "asdfghjkl" 30; row "zxcvbnm,." 44 ] with
+            | Some code -> this.Tap code 0
+            | None -> failwithf "no key for %A" c
+
+    // ---- The powerbox chooser
+
+    member _.Asking = inks |> Array.exists (fun ink -> ink.Words = "Requested by F# editor")
+
+    member this.ExpectChooser title =
+        this.Check "the chooser is not showing" this.Asking
+        this.Expect title
+
+    member this.ExpectNoChooser () = this.Check "the chooser is still showing" (not this.Asking)
+
+    /// Choose a file by its rendered row, then approve with a new Enter.
+    member this.Grant file =
+        this.Click file
+        this.Expect ("/" + file)
+        this.Tap keyEnter 0
+        this.ExpectNoChooser ()
+
+    /// Name a destination and press Enter once.
+    member this.SaveAs file =
+        this.Tap keyS ctrlShift
+        this.Check "Save as did not ask" this.Asking
+        this.Type file
+        this.Expect ("/" + file)
+        this.Tap keyEnter 0
+
+// ---- Storage ------------------------------------------------------------------
+
+let expectOk what result =
+    match result with
+    | VfsScope.Ok value -> value
+    | VfsScope.Err (e: VfsScope.ScopeError) -> failwithf "%s: %A" what e
+
+/// One provider and a desktop offering only it. Audit is the test's own grant,
+/// for concurrent writes and for reading the result after a revocation.
+type Source =
+    { Desktop: PowerboxService.Desktop
+      Grant: VfsScope.Grant
+      Audit: VfsScope.Grant }
+
+let write source file (text: string) =
+    VfsScope.write source.Audit file (Encoding.ASCII.GetBytes text) |> expectOk ("write " + file)
+
+let expectBytes source file (expected: string) =
+    let actual = VfsScope.read source.Audit file |> expectOk ("read " + file) |> Encoding.ASCII.GetString
+    if actual <> expected then failwithf "%s holds %A, expected %A" file actual expected
+
+let expectFiles source (expected: string list) =
+    let actual = VfsScope.list source.Audit "" |> expectOk "list" |> Array.map (fun e -> e.Name) |> Array.sort
+    if List.ofArray actual <> List.sort expected then failwithf "files are %A, expected %A" actual expected
+
+let createSource label file text =
+    let provider = VfsScope.createMemProvider ()
+    let issue holder =
+        VfsScope.issueRootGrant provider holder "" VfsScope.ReadWrite 1048576L 32 |> expectOk "root grant"
+    let grant = issue 7L
+    let source = { Desktop = PowerboxService.create [| (label, grant) |]; Grant = grant; Audit = issue 8L }
+    write source file text
+    source
+
+let start (window: Window) =
+    window.Focus true
+    window.Settle ()
+    window
+
+let openEditor name source =
+    let host = PowerboxService.localHost source.Desktop "F# editor"
+    start (Window (name, NativeSession.create (Some host) None, 640, 400))
+
+let finish (window: Window) source =
+    window.Close ()
+    PowerboxService.shutdown source.Desktop
+
+// ---- Pictures -----------------------------------------------------------------
+
+let checksum (pixels: int[]) =
+    let mutable hash = 2166136261u
+    for pixel in pixels do
+        for shift in [ 16; 8; 0 ] do
+            hash <- (hash ^^^ uint32 ((pixel >>> shift) &&& 255)) * 16777619u
+    hash
+
+let pictures = ResizeArray<string * uint32>()
+
+let picture name (window: Window) =
+    let pixels = window.Pixels
+    let colors = (Array.distinct pixels).Length
+    let sum = checksum pixels
+    if colors < 6 then failwithf "%s: only %d colors" name colors
+    for (other, previous) in pictures do
+        if previous = sum then failwithf "%s looks exactly like %s" name other
+    pictures.Add ((name, sum))
+    printfn "%-12s %dx%d, %d colors, %08x" name window.Width window.Height colors sum
+    match output with
+    | None -> ()
+    | Some directory ->
+        let header = Encoding.ASCII.GetBytes (sprintf "P6\n%d %d\n255\n" window.Width window.Height)
+        let body = pixels |> Array.collect (fun p -> [| byte (p >>> 16); byte (p >>> 8); byte p |])
+        File.WriteAllBytes (Path.Combine (directory, name + ".ppm"), Array.append header body)
+
+// ---- Two authorities at once, and what counts as consent ----------------------
+
+let north = createSource "North archive" "memo.txt" "north original"
+let south = createSource "South archive" "memo.txt" "south original"
+let a = openEditor "north" north
+let b = openEditor "south" south
+
+a.Expect "No file"
+a.Tap keyE ctrl
+b.Tap keyE ctrl
+for (window, own, other) in [ (a, "North", "South"); (b, "South", "North") ] do
+    window.ExpectChooser "Edit document"
+    window.Expect ("Source 1 of 1: " + own + " archive")
+    window.Expect "memo.txt"
+    window.Check "another desktop's source is visible" (not (window.Mentions other))
+
+let stillAsking reason =
+    a.Settle ()
+    a.Check (reason + " answered the chooser") a.Asking
+    a.Refuse "north original"
+
+// The row was selected, but no frame has shown that.
+a.Strike keyDown 0
+a.Strike keyEnter 0
+stillAsking "Enter before painting"
+
+// Painted, but not yet on screen.
+a.Strike keyDown 0
+a.Pump ()
+a.Paint ()
+a.Strike keyEnter 0
+stillAsking "Enter before presentation"
+
+a.Strike keyDown 0
+a.Pump ()
+a.Paint ()
+let early = a.Find "Allow editing"
+a.Point (early.X + 4) (early.Y + 8) false
+a.Point (early.X + 4) (early.Y + 8) true
+a.Point (early.X + 4) (early.Y + 8) false
+stillAsking "a click before presentation"
+
+a.Tap keyDown 0
+a.Send keyEnter 2 0
+a.Send keyEnter 0 0
+stillAsking "a repeated Enter"
+
+// A new size invalidates the frame the user saw.
+a.Tap keyDown 0
+a.Resize 720 440
+a.Strike keyEnter 0
+stillAsking "Enter after a resize"
+
+a.Tap keyDown 0
+a.Expect "/memo.txt"
+let row = a.Find "memo.txt"
+a.Check "the selected row is not highlighted" (a.Pixel (row.X - 4) row.Y = selectedRow)
+picture "chooser" a
+
+let waiting = checksum b.Pixels
+a.Tap keyEnter 0
+a.ExpectNoChooser ()
+a.Expect "north original"
+a.Expect "Editing"
+b.Settle ()
+b.ExpectChooser "Edit document"
+b.Check "approval in one window changed another" (checksum b.Pixels = waiting)
+
+// Losing focus withdraws the request, and returning does not revive it.
+b.Focus false
+b.Settle ()
+b.ExpectNoChooser ()
+b.Focus true
+b.Settle ()
+b.ExpectNoChooser ()
+b.Expect "No file"
+b.Refuse "south original"
+
+// The very first press works, with no motion or release before it.
+b.Tap keyE ctrl
+let first = b.Find "memo.txt"
+b.Check "a row began selected" (b.Pixel (first.X - 4) first.Y <> selectedRow)
+b.Point (first.X + 4) (first.Y + 8) true
+b.Settle ()
+b.Check "the first click did not select" (b.Pixel (first.X - 4) first.Y = selectedRow)
+b.Point (first.X + 4) (first.Y + 8) false
+b.Click "Allow editing"
+b.ExpectNoChooser ()
+b.Expect "south original"
+b.Refuse "north original"
+
+// ---- Edit, cancel, save and Open With -----------------------------------------
+
+a.Type "a"
+a.Expect "anorth original"
+a.Expect "Editing*"
+expectBytes north "memo.txt" "north original"
+
+a.Tap keyE ctrl
+a.ExpectChooser "Edit document"
+a.Tap keyEsc 0
+a.ExpectNoChooser ()
+a.Expect "anorth original"
+a.Expect "Editing*"
+
+a.Tap keyO ctrlShift
+a.Refuse "Text viewer"
+a.Expect "anorth original"
+a.Expect "Editing*"
+expectBytes north "memo.txt" "north original"
+
+a.Tap keyS ctrl
+a.Expect "Saved"
+a.Expect "Editing"
+expectBytes north "memo.txt" "anorth original"
+picture "saved" a
+
+a.Tap keyO ctrlShift
+a.Expect "Open with"
+a.Expect "Text viewer"
+picture "open-with" a
+a.Tap keyEsc 0
+a.Refuse "Text viewer"
+a.Expect "anorth original"
+
+a.Tap keyO ctrlShift
+a.Click "Text viewer"
+a.Tap keyEnter 0
+a.Expect "Esc Back"
+a.Expect "Text viewer"
+a.Check "the viewer does not show the document" (a.Mentions "north original")
+a.Tap keyEsc 0
+a.Refuse "Esc Back"
+a.Expect "anorth original"
+a.Expect "Editing"
+expectBytes north "memo.txt" "anorth original"
+
+// ---- Conflict, Save as and recovery -------------------------------------------
+
+// Same length, so only the revision tells the two apart.
+let concurrent = "anorth ORIGINAL"
+a.Type "b"
+write north "memo.txt" concurrent
+for _ in 1 .. 2 do
+    a.Tap keyS ctrl
+    a.Check "the conflict is not reported" (a.Mentions "Not saved:")
+    a.Expect "Blocked*"
+    a.Expect "abnorth original"
+    expectBytes north "memo.txt" concurrent
+picture "conflict" a
+
+a.SaveAs "copy.txt"
+a.ExpectNoChooser ()
+a.Expect "abnorth original"
+a.Expect "No file"
+expectBytes north "copy.txt" "abnorth original"
+expectBytes north "memo.txt" concurrent
+
+a.Tap keyE ctrl
+a.Grant "copy.txt"
+a.Expect "abnorth original"
+a.Type "c"
+a.Tap keyS ctrl
+a.Expect "Saved"
+expectBytes north "copy.txt" "cabnorth original"
+expectBytes north "memo.txt" concurrent
+
+expectFiles north [ "copy.txt"; "memo.txt" ]
+expectFiles south [ "memo.txt" ]
+expectBytes south "memo.txt" "south original"
+finish a north
+finish b south
+
+// ---- Open stays read-only even on a writable grant ----------------------------
+
+let west = createSource "West archive" "notes.txt" "west original"
+let reader = openEditor "read-only" west
+reader.Tap keyO ctrl
+reader.ExpectChooser "Open document"
+reader.Grant "notes.txt"
+reader.Expect "west original"
+reader.Expect "Read-only"
+reader.Type "a"
+reader.Expect "awest original"
+reader.Expect "Read-only*"
+reader.Tap keyS ctrl
+reader.Expect "awest original"
+reader.Expect "Read-only*"
+reader.ExpectNoChooser ()
+expectBytes west "notes.txt" "west original"
+picture "read-only" reader
+reader.SaveAs "copy.txt"
+reader.ExpectNoChooser ()
+expectBytes west "copy.txt" "awest original"
+expectBytes west "notes.txt" "west original"
+finish reader west
+
+// ---- Replacing a file replaces only what the warning described ----------------
+
+let vault = createSource "Vault" "target.txt" "old version"
+let writer = openEditor "replace" vault
+writer.Type "ab"
+writer.SaveAs "target.txt"
+writer.Expect "Replace the existing file?"
+expectBytes vault "target.txt" "old version"
+picture "replace" writer
+
+// The Enter which opened the warning may still be held.
+writer.Send keyEnter 2 0
+writer.Settle ()
+writer.Expect "Replace the existing file?"
+expectBytes vault "target.txt" "old version"
+
+write vault "target.txt" "new version"
+writer.Tap keyTab 0
+writer.Tap keyEnter 0
+writer.ExpectNoChooser ()
+writer.Check "the stale replacement is not reported" (writer.Mentions "Not saved:")
+writer.Expect "ab"
+writer.Expect "No file*"
+expectBytes vault "target.txt" "new version"
+
+// Asking again describes the new file, so the same approval now succeeds.
+writer.SaveAs "target.txt"
+writer.Expect "Replace the existing file?"
+writer.Click "Replace file"
+writer.ExpectNoChooser ()
+writer.Expect "ab"
+expectBytes vault "target.txt" "ab"
+expectFiles vault [ "target.txt" ]
+finish writer vault
+
+// ---- Revocation ---------------------------------------------------------------
+
+let east = createSource "East archive" "memo.txt" "east original"
+let revoked = openEditor "revoked" east
+revoked.Tap keyE ctrl
+revoked.Grant "memo.txt"
+revoked.Type "a"
+VfsScope.revoke east.Grant
+revoked.Tap keyS ctrl
+revoked.Check "the revocation is not reported" (revoked.Mentions "Not saved:")
+revoked.Expect "aeast original"
+expectBytes east "memo.txt" "east original"
+expectFiles east [ "memo.txt" ]
+finish revoked east
+
+// ---- Without a powerbox -------------------------------------------------------
+
+let plain = start (Window ("default", NativeSession.create None None, 640, 400))
+let untouched = checksum plain.Pixels
+plain.Type "a"
+plain.Check "typing changed nothing" (checksum plain.Pixels <> untouched)
+for (code, mods) in [ (keyO, ctrl); (keyE, ctrl); (keyS, ctrl); (keyS, ctrlShift); (keyO, ctrlShift) ] do
+    plain.Tap code mods
+    plain.ExpectNoChooser ()
+    plain.Refuse "Text viewer"
+plain.Close ()
+
+printfn "PASS: powerbox editor consent, isolation, save, conflict, replacement, revocation and Open With"

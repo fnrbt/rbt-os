@@ -128,6 +128,112 @@ let write (volume: Volume) (name: string) (bytes: byte[]) : bool =
                     off <- off + span
             put volume name n h
 
+// One document frame to the VFS process `service` and back. None after the
+// send means the outcome is unknown: the change may have been committed.
+let private exchangeDocuments (volume: Volume) (service: int) (request: byte[]) : byte[] option =
+    let n = request.Length
+    let h = if n = 0 || n > MountedDocuments.maxFrame then 0 else bufAlloc n
+    let m = if h = 0 then 0 else msgAlloc fsDocumentsBytes
+    let sent =
+        if m = 0 || not (fsBufWrite h request) then false
+        else
+            ringSetReader volume.Reply
+            msgWriteI32 m 0 FS_DOCUMENTS
+            msgWriteI32 m 4 0
+            msgWriteI32 m 8 h
+            msgWriteI32 m 12 n
+            msgWriteI32 m 16 0
+            msgWriteI32 m 20 (ringReaderSerial volume.Reply)
+            fsTrySendBufTo volume.Request service m h = 1
+    if not sent then
+        if m <> 0 then msgRelease m
+        if h <> 0 then bufRelease h
+        None
+    else
+        let r = fsAwaitReply volume.Reply service
+        if r <= 0 then None
+        else
+            let answered = msgSize r = fsDocumentsBytes && msgReadI32 r 0 = 1
+            let length = if answered then msgReadI32 r 4 else 0
+            let out = if answered then msgReadI32 r 8 else 0
+            msgRelease r
+            if out = 0 || bufTakeFrom out service <> 1 then None
+            else
+                let whole =
+                    bufRefs out = 1 && length > 0 && length <= MountedDocuments.maxFrame && bufLen out = length
+                let reply = if whole then fsBufRead out length else None
+                bufRelease out
+                reply
+
+// None unless `service` is alive and still the process reading the connection.
+let private connectDocuments (volume: Volume) (service: int) (prefix: string) : VfsScope.Grant option =
+    if service <= 0 || ringReaderSerial volume.Request <> service || procSerialAlive service <> 1 then None
+    else MountedDocuments.connect (fun request -> exchangeDocuments volume service request) prefix
+
+// The volume must stay with the calling process for the grant's lifetime. The
+// grant is pinned to the VFS process serving it now: after a restart every
+// call fails, because the document state it refers to is gone.
+let documents (volume: Volume) (prefix: string) : VfsScope.Grant option =
+    connectDocuments volume (ringReaderSerial volume.Request) prefix
+
+// One environment's documents, for a worker that must not reach the volume.
+// Only words, so it can cross heaps. VFS refuses anything but document frames
+// on this connection, and Service pins the VFS process that issued it.
+[<Struct>]
+type DocumentSource =
+    private { SourceRequest: int
+              SourceReply: int
+              Environment: int
+              Service: int }
+
+let private environmentPrefix index =
+    if index = 0 then Some ""
+    elif index = 1 then Some "inner-"
+    elif index = 2 then Some "inner-inner-"
+    else None
+
+let private environmentIndex (prefix: string) =
+    if prefix = "" then 0
+    elif prefix = "inner-" then 1
+    elif prefix = "inner-inner-" then 2
+    else -1
+
+// Trusted composer only, once per environment: a VFS process has just three
+// document-only connections and never takes one back. Connecting here binds
+// the connection to this prefix and its current token before a worker sees it.
+let delegateDocuments (volume: Volume) (prefix: string) : DocumentSource option =
+    let environment = environmentIndex prefix
+    let service = ringReaderSerial volume.Request
+    if environment < 0 || service <= 0 || procSerialAlive service <> 1 then None
+    else
+        let struct (req, reply) = vfsConnectDocuments volume.Request volume.Reply
+        match connection req reply with
+        | None -> None
+        | Some lane ->
+            match connectDocuments lane service prefix with
+            | None -> None
+            | Some grant ->
+                VfsScope.revoke grant
+                Some { SourceRequest = req; SourceReply = reply; Environment = environment; Service = service }
+
+// Called in the worker, whose predecessor on this source must have retired.
+// Empty when VFS has restarted or the environment no longer has its grant.
+let openDocuments (source: DocumentSource) : (string * VfsScope.Grant)[] =
+    match environmentPrefix source.Environment with
+    | Some prefix when source.Service > 0 && ringReaderSerial source.SourceRequest = source.Service ->
+        // A predecessor may have exited without reading its last reply. Take
+        // the lane over first, so that VFS sends no more of them, then drop it.
+        ringSetReader source.SourceReply
+        let mutable stale = trySync (Recv source.SourceReply)
+        while stale > 0 do
+            msgRelease stale
+            stale <- trySync (Recv source.SourceReply)
+        let lane = { Request = source.SourceRequest; Reply = source.SourceReply }
+        match connectDocuments lane source.Service prefix with
+        | Some grant -> [| ("Documents", grant) |]
+        | None -> [||]
+    | _ -> [||]
+
 // Only the trusted boot provider calls this, before opening any application
 // routes. Publish the exact bytes checked by the loader; never accept a
 // package or a target name from a client.

@@ -73,27 +73,29 @@ let private objectStore volume name initial limit =
             | _ -> Error badType)
     |]
 
-// Both grants come from the launching environment. Neither service can
-// reach the composer's private catalog or discover a different document.
-let private exchangeHost (channel, (document, clipboard)) =
+// The launching environment explicitly grants one fixed document. The service
+// cannot reach the composer's private catalog or discover a different one.
+let private exchangeHost (channel, document: byte[]) =
     bufCapStrict ()
-    let doc = objectStore None "" document 65536
-    let clip = objectStore None "" clipboard 65536
-    let names = match document, clipboard with
-                | Some _, Some _ -> [| "document"; "clipboard" |]
-                | Some _, None -> [| "document" |]
-                | None, Some _ -> [| "clipboard" |]
-                | _ -> [||]
-    serve channel (environment names (fun name ->
-        if name = "document" && document.IsSome then doc
-        elif name = "clipboard" && clipboard.IsSome then clip
-        else Error denied))
+    let doc = objectStore None "" (Some document) 65536
+    serve channel (environment [| "document" |] (fun name ->
+        if name = "document" then doc else Error denied))
 
-let exchange document clipboard =
-    spawn "exchange" 0 (heapSize 2097152L<bytes>) 131072L<bytes>
-        (fun _ -> Some (document, clipboard)) ignore exchangeHost
+// Without a granted document there is no exchange at all, never an empty
+// document or an environment without roles. Clipboard data has no route here.
+let exchange (document: byte[] option) : Worker option =
+    match document with
+    | None -> None
+    | Some data ->
+        spawn "exchange" 0 (heapSize 2097152L<bytes>) 131072L<bytes>
+            (fun _ -> Some data) ignore exchangeHost
 
-let private storeHost (channel, (volume, name, role, allowed)) =
+// Only the durable scratch document may also host the powerbox, whose RPC
+// staging needs room beside the document itself.
+let private storeHeap name allowed durable =
+    heapSize (if name = "scratch" && allowed && durable then 4194304L<bytes> else 2097152L<bytes>)
+
+let private storeHost (channel, (volume, prefix, name, role, allowed)) =
     bufCapStrict ()
     let store = objectStore volume name None (if role = "document" then AppCanvas.documentBytes else 65536)
     // A delegated document route remains checked even after resolve().
@@ -116,18 +118,43 @@ let private storeHost (channel, (volume, name, role, allowed)) =
             | "download" -> download
             | _ -> Error denied))
     else
-        let names = if allowed then [| role |] else [||]
-        serve channel (environment names (fun key -> if allowed && key = role then checkedStore else Error denied))
+        // Opt-in: documents returns a grant only for a provisioned, unrevoked
+        // namespace. The grant itself never leaves this process.
+        let scoped =
+            match volume with
+            | Some v when allowed && role = "document" && name = "scratch" -> RootVolume.documents v prefix
+            | _ -> None
+        let names =
+            if not allowed then [||]
+            elif scoped.IsSome then [| role; "PowerboxHost/1" |]
+            else [| role |]
+        serve channel (environment names (fun key ->
+            if allowed && key = role then checkedStore
+            elif key = "PowerboxHost/1" then
+                match scoped with
+                | Some documents -> PowerboxRpc.hostService [| ("Documents", documents) |] "F# editor"
+                | None -> Error denied
+            else Error denied))
+        Option.iter VfsScope.revoke scoped
 
 let private store root memory name role allowed =
     let volume = if memory || not allowed then None else Some (fork root)
-    spawn "object-store" 0 (heapSize 2097152L<bytes>) 131072L<bytes>
-        (fun _ -> Some (volume, name, role, allowed)) ignore storeHost |> required
+    spawn "object-store" 0 (storeHeap name allowed volume.IsSome) 131072L<bytes>
+        (fun _ -> Some (volume, "", name, role, allowed)) ignore storeHost |> required
+
+// Withdraw an active powerbox opt-in. An absent or malformed token already
+// grants nothing and is left exactly as found.
+let private revokePowerbox volume prefix =
+    match RootVolume.read volume (prefix + "powerbox") with
+    | Some token when token.Length = 2 && token.[0] = 1uy && token.[1] = 1uy ->
+        RootVolume.write volume (prefix + "powerbox") [| 1uy; 0uy |]
+    | _ -> true
 
 // Only provisioning gives the editor a durable document ID. Missing,
 // malformed or revoked tokens never create authority during restoration.
 let private restoreDocument root revoke =
     if revoke && not (RootVolume.write root "grants" [| 1uy; 0uy |]) then failwith "document revoke"
+    if revoke && not (revokePowerbox root "") then failwith "powerbox revoke"
     let allowed =
         match RootVolume.read root "grants" with
         | None -> false
@@ -145,7 +172,18 @@ type private Namespace =
       Image: RootVolume.Volume
       Copy: RootVolume.Volume
       Profile: RootVolume.Volume
-      Pdf: RootVolume.Volume }
+      Pdf: RootVolume.Volume
+      // Outermost scope only: the delegated source and the boot-authenticated
+      // component it serves. Nested scopes always hold None.
+      Powerbox: (RootVolume.DocumentSource * string) option }
+
+// Opens the delegated documents in its own process and serves only choices
+// from them. No live source means a denied object, never another folder.
+let private powerboxHost (channel, (source, label)) =
+    bufCapStrict ()
+    let sources : (string * VfsScope.Grant)[] = RootVolume.openDocuments source
+    serve channel (if sources.Length = 0 then Error denied else PowerboxRpc.hostService sources label)
+    for entry in sources do VfsScope.revoke (snd entry)
 
 let rec private serveInstallations (channel, scopes: Namespace list) =
     bufCapStrict ()
@@ -159,7 +197,9 @@ let rec private serveInstallations (channel, scopes: Namespace list) =
         match RootVolume.readBuffer scope.Catalog names.[3] with
         | None -> false
         | Some h -> bufRelease h; true
-    let writers : Worker option[] = Array.create (names.Length + 1) None
+    // After the stores: one slot for the child, one for the powerbox.
+    let powerboxSlot = names.Length + 1
+    let writers : Worker option[] = Array.create (names.Length + 2) None
     let start i worker =
         match worker with
         | Some w ->
@@ -179,8 +219,9 @@ let rec private serveInstallations (channel, scopes: Namespace list) =
             else
                 let role = if i = 0 || i = 3 then "document" elif i = 6 then "browser" else "storage"
                 let allowed = i <> 0 || document
-                let wire _ = Some ((if allowed then volumes.[i] else None), names.[i], role, allowed)
-                spawn "object-store" 0 (heapSize 2097152L<bytes>) 131072L<bytes> wire ignore storeHost |> start i
+                let volume = if allowed then volumes.[i] else None
+                let wire _ = Some (volume, scope.Prefix, names.[i], role, allowed)
+                spawn "object-store" 0 (storeHeap names.[i] allowed volume.IsSome) 131072L<bytes> wire ignore storeHost |> start i
         | _ -> Error denied
     let child _ =
         match List.tail scopes with
@@ -189,6 +230,16 @@ let rec private serveInstallations (channel, scopes: Namespace list) =
         | remaining ->
             spawn "installations" 0 (heapSize 2097152L<bytes>) 131072L<bytes>
                 (fun _ -> Some remaining) ignore serveInstallations |> start names.Length
+    // The source's connection is single-client, so a new host must wait until
+    // the previous one has retired.
+    let powerbox _ =
+        match scope.Powerbox with
+        | Some (source, label) when document ->
+            if busy powerboxSlot then Error exhausted
+            else
+                spawn "powerbox-host" 0 (heapSize 4194304L<bytes>) 131072L<bytes>
+                    (fun _ -> Some (source, label)) ignore powerboxHost |> start powerboxSlot
+        | _ -> Error denied
     let catalog = objectStore (Some scope.Catalog) (scope.Prefix + "installations") None 65536
     let modules = Array.create 2 None
     let resolve index =
@@ -240,9 +291,12 @@ let rec private serveInstallations (channel, scopes: Namespace list) =
             | _ -> Error unknown
         | Word 2L when document ->
             if not (RootVolume.write scope.Catalog "grants" [| 1uy; 0uy |]) then Error closed
-            else document <- false; Word 2L
+            else
+                // The document token alone already ends both authorities.
+                document <- false
+                if revokePowerbox scope.Catalog scope.Prefix then Word 2L else Error closed
         | _ -> Error denied
-    serve channel (service "Installations/1" [|
+    let methods = [|
         methodOf 2 "open" wordKind objectKind openStore
         methodOf 3 "catalog" wordKind objectKind (fun _ -> catalog)
         methodOf 4 "child" emptyKind objectKind child
@@ -250,29 +304,54 @@ let rec private serveInstallations (channel, scopes: Namespace list) =
         methodOf 6 "replace" wordKind wordKind replace
         methodOf 7 "documents" wordKind wordKind documents
         methodOf 8 "compositor" wordKind bytesKind compositor
-    |])
+    |]
+    let offered =
+        if scope.Powerbox.IsSome then Array.append methods [| methodOf 9 "powerbox" emptyKind objectKind powerbox |]
+        else methods
+    serve channel (service "Installations/1" offered)
     for image in modules do Option.iter boxRelease image
     for writer in writers do Option.iter awaitRetirement writer
 
-let private installationHost (channel, (revoke, installResource)) =
+// Shown by the chooser as the requester: 1 to 64 printable ASCII bytes, not
+// starting with a space.
+let private validComponent (label: string) =
+    let n = int (strByteLen label)
+    let mutable valid = n > 0 && n <= 64 && strByteAt label 0 <> 32
+    let mutable i = 0
+    while valid && i < n do
+        let c = strByteAt label i
+        valid <- c >= 32 && c < 127
+        i <- i + 1
+    valid
+
+let private installationHost (channel, (revoke, installResource, authenticatedComponent: string option)) =
     bufCapStrict ()
     let root = mount ()
     if installResource then
         if RootVolume.installResource root CompositImage.validate then putS "[ENV] compositor installed\n"
         else putS "[ENV] compositor install refused\n"
     let document = if restoreDocument root revoke then Some (fork root) else None
+    let powerbox =
+        match authenticatedComponent with
+        | Some label when document.IsSome && validComponent label ->
+            match RootVolume.delegateDocuments root "" with
+            | Some source -> Some (source, label)
+            | None -> None
+        | _ -> None
     // Fork once, not per launch: VFS lanes belong to the mounted volume.
-    let scope prefix catalog grant =
+    let scope prefix catalog grant delegated =
         { Catalog = catalog; Prefix = prefix; Document = grant; Lights = fork root; Image = fork root
-          Copy = fork root; Profile = fork root; Pdf = fork root }
-    serveInstallations (channel, [scope "" root document; scope "inner-" (fork root) None; scope "inner-inner-" (fork root) None])
+          Copy = fork root; Profile = fork root; Pdf = fork root; Powerbox = delegated }
+    serveInstallations (channel, [scope "" root document powerbox; scope "inner-" (fork root) None None
+                                  scope "inner-inner-" (fork root) None None])
 
-let installations revoke installResource =
+// The component name comes from trusted boot configuration, never from a client.
+let installations revoke installResource (authenticatedComponent: string option) : Worker =
     let bytes =
         if installResource then 2L * (int64 CompositImage.maxBytes + 2097152L) * 1L<bytes>
         else 4194304L<bytes>
     spawn "installations" 0 (heapSize bytes) 131072L<bytes>
-        (fun _ -> Some (revoke, installResource)) ignore installationHost |> required
+        (fun _ -> Some (revoke, installResource, authenticatedComponent)) ignore installationHost |> required
 
 let private apps (clients, pages, memory, revoke) =
     let root = mount ()
@@ -698,7 +777,10 @@ let vfsScopeService (scope: VfsScope.Grant) : CapRpc.Value =
         | VfsScope.QuotaExceeded | VfsScope.EntryLimitExceeded -> exhausted
         | VfsScope.InvalidPath | VfsScope.AlreadyExists
         | VfsScope.IsDirectory | VfsScope.NotDirectory
-        | VfsScope.NotEmpty | VfsScope.BackendError -> badType
+        | VfsScope.NotEmpty | VfsScope.BackendError
+        | VfsScope.Unsupported | VfsScope.InvalidRange
+        | VfsScope.Changed | VfsScope.Conflict -> badType
+        | VfsScope.Uncertain | VfsScope.Closed -> closed
     let stat arg =
         match arg with
         | Text path ->

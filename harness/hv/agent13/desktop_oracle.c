@@ -36,8 +36,10 @@ static int clipboard_is(Display *d, Window window, Atom clipboard, Atom utf8, At
 
 int main(int argc, char **argv)
 {
-    int private_file = argc == 3 && !strcmp(argv[2], "--private-file");
-    if ((!private_file && argc != 2) || (strcmp(argv[1], "0") && strcmp(argv[1], "1"))) return 2;
+    // Home grants at most a document, never the clipboard in either direction.
+    int private_file = argc == 3 && !strcmp(argv[2], "--home-private");
+    int home = private_file || (argc == 3 && !strcmp(argv[2], "--home"));
+    if ((!home && argc != 2) || (strcmp(argv[1], "0") && strcmp(argv[1], "1"))) return 2;
     const char *guest = argv[1];
     const char *exchange = "/run/fsc-share/exchange", *readme = "/run/fsc-share/readme";
     char text[64];
@@ -56,30 +58,37 @@ int main(int argc, char **argv)
     Atom clipboard = XInternAtom(d, "CLIPBOARD", False), utf8 = XInternAtom(d, "UTF8_STRING", False);
     Atom property = XInternAtom(d, "_FSC_ORACLE_SELECTION", False);
     Window window = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 1, 1, 0, 0, 0);
-    snprintf(text, sizeof text, "host clipboard λ %s\n", guest);
-    // Without a document grant the seeded guest file predates the first
-    // clipboard import. Wait for that independent host transaction.
+    // The agent writes its private file before it owns CLIPBOARD. Wait for an
+    // owner, then accept only its exact seed: other bytes are never retried.
     tries = 0;
-    while (!clipboard_is(d, window, clipboard, utf8, property, text)) {
-        if (!private_file || ++tries == 300) return 1;
+    while (home && XGetSelectionOwner(d, clipboard) == None) {
+        if (++tries == 300) return 1;
         usleep(100000);
     }
+    snprintf(text, sizeof text, home ? "agent13-guest-%s-clipboard\n" : "host clipboard λ %s\n", guest);
+    if (!clipboard_is(d, window, clipboard, utf8, property, text)) return 1;
+    XSetSelectionOwner(d, clipboard, window, CurrentTime);
+    if (XGetSelectionOwner(d, clipboard) != window) return 1;
     if (private_file) {
         snprintf(text, sizeof text, "agent13-guest-%s-file\n", guest);
         if (!file_is(exchange, text)) return 1;
     }
-    XSetSelectionOwner(d, clipboard, window, CurrentTime);
-    if (XGetSelectionOwner(d, clipboard) != window) return 1;
     int len = snprintf(text, sizeof text, "Linux clipboard π %s\n", guest);
     FILE *file = fopen(exchange, "w");
     if (!file || fprintf(file, "Linux file %s\n", guest) < 0 || fclose(file) != 0) return 1;
     file = fopen("/dev/kmsg", "w");
-    if (!file || fprintf(file, "<6>HV-AGENT-LINUX guest=%s clipboard and directory PASS\n", guest) < 0 || fclose(file) != 0) return 1;
+    if (!file || fprintf(file, home ? "<6>HV-HOME-LINUX guest=%s private clipboard and directory PASS\n"
+                                    : "<6>HV-AGENT-LINUX guest=%s clipboard and directory PASS\n", guest) < 0 ||
+        fclose(file) != 0) return 1;
 
     for (;;) {
         XEvent event;
         XNextEvent(d, &event);
-        if (event.type != SelectionRequest) continue;
+        // Both events can only postdate our ownership: a request is an
+        // ambient export, a clear is an ambient import.
+        if (home && ((event.type == SelectionRequest && event.xselectionrequest.selection == clipboard) ||
+                     (event.type == SelectionClear && event.xselectionclear.selection == clipboard))) return 1;
+        if (home || event.type != SelectionRequest) continue;
         XSelectionRequestEvent r = event.xselectionrequest;
         Atom dest = r.property;
         if (r.selection == clipboard && r.target == utf8 && dest != None)

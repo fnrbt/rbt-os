@@ -61,10 +61,39 @@ type Entry = { Name: byte[]; Info: ObjectInfo }
 /// The default stream has an empty name and the id of its file.
 type StreamInfo = { Name: byte[]; Id: int64; Length: int64 }
 
+/// What a path or a document is about to do: read or write a range of a stream,
+/// given as offset and count, or change a directory. An empty range at 0 only
+/// asks whether that kind of access is shared at all.
+type Access =
+    | ReadData of int64 * int64
+    | WriteData of int64 * int64
+    | ReplaceEntry
+    | CreateEntry
+
 type private Ref = { Held: int64; mutable Count: int }
-// What all views of one root share: its references, and whether version 2 has
-// been read from a committed root. A root never returns to version 1.
-type private RootState = { Refs: ResizeArray<Ref>; mutable Upgraded: bool }
+
+// One observed state of a stream or of a directory entry. The first committed
+// change ends it, and the next observer gets another serial.
+//   stream: Subject is its id, Within the object which owns it, no Spelling
+//   entry:  Subject is the directory, Spelling the folded name
+type private Watch = { Serial: int64; Subject: int64; Within: int64; Spelling: byte[]; mutable Current: bool }
+
+// What all views of one root share: its references, its watches, the access
+// policy of its owner, and whether version 2 has been read from a committed
+// root. A root never returns to version 1. There is at most one watch for each
+// observed stream and existing entry, and serials are never reused.
+type private RootState = {
+    Refs: ResizeArray<Ref>
+    Streams: ResizeArray<Watch>
+    Slots: ResizeArray<Watch>
+    mutable LastSerial: int64
+    mutable Policy: (int64 -> int64 -> Access -> bool) option
+    mutable Upgraded: bool
+}
+
+// Lets a publication be called off until the superblock is written. Permit is
+// set only while one is under way, and Begun once its outcome is out of reach.
+type private Gate = { mutable Permit: (unit -> bool) option; mutable Begun: bool }
 
 // All open views of one named root share a token. Dropping the root kills the
 // token, so an old view can never bind to a later root of the same name.
@@ -72,6 +101,7 @@ type private Token = { Root: byte[]; Writable: bool; State: RootState; mutable L
 type private Core = {
     Db: BlockTree.Database
     Device: BlockClient.Device
+    Gate: Gate
     Primary: RootState
     Tokens: ResizeArray<Token>
     mutable Mounted: bool
@@ -88,6 +118,8 @@ type Tx = private {
     // The error of an edit which failed part way. The transaction can then
     // only fail, even if the callback ignores that error.
     mutable Broken: VfsScope.ScopeError option
+    // The watches which end if this transaction commits.
+    mutable Changed: ResizeArray<Watch> option
 }
 
 // A detached object has no names. Parent is 0 for it and for every file.
@@ -446,19 +478,92 @@ let private readVersion (state: RootState) (store: BlockTree.Transaction) : Resu
             if version = 2 then state.Upgraded <- true
             Ok version
 
+let private noBytes : byte[] = [||]
+
+let private findWatch (watches: ResizeArray<Watch>) (subject: int64) (spelling: byte[]) =
+    let mutable i = 0
+    while i < watches.Count && not (watches.[i].Subject = subject && equal watches.[i].Spelling spelling) do i <- i + 1
+    if i < watches.Count then i else -1
+
+// Only for what is committed: call it outside write transactions.
+let private observe (state: RootState) (watches: ResizeArray<Watch>) (subject: int64) (within: int64) (spelling: byte[]) : Watch =
+    let i = findWatch watches subject spelling
+    if i >= 0 then watches.[i]
+    else
+        state.LastSerial <- state.LastSerial + 1L
+        let watch = { Serial = state.LastSerial; Subject = subject; Within = within; Spelling = spelling; Current = true }
+        watches.Add watch
+        watch
+
+let private touch (tx: Tx) (watch: Watch) : unit =
+    let changed =
+        match tx.Changed with
+        | Some list -> list
+        | None ->
+            let list = ResizeArray<Watch>()
+            tx.Changed <- Some list
+            list
+    let mutable i = 0
+    while i < changed.Count && changed.[i].Serial <> watch.Serial do i <- i + 1
+    if i = changed.Count then changed.Add watch
+
+// Every edit of the data of a stream comes here, even one which leaves the same
+// bytes, and so does its removal from its object.
+let private touchStream (tx: Tx) (id: int64) : unit =
+    let i = findWatch tx.Shared.Streams id noBytes
+    if i >= 0 then touch tx tx.Shared.Streams.[i]
+
+// All streams of an object which loses its last name.
+let private touchOwned (tx: Tx) (owner: int64) : unit =
+    let watches = tx.Shared.Streams
+    for i = 0 to watches.Count - 1 do
+        if watches.[i].Within = owner then touch tx watches.[i]
+
+let private touchSlot (tx: Tx) (parent: int64) (folded: byte[]) : unit =
+    let i = findWatch tx.Shared.Slots parent folded
+    if i >= 0 then touch tx tx.Shared.Slots.[i]
+
+let private endWatches (tx: Tx) : unit =
+    match tx.Changed with
+    | None -> ()
+    | Some changed ->
+        for i = 0 to changed.Count - 1 do
+            let watch = changed.[i]
+            watch.Current <- false
+            let watches = if watch.Spelling.Length = 0 then tx.Shared.Streams else tx.Shared.Slots
+            let at = findWatch watches watch.Subject watch.Spelling
+            if at >= 0 then watches.RemoveAt at
+
 let private run (volume: Volume) write (body: Tx -> Result<'a, VfsScope.ScopeError>) : Result<'a, VfsScope.ScopeError> =
     let state = stateOf volume
-    transact volume write (fun store ->
-        match readVersion state store with
-        | Error e -> Error e
-        | Ok version ->
-            let tx = { Store = store; Shared = state; Version = version; Broken = None }
-            match body tx with
-            | Error e -> Error e
-            | Ok value ->
-                match tx.Broken with
-                | Some e -> Error e
-                | None -> Ok value)
+    match start volume write with
+    | Error e -> Error e
+    | Ok opened ->
+        // The body only ever sees the version which is read first.
+        let tx = { Store = opened; Shared = state; Version = 1; Broken = None; Changed = None }
+        let result =
+            conclude opened write (fun store ->
+                match readVersion state store with
+                | Error e -> Error e
+                | Ok version ->
+                    tx.Version <- version
+                    match body tx with
+                    | Error e -> Error e
+                    | Ok value ->
+                        match tx.Broken with
+                        | Some e -> Error e
+                        | None -> Ok value)
+        match result with
+        | Ok _ when write -> endWatches tx
+        | _ -> ()
+        result
+
+// Ask the owner of the root. Its policy covers paths and documents, never the
+// operations by id, which are its own.
+let private allow (tx: Tx) (owner: int64) (stream: int64) (access: Access) : Result<unit, VfsScope.ScopeError> =
+    match tx.Shared.Policy with
+    | Some permits when not (permits owner stream access) -> Error VfsScope.Denied
+    | _ -> Ok ()
 
 // Operations refuse whatever they can before their first edit. The edits go
 // through settle, so a failure among them spoils the whole transaction.
@@ -635,6 +740,16 @@ let private findSlot (tx: Tx) (parent: int64) (name: byte[]) (fold: (byte[] -> b
 let private putLink (tx: Tx) (parent: int64) (folded: byte[]) (target: int64) (dir: bool) (name: byte[])
     : Result<unit, VfsScope.ScopeError> =
     putKey tx (nameKey 4uy parent folded) (encodeLink target dir name)
+
+// Edits of an entry, as opposed to its mere conversion by an upgrade.
+let private enter (tx: Tx) (parent: int64) (folded: byte[]) (target: int64) (dir: bool) (name: byte[])
+    : Result<unit, VfsScope.ScopeError> =
+    touchSlot tx parent folded
+    putLink tx parent folded target dir name
+
+let private vacate (tx: Tx) (parent: int64) (folded: byte[]) : Result<unit, VfsScope.ScopeError> =
+    touchSlot tx parent folded
+    removeKey tx (nameKey 4uy parent folded)
 
 // ---------------------------------------------------------------------------
 // Upgrade
@@ -966,6 +1081,7 @@ let private destroyFork (tx: Tx) (id: int64) : Result<unit, VfsScope.ScopeError>
 
 // Free a stream which its object no longer lists, or leave it to its holders.
 let private dropFork (tx: Tx) (fork: Fork) : Result<unit, VfsScope.ScopeError> =
+    touchStream tx fork.Number
     if isHeld tx fork.Number then
         putFork tx { Number = fork.Number; Owner = fork.Owner; Attached = false; Extent = fork.Extent; Title = fork.Title }
         |> andThen (fun () -> putKey tx (idKey 8uy fork.Number) [| 1uy |])
@@ -985,10 +1101,12 @@ let private destroyNode (tx: Tx) (node: Node) : Result<unit, VfsScope.ScopeError
 // checked that a directory is empty.
 let private dropName (tx: Tx) (node: Node) : Result<unit, VfsScope.ScopeError> =
     if node.Names > 1 then putNode tx (withNames node (node.Names - 1))
-    elif isHeld tx node.Inode then
-        putNode tx (withNames node 0)
-        |> andThen (fun () -> putKey tx (idKey 8uy node.Inode) [| 0uy |])
-    else destroyNode tx node
+    else
+        touchOwned tx node.Inode
+        if isHeld tx node.Inode then
+            putNode tx (withNames node 0)
+            |> andThen (fun () -> putKey tx (idKey 8uy node.Inode) [| 0uy |])
+        else destroyNode tx node
 
 // Free one orphan, unless it is retained. Never free what still has a name.
 let private reapOne (tx: Tx) (id: int64) (marker: byte[]) : Result<unit, VfsScope.ScopeError> =
@@ -1049,20 +1167,57 @@ let private reap (volume: Volume) : Result<unit, VfsScope.ScopeError> =
 // Volumes and named roots
 // ---------------------------------------------------------------------------
 
-let private newState () : RootState = { Refs = ResizeArray<Ref>(); Upgraded = false }
+let private newState () : RootState =
+    { Refs = ResizeArray<Ref>()
+      Streams = ResizeArray<Watch>()
+      Slots = ResizeArray<Watch>()
+      LastSerial = 0L
+      Policy = None
+      Upgraded = false }
 
-let private mountPrimary (device: BlockClient.Device) (db: BlockTree.Database) : Volume =
-    { Core = { Db = db; Device = device; Primary = newState (); Tokens = ResizeArray<Token>(); Mounted = true }
+let private newGate () : Gate = { Permit = None; Begun = false }
+
+// The device as BlockTree sees it. Its commit writes all pages, flushes, writes
+// a superblock (block 0 or 1) and flushes again. Refusing the first flush leaves
+// the old root in place. Refusing anything later would poison the volume over a
+// change which may well be durable, so from the superblock on nothing is asked.
+let private gated (gate: Gate) (device: BlockClient.Device) : BlockClient.Device =
+    let permitted () =
+        match gate.Permit with
+        | Some permit -> permit ()
+        | None -> true
+    let result : BlockClient.Device =
+        { Capacity = device.Capacity
+          BlockSize = device.BlockSize
+          Writable = device.Writable
+          IsLive = device.IsLive
+          Read = device.Read
+          Write = (fun block data ->
+            if block < 2L && gate.Permit.IsSome then
+                gate.Permit <- None
+                gate.Begun <- true
+            device.Write block data)
+          Flush = (fun () ->
+            if not (permitted ()) then Error BlockClient.Revoked
+            else
+                match device.Flush () with
+                | Ok () when not (permitted ()) -> Error BlockClient.Revoked
+                | flushed -> flushed) }
+    result
+
+let private mountPrimary (device: BlockClient.Device) (gate: Gate) (db: BlockTree.Database) : Volume =
+    { Core = { Db = db; Device = device; Gate = gate; Primary = newState (); Tokens = ResizeArray<Token>(); Mounted = true }
       Token = None
       Open = true }
 
 /// Initialize blank media. If interrupted before the signature commits, the
 /// media is neither blank nor a CowFs volume, and must be wiped to try again.
 let format (device: BlockClient.Device) : VfsScope.ScopeResult<Volume> =
-    match BlockTree.format device with
+    let gate = newGate ()
+    match BlockTree.format (gated gate device) with
     | Error e -> VfsScope.Err (scopeError e)
     | Ok db ->
-        let volume = mountPrimary device db
+        let volume = mountPrimary device gate db
         match transact volume true (fun tx -> tree (BlockTree.put tx superKey (encodeSuper 2 (rootId + 1L)))) with
         | Error e -> VfsScope.Err e
         | Ok () -> VfsScope.Ok volume
@@ -1070,10 +1225,11 @@ let format (device: BlockClient.Device) : VfsScope.ScopeResult<Volume> =
 /// Open existing media. Never formats or upgrades; refuses anything without our
 /// signature and a known version. Frees what a crash left detached.
 let openVolume (device: BlockClient.Device) : VfsScope.ScopeResult<Volume> =
-    match BlockTree.openVolume device with
+    let gate = newGate ()
+    match BlockTree.openVolume (gated gate device) with
     | Error e -> VfsScope.Err (scopeError e)
     | Ok db ->
-        let volume = mountPrimary device db
+        let volume = mountPrimary device gate db
         match run volume false (fun _ -> Ok ()) with
         | Error e -> VfsScope.Err e
         | Ok () when not device.Writable -> VfsScope.Ok volume
@@ -1264,6 +1420,14 @@ let release (volume: Volume) (id: int64) : Result<unit, VfsScope.ScopeError> =
         elif held.Count > 0 || not (mayWrite volume) then Ok ()
         else run volume true (fun tx -> reapMarked tx id)
 
+/// Let the trusted owner of a root veto what paths, documents and open files do
+/// to it, through any view. The policy gets the object (for CreateEntry the
+/// directory), the stream (the object itself for its default stream, 0 for
+/// CreateEntry) and the access. It runs inside a transaction, so it must be pure.
+/// The operations by id do not ask. It lasts until the last view is closed.
+let setAccessPolicy (volume: Volume) (policy: int64 -> int64 -> Access -> bool) : unit =
+    (stateOf volume).Policy <- Some policy
+
 let private infoOf (node: Node) : ObjectInfo =
     { Id = node.Inode; Directory = node.Dir; Links = node.Names; Length = node.Size }
 
@@ -1318,7 +1482,7 @@ let private createAt (tx: Tx) (parent: int64) (name: byte[]) (fold: (byte[] -> b
     let insert (slot: Slot) (id: int64) : Result<Node, VfsScope.ScopeError> =
         let node = { Inode = id; Dir = directory; Names = 1; Parent = (if directory then parent else 0L); Size = 0L }
         putNode tx node
-        |> andThen (fun () -> putLink tx parent slot.Folded id directory name)
+        |> andThen (fun () -> enter tx parent slot.Folded id directory name)
         |> andThen (fun () -> Ok node)
     prepare tx
     |> andThen (fun () -> requireDir tx parent)
@@ -1332,7 +1496,7 @@ let private unlinkAt (tx: Tx) (parent: int64) (name: byte[]) (fold: (byte[] -> b
         match (if node.Dir then requireEmpty tx node.Inode else Ok ()) with
         | Error e -> Error e
         | Ok () ->
-            removeKey tx (nameKey 4uy parent slot.Folded)
+            vacate tx parent slot.Folded
             |> andThen (fun () -> dropName tx node)
             |> settle tx
     prepare tx
@@ -1399,14 +1563,14 @@ let private moveAt (tx: Tx) (parent: int64) (name: byte[]) (targetParent: int64)
         if parent = targetParent && equal src.Folded dst.Folded then
             // The entry stays where it is; at most its spelling changes.
             if equal link.Label targetName then Ok ()
-            else settle tx (putLink tx parent src.Folded node.Inode node.Dir targetName)
+            else settle tx (enter tx parent src.Folded node.Inode node.Dir targetName)
         else
             (if node.Dir then checkCycle tx node.Inode targetParent else Ok ())
             |> andThen (fun () -> displaced tx node.Inode node.Dir dst.Found replace)
             |> andThen (fun old ->
                 dropDisplaced tx old
-                |> andThen (fun () -> removeKey tx (nameKey 4uy parent src.Folded))
-                |> andThen (fun () -> putLink tx targetParent dst.Folded node.Inode node.Dir targetName)
+                |> andThen (fun () -> vacate tx parent src.Folded)
+                |> andThen (fun () -> enter tx targetParent dst.Folded node.Inode node.Dir targetName)
                 |> andThen (fun () -> reparent node)
                 |> settle tx)
     prepare tx
@@ -1433,7 +1597,7 @@ let linkObject (tx: Tx) (id: int64) (parent: int64) (name: byte[]) (fold: byte[]
     let insert (node: Node) (slot: Slot) : Result<unit, VfsScope.ScopeError> =
         match slot.Found with
         | Some link when replace && link.Target = id ->
-            if equal link.Label name then Ok () else settle tx (putLink tx parent slot.Folded id false name)
+            if equal link.Label name then Ok () else settle tx (enter tx parent slot.Folded id false name)
         | _ when node.Names = 0x7fffffff -> Error VfsScope.EntryLimitExceeded
         | _ ->
             displaced tx id false slot.Found replace
@@ -1441,7 +1605,7 @@ let linkObject (tx: Tx) (id: int64) (parent: int64) (name: byte[]) (fold: byte[]
                 dropDisplaced tx old
                 |> andThen (fun () -> putNode tx (withNames node (node.Names + 1)))
                 |> andThen (fun () -> if node.Names = 0 then removeKey tx (idKey 8uy id) else Ok ())
-                |> andThen (fun () -> putLink tx parent slot.Folded id false name)
+                |> andThen (fun () -> enter tx parent slot.Folded id false name)
                 |> settle tx)
     prepare tx
     |> andThen (fun () -> loadNode tx id)
@@ -1639,6 +1803,7 @@ let writeStream (tx: Tx) (streamId: int64) (offset: int64) (bytes: byte[]) : Res
         |> andThen (fun data ->
             if bytes.Length = 0 then Ok ()
             else
+                touchStream tx streamId
                 writeExtents tx streamId offset bytes
                 |> andThen (fun () -> if finish <= dataSize data then Ok () else putSize tx data finish)
                 |> settle tx)
@@ -1653,6 +1818,7 @@ let resizeStream (tx: Tx) (streamId: int64) (size: int64) : Result<unit, VfsScop
             let old = dataSize data
             if size = old then Ok ()
             else
+                touchStream tx streamId
                 (if size > old then Ok () else discardFrom tx streamId size)
                 |> andThen (fun () -> putSize tx data size)
                 |> settle tx)
@@ -1667,7 +1833,9 @@ let zeroRange (tx: Tx) (streamId: int64) (offset: int64) (length: int64) : Resul
         |> andThen (fun data ->
             let size = dataSize data
             if offset >= size || length = 0L then Ok ()
-            else settle tx (zeroExtents tx streamId offset (offset + min length (size - offset))))
+            else
+                touchStream tx streamId
+                settle tx (zeroExtents tx streamId offset (offset + min length (size - offset))))
 
 // ---------------------------------------------------------------------------
 // Files and directories by path
@@ -1678,8 +1846,9 @@ type private Place = { Home: int64; Leaf: byte[]; Here: Link option }
 
 let private kindOf (node: Node) = if node.Dir then VfsScope.Dir else VfsScope.File
 
-// Resolve the first count components, after validating all of them.
-let private resolve (tx: Tx) (path: string[]) count : Result<Node, VfsScope.ScopeError> =
+// Resolve the first count components, after validating all of them. Reports the
+// directory and the name of every entry on the way.
+let private walk (tx: Tx) (path: string[]) count (passed: int64 -> byte[] -> unit) : Result<Node, VfsScope.ScopeError> =
     if not (validPath path) then Error VfsScope.InvalidPath
     else
         let mutable link : Link = { Target = rootId; IsDir = true; Label = [||]; Known = Some rootNode }
@@ -1693,11 +1862,15 @@ let private resolve (tx: Tx) (path: string[]) count : Result<Node, VfsScope.Scop
                 | Ok slot ->
                     match slot.Found with
                     | None -> problem <- Some VfsScope.NotFound
-                    | Some next -> link <- next
+                    | Some next ->
+                        passed link.Target slot.Folded
+                        link <- next
             i <- i + 1
         match problem with
         | Some e -> Error e
         | None -> follow tx link
+
+let private resolve (tx: Tx) (path: string[]) count : Result<Node, VfsScope.ScopeError> = walk tx path count (fun _ _ -> ())
 
 // Find the entry a path names, or where it would go. The root has no entry.
 let private locate (tx: Tx) (path: string[]) (rootError: VfsScope.ScopeError) : Result<Place, VfsScope.ScopeError> =
@@ -1728,12 +1901,29 @@ let private locateFile (tx: Tx) (path: string[]) : Result<Node, VfsScope.ScopeEr
         | Some link when link.IsDir -> Error VfsScope.IsDirectory
         | Some link -> followSole tx link
 
+// Read what a window of a stream holds, if the owner of the root agrees.
+let private readWindow (tx: Tx) (owner: int64) (stream: int64) (size: int64) (offset: int64) (count: int64)
+    : Result<byte[], VfsScope.ScopeError> =
+    let n = if offset >= size then 0L else min count (size - offset)
+    allow tx owner stream (if n = 0L then ReadData (0L, 0L) else ReadData (offset, n))
+    |> andThen (fun () -> readBytes tx stream offset n)
+
+let private allowNew (tx: Tx) (place: Place) : Result<unit, VfsScope.ScopeError> = allow tx place.Home 0L CreateEntry
+let private allowReplace (tx: Tx) (node: Node) : Result<unit, VfsScope.ScopeError> = allow tx node.Inode node.Inode ReplaceEntry
+
+// Ask for the bytes from one offset up to another, or only for the kind of
+// access if there are none.
+let private allowWrite (tx: Tx) (owner: int64) (stream: int64) (from: int64) (finish: int64) : Result<unit, VfsScope.ScopeError> =
+    allow tx owner stream (if finish <= from then WriteData (0L, 0L) else WriteData (from, finish - from))
+
 let stat (volume: Volume) (path: string[]) : VfsScope.ScopeResult<VfsScope.Stat> =
     match run volume false (fun tx -> resolve tx path path.Length |> andThen requireSole) with
     | Error e -> VfsScope.Err e
     | Ok node ->
         let result : VfsScope.Stat = { Kind = kindOf node; Size = node.Size }
         VfsScope.Ok result
+
+let private textOf (ascii: byte[]) : string = System.String(Array.init ascii.Length (fun i -> char (int ascii.[i])))
 
 let private pathEntry (tx: Tx) (link: Link) : Result<VfsScope.DirEntry, VfsScope.ScopeError> =
     match narrow link.Label with
@@ -1742,8 +1932,7 @@ let private pathEntry (tx: Tx) (link: Link) : Result<VfsScope.DirEntry, VfsScope
         match followSole tx link with
         | Error e -> Error e
         | Ok node ->
-            let name = System.String(Array.init ascii.Length (fun i -> char (int ascii.[i])))
-            let entry : VfsScope.DirEntry = { Name = name; Kind = kindOf node; Size = node.Size }
+            let entry : VfsScope.DirEntry = { Name = textOf ascii; Kind = kindOf node; Size = node.Size }
             Ok entry
 
 /// Fails, rather than hide an entry, if no path can express one of the names, or
@@ -1768,7 +1957,7 @@ let mkdir (volume: Volume) (path: string[]) : VfsScope.ScopeResult<unit> =
         | Error e -> Error e
         | Ok place when place.Here.IsSome -> Error VfsScope.AlreadyExists
         | Ok place ->
-            match createAt tx place.Home place.Leaf None true with
+            match allowNew tx place |> andThen (fun () -> createAt tx place.Home place.Leaf None true) with
             | Error e -> Error e
             | Ok _ -> Ok ()))
 
@@ -1778,14 +1967,13 @@ let readRange (volume: Volume) (path: string[]) (offset: int64) (count: int) : V
         else
             match locateFile tx path with
             | Error e -> Error e
-            | Ok node when offset >= node.Size -> Ok [||]
-            | Ok node -> readBytes tx node.Inode offset (min (int64 count) (node.Size - offset))))
+            | Ok node -> readWindow tx node.Inode node.Inode node.Size offset (int64 count)))
 
 let readFile (volume: Volume) (path: string[]) : VfsScope.ScopeResult<byte[]> =
     scoped (run volume false (fun tx ->
         match locateFile tx path with
         | Error e -> Error e
-        | Ok node -> readBytes tx node.Inode 0L node.Size))
+        | Ok node -> readWindow tx node.Inode node.Inode node.Size 0L node.Size))
 
 /// Create a file, or replace the entire contents of an existing one.
 let writeFile (volume: Volume) (path: string[]) (data: byte[]) : VfsScope.ScopeResult<unit> =
@@ -1793,12 +1981,18 @@ let writeFile (volume: Volume) (path: string[]) (data: byte[]) : VfsScope.ScopeR
         locate tx path VfsScope.IsDirectory
         |> andThen (fun place ->
             match place.Here with
-            | None -> createAt tx place.Home place.Leaf None false
+            | None -> allowNew tx place |> andThen (fun () -> createAt tx place.Home place.Leaf None false)
             | Some link when link.IsDir -> Error VfsScope.IsDirectory
-            | Some link -> followSole tx link)
+            | Some link ->
+                followSole tx link
+                |> andThen (fun node ->
+                    allowWrite tx node.Inode node.Inode 0L (max node.Size (int64 data.Length))
+                    |> andThen (fun () -> Ok node)))
         |> andThen (fun node ->
             prepare tx
-            |> andThen (fun () -> discardFrom tx node.Inode 0L)
+            |> andThen (fun () ->
+                touchStream tx node.Inode
+                discardFrom tx node.Inode 0L)
             |> andThen (fun () -> writeExtents tx node.Inode 0L data)
             |> andThen (fun () -> putNode tx (withSize node (int64 data.Length)))
             |> settle tx)))
@@ -1811,9 +2005,14 @@ let writeRange (volume: Volume) (path: string[]) (offset: int64) (data: byte[]) 
         else
             match locateFile tx path with
             | Error e -> Error e
-            | Ok _ when data.Length = 0 -> Ok 0
             | Ok node ->
-                match writeStream tx node.Inode offset data with
+                // The gap before the data is written too.
+                let from = min offset node.Size
+                let finish = if data.Length = 0 then from else offset + int64 data.Length
+                let written =
+                    allowWrite tx node.Inode node.Inode from finish
+                    |> andThen (fun () -> if data.Length = 0 then Ok () else writeStream tx node.Inode offset data)
+                match written with
                 | Error e -> Error e
                 | Ok () -> Ok data.Length))
 
@@ -1823,8 +2022,9 @@ let truncate (volume: Volume) (path: string[]) (size: int64) : VfsScope.ScopeRes
         else
             match locateFile tx path with
             | Error e -> Error e
-            | Ok node when size = node.Size -> Ok ()
-            | Ok node -> resizeStream tx node.Inode size))
+            | Ok node ->
+                allowWrite tx node.Inode node.Inode (min size node.Size) (max size node.Size)
+                |> andThen (fun () -> if size = node.Size then Ok () else resizeStream tx node.Inode size)))
 
 /// Remove a file or an empty directory.
 let unlink (volume: Volume) (path: string[]) : VfsScope.ScopeResult<unit> =
@@ -1834,7 +2034,10 @@ let unlink (volume: Volume) (path: string[]) : VfsScope.ScopeResult<unit> =
         | Ok place ->
             match place.Here with
             | None -> Error VfsScope.NotFound
-            | Some link -> followSole tx link |> andThen (fun _ -> unlinkAt tx place.Home place.Leaf None)))
+            | Some link ->
+                followSole tx link
+                |> andThen (fun node -> allowReplace tx node)
+                |> andThen (fun () -> unlinkAt tx place.Home place.Leaf None)))
 
 // A directory has one name, so comparing paths finds every possible cycle, even
 // where the rest of the new path does not exist.
@@ -1855,12 +2058,15 @@ let private move (volume: Volume) (oldPath: string[]) (newPath: string[]) clobbe
             | Some link when link.IsDir && isInside oldPath newPath -> Error VfsScope.InvalidPath
             | Some link ->
                 followSole tx link
-                |> andThen (fun _ -> locate tx newPath VfsScope.InvalidPath)
+                |> andThen (fun node -> allowReplace tx node)
+                |> andThen (fun () -> locate tx newPath VfsScope.InvalidPath)
                 |> andThen (fun dst ->
                     let target =
                         match dst.Here with
-                        | None -> Ok ()
-                        | Some old -> followSole tx old |> andThen (fun _ -> if clobber then Ok () else Error VfsScope.AlreadyExists)
+                        | None -> allowNew tx dst
+                        | Some old ->
+                            followSole tx old
+                            |> andThen (fun node -> if clobber then allowReplace tx node else Error VfsScope.AlreadyExists)
                     target |> andThen (fun () -> moveAt tx src.Home src.Leaf dst.Home dst.Leaf None clobber))))
 
 /// Move a file or directory. The new path must not exist.
@@ -1871,6 +2077,389 @@ let rename (volume: Volume) (oldPath: string[]) (newPath: string[]) : VfsScope.S
 /// path need not exist.
 let replace (volume: Volume) (oldPath: string[]) (newPath: string[]) : VfsScope.ScopeResult<unit> =
     move volume oldPath newPath true
+
+// ---------------------------------------------------------------------------
+// Documents
+//
+// A stamp names one observed state: the serial of the watch on its stream, and
+// that of the watch on the directory entry which led there. Both watches end
+// with the first commit which touches what they observe.
+// ---------------------------------------------------------------------------
+
+// What a document path leads to in one transaction: an object, one stream of it,
+// and the entry which named it. A projected stream has no entry, so no Key.
+type private Sight = { Keeper: int64; Flow: int64; Folder: int64; Key: byte[]; Total: int64 }
+
+// How a provider finds documents, by path and again by the ids once found.
+type private Selector = {
+    See: Tx -> string[] -> Result<Sight, VfsScope.ScopeError>
+    // The current path of an object which was first seen at the given one.
+    Seek: Tx -> string[] -> int64 -> Result<string[], VfsScope.ScopeError>
+    Saves: bool
+}
+
+type private Hold = { mutable Holding: bool }
+
+// Deeper trees can exist, but only a corrupt one is likely to get here.
+let private maxClimb = 1024
+
+let private inspect (volume: Volume) (stillLive: unit -> bool) (body: Tx -> Result<'a, VfsScope.ScopeError>)
+    : Result<'a, VfsScope.ScopeError> =
+    if not (stillLive ()) then Error VfsScope.Revoked
+    else
+        match run volume false body with
+        | Ok _ when not (stillLive ()) -> Error VfsScope.Revoked
+        | result -> result
+
+// For someone who has seen a file at a path, its absence is a change.
+let private lost (change: VfsScope.ScopeError) (r: Result<'a, VfsScope.ScopeError>) : Result<'a, VfsScope.ScopeError> =
+    match r with
+    | Error VfsScope.NotFound | Error VfsScope.NotDirectory | Error VfsScope.IsDirectory -> Error change
+    | _ -> r
+
+let private seeFile (tx: Tx) (path: string[]) : Result<Sight, VfsScope.ScopeError> =
+    locate tx path VfsScope.IsDirectory
+    |> andThen (fun place ->
+        match place.Here with
+        | None -> Error VfsScope.NotFound
+        | Some link when link.IsDir -> Error VfsScope.IsDirectory
+        | Some link ->
+            followSole tx link
+            |> andThen (fun node ->
+                Ok { Keeper = node.Inode; Flow = node.Inode; Folder = place.Home; Key = place.Leaf; Total = node.Size }))
+
+// The entry in a key range which leads to an object: its directory and name.
+let private entryTo (tx: Tx) (lower: byte[]) (upper: byte[]) (id: int64) : Result<(int64 * byte[]) option, VfsScope.ScopeError> =
+    let kind = entryKind tx
+    let mutable found : (int64 * byte[]) option = None
+    let mutable valid = true
+    let result =
+        BlockTree.scan tx.Store lower (Some upper) (fun key raw ->
+            match (if key.Length < 9 then None elif kind = 1uy then decodeOld key raw else decodeLink raw) with
+            | None -> valid <- false
+            | Some link -> if link.Target = id then found <- Some (getInt64 key 1, link.Label)
+            valid && found.IsNone)
+    match tree result with
+    | Error e -> Error e
+    | Ok () -> if valid then Ok found else Error VfsScope.BackendError
+
+// The path of a file with one name. A file does not know its directory, so the
+// first step may read every entry, though no data. Directories know theirs.
+let private climb (tx: Tx) (file: int64) : Result<string[], VfsScope.ScopeError> =
+    let kind = entryKind tx
+    let names = ResizeArray<string>()
+    let mutable current = file
+    let mutable lower : byte[] = [| kind |]
+    let mutable upper : byte[] = [| kind + 1uy |]
+    let mutable problem : VfsScope.ScopeError option = None
+    while current <> rootId && problem.IsNone do
+        match entryTo tx lower upper current with
+        | Error e -> problem <- Some e
+        | Ok None -> problem <- Some VfsScope.BackendError
+        | Ok (Some _) when names.Count = maxClimb -> problem <- Some VfsScope.BackendError
+        | Ok (Some (home, label)) ->
+            match narrow label with
+            | None -> problem <- Some VfsScope.InvalidPath
+            | Some ascii ->
+                names.Add (textOf ascii)
+                current <- home
+                if home <> rootId then
+                    match findNode tx home with
+                    | Error e -> problem <- Some e
+                    | Ok (Some node) when node.Dir && node.Names = 1 ->
+                        lower <- idKey kind node.Parent
+                        upper <- idKey kind (node.Parent + 1L)
+                    | Ok _ -> problem <- Some VfsScope.BackendError
+    match problem with
+    | Some e -> Error e
+    | None -> Ok (Array.init names.Count (fun i -> names.[names.Count - 1 - i]))
+
+let private seekFile (tx: Tx) (path: string[]) (id: int64) : Result<string[], VfsScope.ScopeError> =
+    match resolve tx path path.Length with
+    | Ok node when node.Inode = id -> requireSole node |> andThen (fun _ -> Ok (Array.copy path))
+    | Ok _ | Error VfsScope.NotFound | Error VfsScope.NotDirectory ->
+        match findNode tx id with
+        | Error e -> Error e
+        | Ok (Some node) when node.Names > 0 -> requireSole node |> andThen (fun _ -> climb tx id)
+        | Ok _ -> Error VfsScope.Changed
+    | Error e -> Error e
+
+// Call after the transaction which saw it has ended. This cannot fail. A stamp
+// can outlive its session: a document goes on with the one its draft returned.
+// So Resolve depends on the volume alone, and the core checks who is asking.
+let private stampOf (volume: Volume) (selector: Selector) (path: string[]) (sight: Sight) : VfsScope.DocumentStamp =
+    let state = stateOf volume
+    let watch = observe state state.Streams sight.Flow sight.Keeper noBytes
+    // A projected stream never moves within its provider.
+    let slot = if sight.Key.Length = 0 then sight.Flow else (observe state state.Slots sight.Folder 0L sight.Key).Serial
+    let origin = Array.copy path
+    let stamp : VfsScope.DocumentStamp =
+        { Revision = watch.Serial
+          Slot = slot
+          Length = sight.Total
+          Resolve = (fun () -> scoped (run volume false (fun tx -> selector.Seek tx origin sight.Keeper))) }
+    stamp
+
+// Serials are unique within a root, so one names both a stream and its state.
+let private hasRevision (tx: Tx) (sight: Sight) (stamp: VfsScope.DocumentStamp) =
+    let i = findWatch tx.Shared.Streams sight.Flow noBytes
+    i >= 0 && tx.Shared.Streams.[i].Serial = stamp.Revision
+
+let private hasSlot (tx: Tx) (place: Place) (stamp: VfsScope.DocumentStamp) =
+    let i = findWatch tx.Shared.Slots place.Home place.Leaf
+    i >= 0 && tx.Shared.Slots.[i].Serial = stamp.Slot
+
+let private checkPatch (patch: VfsScope.DraftPatch) (size: int64) : Result<unit, VfsScope.ScopeError> =
+    let mutable sound = patch.BaseLength >= 0L && patch.BaseLength <= size && patch.FinalLength >= 0L
+    let mutable last = 0L
+    let mutable i = 0
+    while sound && i < patch.Ranges.Length do
+        let range = patch.Ranges.[i]
+        let count = int64 range.Bytes.Length
+        if range.Offset < last || range.Offset > patch.FinalLength - count then sound <- false
+        else last <- range.Offset + count
+        i <- i + 1
+    if sound then Ok () else Error VfsScope.InvalidRange
+
+let private eachRange (patch: VfsScope.DraftPatch) (action: int64 -> byte[] -> Result<unit, VfsScope.ScopeError>)
+    : Result<unit, VfsScope.ScopeError> =
+    let mutable problem : VfsScope.ScopeError option = None
+    let mutable i = 0
+    while i < patch.Ranges.Length && problem.IsNone do
+        let range = patch.Ranges.[i]
+        match action range.Offset range.Bytes with
+        | Error e -> problem <- Some e
+        | Ok () -> i <- i + 1
+    outcome problem
+
+// Ask for every range which a sound patch cuts off, zeroes or overlays.
+let private allowPatch (tx: Tx) (sight: Sight) (patch: VfsScope.DraftPatch) : Result<unit, VfsScope.ScopeError> =
+    let kept = min patch.BaseLength patch.FinalLength
+    let finish = max sight.Total patch.FinalLength
+    allowWrite tx sight.Keeper sight.Flow kept finish
+    |> andThen (fun () ->
+        eachRange patch (fun offset bytes -> allowWrite tx sight.Keeper sight.Flow offset (offset + int64 bytes.Length)))
+
+let private applyPatch (tx: Tx) (stream: int64) (patch: VfsScope.DraftPatch) : Result<unit, VfsScope.ScopeError> =
+    resizeStream tx stream patch.BaseLength
+    |> andThen (fun () -> resizeStream tx stream patch.FinalLength)
+    |> andThen (fun () -> eachRange patch (fun offset bytes -> writeStream tx stream offset bytes))
+
+let private patched (sight: Sight) (patch: VfsScope.DraftPatch) : Sight =
+    { Keeper = sight.Keeper; Flow = sight.Flow; Folder = sight.Folder; Key = sight.Key; Total = patch.FinalLength }
+
+// Edit a stream in place. It keeps its id, its names and its neighbours.
+let private editAt (tx: Tx) (selector: Selector) (path: string[]) (stamp: VfsScope.DocumentStamp) (patch: VfsScope.DraftPatch)
+    : Result<Sight, VfsScope.ScopeError> =
+    selector.See tx path
+    |> lost VfsScope.Conflict
+    |> andThen (fun sight ->
+        if not (hasRevision tx sight stamp) then Error VfsScope.Conflict
+        else
+            checkPatch patch sight.Total
+            |> andThen (fun () -> allowPatch tx sight patch)
+            |> andThen (fun () -> applyPatch tx sight.Flow patch)
+            |> andThen (fun () -> Ok (patched sight patch)))
+
+// Put a new file into the approved entry: an absent one, or that of the approved
+// file. Whoever still holds the old file keeps it.
+let private saveAt (tx: Tx) (path: string[]) (expected: VfsScope.DocumentStamp option) (patch: VfsScope.DraftPatch)
+    : Result<Sight, VfsScope.ScopeError> =
+    let vacated (place: Place) : Result<unit, VfsScope.ScopeError> =
+        match expected with
+        | None -> if place.Here.IsSome then Error VfsScope.Conflict else allowNew tx place
+        | Some stamp ->
+            match place.Here with
+            | Some link when not link.IsDir ->
+                followSole tx link
+                |> andThen (fun node ->
+                    let sight = { Keeper = node.Inode; Flow = node.Inode; Folder = place.Home; Key = place.Leaf; Total = node.Size }
+                    if hasSlot tx place stamp && hasRevision tx sight stamp then allowReplace tx node
+                    else Error VfsScope.Conflict)
+                |> andThen (fun () -> unlinkAt tx place.Home place.Leaf None)
+            | _ -> Error VfsScope.Conflict
+    let place =
+        let found = locate tx path VfsScope.InvalidPath
+        if expected.IsSome then lost VfsScope.Conflict found else found
+    checkPatch patch 0L
+    |> andThen (fun () -> place)
+    |> andThen (fun place ->
+        vacated place
+        |> andThen (fun () -> createAt tx place.Home place.Leaf None false)
+        |> andThen (fun node ->
+            let sight = { Keeper = node.Inode; Flow = node.Inode; Folder = place.Home; Key = place.Leaf; Total = 0L }
+            applyPatch tx node.Inode patch |> andThen (fun () -> Ok (patched sight patch))))
+
+// Commit one write transaction unless the grant or the volume is revoked before
+// its superblock is written. After that, any failure leaves the outcome open.
+let private publishing (volume: Volume) (stillLive: unit -> bool) (body: Tx -> Result<Sight, VfsScope.ScopeError>)
+    : Result<Sight, VfsScope.ScopeError> =
+    let gate = volume.Core.Gate
+    // Only a callback of another publication can find the gate in use.
+    if gate.Permit.IsSome || gate.Begun then Error VfsScope.BackendError
+    else
+        let permitted () = stillLive () && isLive volume
+        let leave () =
+            let begun = gate.Begun
+            gate.Permit <- None
+            gate.Begun <- false
+            begun
+        let guarded (tx: Tx) : Result<Sight, VfsScope.ScopeError> =
+            match body tx with
+            | Ok _ when not (permitted ()) -> Error VfsScope.Revoked
+            | result -> result
+        gate.Permit <- Some permitted
+#if RBT
+        let result = run volume true guarded
+#else
+        // Where a hosted device throws, BlockTree cannot tell that the new root
+        // may be on the media. Nothing may write over it: end the mount.
+        let result =
+            try run volume true guarded
+            with _ ->
+                if leave () then
+                    volume.Core.Mounted <- false
+                    Error VfsScope.Uncertain
+                else reraise ()
+#endif
+        match result with
+        | Error _ when leave () -> Error VfsScope.Uncertain
+        | _ ->
+            leave () |> ignore
+            result
+
+let private publish (volume: Volume) (selector: Selector) (stillLive: unit -> bool) (path: string[])
+    (expected: VfsScope.DocumentStamp option) (patch: VfsScope.DraftPatch) (authorize: unit -> VfsScope.ScopeResult<unit>)
+    : VfsScope.ScopeResult<VfsScope.DocumentStamp> =
+    if not selector.Saves && (patch.IsSave || expected.IsNone) then VfsScope.Err VfsScope.Unsupported
+    elif not (stillLive ()) || not (isLive volume) then VfsScope.Err VfsScope.Revoked
+    elif not (mayWrite volume) then VfsScope.Err VfsScope.Denied
+    else
+        match authorize () with
+        | VfsScope.Err e -> VfsScope.Err e
+        | VfsScope.Ok () ->
+            let written =
+                publishing volume stillLive (fun tx ->
+                    match expected with
+                    | Some stamp when not patch.IsSave -> editAt tx selector path stamp patch
+                    | _ -> saveAt tx path expected patch)
+            match written with
+            | Error e -> VfsScope.Err e
+            | Ok sight -> VfsScope.Ok (stampOf volume selector path sight)
+
+// Find a document which may be read at all.
+let private seeReadable (volume: Volume) (selector: Selector) (stillLive: unit -> bool) (path: string[])
+    : Result<Sight, VfsScope.ScopeError> =
+    inspect volume stillLive (fun tx ->
+        selector.See tx path
+        |> andThen (fun sight ->
+            allow tx sight.Keeper sight.Flow (ReadData (0L, 0L))
+            |> andThen (fun () -> Ok sight)))
+
+let private probe (volume: Volume) (selector: Selector) (stillLive: unit -> bool) (path: string[])
+    : VfsScope.ScopeResult<VfsScope.DocumentStamp> =
+    match seeReadable volume selector stillLive path with
+    | Error e -> VfsScope.Err e
+    | Ok sight -> VfsScope.Ok (stampOf volume selector path sight)
+
+let private readRevision (volume: Volume) (selector: Selector) (stillLive: unit -> bool) (path: string[])
+    (stamp: VfsScope.DocumentStamp) (offset: int64) (count: int) : VfsScope.ScopeResult<byte[]> =
+    if offset < 0L || count < 0 then VfsScope.Err VfsScope.InvalidRange
+    else
+        scoped (inspect volume stillLive (fun tx ->
+            selector.See tx path
+            |> lost VfsScope.Changed
+            |> andThen (fun sight ->
+                if not (hasRevision tx sight stamp) then Error VfsScope.Changed
+                else readWindow tx sight.Keeper sight.Flow sight.Total offset (int64 count))))
+
+let private importWhole (volume: Volume) (selector: Selector) (stillLive: unit -> bool) (path: string[]) (limit: int)
+    : VfsScope.ScopeResult<byte[]> =
+    if limit < 0 then VfsScope.Err VfsScope.InvalidRange
+    else
+        scoped (inspect volume stillLive (fun tx ->
+            selector.See tx path
+            |> andThen (fun sight ->
+                if sight.Total > int64 limit then Error VfsScope.QuotaExceeded
+                else readWindow tx sight.Keeper sight.Flow sight.Total 0L sight.Total)))
+
+// One transaction on an open file, which needs neither a name nor a stamp.
+let private withHeld (volume: Volume) (stillLive: unit -> bool) (hold: Hold) (stream: int64)
+    (body: Tx -> int64 -> Result<'a, VfsScope.ScopeError>) : VfsScope.ScopeResult<'a> =
+    if not hold.Holding then VfsScope.Err VfsScope.Closed
+    else
+        scoped (inspect volume stillLive (fun tx ->
+            loadData tx stream |> andThen (fun data -> body tx (dataSize data))))
+
+// References keep the object and its stream until Release, whatever becomes of
+// their names. A stream goes first, so that its object can go with it.
+let private openLive (volume: Volume) (selector: Selector) (stillLive: unit -> bool) (path: string[])
+    : VfsScope.ScopeResult<VfsScope.LiveFile> =
+    match seeReadable volume selector stillLive path with
+    | Error e -> VfsScope.Err e
+    | Ok _ when not (isLive volume) -> VfsScope.Err VfsScope.Revoked
+    | Ok sight ->
+        let hold = { Holding = true }
+        let named = sight.Flow <> sight.Keeper
+        retain volume sight.Keeper
+        if named then retain volume sight.Flow
+        let file : VfsScope.LiveFile =
+            { SizeNow = (fun () -> withHeld volume stillLive hold sight.Flow (fun _ size -> Ok size))
+              ReadAt = (fun offset count ->
+                if offset < 0L || count < 0 then VfsScope.Err VfsScope.InvalidRange
+                else
+                    withHeld volume stillLive hold sight.Flow (fun tx size ->
+                        readWindow tx sight.Keeper sight.Flow size offset (int64 count)))
+              Release = (fun () ->
+                if hold.Holding then
+                    hold.Holding <- false
+                    if named then release volume sight.Flow |> ignore
+                    release volume sight.Keeper |> ignore) }
+        VfsScope.Ok file
+
+let private capabilities (volume: Volume) (selector: Selector) : VfsScope.DocumentCapabilities =
+    let reads = isLive volume
+    let writes = reads && mayWrite volume
+    let result : VfsScope.DocumentCapabilities =
+        { OpenFile = reads
+          ImportBlob = reads
+          ReadDocument = reads
+          EditDocument = writes
+          CreateTarget = writes && selector.Saves
+          ReplaceTarget = writes && selector.Saves }
+    result
+
+let private documentHooks (volume: Volume) (selector: Selector) (stillLive: unit -> bool) : VfsScope.DocumentHooks =
+    let hooks : VfsScope.DocumentHooks =
+        { Capabilities = (fun _ -> capabilities volume selector)
+          Probe = (fun path -> probe volume selector stillLive path)
+          ReadRevision = (fun path stamp offset count -> readRevision volume selector stillLive path stamp offset count)
+          Publish = (fun path expected patch authorize -> publish volume selector stillLive path expected patch authorize)
+          OpenLive = (fun path -> openLive volume selector stillLive path)
+          Import = (fun path limit -> importWhole volume selector stillLive path limit) }
+    hooks
+
+// Watch every entry on the way to a directory. Together they tell whether the
+// path still leads to it, without any I/O.
+let private anchor (volume: Volume) (path: string[]) : VfsScope.ScopeResult<unit -> bool> =
+    let homes = ResizeArray<int64>()
+    let names = ResizeArray<byte[]>()
+    let found =
+        run volume false (fun tx ->
+            walk tx path path.Length (fun home folded ->
+                homes.Add home
+                names.Add folded)
+            |> andThen (fun node -> if node.Dir then Ok () else Error VfsScope.NotDirectory))
+    match found with
+    | Error e -> VfsScope.Err e
+    | Ok () ->
+        let state = stateOf volume
+        let chain = ResizeArray<Watch>()
+        for i = 0 to homes.Count - 1 do chain.Add (observe state state.Slots homes.[i] 0L names.[i])
+        VfsScope.Ok (fun () ->
+            let mutable i = 0
+            while i < chain.Count && chain.[i].Current do i <- i + 1
+            i = chain.Count && isLive volume)
 
 /// Expose this volume or view through scoped grants.
 let provider (volume: Volume) : VfsScope.Provider =
@@ -1888,3 +2477,95 @@ let provider (volume: Volume) : VfsScope.Provider =
     VfsScope.createDurableProvider
         store (rename volume) (truncate volume) (readRange volume) (writeRange volume) (replace volume) flushed
     |> VfsScope.withLiveness (fun () -> isLive volume)
+    |> VfsScope.withDirectoryAnchor (anchor volume)
+    |> VfsScope.withSessionDocumentHooks (documentHooks volume { See = seeFile; Seek = seekFile; Saves = true })
+
+// The only name in a projection of one stream.
+let private streamLeaf = "stream"
+
+// The path only selects the leaf. What it leads to is fixed by the ids, as long
+// as the stream belongs to its object and the object has a name.
+let private seeStream (owner: int64) (stream: int64) (tx: Tx) (path: string[]) : Result<Sight, VfsScope.ScopeError> =
+    if path.Length = 0 then Error VfsScope.IsDirectory
+    elif path.Length > 1 || path.[0] <> streamLeaf then Error VfsScope.NotFound
+    else
+        loadNode tx owner
+        |> andThen (fun node ->
+            if node.Names = 0 then Error VfsScope.NotFound
+            else
+                match findFork tx stream with
+                | Error e -> Error e
+                | Ok (Some fork) when fork.Attached && fork.Owner = owner ->
+                    Ok { Keeper = owner; Flow = stream; Folder = 0L; Key = noBytes; Total = fork.Extent }
+                | Ok _ -> Error VfsScope.NotFound)
+
+/// Expose one existing named stream, and nothing else, as the file "stream" in
+/// an otherwise empty root. For trusted issuers: the path and the exact UTF-16LE
+/// name select the stream once. The provider then stays with that object and
+/// stream through any renaming, and never follows either name to another. The
+/// stream can be read and edited as a document, but not replaced or removed.
+let streamProvider (volume: Volume) (path: string[]) (streamName: byte[]) : VfsScope.ScopeResult<VfsScope.Provider> =
+    let chosen =
+        run volume false (fun tx ->
+            if not (validWide streamName) then Error VfsScope.InvalidPath
+            else
+                resolve tx path path.Length
+                |> andThen (fun node ->
+                    readForks tx node.Inode
+                    |> andThen (fun forks ->
+                        // The index is folded in a way unknown here, so compare titles.
+                        let mutable i = 0
+                        while i < forks.Count && not (equal forks.[i].Title streamName) do i <- i + 1
+                        if i = forks.Count then Error VfsScope.NotFound else Ok (node.Inode, forks.[i].Number))))
+    match chosen with
+    | Error e -> VfsScope.Err e
+    | Ok (owner, stream) ->
+        let see = seeStream owner stream
+        let seek (tx: Tx) (path: string[]) (_: int64) : Result<string[], VfsScope.ScopeError> =
+            see tx path |> lost VfsScope.Changed |> andThen (fun _ -> Ok [| streamLeaf |])
+        let statLeaf (path: string[]) : VfsScope.ScopeResult<VfsScope.Stat> =
+            scoped (run volume false (fun tx ->
+                if path.Length = 0 then
+                    let result : VfsScope.Stat = { Kind = VfsScope.Dir; Size = 0L }
+                    Ok result
+                else
+                    see tx path
+                    |> andThen (fun sight ->
+                        let result : VfsScope.Stat = { Kind = VfsScope.File; Size = sight.Total }
+                        Ok result)))
+        let listRoot (path: string[]) : VfsScope.ScopeResult<VfsScope.DirEntry[]> =
+            scoped (run volume false (fun tx ->
+                if path.Length > 0 then see tx path |> andThen (fun _ -> Error VfsScope.NotDirectory)
+                else
+                    match see tx [| streamLeaf |] with
+                    | Error VfsScope.NotFound -> Ok [||]
+                    | Error e -> Error e
+                    | Ok sight ->
+                        let entry : VfsScope.DirEntry = { Name = streamLeaf; Kind = VfsScope.File; Size = sight.Total }
+                        Ok [| entry |]))
+        let readAll (path: string[]) : VfsScope.ScopeResult<byte[]> =
+            scoped (run volume false (fun tx ->
+                see tx path |> andThen (fun sight -> readWindow tx owner stream sight.Total 0L sight.Total)))
+        let readPart (path: string[]) (offset: int64) (count: int) : VfsScope.ScopeResult<byte[]> =
+            scoped (run volume false (fun tx ->
+                if offset < 0L || count < 0 then Error VfsScope.BackendError
+                else see tx path |> andThen (fun sight -> readWindow tx owner stream sight.Total offset (int64 count))))
+        let anchorRoot (path: string[]) : VfsScope.ScopeResult<unit -> bool> =
+            if path.Length = 0 then VfsScope.Ok (fun () -> isLive volume)
+            else
+                match statLeaf path with
+                | VfsScope.Err e -> VfsScope.Err e
+                | VfsScope.Ok _ -> VfsScope.Err VfsScope.NotDirectory
+        let store : VfsScope.BackingStore =
+            { Stat = statLeaf
+              List = listRoot
+              ReadFile = readAll
+              WriteFile = (fun _ _ -> VfsScope.Err VfsScope.Denied)
+              Delete = (fun _ -> VfsScope.Err VfsScope.Denied)
+              Mkdir = (fun _ -> VfsScope.Err VfsScope.Denied) }
+        VfsScope.createProviderWithReadRange store readPart
+        |> VfsScope.withWritePolicy (fun _ -> mayWrite volume)
+        |> VfsScope.withLiveness (fun () -> isLive volume)
+        |> VfsScope.withDirectoryAnchor anchorRoot
+        |> VfsScope.withSessionDocumentHooks (documentHooks volume { See = see; Seek = seek; Saves = false })
+        |> VfsScope.Ok

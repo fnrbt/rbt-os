@@ -107,6 +107,8 @@ lib/protocols/comp_proto.fs
 lib/protocols/InputSession.fs
 lib/graphics/gpu_frames.fs
 user/render.fs
+lib/protocols/Paste.fs
+lib/graphics/PasteWire.fs
 lib/graphics/WindowTransport.fs
 services/network/net.fs
 services/network/udp.fs
@@ -164,8 +166,12 @@ services/storage/fat32.fs
 lib/storage/BlockClient.fs
 lib/storage/SparseRam.fs
 lib/storage/VfsScope.fs
+lib/protocols/Powerbox.fs
+services/storage/PowerboxService.fs
+services/storage/PowerboxRpc.fs
 lib/storage/VfsMount.fs
 lib/storage/Jfs2.fs
+services/storage/MountedDocuments.fs
 lib/storage/block_tree.fs
 lib/storage/CowFs.fs
 services/storage/jfs.fs
@@ -225,10 +231,13 @@ services/virtualization/hv_gpu_virgl.fs
 services/virtualization/hv_gpu.fs
 services/virtualization/hv_assign.fs
 services/virtualization/hv_fb.fs
+lib/protocols/LinuxExchange.fs
 services/virtualization/hv_boot.fs
 services/virtualization/vsock_display.fs
 lib/graphics/fonts.fs
 user/linux/linux_compartments_stub.fs
+user/linux/LinuxPaste.fs
+user/linux/LinuxPortal.fs
 services/virtualization/hv_link.fs
 services/virtualization/hv_native.fs
 services/virtualization/hv_vmm.fs

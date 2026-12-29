@@ -1996,24 +1996,29 @@ let rec umNativeHostLoop (h: UmHost) =
         match h.Slots with
         | Some slots when gpuPortAvailable slots.Graphics ->
             bufCapStrict ()
-            let frames = Array.create WinSurface.grantPages kptrNull
             // Grow only while this thread is stopped. Retain the high-water
             // mark for subsequent resizes; the address space owns the frames.
-            let mutable mapped = 0
-            let ensure count =
-                let mutable ready = count <= frames.Length
-                while ready && mapped < count do
-                    let frame = umTryNewPage ()
-                    let va = WinSurface.grantBase + int64 (mapped * int pageBytes) * 1L<userva>
-                    if frame = kptrNull then ready <- false
-                    elif not (umTryMapUserPage h.Root va (paddrOfKva frame) (umNx ||| 7L)) then
-                        pageFreeK frame
-                        ready <- false
-                    else
-                        frames.[mapped] <- frame
-                        mapped <- mapped + 1
-                ready
-            Some (WinSurface.create slots.Graphics slots.Renderer (int (selfPid ())) frames ensure)
+            let grant (start: UserVa) pages =
+                let frames = Array.create pages kptrNull
+                let mutable mapped = 0
+                let ensure count =
+                    let mutable ready = count <= frames.Length
+                    while ready && mapped < count do
+                        let frame = umTryNewPage ()
+                        let va = start + int64 (mapped * int pageBytes) * 1L<userva>
+                        if frame = kptrNull then ready <- false
+                        elif not (umTryMapUserPage h.Root va (paddrOfKva frame) (umNx ||| 7L)) then
+                            pageFreeK frame
+                            ready <- false
+                        else
+                            frames.[mapped] <- frame
+                            mapped <- mapped + 1
+                    ready
+                struct (frames, ensure)
+            let struct (frames, ensure) = grant WinSurface.grantBase WinSurface.grantPages
+            // Called only for a launch that has a paste channel.
+            let mailbox () = grant WinSurface.clipboardBase WinSurface.clipboardPages
+            Some (WinSurface.create slots.Graphics slots.Renderer (int (selfPid ())) frames ensure mailbox)
         | _ -> None
     // At most one application per child the owner delegates.
     let supervisor =

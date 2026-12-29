@@ -118,6 +118,8 @@ let private errNoEnt = -2L
 [<Literal>]
 let private errIntr = -4L
 [<Literal>]
+let private errIo = -5L
+[<Literal>]
 let private errAgain = -11L
 [<Literal>]
 let private errNoMem = -12L
@@ -373,6 +375,12 @@ let private mapVfsErr (e: VfsScope.ScopeError) : int64 =
     | VfsScope.NotDirectory -> errInval
     | VfsScope.NotEmpty -> errInval
     | VfsScope.BackendError -> errInval
+    | VfsScope.Changed -> errAgain
+    | VfsScope.Conflict -> errAgain
+    | VfsScope.Closed -> errRevoked
+    | VfsScope.InvalidRange -> errInval
+    | VfsScope.Unsupported -> errNoSys
+    | VfsScope.Uncertain -> errIo
 
 // Strictly validate a relative VFS path byte buffer in ring-0.
 // Returns 0L when valid, errPerm for leading '/' or '..' traversal escapes,

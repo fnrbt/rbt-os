@@ -46,7 +46,7 @@ while read -r path rest; do
         *)
             case $profile:$path in
                 firmware:lib/protocols/WireIpc.fs) ;;
-                firmware:lib/protocols/fwclient.fs|firmware:services/storage/fwsvc.fs|firmware:services/storage/bdev.fs|firmware:services/storage/block_cache.fs|firmware:os/vtd.fs|firmware:os/amdvi.fs|firmware:os/iommu.fs|firmware:drivers/storage/nvme.fs|firmware:drivers/storage/ahci.fs|firmware:drivers/storage/sdhci.fs|firmware:services/storage/fat32.fs|firmware:lib/storage/BlockClient.fs|firmware:lib/storage/VfsScope.fs|firmware:lib/storage/Jfs2.fs|firmware:services/storage/jfs.fs|firmware:services/storage/vfs.fs|firmware:services/storage/storage.fs|firmware:services/network/wifi.fs|firmware:services/network/wlan.fs|firmware:services/network/wpa.fs|firmware:drivers/network/iwl.fs|firmware:drivers/network/mt7922.fs|firmware:harness/probes/wifitest.fs) ;;
+                firmware:lib/protocols/fwclient.fs|firmware:services/storage/fwsvc.fs|firmware:services/storage/bdev.fs|firmware:services/storage/block_cache.fs|firmware:os/vtd.fs|firmware:os/amdvi.fs|firmware:os/iommu.fs|firmware:drivers/storage/nvme.fs|firmware:drivers/storage/ahci.fs|firmware:drivers/storage/sdhci.fs|firmware:services/storage/fat32.fs|firmware:lib/storage/BlockClient.fs|firmware:lib/storage/VfsScope.fs|firmware:lib/storage/Jfs2.fs|firmware:services/storage/MountedDocuments.fs|firmware:services/storage/jfs.fs|firmware:services/storage/vfs.fs|firmware:services/storage/storage.fs|firmware:services/network/wifi.fs|firmware:services/network/wlan.fs|firmware:services/network/wpa.fs|firmware:drivers/network/iwl.fs|firmware:drivers/network/mt7922.fs|firmware:harness/probes/wifitest.fs) ;;
                 *) continue ;;
             esac ;;
     esac

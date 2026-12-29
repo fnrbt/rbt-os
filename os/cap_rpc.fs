@@ -356,7 +356,9 @@ let decodeRVal1 (buf: byte[]) : Result<RVal, string> =
             if !pos <> buf.Length then Error "RVal1 trailing bytes"
             else Ok v
 
-#if !HOST_TEST
+// HOST_TEST alone is the codec above. Adding CAPRPC_HOST also builds local
+// services and serveChan/remoteChan; kernel endpoints and resources stay out.
+#if !HOST_TEST || CAPRPC_HOST
 
 // In a pipeline, negative targets address earlier answers (-1 = first).
 // The provider retains the answers, not the caller. Finish selects one
@@ -372,18 +374,26 @@ let badType = 3
 let exhausted = 4
 let denied = 5
 
+#if HOST_TEST
+/// Host byte transfer: private copies made by freezeBytes, owned by the GC.
+type FrozenBuf = byte[]
+let noFrozenBuf : byte[] = null
+#else
 type Channel = { Send: SendEndpoint; Receive: RecvEndpoint }
 type RemoteRef = private { Route: Channel; Target: int }
+#endif
 type Value =
     | Empty
     | Word of int64
     | Text of string
     | Bytes of FrozenBuf
     | Capability of (int -> Value -> Value)
+#if !HOST_TEST
     | Remote of RemoteRef
     | Handoff of Channel
     | Image of BoxImage
     | TrustedCode of TrustedRbo
+#endif
     | Description of Signature
     | Error of int
     | Bool of bool
@@ -409,9 +419,12 @@ let kind value =
     | Word _ -> wordKind
     | Text _ -> textKind
     | Bytes _ -> bytesKind
-    | Capability _ | Remote _ | Handoff _ -> objectKind
+    | Capability _ -> objectKind
+#if !HOST_TEST
+    | Remote _ | Handoff _ -> objectKind
     | Image _ -> moduleKind
     | TrustedCode _ -> trustedCodeKind
+#endif
     | Description _ -> descriptionKind
     | Error _ -> errorKind
     | Bool _ -> boolKind
@@ -479,6 +492,7 @@ let environment (names: string[]) (resolve: string -> Value) =
             match arg with Text name -> resolve name | _ -> Error badType)
     |]
 
+#if !HOST_TEST
 let private close channel =
     endpointCloseSend channel.Send |> ignore
     endpointCloseRecv channel.Receive |> ignore
@@ -589,10 +603,12 @@ let private accept rx requests replies =
     let struct (tx, input) = endpointAccept rx requests replies
     if tx = 0L<sendendpoint> then Error closed
     else root { Send = tx; Receive = input }
+#endif
 
 let invoke target id arg =
     match target with
     | Capability call -> call id arg
+#if !HOST_TEST
     | Remote r ->
         let channel = r.Route
         let movable = match arg with Handoff _ -> true | _ -> false
@@ -608,8 +624,10 @@ let invoke target id arg =
                 if tag = introductionTag then accept channel.Receive lo hi
                 elif tag = objectKind && lo > 0 then Remote { Route = channel; Target = lo }
                 else decode channel.Receive tag lo hi
+#endif
     | _ -> Error badType
 
+#if !HOST_TEST
 // Never expose wire positions as durable handles. Each pipeline has its
 // own route, and client tickets decrease monotonically across groups.
 type Pipeline = private {
@@ -667,6 +685,7 @@ let awaitAnswer p ticket = settle p ticket finish
 // Any live ticket can discard the group's answers. This is an ordered
 // barrier, not rollback: methods ahead of it may already have committed.
 let cancelAnswer p ticket = settle p ticket abandon
+#endif
 
 let describe target index = invoke target 0 (Word (int64 index))
 let release target = invoke target 1 Empty
@@ -690,10 +709,13 @@ let byName target name arg =
     | Some s -> invoke target s.Id arg
     | None -> Error unknown
 
+#if !HOST_TEST
 // Export slots are connection-local strong roots. Dynamically grown with no
 // 64-slot cap. Reuse storage, never IDs: an escaped proxy cannot address a
 // later occupant. Disconnect drops all.
-let private serveLoop (lease: RecvEndpoint option) (channel: Channel) (bootstrap: Value) =
+let private serveLoop (lease: RecvEndpoint option) (ready: (Event -> bool) option) (channel: Channel) (bootstrap: Value) =
+    // Bound once; Never carries no allocation when there is no callback.
+    let readable = match ready with Some _ -> EndpointReadable channel.Receive | None -> Never
     let exports = ResizeArray<Value>(64)
     let tickets = ResizeArray<int>(64)
     exports.Add bootstrap
@@ -702,7 +724,7 @@ let private serveLoop (lease: RecvEndpoint option) (channel: Channel) (bootstrap
     let mutable running = true
     let mutable answers = [||]
     let mutable count = 0
-    while running do
+    while running && (match ready with None -> true | Some wait -> wait readable) do
         match receiveLeased lease channel.Receive with
         | None -> running <- false
         // Nothing is decoded yet. Closing the lane releases its attachments.
@@ -806,14 +828,22 @@ let private serveLoop (lease: RecvEndpoint option) (channel: Channel) (bootstrap
             exports.[i] <- Empty
     close channel
 
-let serve channel bootstrap = serveLoop None channel bootstrap
+let serve channel bootstrap = serveLoop None None channel bootstrap
+
+/// Serve for a trusted worker that multiplexes other host events. `ready` runs
+/// synchronously before every request read, even when one is already queued,
+/// and never during dispatch. Its event only reports readiness (including EOF);
+/// the callback must not consume from the channel. Return true once the event
+/// is ready, or false to stop serving, drop the exports and close the channel.
+let serveWithEvents (ready: Event -> bool) (channel: Channel) (bootstrap: Value) : unit =
+    serveLoop None (Some ready) channel bootstrap
 
 /// Serve only while the grantor keeps the sending half of `lease` open. Every
 /// dispatch is gated, including those on exports resolved earlier. A method
 /// already running is not interrupted: one that waits must also watch the lease.
 /// Consumes the lease.
 let serveScoped (lease: RecvEndpoint) channel bootstrap =
-    serveLoop (Some lease) channel bootstrap
+    serveLoop (Some lease) None channel bootstrap
     endpointCloseRecv lease |> ignore
 
 type Worker = private { Id: ProcIdentity; Client: Channel }
@@ -840,11 +870,26 @@ let awaitRetirement worker =
 
 // Bootstrap wiring only: the compositor may pass this idle connection
 // down one more level. The creator retains teardown authority.
-let wireClient worker owner transferable =
+// Use only while wiring a fresh, unpublished child. None must abort that
+// child's wiring: spawnWithEndpointWiring (or an abort callback that calls
+// endpointAbort) then discards any partial move before the child is published
+// or its pid reused. Failure also closes the endpoints the caller still holds;
+// a ticket that already moved is stale here, so closing it does nothing.
+let tryWireClient (worker: Worker) (owner: ProcIdentity) (transferable: bool) : Worker option =
     let tx = endpointMoveSend worker.Client.Send owner transferable
-    let rx = endpointMoveRecv worker.Client.Receive owner transferable
-    if tx = 0L<sendendpoint> || rx = 0L<recvendpoint> then failwith "RPC bootstrap wiring"
-    { worker with Client = { Send = tx; Receive = rx } }
+    let rx =
+        if tx = 0L<sendendpoint> then 0L<recvendpoint>
+        else endpointMoveRecv worker.Client.Receive owner transferable
+    if rx = 0L<recvendpoint> then
+        close worker.Client
+        None
+    else Some { worker with Client = { Send = tx; Receive = rx } }
+
+// Fail-fast form for callers without a wiring failure path.
+let wireClient worker owner transferable =
+    match tryWireClient worker owner transferable with
+    | Some wired -> wired
+    | None -> failwith "RPC bootstrap wiring"
 
 // Transfer the whole client connection, never an arbitrary child export.
 // To attenuate authority, return a service closure instead.
@@ -878,6 +923,7 @@ let spawn name cpu heap stack wire abort ([<HeapEntry>] entry: Channel * 'R -> u
 let stop worker =
     close worker.Client
     worker.Id
+#endif
 
 // ============================================================================
 // Rich CapRpc over ChanTransport (serveChan / remoteChan)
@@ -885,6 +931,9 @@ let stop worker =
 
 /// Copy a byte array into a freshly allocated immutable FrozenBuf (empty arrays supported).
 let freezeBytes (data: byte[]) : FrozenBuf =
+#if HOST_TEST
+    if isNull (box data) then [||] else Array.copy data
+#else
     let len = if isNull (box data) then 0 else data.Length
     let h = bufAllocPrivate ((if len <= 0 then 1 else len) * 1<bytes>)
     if h = 0 then noFrozenBuf
@@ -902,15 +951,36 @@ let freezeBytes (data: byte[]) : FrozenBuf =
         let fb = bufFreeze h
         if fb = noFrozenBuf then bufRelease h
         fb
+#endif
+
+/// Length in bytes, or -1 for noFrozenBuf or a grant that is not readable.
+let byteLength (fb: FrozenBuf) : int =
+#if HOST_TEST
+    if isNull (box fb) then -1 else Array.length fb
+#else
+    bufFrozenLength fb
+#endif
+
+/// Drop one owned reference. The GC owns host arrays.
+let releaseBytes (fb: FrozenBuf) : unit =
+#if HOST_TEST
+    ignore fb
+#else
+    bufFrozenRelease fb
+#endif
 
 /// Copy the full contents of a FrozenBuf into a managed byte[].
 let frozenToBytes (fb: FrozenBuf) : byte[] option =
+#if HOST_TEST
+    if isNull (box fb) then None else Some (Array.copy fb)
+#else
     if fb = noFrozenBuf then None
     else
         let len = bufFrozenLength fb
         if len < 0 then None
         elif len = 0 then Some [||]
         else bufFrozenBytes fb len
+#endif
 
 let private freezeBytesExact (data: byte[]) : FrozenBuf =
     freezeBytes data
@@ -921,18 +991,16 @@ let rec valueToRVal (v: Value) (exportCap: Value -> int64) : RVal =
     | Word w -> RWord w
     | Text s -> RText s
     | Bytes fb ->
-        let len = bufFrozenLength fb
-        let raw =
-            if len <= 0 then [||]
-            else
-                match bufFrozenBytes fb len with
-                | Some b -> b
-                | None -> [||]
-        RBytes raw
-    | Capability _ | Remote _ -> RObject (exportCap v)
+        match frozenToBytes fb with
+        | Some raw -> RBytes raw
+        | None -> RBytes [||]
+    | Capability _ -> RObject (exportCap v)
+#if !HOST_TEST
+    | Remote _ -> RObject (exportCap v)
     | Handoff _ -> RError badType
     | Image _ -> RError badType
     | TrustedCode _ -> RError badType
+#endif
     | Description s -> RDescription s
     | Error code -> RError code
     | Bool b -> RBool b
@@ -984,9 +1052,11 @@ let rec rvalToValue (rv: RVal) (importCap: int64 -> Value) : Value =
 
 let rec private releaseValueBuffers (v: Value) : unit =
     match v with
-    | Bytes fb -> bufFrozenRelease fb
+    | Bytes fb -> releaseBytes fb
+#if !HOST_TEST
     | Image img -> boxRelease img
     | TrustedCode rbo -> rboRelease rbo
+#endif
     | Tuple items | List items ->
         for i = 0 to items.Length - 1 do releaseValueBuffers items.[i]
     | Record fields ->
@@ -1085,12 +1155,14 @@ let serveChan (transport: ChanTransport) (bootstrap: Value) : unit =
             let mutable outFlags = 0u
             let rv =
                 match result with
+#if !HOST_TEST
                 | Image _ | TrustedCode _ | Handoff _ ->
                     if transport.SendCap 0 result then
                         outFlags <- uint32 chanFlagHasCap
                         REmpty
                     else
                         RError closed
+#endif
                 | _ ->
                     valueToRVal result exportCap
             let encoded =
@@ -1127,7 +1199,11 @@ let remoteChan (transport: ChanTransport) : Value =
                 let mutable flags = 0u
                 let argBytes =
                     match arg with
+#if HOST_TEST
+                    | Capability _ ->
+#else
                     | Capability _ | Remote _ | Image _ | TrustedCode _ | Handoff _ ->
+#endif
                         if transport.SendCap 0 arg then
                             flags <- uint32 chanFlagHasCap
                             match encodeRVal1 REmpty with Result.Ok b -> b | Result.Error _ -> [||]

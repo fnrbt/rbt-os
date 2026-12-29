@@ -15,15 +15,44 @@ let GPU_DEMO_REPORT = 19
 // lookup. The client gets one transmit ticket and only its own receive
 // tickets, never the controller or the provider side of any lane.
 [<Struct>]
-type GpuPort = private { Send: SendEndpoint; Reply: RecvEndpoint; Events: RecvEndpoint }
+type GpuPort = private {
+    Send: SendEndpoint
+    Reply: RecvEndpoint
+    Events: RecvEndpoint
+    // App half of a clipboard lane, or zeros. Only gpuGrantPaste sets it.
+    PasteSend: SendEndpoint
+    PasteReply: RecvEndpoint }
 
-let gpuNoPort : GpuPort = { Send = 0L<sendendpoint>; Reply = 0L<recvendpoint>; Events = 0L<recvendpoint> }
+let gpuNoPort : GpuPort =
+    { Send = 0L<sendendpoint>; Reply = 0L<recvendpoint>; Events = 0L<recvendpoint>
+      PasteSend = 0L<sendendpoint>; PasteReply = 0L<recvendpoint> }
 let gpuPortAvailable (port: GpuPort) = int64 port.Send <> 0L && int64 port.Reply <> 0L
 
+let private gpuClosePasteLane (tx: SendEndpoint) (rx: RecvEndpoint) =
+    if int64 tx <> 0L then endpointCloseSend tx |> ignore
+    if int64 rx <> 0L then endpointCloseRecv rx |> ignore
+
 let gpuClosePort (port: GpuPort) =
+    gpuClosePasteLane port.PasteSend port.PasteReply
     if int64 port.Send <> 0L then endpointCloseSend port.Send |> ignore
     if int64 port.Reply <> 0L then endpointCloseRecv port.Reply |> ignore
     if int64 port.Events <> 0L then endpointCloseRecv port.Events |> ignore
+
+let private gpuGraphicsOnly (port: GpuPort) : GpuPort =
+    { port with PasteSend = 0L<sendendpoint>; PasteReply = 0L<recvendpoint> }
+
+/// Close the clipboard lane, if any, and keep the graphics lanes. Only the result may be
+/// used afterwards.
+let gpuWithoutPaste (port: GpuPort) : GpuPort =
+    gpuClosePasteLane port.PasteSend port.PasteReply
+    gpuGraphicsOnly port
+
+/// Take the clipboard lane, if any, out of a port before the port moves. The caller owns
+/// both results. The graphics lanes are unaffected.
+let gpuSplitPaste (port: GpuPort) : struct (GpuPort * Wire.Channel<unit> option) =
+    if int64 port.PasteSend <> 0L && int64 port.PasteReply <> 0L then
+        struct (gpuGraphicsOnly port, Some (WireIpc.pair<unit> port.PasteSend port.PasteReply))
+    else struct (gpuWithoutPaste port, None)
 
 let private gpuTransferPort (port: GpuPort) (identity: ProcIdentity) keepTransfer =
     if not (gpuPortAvailable port) then gpuNoPort
@@ -31,8 +60,16 @@ let private gpuTransferPort (port: GpuPort) (identity: ProcIdentity) keepTransfe
         let moved =
             { Send = endpointMoveSend port.Send identity keepTransfer
               Reply = endpointMoveRecv port.Reply identity keepTransfer
-              Events = if int64 port.Events = 0L then port.Events else endpointMoveRecv port.Events identity keepTransfer }
-        if gpuPortAvailable moved && (int64 port.Events = 0L || int64 moved.Events <> 0L) then moved
+              Events = if int64 port.Events = 0L then port.Events else endpointMoveRecv port.Events identity keepTransfer
+              PasteSend =
+                  if int64 port.PasteSend = 0L then port.PasteSend
+                  else endpointMoveSend port.PasteSend identity keepTransfer
+              PasteReply =
+                  if int64 port.PasteReply = 0L then port.PasteReply
+                  else endpointMoveRecv port.PasteReply identity keepTransfer }
+        if gpuPortAvailable moved && (int64 port.Events = 0L || int64 moved.Events <> 0L) &&
+           (int64 port.PasteSend = 0L || int64 moved.PasteSend <> 0L) &&
+           (int64 port.PasteReply = 0L || int64 moved.PasteReply <> 0L) then moved
         else
             gpuClosePort port
             gpuNoPort
@@ -41,9 +78,10 @@ let private gpuTransferPort (port: GpuPort) (identity: ProcIdentity) keepTransfe
 let gpuMovePort port identity = gpuTransferPort port identity true
 let gpuBindPort port identity = gpuTransferPort port identity false
 
+// A framebuffer gets neither input nor the clipboard.
 let gpuBindFramebufferPort (port: GpuPort) identity =
     if int64 port.Events <> 0L then endpointCloseRecv port.Events |> ignore
-    gpuBindPort { Send = port.Send; Reply = port.Reply; Events = 0L<recvendpoint> } identity
+    gpuBindPort { gpuWithoutPaste port with Events = 0L<recvendpoint> } identity
 
 /// Delegated Render/1 sessions over an ordinary shared-memory channel, between an
 /// app and its desktop and between that desktop and the compositor with the render
@@ -334,6 +372,106 @@ module RenderGuest =
             add (ReceiverClosed d.Replies) (fun _ -> retire d)
             add (ReceiverClosed d.RootSend) (fun _ -> retire d)
 
+/// OS bindings of PasteProtocol: one app's clipboard over a lane of its own. The lane
+/// names no window, and holding it conveys no graphics rights.
+module PasteWire =
+    // The compositor may itself have to ask the clipboard's owner. A timeout ends the lane.
+    let private replyLimit = 12000
+
+    // At most Paste.maxBytes, so an ordinary allocation is contiguous.
+    let private pack (data: byte[]) : Wire.SharedBuffer option =
+        let length = data.Length
+        let buffer = if length >= 1 && length <= Paste.maxBytes then bufAllocTry length else 0
+        if buffer = 0 then None
+        else
+            let target = bufAtPtr buffer 0 length
+            if kIsNull target then
+                bufRelease buffer
+                None
+            else
+                kCopyArrayBytes target data 0 length
+                // The rest of the last page is shared too, and may be recycled memory.
+                bufFill buffer length (bufCap buffer - length) 0
+                Some (WireIpc.share buffer)
+
+    // The sender can still write to the buffer, so only the copy may be validated.
+    let private unpack (shared: Wire.SharedBuffer) : byte[] option =
+        let buffer = WireIpc.handle shared
+        let length = bufLen buffer
+        if vgpuIsImage buffer || length < 1 || length > Paste.maxBytes || bufSpan buffer 0 < length then None
+        else
+            let source = bufAtPtr buffer 0 length
+            if kIsNull source then None else Some (Rt.bytesCopyOut source (length * 1<bytes>))
+
+    /// Takes over the channel, whose ends this process must already hold and whose other
+    /// ends must already be with the server. Paste.close closes it.
+    let connect (channel: Wire.Channel<unit>) : Paste.Client =
+        let struct (tx, rx) = WireIpc.endpoints channel
+        PasteProtocol.connect (WireIpc.transport tx rx replyLimit) pack unpack (fun () ->
+            endpointCloseSend tx |> ignore
+            endpointCloseRecv rx |> ignore)
+
+    /// Owns both of its lane halves and the pending ticket, but not the resolved client.
+    [<NoEquality; NoComparison>]
+    type Server = private {
+        Requests: RecvEndpoint
+        Replies: SendEndpoint
+        Protocol: PasteProtocol.Server
+        mutable Peer: int            // spawn serial of the app, fixed by its first request
+        mutable Closed: bool }
+
+    let internal create (requests: RecvEndpoint) (replies: SendEndpoint) (resolve: unit -> Paste.Client option) : Server =
+        { Requests = requests; Replies = replies; Protocol = PasteProtocol.createServer resolve pack unpack
+          Peer = 0; Closed = false }
+
+    /// Call on every change of focus. Cancels the pending ticket and voids any prepared
+    /// offer or request. The lane stays open.
+    let invalidate (s: Server) : unit = PasteProtocol.invalidate s.Protocol
+
+    /// Idempotent. Cancels the pending ticket and closes the lane, with any queued record.
+    let close (s: Server) : unit =
+        if not s.Closed then
+            s.Closed <- true
+            PasteProtocol.closeServer s.Protocol
+            endpointCloseRecv s.Requests |> ignore
+            endpointCloseSend s.Replies |> ignore
+
+    /// Has the lane ended, by close, a violation or the loss of the app?
+    let closed (s: Server) : bool = s.Closed
+
+    let private onRequest (s: Server) length =
+        let peer = endpointSenderForRecv s.Requests
+        // Both halves must belong to the same process, and stay with it. That need not be
+        // the process which draws the window.
+        if length <= 0 || peer <= 0 || endpointReceiverForSend s.Replies <> peer ||
+           (s.Peer <> 0 && s.Peer <> peer) then close s
+        else
+            s.Peer <- peer
+            match WireIpc.receive s.Requests length with
+            | None -> close s
+            | Some frame ->
+                let reply = PasteProtocol.serve s.Protocol frame
+                WireIpc.discard frame
+                let answered =
+                    match reply with
+                    | None -> false
+                    | Some answer ->
+                        let sent = not s.Closed && WireIpc.trySend s.Replies peer answer
+                        WireIpc.discard answer
+                        sent
+                if not answered then close s
+
+    /// Offer this lane's events. Each does its own work and yields 1 once the lane has
+    /// closed: the owner must then collect again.
+    let addRequests (s: Server) (events: ResizeArray<Event>) : unit =
+        let add source (handler: int -> unit) =
+            events.Add(Wrap(source, fun value ->
+                if not s.Closed then handler value
+                if s.Closed then 1 else 0))
+        if not s.Closed then
+            add (endpointRecvEvent s.Requests) (onRequest s)
+            add (ReceiverClosed s.Replies) (fun _ -> close s)
+
 [<Struct>]
 type GpuServerPort = {
     Request: RecvEndpoint
@@ -343,6 +481,9 @@ type GpuServerPort = {
     // peer may be another process, such as a VM bridge.
     RenderRequests: RecvEndpoint
     RenderReplies: SendEndpoint
+    // Server half of a clipboard lane, or zeros. Only gpuGrantPaste sets it.
+    PasteRequests: RecvEndpoint
+    PasteReplies: SendEndpoint
     // A guest desktop's own delegation to this window's owner. Never moves.
     RenderApp: RenderGuest.Delegation option
     Grant: Grant
@@ -357,7 +498,8 @@ type GpuServerPort = {
 
 let private gpuNoServerPort =
     { Request = 0L<recvendpoint>; Response = 0L<sendendpoint>; Output = 0L<sendendpoint>
-      RenderRequests = 0L<recvendpoint>; RenderReplies = 0L<sendendpoint>; RenderApp = None
+      RenderRequests = 0L<recvendpoint>; RenderReplies = 0L<sendendpoint>
+      PasteRequests = 0L<recvendpoint>; PasteReplies = 0L<sendendpoint>; RenderApp = None
       Grant = Grant.Window; CanPresentCandidates = false; AppTitle = ""; Marking = None; X = 0; Y = 0 }
 
 let wireGraphics grant title x y enabled =
@@ -374,10 +516,10 @@ let wireGraphics grant title x y enabled =
             if int64 evCtl <> 0L then endpointRevoke evCtl |> ignore
             struct (gpuNoPort, gpuNoServerPort)
         else
-            struct ({ Send = req; Reply = resp; Events = ev },
-                    { Request = serverReq; Response = serverResp; Output = serverEv
-                      RenderRequests = 0L<recvendpoint>; RenderReplies = 0L<sendendpoint>; RenderApp = None
-                      Grant = grant; CanPresentCandidates = false; AppTitle = title; Marking = None; X = x; Y = y })
+            struct ({ gpuNoPort with Send = req; Reply = resp; Events = ev },
+                    { gpuNoServerPort with
+                        Request = serverReq; Response = serverResp; Output = serverEv
+                        Grant = grant; AppTitle = title; X = x; Y = y })
 
 // The marking belongs to the host endpoint, never to a client surface request.
 let gpuMarkLinuxPort (port: GpuServerPort) label accent =
@@ -385,6 +527,24 @@ let gpuMarkLinuxPort (port: GpuServerPort) label accent =
 
 let wireWindow title x y enabled = wireGraphics Grant.Window title x y enabled
 let wireWindowFactory title x y enabled = wireGraphics Grant.WindowFactory title x y enabled
+
+/// Let this window's app use the clipboard. Only for the trusted composer, on a freshly
+/// wired pair, before either port moves. Both ports come back unchanged if the pair is
+/// unusable or already granted, or if there are no endpoints left.
+let gpuGrantPaste (port: GpuPort) (server: GpuServerPort) : struct (GpuPort * GpuServerPort) =
+    if not (gpuPortAvailable port) || int64 server.Request = 0L ||
+       int64 port.PasteSend <> 0L || int64 port.PasteReply <> 0L ||
+       int64 server.PasteRequests <> 0L || int64 server.PasteReplies <> 0L then struct (port, server)
+    else
+        let struct (requestCtl, send, requests) = endpointCreate 32
+        let struct (replyCtl, replies, reply) = endpointCreate 32
+        if int64 requestCtl = 0L || int64 replyCtl = 0L then
+            if int64 requestCtl <> 0L then endpointRevoke requestCtl |> ignore
+            if int64 replyCtl <> 0L then endpointRevoke replyCtl |> ignore
+            struct (port, server)
+        else
+            struct ({ port with PasteSend = send; PasteReply = reply },
+                    { server with PasteRequests = requests; PasteReplies = replies })
 
 let private gpuTransferServerPort (port: GpuServerPort) identity keepTransfer =
     if int64 port.Request = 0L then port
@@ -398,6 +558,12 @@ let private gpuTransferServerPort (port: GpuServerPort) identity keepTransfer =
           RenderReplies =
               if int64 port.RenderReplies = 0L then port.RenderReplies
               else endpointMoveSend port.RenderReplies identity keepTransfer
+          PasteRequests =
+              if int64 port.PasteRequests = 0L then port.PasteRequests
+              else endpointMoveRecv port.PasteRequests identity keepTransfer
+          PasteReplies =
+              if int64 port.PasteReplies = 0L then port.PasteReplies
+              else endpointMoveSend port.PasteReplies identity keepTransfer
           RenderApp = None
           Grant = port.Grant; CanPresentCandidates = port.CanPresentCandidates; AppTitle = port.AppTitle
           Marking = port.Marking; X = port.X; Y = port.Y }
@@ -405,18 +571,22 @@ let private gpuTransferServerPort (port: GpuServerPort) identity keepTransfer =
 let gpuMoveServerPort (port: GpuServerPort) identity = gpuTransferServerPort port identity false
 let gpuDelegateServerPort (port: GpuServerPort) identity = gpuTransferServerPort port identity true
 
+// The graphics lanes only: take a clipboard lane out with gpuSplitPaste first.
 let gpuPortTokens (port: GpuPort) : struct (int64 * int64 * int64) =
     struct (int64 port.Send, int64 port.Reply, int64 port.Events)
 
 let gpuPortFromTokens (sendTok: int64) (replyTok: int64) (evTok: int64) : GpuPort =
-    { Send = sendTok * 1L<sendendpoint>; Reply = replyTok * 1L<recvendpoint>; Events = evTok * 1L<recvendpoint> }
+    { gpuNoPort with
+        Send = sendTok * 1L<sendendpoint>; Reply = replyTok * 1L<recvendpoint>; Events = evTok * 1L<recvendpoint> }
 
 let gpuServerPortMoved (old: GpuServerPort) (port: GpuServerPort) =
     int64 old.Request = 0L ||
     (int64 port.Request <> 0L && int64 port.Response <> 0L &&
      (int64 old.Output = 0L || int64 port.Output <> 0L) &&
      (int64 old.RenderRequests = 0L || int64 port.RenderRequests <> 0L) &&
-     (int64 old.RenderReplies = 0L || int64 port.RenderReplies <> 0L))
+     (int64 old.RenderReplies = 0L || int64 port.RenderReplies <> 0L) &&
+     (int64 old.PasteRequests = 0L || int64 port.PasteRequests <> 0L) &&
+     (int64 old.PasteReplies = 0L || int64 port.PasteReplies <> 0L))
 
 let gpuCloseRenderPort (port: GpuServerPort) =
     if int64 port.RenderRequests <> 0L then endpointCloseRecv port.RenderRequests |> ignore
@@ -425,6 +595,7 @@ let gpuCloseRenderPort (port: GpuServerPort) =
 // A delegation ends with the window it was granted beside.
 let gpuCloseServerPort (port: GpuServerPort) =
     gpuCloseRenderPort port
+    gpuClosePasteLane port.PasteReplies port.PasteRequests
     Option.iter RenderGuest.retire port.RenderApp
     if int64 port.Request <> 0L then endpointCloseRecv port.Request |> ignore
     if int64 port.Response <> 0L then endpointCloseSend port.Response |> ignore
@@ -438,14 +609,27 @@ let gpuServerReq (port: GpuServerPort) = port.Request
 let gpuServerResp (port: GpuServerPort) = port.Response
 let gpuServerOutput (port: GpuServerPort) = port.Output
 
-// Control RPCs and asynchronous frames share an ordered reply lane.
-type GpuClient = private { mutable Port: GpuPort; Frames: GpuFrames.Queue }
+/// Serve the clipboard lane of a granted port in the process which now holds it. None if
+/// the port has no lane. Call at most once per port, and PasteWire.close before the port is
+/// closed, so that a pending ticket is cancelled at once.
+let gpuPasteServer (port: GpuServerPort) (resolve: unit -> Paste.Client option) : PasteWire.Server option =
+    if int64 port.PasteRequests = 0L || int64 port.PasteReplies = 0L then None
+    else Some (PasteWire.create port.PasteRequests port.PasteReplies resolve)
+
+// Control RPCs and asynchronous frames share an ordered reply lane. The clipboard has its
+// own, which belongs to Clipboard once the connection is open.
+type GpuClient = private { mutable Port: GpuPort; Frames: GpuFrames.Queue; mutable Clipboard: Paste.Client option }
+
+/// The clipboard, if this window's composer granted it. gpuClose closes it.
+let gpuPaste (client: GpuClient) : Paste.Client option = client.Clipboard
 
 let gpuClientAvailable (client: GpuClient) = gpuPortAvailable client.Port
 let gpuClientEvents (client: GpuClient) = endpointRecvEvent client.Port.Events
 
 let gpuClose (client: GpuClient) =
     GpuFrames.discard client.Frames
+    Option.iter Paste.close client.Clipboard
+    client.Clipboard <- None
     gpuClosePort client.Port
     client.Port <- gpuNoPort
 
@@ -494,10 +678,15 @@ let gpuQueueLegacyPresent (client: GpuClient) sid buf stride =
             gpuFrameResult client (GpuFrames.submitLegacy client.Frames m buf)
 
 let gpuOpen (port: GpuPort) =
-    let connection = { Port = port; Frames = GpuFrames.create port.Send port.Reply }
+    let connection = { Port = port; Frames = GpuFrames.create port.Send port.Reply; Clipboard = None }
     if gpuPortAvailable port then
         if endpointTrySend port.Send 0 <> 1 || syncUntil (endpointRecvEvent port.Reply) (deadlineInMs 12000L<ms>) <> 3 then
             gpuClose connection
+        else
+            // The server has answered, so its half of the clipboard lane is in place too.
+            let struct (graphics, lane) = gpuSplitPaste port
+            connection.Port <- graphics
+            connection.Clipboard <- Option.map PasteWire.connect lane
     connection
 
 let private gpuEnqueue (client: GpuClient) msg buf =

@@ -70,6 +70,7 @@ cp -a /usr/share/X11/rgb.txt "$root/usr/share/X11/"
 modules=(virtio_pci virtio_mmio virtio_gpu virtio_input)
 if ((agent)); then modules+=(virtio_console); fi
 if ((oracle && !managed)); then modules+=(virtio_blk virtio_net); fi
+if ((agent && !oracle && !managed)); then modules+=(vmw_vsock_virtio_transport); fi
 for mod in "${modules[@]}"; do
     modprobe -C /dev/null -d "$MODROOT" -S "$KVER" --show-depends "$mod" | awk '$1 == "insmod" {print $2}'
 done | awk '!seen[$0]++' > "$work/modules"
@@ -85,6 +86,10 @@ if ((agent)); then
     TMPDIR=$work cc -O2 -Wall -Wextra -Werror -DAGENT13_X11 "$repo/harness/hv/agent13/agent.c" -o "$root/agent13" -lX11 -l:libXfixes.so.3
     TMPDIR=$work cc -static -O2 -Wall -Wextra -Werror "$repo/harness/hv/agent13/app.c" -o "$root/agent13-app"
     binaries+=("$root/agent13")
+fi
+if ((agent && !oracle && !managed)); then
+    TMPDIR=$work cc -O2 -Wall -Wextra -Werror "$repo/user/linux-guest/rbt_portal_shim.c" -o "$root/usr/bin/rbt-portal-shim"
+    binaries+=("$root/usr/bin/rbt-portal-shim")
 fi
 if ((oracle)); then
     TMPDIR=$work cc -O2 -Wall -Wextra -Werror "$repo/harness/hv/agent13/desktop_oracle.c" -o "$root/usr/bin/agent13-oracle" -lX11

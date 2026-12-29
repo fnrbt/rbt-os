@@ -70,6 +70,13 @@ let expectVfsErr (name: string) (want: VfsScope.ScopeError) (r: VfsScope.ScopeRe
         failed <- failed + 1
         eprintfn "FAIL: %s expected VfsScope.Err %A, got %A" name want other
 
+let expectVfsRejected (name: string) (r: VfsScope.ScopeResult<'T>) =
+    match r with
+    | VfsScope.Err _ -> passed <- passed + 1
+    | VfsScope.Ok _ ->
+        failed <- failed + 1
+        eprintfn "FAIL: %s expected any VfsScope.Err, got Ok" name
+
 let utf8 (s: string) = Encoding.UTF8.GetBytes s
 
 let makePattern (seed: byte) (len: int) : byte[] =
@@ -383,9 +390,9 @@ let viewFresh = expectOk "resolve fresh" (resolve grantFresh "alpha")
 checkEq "fresh view live" (expectOk "openAsset fresh" (openAsset viewFresh "bin/app.rbo")) dataA
 
 // ============================================================================
-printfn "=== 5. asReadOnlyVfs projection (nested dirs, writes denied, revoked) ==="
+printfn "=== 5. asReadOnlyProvider projection (nested dirs, imports, writes denied, revoked) ==="
 let vfsBacking = asReadOnlyVfs viewFresh
-let vfsProv = VfsScope.createProvider vfsBacking
+let vfsProv = asReadOnlyProvider viewFresh
 let vfsGrant =
     match VfsScope.issueRootGrant vfsProv 42L "" VfsScope.ReadWrite 1048576L 100 with
     | VfsScope.Ok g -> g
@@ -415,13 +422,56 @@ expectVfsErr "vfs mkdir denied" VfsScope.Denied (VfsScope.mkdir vfsGrant "newdir
 expectVfsErr "raw backing WriteFile denied" VfsScope.Denied (vfsBacking.WriteFile [| "x" |] (utf8 "x"))
 expectVfsErr "raw backing Delete denied" VfsScope.Denied (vfsBacking.Delete [| "note.txt" |])
 expectVfsErr "raw backing Mkdir denied" VfsScope.Denied (vfsBacking.Mkdir [| "d" |])
+check "provider policy forbids writes" (not (VfsScope.canWriteAt vfsGrant ""))
+
+// Import is the only document capability offered, and the only one that works.
+checkEq "package capabilities"
+    (expectVfsOk "documentCapabilities" (VfsScope.documentCapabilities vfsGrant "note.txt"))
+    { VfsScope.noDocumentCapabilities with VfsScope.ImportBlob = true }
+expectVfsErr "documents unsupported" VfsScope.Unsupported (VfsScope.openDocument vfsGrant 42L "note.txt" VfsScope.ReadOnly)
+
+// dataB spans several blocks; its exact size is the smallest accepted bound.
+let logoPath = "assets/ui/logo.bin"
+expectVfsErr "import over bound" VfsScope.QuotaExceeded (VfsScope.importBlob vfsGrant 42L logoPath (dataB.Length - 1))
+expectVfsErr "import missing" VfsScope.NotFound (VfsScope.importBlob vfsGrant 42L "missing" 4096)
+expectVfsRejected "import directory" (VfsScope.importBlob vfsGrant 42L "assets/ui" 4096)
+let logoBlob = expectVfsOk "import at bound" (VfsScope.importBlob vfsGrant 42L logoPath dataB.Length)
+let logoBytes = expectVfsOk "read import" (VfsScope.readBlob logoBlob 0L dataB.Length)
+checkEq "import exact" logoBytes dataB
+checkEq "import range" (expectVfsOk "read import range" (VfsScope.readBlob logoBlob 4090L 20)) (Array.sub dataB 4090 20)
+
+// Changing returned bytes affects neither the import nor the package.
+logoBytes.[0] <- logoBytes.[0] ^^^ 0xFFuy
+checkEq "import immutable" (expectVfsOk "reread import" (VfsScope.readBlob logoBlob 0L dataB.Length)) dataB
+checkEq "package immutable" (expectVfsOk "reread asset" (VfsScope.read vfsGrant logoPath)) dataB
+VfsScope.closeBlob logoBlob
+expectVfsErr "closed import" VfsScope.Closed (VfsScope.readBlob logoBlob 0L 1)
+
+// An open import and a captured directory both end with the profile grant.
+let noteBlob = expectVfsOk "import before revoke" (VfsScope.importBlob vfsGrant 42L "note.txt" 4096)
+checkEq "import live before revoke" (expectVfsOk "read before revoke" (VfsScope.readBlob noteBlob 0L 9)) (utf8 "immutable")
+let uiLive : unit -> bool = expectVfsOk "capture assets/ui" (VfsScope.captureDirectory vfsGrant "assets/ui")
+check "captured directory live" (uiLive ())
 
 // Revoking the profile immediately revokes VfsScope reads/stats/lists while writes stay Denied!
 revokeProfileGrants store2 "default"
+expectVfsErr "revoked open import" VfsScope.Revoked (VfsScope.readBlob noteBlob 0L 1)
+check "revoked captured directory not live" (not (uiLive ()))
 expectVfsErr "revoked vfs stat" VfsScope.Revoked (VfsScope.stat vfsGrant "note.txt")
 expectVfsErr "revoked vfs list" VfsScope.Revoked (VfsScope.list vfsGrant "")
 expectVfsErr "revoked vfs read" VfsScope.Revoked (VfsScope.read vfsGrant "note.txt")
+check "revoked vfs grant not live" (not (VfsScope.isLive vfsGrant))
+expectVfsErr "revoked vfs import" VfsScope.Revoked (VfsScope.importBlob vfsGrant 42L "note.txt" 4096)
 expectVfsErr "revoked raw WriteFile still Denied" VfsScope.Denied (vfsBacking.WriteFile [| "x" |] (utf8 "x"))
+
+// Uninstalling the package ends provider grants even without a profile revocation.
+let viewGc = expectOk "resolve before gc" (resolve (expectOk "delegate before gc" (delegateClosure store2 "default")) "alpha")
+let gcGrant = expectVfsOk "grant before gc" (VfsScope.issueRootGrant (asReadOnlyProvider viewGc) 42L "" VfsScope.ReadOnly 1048576L 100)
+expectOk "rebind before gc" (bindProfile store2 "default" [| refAlpha2 |]) |> ignore
+check "unbound but installed stays live" (VfsScope.isLive gcGrant)
+checkEq "gc alpha v1 and beta" (expectOk "gc projected package" (gcUnreferenced store2)) 2
+check "uninstalled vfs grant not live" (not (VfsScope.isLive gcGrant))
+expectVfsErr "uninstalled vfs import" VfsScope.Revoked (VfsScope.importBlob gcGrant 42L "note.txt" 4096)
 
 // ============================================================================
 printfn "=== 6. gcUnreferenced reclaims physical blocks ==="

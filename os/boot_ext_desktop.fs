@@ -318,10 +318,13 @@ let startHomeOrRootEnv
     if home || directEditor then
         if (home && directEditor) || nativeApps || (rootEnv && (widget || web)) then kernelPanic "choose one initial app"
         let struct (client, _) = initialLane
-        let installs =
-            if rootEnv then Some (RootEnv.installations (fwcfgFind "opt/fsc/revoke-document" <> 0) (fwcfgFind "opt/fsc/root-resource" <> 0))
-            else None
         let linux = if homeLinux then HvCompose.linux hvInput hvDiskLabels hvReceive netGuests else None
+        // Only Home launches the component which the document chooser serves.
+        let exchangeId = if home && not directEditor then HvCompose.componentExchange linux else None
+        let installs =
+            if rootEnv then
+                Some (RootEnv.installations (fwcfgFind "opt/fsc/revoke-document" <> 0) (fwcfgFind "opt/fsc/root-resource" <> 0) exchangeId)
+            else None
         let grants: WebHost.Grants option =
             if liveWeb then Some { Network = netWeb; Decoder = decoderImage; TrustAnchors = browserCa; Audio = browserAudio }
             else None

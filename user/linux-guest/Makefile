@@ -15,7 +15,7 @@ all: $(BINS)
 rbt_wl_shim: rbt_wl_shim.c $(PROTO)
 	$(CC) $(CFLAGS) $< -o $@
 
-rbt_portal_shim: rbt_portal_shim.c $(PROTO)
+rbt_portal_shim: rbt_portal_shim.c rbt_paste.h $(PROTO)
 	$(CC) $(CFLAGS) $< -o $@
 
 rbt-system-linux-agent: rbt_system_linux_agent.c $(PROTO)
@@ -24,7 +24,7 @@ rbt-system-linux-agent: rbt_system_linux_agent.c $(PROTO)
 rbt_guest_probe: rbt_guest_probe.c $(PROTO)
 	$(CC) $(CFLAGS) $< -o $@
 
-test_linux_guest: test_linux_guest.c $(SHIM_SRCS) $(PROTO)
+test_linux_guest: test_linux_guest.c $(SHIM_SRCS) rbt_paste.h $(PROTO)
 	$(CC) $(CFLAGS) -DRBT_NO_MAIN test_linux_guest.c $(SHIM_SRCS) -o $@
 
 test: test_linux_guest
@@ -33,7 +33,7 @@ test: test_linux_guest
 test-podman: rbt-system-linux-agent
 	dotnet fsi --define:HOST_TEST ../../scripts/test_linux_podman.fsx "$(CURDIR)/rbt-system-linux-agent"
 
-asan: test_linux_guest.c $(SHIM_SRCS) $(PROTO)
+asan: test_linux_guest.c $(SHIM_SRCS) rbt_paste.h $(PROTO)
 	$(CC) $(SANFLAGS) -DRBT_NO_MAIN test_linux_guest.c $(SHIM_SRCS) -o $(ASAN_BIN)
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$(ASAN_BIN)
 

@@ -12,6 +12,11 @@ enum {
     // Words 2-3: token, byte count. Maps that much of the grant for commands
     // larger than the view; it lasts until WinDestroy.
     WinReserveGpu = 8,
+    // Desktop profile. Map replies 1 once the transfer pages are mapped; any
+    // other reply means there are none. Offer has words 2-3: UTF-16LE byte
+    // count, sensitive (0 or 1). An approved paste arrives from WinPoll as
+    // WM_PASTE, with its UTF-16 unit count in wParam.
+    WinClipboardMap = 9, WinClipboardOffer = 10,
     WinGpuMinBytes = 28, WinGpuMaxBytes = 4 * 1024 * 1024
 };
 
@@ -28,5 +33,8 @@ enum { WinWidth = WinCompactWidth, WinHeight = WinCompactHeight };
 // Maps this process's own zero-initialized grant. The wire carries only a
 // session token, offset, byte count, stride, and format, never this address.
 #define WIN_PIXEL_BASE UINT64_C(0x8002000000)
+
+// This process's private 65536-byte RW/NX clipboard transfer pages.
+#define WIN_CLIPBOARD_BASE UINT64_C(0x8002600000)
 
 #endif

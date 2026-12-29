@@ -164,6 +164,9 @@ typedef struct rbt_wl_conn {
     uint8_t       *wire_buf;
     size_t         wire_len;
     size_t         wire_cap;
+#ifdef RBT_WL_PASTE
+    struct rbt_wl_paste *paste; /* NULL unless this connection opted in */
+#endif
 } rbt_wl_conn_t;
 
 /* ---------- Low-level I/O helpers ---------- */
@@ -297,6 +300,10 @@ static int rbt_wl_pop_fd(rbt_wl_conn_t *c) {
     c->pending_count--;
     return fd;
 }
+
+#ifdef RBT_WL_PASTE
+#include "rbt_wl_paste.h" /* uses the static helpers above */
+#endif
 
 /* ---------- Pool management ---------- */
 
@@ -839,6 +846,15 @@ static int rbt_wl_process_message(rbt_wl_conn_t *c, const uint8_t *msg,
     uint16_t opcode = (uint16_t)(size_op & 0xFFFFu);
     rbt_wl_pool_t *pool;
 
+#ifdef RBT_WL_PASTE
+    if (c->paste) {
+        int rc = rbt_wl_paste_client(c, msg, msg_size);
+        if (rc != 0) {
+            return rc < 0 ? -1 : 0;
+        }
+    }
+#endif
+
     if (obj_id == WL_DISPLAY_ID) {
         if (opcode == WL_DISPLAY_OP_GET_REGISTRY && msg_size == 12u) {
             c->registry_id = rbt_get_le32(msg + 8);
@@ -941,6 +957,9 @@ int rbt_wl_conn_init(rbt_wl_conn_t *c, int client_fd, int host_fd) {
     if (!c->wire_buf) {
         return -1;
     }
+#ifdef RBT_WL_PASTE
+    c->paste = rbt_wl_paste_new();
+#endif
     return 0;
 }
 
@@ -949,6 +968,10 @@ void rbt_wl_conn_destroy(rbt_wl_conn_t *c) {
     if (!c) {
         return;
     }
+#ifdef RBT_WL_PASTE
+    rbt_wl_paste_free(c->paste);
+    c->paste = NULL;
+#endif
     for (i = 0; i < RBT_WL_MAX_POOLS; i++) {
         if (c->pools[i].active) {
             if (c->send_close_on_destroy && c->host_fd >= 0) {
@@ -1129,6 +1152,13 @@ int rbt_wl_handle_host_readable(rbt_wl_conn_t *c) {
             free(payload);
             return -1;
         }
+#ifdef RBT_WL_PASTE
+        if (c->paste) {
+            int rc = rbt_wl_paste_forward_host(c, payload, hdr.payload_len);
+            free(payload);
+            return rc;
+        }
+#endif
         if (rbt_wl_write_all(c->client_fd, payload, hdr.payload_len) != 0) {
             free(payload);
             return -1;
@@ -1184,7 +1214,11 @@ int rbt_wl_handle_host_readable(rbt_wl_conn_t *c) {
 }
 
 int rbt_wl_conn_run(rbt_wl_conn_t *c) {
+#ifdef RBT_WL_PASTE
+    struct pollfd pfds[2u + RBT_WL_PASTE_NFDS];
+#else
     struct pollfd pfds[2];
+#endif
     if (!c) {
         return -1;
     }
@@ -1197,7 +1231,13 @@ int rbt_wl_conn_run(rbt_wl_conn_t *c) {
         pfds[1].events = POLLIN;
         pfds[1].revents = 0;
 
+#ifdef RBT_WL_PASTE
+        pr = c->paste ? poll(pfds, 2u + RBT_WL_PASTE_NFDS,
+                             rbt_wl_paste_poll(c->paste, pfds + 2))
+                      : poll(pfds, 2, -1);
+#else
         pr = poll(pfds, 2, -1);
+#endif
         if (pr < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1224,6 +1264,11 @@ int rbt_wl_conn_run(rbt_wl_conn_t *c) {
                 return -1;
             }
         }
+#ifdef RBT_WL_PASTE
+        if (c->paste) {
+            rbt_wl_paste_service(c);
+        }
+#endif
     }
 }
 

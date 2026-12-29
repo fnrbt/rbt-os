@@ -14,6 +14,14 @@ module VfsMount
 // A graft is writable only where the subtree is and the root is at the mount
 // point. The composition publishes this as its write policy, which VfsScope
 // enforces on every mutation and further layers query through canWriteSegments.
+//
+// Documents outlive the call that opened them, so checking that some directory
+// is at the mount point is not enough: a recreated one restores the folder view
+// but never a document. Mounting captures the identity of the mount point and
+// of the subtree root. Grafted documents work only while both are the captured
+// directories, and are Unsupported where either source has no stable identity.
+// The same holds for captured directories at, beneath or above the mount point:
+// once the graft is lost, neither old nor new captures through this mount stand.
 
 open VfsScope
 
@@ -84,8 +92,11 @@ let private descend (grant: Grant) (segs: string[]) (count: int) : ScopeResult<G
     | Some e -> Err e
     | None -> Ok cur
 
+/// Leading components `resolve` narrows away because one path string cannot hold them.
+let private strippedCount (segs: string[]) : int = max 0 (segs.Length - maxPathDepth)
+
 let private resolve (grant: Grant) (segs: string[]) : Target =
-    let skip = max 0 (segs.Length - maxPathDepth)
+    let skip = strippedCount segs
     match descend grant segs skip with
     | Err e -> Refused e
     | Ok g -> Target (g, join segs skip (segs.Length - skip))
@@ -102,6 +113,22 @@ let private checkEntries (result: ScopeResult<DirEntry[]>) : ScopeResult<DirEntr
             if not (validName entries.[i].Name) then ok <- false
             i <- i + 1
         if ok then Ok entries else Err BackendError
+
+let private append (head: string[]) (tail: string[]) : string[] =
+    let out = Array.zeroCreate<string> (head.Length + tail.Length)
+    for i = 0 to head.Length - 1 do out.[i] <- head.[i]
+    for i = 0 to tail.Length - 1 do out.[head.Length + i] <- tail.[i]
+    out
+
+let private captureTarget (target: Target) : ScopeResult<unit -> bool> =
+    match target with
+    | Refused e -> Err e
+    | Target (g, p) -> VfsScope.captureDirectory g p
+
+let private targetGrantable (target: Target) : bool =
+    match target with
+    | Refused _ -> false
+    | Target (g, p) -> VfsScope.canGrantFolder g p
 
 let private requireDir (grant: Grant) (path: string) : ScopeResult<unit> =
     match VfsScope.stat grant path with
@@ -127,7 +154,9 @@ let private moveWithin (replace: bool) (grant: Grant) (src: string[]) (dst: stri
 /// live only while both sources are. Moves across the boundary are Denied, as
 /// is every mutation of the graft if the root is read-only at the mount point.
 let mount (root: Grant) (path: string) (subtree: Grant) : ScopeResult<Provider> =
-    let compose (point: string[]) : Provider =
+    // `graftLive` tells whether the directories captured at mount time are still
+    // in place, without I/O. None if a source cannot identify its directory.
+    let compose (point: string[]) (graftLive: (unit -> bool) option) : Provider =
         // Every grafted path resolves through here, so the anchor is checked
         // on each operation. A failed check is the result of the operation.
         let graft (rel: string[]) : Target =
@@ -232,6 +261,85 @@ let mount (root: Grant) (path: string) (subtree: Grant) : ScopeResult<Provider> 
                 | Malformed -> Err InvalidPath
                 | Above | At | Within _ -> Err Denied
 
+        // The liveness every document beneath the graft depends on.
+        let requireGraft () : ScopeResult<unit -> bool> =
+            match graftLive with
+            | None -> Err Unsupported
+            | Some live ->
+                match requireDir root path with
+                | Err e -> Err e
+                | Ok () -> if live () then Ok live else Err Changed
+
+        // Identity of a visible directory, for a delegated folder or a further
+        // mount placed there. An ancestor's view includes the graft, so it
+        // stands only while the graft does. The identities captured at mount
+        // time decide that; no store is asked whether the anchor exists.
+        let captureAnchor (segs: string[]) : ScopeResult<unit -> bool> =
+            let withGraft (target: Target) : ScopeResult<unit -> bool> =
+                match graftLive with
+                | None -> Err Unsupported
+                | Some live ->
+                    if not (live ()) then Err Changed
+                    else
+                        match captureTarget target with
+                        | Err e -> Err e
+                        | Ok same -> Ok (fun () -> live () && same ())
+            match locate point segs with
+            | Malformed -> Err InvalidPath
+            | Above -> withGraft (resolve root segs)
+            | At ->
+                // graftLive already pins both the mount point and the subtree root.
+                (match graftLive with
+                 | None -> Err Unsupported
+                 | Some live -> if live () then Ok live else Err Changed)
+            | Within rel -> withGraft (resolve subtree rel)
+            | Outside rel -> captureTarget (resolve root rel)
+
+        // `branch` is `segs` relative to its source. The source reports where
+        // the document is now; that place must be visible here, on the same
+        // side of the boundary, or the document is unreachable.
+        let bindDocument (grafted: bool) (source: Grant) (branch: string[]) (segs: string[])
+                         (live: unit -> bool) : ScopeResult<DocumentMount> =
+            match resolve source branch with
+            | Refused e -> Err e
+            | Target (g, p) ->
+                // Everything before `p`: the mount point if grafted, then
+                // whatever resolve stripped from a deep path.
+                let lead = Array.sub segs 0 (segs.Length - branch.Length + strippedCount branch)
+                let rebase (rel: string[]) : ScopeResult<string[]> =
+                    if rel.Length = 0 || not (validNames rel) then Err InvalidPath
+                    elif not (live ()) then Err Changed
+                    else
+                        let outer = append lead rel
+                        match locate point outer with
+                        | Within _ when grafted -> Ok outer
+                        | Outside _ when not grafted -> Ok outer
+                        | Malformed -> Err InvalidPath
+                        | _ -> Err Denied
+                Ok { Source = g; RelativePath = p; Rebase = rebase; IsLive = live }
+
+        // The mount point and its ancestors are reserved for directories. A save
+        // there must not create a file even if the root no longer holds them.
+        let documentMount (segs: string[]) : ScopeResult<DocumentMount> =
+            match locate point segs with
+            | Malformed -> Err InvalidPath
+            | Above | At -> Err IsDirectory
+            | Within rel ->
+                (match requireGraft () with
+                 | Err e -> Err e
+                 | Ok live -> bindDocument true subtree rel segs live)
+            | Outside rel -> bindDocument false root rel segs (fun () -> VfsScope.isLive root)
+
+        // A folder grant covers everything beneath it, so granting an ancestor
+        // of the mount point also needs the subtree's consent.
+        let mayGrantFolder (segs: string[]) : bool =
+            match locate point segs with
+            | Malformed -> false
+            | Above -> targetGrantable (resolve root segs) && VfsScope.canGrantFolder subtree ""
+            | At -> VfsScope.canGrantFolder root path && VfsScope.canGrantFolder subtree ""
+            | Within rel -> VfsScope.canGrantFolder root path && targetGrantable (resolve subtree rel)
+            | Outside rel -> targetGrantable (resolve root rel)
+
         // Attempt both barriers even if the first fails.
         let flush () : bool =
             let rootDone = match VfsScope.flush root with Ok () -> true | Err _ -> false
@@ -248,6 +356,20 @@ let mount (root: Grant) (path: string) (subtree: Grant) : ScopeResult<Provider> 
         VfsScope.createDurableProvider store (move false) truncate readRange writeRange (move true) flush
         |> VfsScope.withLiveness (fun () -> VfsScope.isLive root && VfsScope.isLive subtree)
         |> VfsScope.withWritePolicy mayWrite
+        |> VfsScope.withFolderPolicy mayGrantFolder
+        |> VfsScope.withDirectoryAnchor captureAnchor
+        |> VfsScope.withDocumentMount documentMount
+
+    // Failing to capture never fails the mount: folder operations do not need it.
+    let captureGraft () : (unit -> bool) option =
+        match VfsScope.captureDirectory root path with
+        | Err _ -> None
+        | Ok samePoint ->
+            match VfsScope.captureDirectory subtree "" with
+            | Err _ -> None
+            | Ok sameSubtree ->
+                Some (fun () ->
+                    VfsScope.isLive root && VfsScope.isLive subtree && samePoint () && sameSubtree ())
 
     match VfsScope.validatePath false path with
     | Err e -> Err e
@@ -259,4 +381,4 @@ let mount (root: Grant) (path: string) (subtree: Grant) : ScopeResult<Provider> 
             | Ok () ->
                 match requireDir subtree "" with
                 | Err e -> Err e
-                | Ok () -> Ok (compose point)
+                | Ok () -> Ok (compose point (captureGraft ()))

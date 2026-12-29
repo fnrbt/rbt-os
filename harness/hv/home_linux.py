@@ -13,8 +13,9 @@ class Linux(Desktop):
     def update(self):
         begin = self.log.rfind('\n') + 1
         end = super().update()
-        error = re.search(r'\[(?:HOME|LINUX|HV-AGENT)\].*(?:FAIL|failed|refused|denied|unavailable)',
-                          self.log[begin:])
+        # The base class already aborts on HV-DESKTOP-EXCHANGE-FAIL.
+        error = re.search(r'\[(?:HOME|LINUX|HV-AGENT)\].*(?:FAIL|failed|refused|denied|unavailable)|'
+                          r'\[LINUX\] clipboard', self.log[begin:])
         if error and not (self.exhausted and error[0] in ('[LINUX] launch denied', '[HOME] unavailable')):
             raise RuntimeError(error[0])
         return end
@@ -36,19 +37,16 @@ class Linux(Desktop):
         self.guest('HV-DESKTOP-LEFT-SHA256 [0-9a-f]{64}', start, 25)
         if self.viewport() != (32, 64, *INITIAL):
             raise RuntimeError(f'wrong delegated geometry: {self.viewport()}')
-        # A separate guest X client checks exact host UTF-8 and file bytes,
-        # takes CLIPBOARD and changes the exchange file. The next host poll
-        # must read the replacement values back from BOTH Blob/1 providers.
-        self.wait('HV-AGENT-LINUX guest=0 clipboard and directory PASS', start, 25)
-        for name, seed, replacement in (
-            ('clipboard', 'host clipboard λ 0\n', 'Linux clipboard π 0\n'),
-            ('document', 'host file 0\n', 'Linux file 0\n'),
-        ):
-            if self.private and name == 'document':
-                continue
+        # A separate guest X client checks the guest's own clipboard seed and
+        # the file bytes, takes CLIPBOARD and changes the exchange file. It
+        # then fails if anything reads or replaces its selection. Only the
+        # document, when granted, must reach its Blob/1 provider.
+        self.wait('HV-HOME-LINUX guest=0 private clipboard and directory PASS', start, 25)
+        if not self.private:
             at = start
+            seed, replacement = 'host file 0\n', 'Linux file 0\n'
             for action, text in (('to Linux', seed), ('from Linux', replacement), ('verified', replacement)):
-                at = self.wait(rf'^\[LINUX\] {name} {action} bytes={len(text.encode())}$', at, 10).end()
+                at = self.wait(rf'^\[LINUX\] document {action} bytes={len(text.encode())}$', at, 10).end()
         return start
 
     def resize_and_paint(self):
@@ -84,7 +82,7 @@ class Linux(Desktop):
             self.wait(r'^\[HV\] teardown: free pages before=\d+ after=\d+ .* RETIRED$', start, 10)
             self.wait(r'^\[LINUX\] retired$', start, 10)
         if self.private and ('[LINUX] document' in self.log or '[HV] virtio-net:' in self.log):
-            raise RuntimeError('clipboard-only guest gained extra authority')
+            raise RuntimeError('private guest gained extra authority')
         if not self.private:
             # A consumed registration must not turn into a silent offline
             # launch or address the previous guest. The launcher stays live.
@@ -99,7 +97,7 @@ class Linux(Desktop):
             self.click_frame(close=True)
             self.wait(r'^\[APPS\] closed 2$', start, 5)
         policy = 'private file, offline' if self.private else 'document, block storage and network'
-        print(f'PASS: two Home launches, X11 clipboard, {policy}, live resize and clean exit')
+        print(f'PASS: two Home launches, no ambient clipboard, {policy}, live resize and clean exit')
 
 
 if __name__ == '__main__':

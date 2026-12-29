@@ -4,6 +4,8 @@
 #load "../user/nt/status.fs"
 #load "../user/nt/objects.fs"
 #load "../lib/storage/VfsScope.fs"
+#load "../lib/protocols/Powerbox.fs"
+#load "../services/storage/PowerboxService.fs"
 #load "../user/nt/nt_vfs_bridge.fs"
 #load "../os/user_process.fs"
 #load "../user/nt/nt_cap_bridge.fs"
@@ -45,58 +47,6 @@ let toBytes (s: string) : byte[] =
 
 let ofBytes (b: byte[]) : string =
     System.Text.Encoding.ASCII.GetString(b)
-
-let makeMemoryBackingStore () : VfsScope.BackingStore =
-    let files = System.Collections.Generic.Dictionary<string, byte[]>()
-    let dirs = System.Collections.Generic.HashSet<string>()
-    dirs.Add("") |> ignore
-    let join (segs: string[]) = System.String.Join("/", segs)
-    {
-        Stat = fun segs ->
-            let p = join segs
-            if dirs.Contains p then VfsScope.Ok ({ Kind = VfsScope.Dir; Size = 0L } : VfsScope.Stat)
-            elif files.ContainsKey p then VfsScope.Ok ({ Kind = VfsScope.File; Size = int64 files.[p].Length } : VfsScope.Stat)
-            else VfsScope.Err VfsScope.NotFound
-        List = fun segs ->
-            let dir = join segs
-            let prefix = if dir = "" then "" else dir + "/"
-            let out = ResizeArray<VfsScope.DirEntry>()
-            for d in dirs do
-                if d <> "" && d.StartsWith prefix then
-                    let rest = d.Substring prefix.Length
-                    if rest.Length > 0 && not (rest.Contains "/") then
-                        out.Add ({ Name = rest; Kind = VfsScope.Dir; Size = 0L } : VfsScope.DirEntry)
-            for kv in files do
-                if kv.Key.StartsWith prefix then
-                    let rest = kv.Key.Substring prefix.Length
-                    if rest.Length > 0 && not (rest.Contains "/") then
-                        out.Add ({ Name = rest; Kind = VfsScope.File; Size = int64 kv.Value.Length } : VfsScope.DirEntry)
-            VfsScope.Ok (out.ToArray())
-        ReadFile = fun segs ->
-            let p = join segs
-            if dirs.Contains p then VfsScope.Err VfsScope.IsDirectory
-            elif files.ContainsKey p then VfsScope.Ok (Array.copy files.[p])
-            else VfsScope.Err VfsScope.NotFound
-        WriteFile = fun segs data ->
-            let p = join segs
-            if dirs.Contains p then VfsScope.Err VfsScope.IsDirectory
-            else
-                files.[p] <- Array.copy data
-                VfsScope.Ok ()
-        Delete = fun segs ->
-            let p = join segs
-            if files.Remove p then VfsScope.Ok ()
-            elif dirs.Contains p && p <> "" then
-                dirs.Remove p |> ignore
-                VfsScope.Ok ()
-            else VfsScope.Err VfsScope.NotFound
-        Mkdir = fun segs ->
-            let p = join segs
-            if dirs.Contains p || files.ContainsKey p then VfsScope.Err VfsScope.AlreadyExists
-            else
-                dirs.Add p |> ignore
-                VfsScope.Ok ()
-    }
 
 let makeMockNet () =
     let closedIds = ResizeArray<int64>()
@@ -265,8 +215,7 @@ let testVirtualDevices () =
 let testPowerbox () =
     printfn "--- Test 3: Powerbox VfsScope Grants ---"
     let mgr = createManager "sha256:sys-ro-digest-1" 128 64
-    let store = makeMemoryBackingStore ()
-    let prov = VfsScope.createProvider store
+    let prov = VfsScope.createMemProvider ()
     let vfsRoot =
         match VfsScope.issueRootGrant prov 1L "" VfsScope.ReadWrite 8192L 16 with
         | VfsScope.Ok g -> g
@@ -295,13 +244,27 @@ let testPowerbox () =
     check "read denied after live revoke" ((readMountedFile sApp h.Handle 0L 64).Status = accessDenied)
     check "reopen denied after live revoke" ((openMountedFile sApp @"\??\Powerbox\notes.txt" NtVfsBridge.OpenRead).Status = accessDenied)
 
-    // Save file target
-    let fgSave = expectOk "powerboxSaveFile" (powerboxSaveFile mgr sid vfsRoot "work/out.txt" @"\??\Powerbox\out.txt")
-    let hS = openMountedFile sApp @"\??\Powerbox\out.txt" NtVfsBridge.OpenReadWrite
+    // Save target: write-only, and absent from the provider until close succeeds
+    let outPath = @"\??\Powerbox\out.txt"
+    expectOk "powerboxSaveFile" (powerboxSaveFile mgr sid vfsRoot "work/out.txt" outPath) |> ignore
+    check "save target denies reads" ((openMountedFile sApp outPath NtVfsBridge.OpenRead).Status = accessDenied)
+    check "save target denies read/write" ((openMountedFile sApp outPath NtVfsBridge.OpenReadWrite).Status = accessDenied)
+    let hS = openMountedFile sApp outPath NtVfsBridge.OpenWriteTruncate
     check "write save target" (hS.Status = success && (writeMountedFile sApp hS.Handle 0L (toBytes "saved!")).Status = success)
+    check "save target denies readback" ((readMountedFile sApp hS.Handle 0L 64).Status = accessDenied)
+    check "save absent before close" (VfsScope.read vfsRoot "work/out.txt" = VfsScope.Err VfsScope.NotFound)
+    check "close publishes save" (closeMountedFile sApp hS.Handle = success)
     check "backing store updated" (VfsScope.read vfsRoot "work/out.txt" = VfsScope.Ok (toBytes "saved!"))
-    revokeFileGrant fgSave
-    check "save revoked live" ((writeMountedFile sApp hS.Handle 0L (toBytes "x")).Status = accessDenied)
+
+    // A separate save, revoked while its write is still staged
+    let latePath = @"\??\Powerbox\late.txt"
+    let fgLate = expectOk "outstanding powerboxSaveFile" (powerboxSaveFile mgr sid vfsRoot "work/late.txt" latePath)
+    let hL = openMountedFile sApp latePath NtVfsBridge.OpenWriteTruncate
+    check "outstanding save staged" (hL.Status = success && (writeMountedFile sApp hL.Handle 0L (toBytes "partial")).Status = success)
+    revokeFileGrant fgLate
+    check "save revoked live" ((writeMountedFile sApp hL.Handle 0L (toBytes "x")).Status = accessDenied)
+    check "close after revoke fails" (closeMountedFile sApp hL.Handle <> success)
+    check "revoked save never committed" (VfsScope.read vfsRoot "work/late.txt" = VfsScope.Err VfsScope.NotFound)
 
     check "cleanup powerbox test" (resetSystem mgr)
 
@@ -649,6 +612,401 @@ let testRootlessSurface () =
     check "zero live backings after cap test" (liveEnd = 0)
 
 // ---------------------------------------------------------------------------
+// 7. \Device\RbtCap\Picker over the real PowerboxService
+//
+// Each test has its own manager, in-memory provider and desktop. Apps launch
+// with noGrants; the modal callback plays the trusted user.
+// ---------------------------------------------------------------------------
+type PickerRig = {
+    Manager: SystemNtManager
+    Host: VfsScope.Grant
+    Desktop: PowerboxService.Desktop
+}
+
+type PickerApp = {
+    Sid: int
+    Cap: CapSession
+    Client: Powerbox.Client
+    mutable Answer: PowerboxService.Prompt -> unit
+    mutable Prompts: int
+}
+
+let hostWrite rig path (text: string) =
+    match VfsScope.write rig.Host path (toBytes text) with
+    | VfsScope.Ok () -> ()
+    | VfsScope.Err e -> failwithf "host write %s failed: %A" path e
+
+/// A file's text as the trusted host sees it, or None when it does not exist.
+let hostText rig path =
+    match VfsScope.read rig.Host path with
+    | VfsScope.Ok data -> Some (ofBytes data)
+    | VfsScope.Err VfsScope.NotFound -> None
+    | VfsScope.Err e -> failwithf "host read %s failed: %A" path e
+
+/// The chooser's only root is docs/, so outside.txt is beyond every prompt.
+let createPickerRig () =
+    let provider = VfsScope.createMemProvider ()
+    let issue holder subdir =
+        match VfsScope.issueRootGrant provider holder subdir VfsScope.ReadWrite 4194304L 64 with
+        | VfsScope.Ok g -> g
+        | VfsScope.Err e -> failwithf "issueRootGrant %s failed: %A" subdir e
+    let host = issue 1L ""
+    VfsScope.mkdir host "docs" |> ignore
+    let rig = {
+        Manager = createManager "sha256:sys-ro-picker" 128 64
+        Host = host
+        Desktop = PowerboxService.create [| ("Documents", issue 2L "docs") |]
+    }
+    hostWrite rig "outside.txt" "outside"
+    hostWrite rig "docs/note.txt" "original"
+    hostWrite rig "docs/other.txt" "other"
+    rig
+
+let pickerDevice = @"\Device\RbtCap\Picker"
+let openRequest = [| 0uy; 0uy; 0uy; 0uy |]
+let saveRequest = [| 1uy; 0uy; 0uy; 0uy |]
+
+let launchPickerApp rig name =
+    let sid = expectOk ("launch " + name) (launchApp rig.Manager 0 { Name = name; Subsystem = Win32GuiSubsystem; PageBudget = 8; ThreadBudget = 2 } noGrants)
+    let app = {
+        Sid = sid
+        Cap = (tryGetCapSession rig.Manager sid).Value
+        Client = PowerboxService.connect rig.Desktop name
+        Answer = PowerboxService.dismiss
+        Prompts = 0
+    }
+    check (name + ": no picker before binding") ((openDevice app.Cap pickerDevice rightIoctl).Status = accessDenied)
+    app
+
+let bindPicker rig app editOpen =
+    bindPowerboxPicker rig.Manager app.Sid app.Client editOpen (fun () ->
+        match PowerboxService.next rig.Desktop with
+        | Some prompt ->
+            app.Prompts <- app.Prompts + 1
+            app.Answer prompt
+        | None -> ())
+
+let startPickerApp rig name editOpen =
+    let app = launchPickerApp rig name
+    expectOk ("bind " + name) (bindPicker rig app editOpen)
+    app
+
+let requestFile app payload =
+    let device = openDevice app.Cap pickerDevice rightIoctl
+    let result = ioControl app.Cap device.Handle 0x222018 payload
+    closeDevice app.Cap device.Handle |> ignore
+    result
+
+let checkNoAlias name (result: IoResult) =
+    check name (result.Status <> success && result.Data.Length = 0)
+
+/// Request a file, approve `path` in the chooser, and return the app's P:\ path.
+let pick rig app name payload kind path replace =
+    app.Answer <- fun prompt ->
+        check (name + ": prompt kind") (PowerboxService.kind prompt = kind)
+        // Replacement is approved for the exact version the chooser previewed.
+        if replace then
+            check (name + ": preview") (PowerboxService.previewReplacement prompt 0 path = VfsScope.Ok ())
+        check (name + ": choice accepted") (PowerboxService.choose prompt 0 path replace = VfsScope.Ok ())
+    let result = requestFile app payload
+    if result.Status <> success || result.Data.Length <> 128 then
+        failwithf "FAIL: %s (status %d, %d bytes)" name (int result.Status) result.Data.Length
+    let text = System.Text.Encoding.Unicode.GetString result.Data
+    let alias = text.TrimEnd '\000'
+    check (name + ": opaque flat alias")
+        (alias <> "" && alias.Length < 64 && alias.IndexOfAny [| '\000'; '\\'; '/'; ':' |] < 0
+         && not (alias.Contains(System.IO.Path.GetFileNameWithoutExtension(path: string))))
+    check (name + ": prompt consumed") (PowerboxService.next rig.Desktop).IsNone
+    @"P:\" + alias
+
+let pickEdit rig app name = pick rig app name openRequest Powerbox.EditDocument "note.txt" false
+let pickSave rig app name path replace = pick rig app name saveRequest Powerbox.SaveAs path replace
+
+let openPicked name app path mode =
+    let opened = openMountedFile app.Cap path mode
+    check (name + ": open") (opened.Status = success)
+    opened.Handle
+
+let stage name app handle offset (text: string) =
+    let written = writeMountedFile app.Cap handle offset (toBytes text)
+    check (name + ": staged write") (written.Status = success && written.BytesWritten = text.Length)
+
+let testPickerRequests () =
+    printfn "--- Test 7: Picker Requests, Read-Only Open & Session Isolation ---"
+    let rig = createPickerRig ()
+    let app = startPickerApp rig "reader" false
+    let peer = startPickerApp rig "peer" false
+    let bare = launchPickerApp rig "bare"
+    expectErr "bind unknown session" (bindPowerboxPicker rig.Manager 9999 app.Client false ignore)
+    let spare = PowerboxService.connect rig.Desktop "spare"
+    expectErr "bind twice" (bindPowerboxPicker rig.Manager app.Sid spare true ignore)
+
+    // Only an exact 4-byte 0 or 1 may prompt.
+    app.Answer <- fun prompt -> PowerboxService.choose prompt 0 "note.txt" false |> ignore
+    let forged = System.Text.Encoding.Unicode.GetBytes "docs\\note.txt"
+    for (name, payload) in
+        [ "empty", [||]
+          "short", [| 0uy; 0uy; 0uy |]
+          "unknown mode", [| 2uy; 0uy; 0uy; 0uy |]
+          "big-endian save", [| 0uy; 0uy; 0uy; 1uy |]
+          "extra byte", Array.append openRequest [| 0uy |]
+          "forged path", forged
+          "open with forged path", Array.append openRequest forged
+          "save with forged path", Array.append saveRequest forged ] do
+        checkNoAlias ("malformed request: " + name) (requestFile app payload)
+    check "malformed requests never prompt" (app.Prompts = 0 && (PowerboxService.next rig.Desktop).IsNone)
+
+    app.Answer <- PowerboxService.dismiss
+    let cancelled = requestFile app openRequest
+    check "cancel" (int cancelled.Status = 0xC0000120 && cancelled.Data.Length = 0 && app.Prompts = 1)
+
+    // The chooser itself cannot leave its root.
+    app.Answer <- fun prompt ->
+        check "choice outside root refused" (PowerboxService.choose prompt 0 "../outside.txt" false <> VfsScope.Ok ())
+        PowerboxService.dismiss prompt
+    checkNoAlias "refused choice gives no alias" (requestFile app openRequest)
+
+    let path = pick rig app "read-only open" openRequest Powerbox.OpenDocument "note.txt" false
+    let first = openPicked "read-only" app path NtVfsBridge.OpenRead
+    let second = openPicked "read-only NT form" app (@"\??\" + path) NtVfsBridge.OpenRead
+    check "read-only bytes" (ofBytes (readMountedFile app.Cap second 0L 64).Data = "original")
+    check "read-only handle denies write" ((writeMountedFile app.Cap first 0L (toBytes "X")).Status = accessDenied)
+    for mode in [ NtVfsBridge.OpenReadWrite; NtVfsBridge.OpenWriteTruncate ] do
+        check (sprintf "read-only grant denies %A" mode) ((openMountedFile app.Cap path mode).Status = accessDenied)
+    check "read-only grant has no scratch" ((openMountedFile app.Cap (path + ".tmp") NtVfsBridge.OpenWriteTruncate).Status <> success)
+
+    for name in
+        [ path + ":stream"; path + @"\..\other.txt"; @"P:\..\outside.txt"; @"P:\"; @"P:\note.txt"
+          @"P:\other.txt"; @"P:\docs\note.txt"; @"C:\docs\note.txt"; @"\\server\share\note.txt" ] do
+        check ("denied: " + name) ((openMountedFile app.Cap name NtVfsBridge.OpenRead).Status = accessDenied)
+
+    // Aliases and handles belong to one session, even when the peer has a file open.
+    let peerPath = pick rig peer "peer open" openRequest Powerbox.OpenDocument "other.txt" false
+    openPicked "peer" peer peerPath NtVfsBridge.OpenRead |> ignore
+    check "peer cannot open the app's alias" ((openMountedFile peer.Cap path NtVfsBridge.OpenRead).Status = accessDenied)
+    for handle in [ first; second ] do
+        checkNoAlias "replayed file handle reads nothing" (readMountedFile peer.Cap handle 0L 64)
+        check "replayed file handle cannot close" (closeMountedFile peer.Cap handle <> success)
+    check "app's handle survives the replay" (ofBytes (readMountedFile app.Cap first 0L 64).Data = "original")
+    let device = openDevice app.Cap pickerDevice rightIoctl
+    let before = app.Prompts + peer.Prompts
+    checkNoAlias "replayed picker handle" (ioControl bare.Cap device.Handle 0x222018 openRequest)
+    check "replay never prompts" (app.Prompts + peer.Prompts = before)
+    check "unbound app still has no picker" ((openDevice bare.Cap pickerDevice rightIoctl).Status = accessDenied)
+    check "host files unchanged" (hostText rig "docs/note.txt" = Some "original" && hostText rig "docs/other.txt" = Some "other")
+    check "cleanup picker requests" (resetSystem rig.Manager)
+
+let testPickerEdit () =
+    printfn "--- Test 8: Picker Edit Drafts, Conflicts & Private Scratch ---"
+    let rig = createPickerRig ()
+    let app = startPickerApp rig "editor" true
+    let note () = hostText rig "docs/note.txt"
+
+    // A sparse draft past 64 KiB stays private until close.
+    let path = pickEdit rig app "edit"
+    let h = openPicked "edit" app path NtVfsBridge.OpenReadWrite
+    stage "edit head" app h 0L "O"
+    stage "edit tail" app h 70000L "tail"
+    check "draft keeps unedited bytes" (ofBytes (readMountedFile app.Cap h 0L 8).Data = "Original")
+    check "draft gap reads as zero" (ofBytes (readMountedFile app.Cap h 69998L 6).Data = "\000\000tail")
+    check "truncate draft" (truncateMountedFile app.Cap h 70002L = success)
+    check "draft unpublished before close" (note () = Some "original")
+    check "commit draft" (closeMountedFile app.Cap h = success)
+    check "committed draft exact" (note () = Some ("Original" + System.String('\000', 69992) + "ta"))
+
+    hostWrite rig "docs/note.txt" "original"
+    let aborted = openPicked "abort" app (pickEdit rig app "abort") NtVfsBridge.OpenReadWrite
+    stage "abort" app aborted 0L "DISCARD!"
+    check "abort draft" (abortMountedFile app.Cap aborted = success)
+    check "aborted handle is dead" (closeMountedFile app.Cap aborted <> success)
+    check "aborted draft not published" (note () = Some "original")
+
+    // A refused write poisons the draft: neither the truncation nor the prefix is published.
+    let oversize = openPicked "oversize" app (pickEdit rig app "oversize") NtVfsBridge.OpenWriteTruncate
+    stage "oversize prefix" app oversize 0L "prefix"
+    let refused = writeMountedFile app.Cap oversize 6L (Array.create (maxCapPayloadBytes + 1) 88uy)
+    check "oversize write refused" (refused.Status = invalidParameter && refused.BytesWritten = 0)
+    check "poisoned draft refuses a valid write" ((writeMountedFile app.Cap oversize 6L (toBytes "x")).Status = invalidParameter)
+    check "poisoned close fails" (closeMountedFile app.Cap oversize = invalidParameter)
+    check "poisoned draft not published" (note () = Some "original")
+
+    // An ordinary rewrite of the same size is still a change.
+    let reader = openPicked "stale read" app (pickEdit rig app "stale read") NtVfsBridge.OpenRead
+    hostWrite rig "docs/note.txt" "rewrite1"
+    let stale = readMountedFile app.Cap reader 0L 64
+    check "stale read reports change" (stale.Status = statusDocumentChanged && stale.Data.Length = 0)
+    let editor = openPicked "stale close" app (pickEdit rig app "stale close") NtVfsBridge.OpenReadWrite
+    stage "stale close" app editor 0L "APPEDIT!"
+    hostWrite rig "docs/note.txt" "rewrite2"
+    check "stale close conflicts" (closeMountedFile app.Cap editor = statusDocumentConflict)
+    check "conflict keeps the newer bytes" (note () = Some "rewrite2")
+
+    // Save through a private temp. The real siblings are never involved.
+    hostWrite rig "docs/note.txt.tmp" "real sibling"
+    let target = pickEdit rig app "replace"
+    let temp = target + ".tmp"
+    let other = pick rig app "replace other" openRequest Powerbox.EditDocument "other.txt" false
+    let writeTemp name text finish =
+        let handle = openPicked name app temp NtVfsBridge.OpenWriteTruncate
+        stage name app handle 0L text
+        check (name + ": finish") (finish app.Cap handle = success)
+    writeTemp "aborted temp" "aborted" abortMountedFile
+    check "aborted temp cannot replace" (replaceMountedFile app.Cap temp target <> success)
+    writeTemp "discarded temp" "discarded" closeMountedFile
+    check "discard temp" (discardMountedScratch app.Cap temp = success)
+    check "discarded temp cannot replace" (replaceMountedFile app.Cap temp target <> success)
+    writeTemp "temp" "replaced" closeMountedFile
+    check "closed temp is only staged" (note () = Some "rewrite2")
+    check "temp cannot replace another grant" (replaceMountedFile app.Cap temp other <> success)
+    check "temp cannot replace a provider path" (replaceMountedFile app.Cap temp @"P:\other.txt" <> success)
+    check "replace from temp" (replaceMountedFile app.Cap temp target = success)
+    check "replace published" (note () = Some "replaced")
+    hostWrite rig "docs/note.txt" "after"
+    check "replace cannot be replayed" (replaceMountedFile app.Cap temp target <> success)
+    check "replay publishes nothing" (note () = Some "after")
+    check "real siblings untouched"
+        (hostText rig "docs/note.txt.tmp" = Some "real sibling" && hostText rig "docs/other.txt" = Some "other")
+    check "cleanup picker edit" (resetSystem rig.Manager)
+
+let testPickerSave () =
+    printfn "--- Test 9: Picker SaveAs ---"
+    let rig = createPickerRig ()
+    let app = startPickerApp rig "saver" false
+    let openSave name path = openPicked name app path NtVfsBridge.OpenWriteTruncate
+
+    let path = pickSave rig app "save new" "new.txt" false
+    for mode in [ NtVfsBridge.OpenRead; NtVfsBridge.OpenReadWrite ] do
+        check (sprintf "save denies %A" mode) ((openMountedFile app.Cap path mode).Status = accessDenied)
+    let h = openSave "save new" path
+    stage "save new" app h 0L "fresh"
+    check "save denies readback" ((readMountedFile app.Cap h 0L 64).Status = accessDenied)
+    check "save absent before close" (hostText rig "docs/new.txt" = None)
+    check "commit save" (closeMountedFile app.Cap h = success)
+    check "save published" (hostText rig "docs/new.txt" = Some "fresh")
+    let again = openMountedFile app.Cap path NtVfsBridge.OpenWriteTruncate
+    let recommitted =
+        again.Status = success
+        && (writeMountedFile app.Cap again.Handle 0L (toBytes "twice")).Status = success
+        && closeMountedFile app.Cap again.Handle = success
+    check "a save commits only once" (not recommitted && hostText rig "docs/new.txt" = Some "fresh")
+
+    // A file that appears after the choice was never approved for replacement.
+    let raced = openSave "raced save" (pickSave rig app "raced save" "raced.txt" false)
+    stage "raced save" app raced 0L "app"
+    hostWrite rig "docs/raced.txt" "host"
+    check "raced save fails" (closeMountedFile app.Cap raced <> success)
+    check "raced save keeps the host's file" (hostText rig "docs/raced.txt" = Some "host")
+
+    app.Answer <- fun prompt ->
+        check "existing file needs approval" (PowerboxService.choose prompt 0 "note.txt" false <> VfsScope.Ok ())
+        PowerboxService.dismiss prompt
+    checkNoAlias "unapproved replacement" (requestFile app saveRequest)
+
+    let replacing = openSave "approved save" (pickSave rig app "approved save" "note.txt" true)
+    stage "approved save" app replacing 0L "approved"
+    check "approved save staged" (hostText rig "docs/note.txt" = Some "original")
+    check "commit approved save" (closeMountedFile app.Cap replacing = success)
+    check "approved save published" (hostText rig "docs/note.txt" = Some "approved")
+
+    // An approval does not carry over to a version the user never saw.
+    let outdated = openSave "outdated save" (pickSave rig app "outdated save" "note.txt" true)
+    stage "outdated save" app outdated 0L "outdated"
+    hostWrite rig "docs/note.txt" "newer!!!"
+    check "outdated approval conflicts" (closeMountedFile app.Cap outdated = statusDocumentConflict)
+    check "outdated approval keeps the newer bytes" (hostText rig "docs/note.txt" = Some "newer!!!")
+    check "cleanup picker save" (resetSystem rig.Manager)
+
+let testPickerRevocation () =
+    printfn "--- Test 10: Picker Revocation, Unmount & Retirement ---"
+    let rig = createPickerRig ()
+    let note () = hostText rig "docs/note.txt"
+
+    // Client closed while the prompt is queued.
+    let queued = startPickerApp rig "queued" true
+    queued.Answer <- fun prompt ->
+        Powerbox.close queued.Client
+        check "closed client's prompt cannot be answered" (PowerboxService.choose prompt 0 "note.txt" false <> VfsScope.Ok ())
+    checkNoAlias "revoked while queued" (requestFile queued openRequest)
+    check "closed client leaves no prompt" (PowerboxService.next rig.Desktop).IsNone
+
+    // Client closed after the choice, before the app gets its alias.
+    let chosen = startPickerApp rig "chosen" true
+    chosen.Answer <- fun prompt ->
+        check "choice before close" (PowerboxService.choose prompt 0 "note.txt" false = VfsScope.Ok ())
+        Powerbox.close chosen.Client
+    checkNoAlias "revoked after the choice" (requestFile chosen openRequest)
+
+    // Client closed with one commit done and another draft open. The peer keeps its own.
+    let app = startPickerApp rig "revoked" true
+    let peer = startPickerApp rig "survivor" true
+    let path = pickEdit rig app "revoked edit"
+    let completed = openPicked "completed" app path NtVfsBridge.OpenReadWrite
+    stage "completed" app completed 0L "finished"
+    check "commit before revoke" (closeMountedFile app.Cap completed = success)
+    let draft = openPicked "revoked draft" app (pickEdit rig app "revoked draft") NtVfsBridge.OpenReadWrite
+    stage "revoked draft" app draft 0L "revoked!"
+    let peerPath = pickEdit rig peer "survivor edit"
+    Powerbox.close app.Client
+    check "revoked read denied" ((readMountedFile app.Cap draft 0L 64).Status = accessDenied)
+    check "revoked write denied" ((writeMountedFile app.Cap draft 0L (toBytes "x")).Status = accessDenied)
+    check "revoked close fails" (closeMountedFile app.Cap draft <> success)
+    check "revoked reopen denied" ((openMountedFile app.Cap path NtVfsBridge.OpenRead).Status = accessDenied)
+    checkNoAlias "closed client cannot pick" (requestFile app openRequest)
+    check "revoke keeps the commit and drops the draft" (note () = Some "finished")
+    let survivor = openPicked "survivor" peer peerPath NtVfsBridge.OpenRead
+    check "peer client unaffected" (ofBytes (readMountedFile peer.Cap survivor 0L 64).Data = "finished")
+
+    // Unmounting the file drops its draft; unmounting the picker kills its handles.
+    let unmounted = openPicked "unmounted" peer peerPath NtVfsBridge.OpenReadWrite
+    stage "unmounted" peer unmounted 0L "unmount!"
+    let device = openDevice peer.Cap pickerDevice rightIoctl
+    check "unmount file" (unmountFile peer.Cap peerPath = success)
+    check "unmounted write denied" ((writeMountedFile peer.Cap unmounted 0L (toBytes "x")).Status <> success)
+    check "unmounted close fails" (closeMountedFile peer.Cap unmounted <> success)
+    check "unmounted reopen denied" ((openMountedFile peer.Cap peerPath NtVfsBridge.OpenRead).Status = accessDenied)
+    let prompts = peer.Prompts
+    check "unmount picker" (unmountDevice peer.Cap "Picker" = success)
+    checkNoAlias "unmounted picker" (ioControl peer.Cap device.Handle 0x222018 openRequest)
+    check "unmounted picker never prompts" (peer.Prompts = prompts)
+
+    // The app exits with a draft open, or while its own prompt is up.
+    let exiting = startPickerApp rig "exiting" true
+    let abandoned = openPicked "abandoned" exiting (pickEdit rig exiting "abandoned") NtVfsBridge.OpenReadWrite
+    stage "abandoned" exiting abandoned 0L "abandon!"
+    exiting.Answer <- fun prompt ->
+        check "terminate during prompt" (terminateApp rig.Manager exiting.Sid)
+        PowerboxService.choose prompt 0 "note.txt" false |> ignore
+    checkNoAlias "retired during prompt" (requestFile exiting openRequest)
+    check "retired close fails" (closeMountedFile exiting.Cap abandoned <> success)
+    expectErr "retired session cannot be bound" (bindPicker rig exiting true)
+    check "unmounted and abandoned drafts never commit" (note () = Some "finished")
+
+    // The host remounts the picker after the choice, before the request collects it.
+    let old = startPickerApp rig "remounted" true
+    let oldPath = pickEdit rig old "before remount"
+    let oldDraft = openPicked "before remount" old oldPath NtVfsBridge.OpenReadWrite
+    stage "before remount" old oldDraft 0L "stale!!!"
+    let oldDevice = openDevice old.Cap pickerDevice rightIoctl
+    check "open device before remount" (oldDevice.Status = success)
+    let fresh = { old with Client = PowerboxService.connect rig.Desktop "remounted"; Prompts = 0 }
+    old.Answer <- fun prompt ->
+        check "choice before remount" (PowerboxService.choose prompt 0 "other.txt" false = VfsScope.Ok ())
+        check "unmount during prompt" (unmountDevice old.Cap "Picker" = success)
+        expectOk "rebind during prompt" (bindPicker rig fresh true)
+    let prompted = old.Prompts
+    checkNoAlias "choice does not survive the remount" (ioControl old.Cap oldDevice.Handle 0x222018 openRequest)
+    check "remount ran inside the prompt" (old.Prompts = prompted + 1)
+    checkNoAlias "stale device cannot use the new picker" (ioControl old.Cap oldDevice.Handle 0x222018 openRequest)
+    check "stale device never prompts" (old.Prompts = prompted + 1 && fresh.Prompts = 0)
+    let freshPath = pickEdit rig fresh "after remount"
+    check "old alias stays dead" ((openMountedFile old.Cap oldPath NtVfsBridge.OpenRead).Status <> success)
+    check "old draft cannot commit" (closeMountedFile old.Cap oldDraft <> success && note () = Some "finished")
+    let freshDraft = openPicked "after remount" fresh freshPath NtVfsBridge.OpenReadWrite
+    stage "after remount" fresh freshDraft 0L "remount!"
+    check "new picker commits" (closeMountedFile fresh.Cap freshDraft = success && note () = Some "remount!")
+    check "cleanup picker revocation" (resetSystem rig.Manager)
+
+// ---------------------------------------------------------------------------
 // Run all suites + bootProbe ()
 // ---------------------------------------------------------------------------
 testSystemNtIsolation ()
@@ -657,6 +1015,10 @@ testPowerbox ()
 testEphemeralAndReset ()
 testCapRpcSurface ()
 testRootlessSurface ()
+testPickerRequests ()
+testPickerEdit ()
+testPickerSave ()
+testPickerRevocation ()
 let probeOk = bootProbe ()
 check "SystemNtSvc.bootProbe () returned true" probeOk
 

@@ -1,3 +1,4 @@
+#load "../lib/storage/VfsScope.fs"
 #load "../user/ssh_term/Sftp.fs"
 #load "../user/ssh_term/SshFs.fs"
 
@@ -118,6 +119,7 @@ let packets : Sftp.Packet list = [
     Sftp.Data (21u, [| 0xAAuy; 0xBBuy; 0xCCuy |])
     Sftp.Name (22u, [| { Filename = "a.txt"; Longname = "-rw-r--r-- a.txt"; Attrs = sampleAttrs } |])
     Sftp.Attrs (23u, sampleAttrs)
+    Sftp.Fstat (24u, handle4)
 ]
 
 for p in packets do
@@ -125,10 +127,61 @@ for p in packets do
     let dec = expectOk (sprintf "decode %A" p) (Sftp.decodePacket enc)
     assertEq (sprintf "roundtrip %A" p) p dec
 
+// NAME filenames must decode exactly; the generic decoder's '?' fallback could
+// alias another file.
+let nameEntry (filename: string) : Sftp.NameEntry =
+    { Filename = filename; Longname = "long"; Attrs = sampleAttrs }
+
+// Encode a real one-entry NAME, then overwrite its filename bytes with raw.
+// Filename bytes start after type, id, count, and length: 1 + 4 + 4 + 4.
+let namePayloadWithRaw (raw: byte[]) : byte[] =
+    let enc = expectOk "encode raw name" (Sftp.encodePacket (Sftp.Name (1u, [| nameEntry (String('a', raw.Length)) |])))
+    Array.blit raw 0 enc 13 raw.Length
+    enc
+
+let malformedNames = [
+    "invalid byte", [| 0x61uy; 0xFFuy; 0x62uy |]
+    "lone continuation", [| 0x80uy |]
+    "truncated at end", [| 0x61uy; 0xC3uy |]
+    "lead before real '?'", [| 0xC3uy; 0x3Fuy |]
+    "real '?' then invalid", [| 0x3Fuy; 0xFFuy |]
+    "3-byte lead around real '?'", [| 0xE2uy; 0x3Fuy; 0x83uy |]
+    "overlong slash", [| 0xC0uy; 0xAFuy |]
+    "overlong '?'", [| 0xC0uy; 0xBFuy |]
+    "surrogate", [| 0xEDuy; 0xA0uy; 0x80uy |]
+    "above U+10FFFF", [| 0xF4uy; 0x90uy; 0x80uy; 0x80uy |]
+]
+for (label, raw) in malformedNames do
+    assertEq ("malformed filename " + label)
+        (Error "SFTP filename is not valid UTF-8")
+        (Sftp.decodePacket (namePayloadWithRaw raw))
+
+for name in [ ""; "?"; "a?b??"; "caf\u00e9"; "\u2603?\u00e9"; "\U0001D11E?.txt"; "\uFFFD" ] do
+    let pkt = Sftp.Name (1u, [| nameEntry name; nameEntry "next" |])
+    let enc = expectOk (sprintf "encode filename %A" name) (Sftp.encodePacket pkt)
+    assertEq (sprintf "exact filename %A" name) pkt (expectOk (sprintf "decode filename %A" name) (Sftp.decodePacket enc))
+
+// Only the filename is strict: a malformed display longname still decodes lossily.
+let badLongname = expectOk "encode longname" (Sftp.encodePacket (Sftp.Name (1u, [| nameEntry "a" |])))
+badLongname.[18] <- 0xFFuy // 13 + filename "a" + longname length
+assertEq "lossy longname kept"
+    (Sftp.Name (1u, [| { nameEntry "a" with Longname = "?ong" } |]))
+    (expectOk "decode longname" (Sftp.decodePacket badLongname))
+
 // Oversized handle rejected on encode and decode.
 let bigHandle = Array.zeroCreate<byte> (Sftp.maxHandleBytes + 1)
 expectErr "encode oversized handle" (Sftp.encodePacket (Sftp.Close (1u, bigHandle)))
 expectErr "decode oversized handle" (Sftp.decodePacket (Array.concat [ [| Sftp.SSH_FXP_HANDLE |]; [| 0uy; 0uy; 0uy; 1uy |]; [| 0uy; 0uy; 1uy; 1uy |]; bigHandle ]))
+
+// FSTAT is type 8, request id, then a length-prefixed handle bounded like CLOSE.
+assertEq "fstat wire bytes"
+    [| 8uy; 0uy; 0uy; 0uy; 24uy; 0uy; 0uy; 0uy; 4uy; 0xDEuy; 0xADuy; 0xBEuy; 0xEFuy |]
+    (expectOk "encode fstat" (Sftp.encodePacket (Sftp.Fstat (24u, handle4))))
+let maxFstat = Sftp.Fstat (1u, Array.zeroCreate<byte> Sftp.maxHandleBytes)
+assertEq "fstat max handle" maxFstat (expectOk "decode max fstat" (Sftp.decodePacket (expectOk "encode max fstat" (Sftp.encodePacket maxFstat))))
+expectErr "encode oversized fstat handle" (Sftp.encodePacket (Sftp.Fstat (1u, bigHandle)))
+expectErr "decode oversized fstat handle" (Sftp.decodePacket (Array.concat [ [| Sftp.SSH_FXP_FSTAT |]; [| 0uy; 0uy; 0uy; 1uy |]; [| 0uy; 0uy; 1uy; 1uy |]; bigHandle ]))
+expectErr "decode truncated fstat handle" (Sftp.decodePacket [| Sftp.SSH_FXP_FSTAT; 0uy; 0uy; 0uy; 1uy; 0uy; 0uy; 0uy; 4uy; 1uy |])
 
 // Decode rejects empty, truncated, and unknown packet types.
 expectErr "decode empty" (Sftp.decodePacket [||])
@@ -169,6 +222,171 @@ let wrongIdReply = frameBytes (expectOk "enc bad id" (Sftp.encodePacket (Sftp.At
 let mismatchStream = staticRecvStream (Array.concat [ v3Frame; wrongIdReply ])
 let mismatchClient = expectOk "init mismatch client" (Sftp.init mismatchStream)
 expectErr "stat rejects mismatched request-id" (Sftp.stat mismatchClient "/work")
+assertTrue "mismatch closes client" mismatchClient.Closed
+
+// Client whose server sends VERSION, then the given bytes, then EOF.
+// Also returns the stream close count and every buffer passed to Send.
+let scriptedClient (label: string) (replies: byte[]) =
+    let closes = ref 0
+    let sent = ResizeArray<byte[]>()
+    let inner = staticRecvStream (Array.append v3Frame replies)
+    let stream : Sftp.SftpStream = {
+        Send = fun buf off len ->
+            sent.Add (Array.sub buf off len)
+            inner.Send buf off len
+        Recv = inner.Recv
+        Close = fun () -> closes.Value <- closes.Value + 1
+    }
+    let client = expectOk (label + " init") (Sftp.init stream)
+    client, closes, sent
+
+let replyFrame (pkt: Sftp.Packet) : byte[] =
+    frameBytes (expectOk "encode reply" (Sftp.encodePacket pkt))
+
+let statusFrame (id: uint32) (code: uint32) : byte[] =
+    replyFrame (Sftp.Status (id, { Code = code; Message = "already exists"; Language = "" }))
+
+let expectRejected label (code: uint32) (res: Sftp.ExclusiveOpenResult) =
+    match res with
+    | Sftp.ExclusiveRejected st when st.Code = code -> passed <- passed + 1
+    | other -> failwithf "FAIL [%s]: expected rejection %d, got %A" label code other
+
+let expectUncertain label (res: Sftp.ExclusiveOpenResult) =
+    match res with
+    | Sftp.ExclusiveUncertain _ -> passed <- passed + 1
+    | other -> failwithf "FAIL [%s]: expected uncertain, got %A" label other
+
+let expectNotSent label (res: Sftp.ExclusiveOpenResult) =
+    match res with
+    | Sftp.ExclusiveNotSent _ -> passed <- passed + 1
+    | other -> failwithf "FAIL [%s]: expected not sent, got %A" label other
+
+let expectOpened label (res: Sftp.ExclusiveOpenResult) : byte[] =
+    match res with
+    | Sftp.ExclusiveOpened handle ->
+        passed <- passed + 1
+        handle
+    | other -> failwithf "FAIL [%s]: expected handle, got %A" label other
+
+// Broken replies close the transport exactly once and block later requests.
+let brokenReplies = [
+    "no reply", [||]
+    "partial header", [| 0uy; 0uy |]
+    "partial body", [| 0uy; 0uy; 0uy; 9uy; Sftp.SSH_FXP_HANDLE |]
+    "bad frame length", [| 0uy; 0uy; 0uy; 0uy |]
+    "malformed packet", frameBytes [| Sftp.SSH_FXP_HANDLE; 0uy |]
+    "unknown packet type", frameBytes [| 250uy; 0uy; 0uy; 0uy; 1uy |]
+    "request packet as reply", replyFrame (Sftp.Stat (1u, "/x"))
+    "wrong id", replyFrame (Sftp.Handle (2u, handle4))
+]
+for (label, reply) in brokenReplies do
+    let c, closes, sent = scriptedClient label reply
+    expectErr (label + " fstat") (Sftp.fstat c handle4)
+    assertTrue (label + " closed") c.Closed
+    expectErr (label + " later fstat") (Sftp.fstat c handle4)
+    Sftp.closeClient c
+    assertEq (label + " stream closed once") 1 closes.Value
+    assertEq (label + " nothing sent after close") 2 sent.Count
+
+    let xc, xcloses, xsent = scriptedClient (label + " exclusive") reply
+    expectUncertain (label + " exclusive") (Sftp.openExclusive xc "/work/x" Sftp.emptyAttrs)
+    expectNotSent (label + " exclusive after close") (Sftp.openExclusive xc "/work/x" Sftp.emptyAttrs)
+    assertEq (label + " exclusive closed once") 1 xcloses.Value
+    assertEq (label + " exclusive sent once") 2 xsent.Count
+
+// A failed or partial send is uncertain and closes the transport.
+let mutable sendCalls = 0
+let sendFailInner = staticRecvStream v3Frame
+let sendFailStream : Sftp.SftpStream = {
+    Send = fun _ _ _ ->
+        sendCalls <- sendCalls + 1
+        sendCalls = 1
+    Recv = sendFailInner.Recv
+    Close = sendFailInner.Close
+}
+let sendFailClient = expectOk "send-fail init" (Sftp.init sendFailStream)
+expectUncertain "exclusive send failure" (Sftp.openExclusive sendFailClient "/work/x" Sftp.emptyAttrs)
+assertTrue "send failure closes client" sendFailClient.Closed
+
+// Exclusive open sends exactly one OPEN with WRITE | CREAT | EXCL.
+let exClient, _, exSent = scriptedClient "exclusive ok" (replyFrame (Sftp.Handle (1u, handle4)))
+assertEq "exclusive handle" handle4 (expectOpened "exclusive ok" (Sftp.openExclusive exClient "/work/x" Sftp.emptyAttrs))
+assertEq "exclusive sends one request" 2 exSent.Count
+assertEq "exclusive request"
+    (Sftp.Open (1u, "/work/x", 0x2Au, Sftp.emptyAttrs))
+    (expectOk "decode exclusive request" (Sftp.decodePacket (Array.sub exSent.[1] 4 (exSent.[1].Length - 4))))
+
+for code in [ Sftp.SSH_FX_NO_SUCH_FILE; Sftp.SSH_FX_PERMISSION_DENIED; Sftp.SSH_FX_FAILURE; Sftp.SSH_FX_OP_UNSUPPORTED ] do
+    let label = sprintf "exclusive status %d" code
+    let c, closes, _ = scriptedClient label (statusFrame 1u code)
+    expectRejected label code (Sftp.openExclusive c "/work/x" Sftp.emptyAttrs)
+    assertEq (label + " keeps transport") 0 closes.Value
+
+for (code, expectedCloses) in [ Sftp.SSH_FX_OK, 0; Sftp.SSH_FX_EOF, 0; Sftp.SSH_FX_BAD_MESSAGE, 0; Sftp.SSH_FX_NO_CONNECTION, 1; Sftp.SSH_FX_CONNECTION_LOST, 1; 99u, 0 ] do
+    let label = sprintf "exclusive status %d" code
+    let c, closes, _ = scriptedClient label (statusFrame 1u code)
+    expectUncertain label (Sftp.openExclusive c "/work/x" Sftp.emptyAttrs)
+    assertEq (label + " closes") expectedCloses closes.Value
+
+let wrongKindClient, _, _ = scriptedClient "exclusive wrong kind" (replyFrame (Sftp.Data (1u, [| 1uy |])))
+expectUncertain "exclusive wrong reply kind" (Sftp.openExclusive wrongKindClient "/work/x" Sftp.emptyAttrs)
+
+// A request that cannot be encoded never touches the transport.
+let longPathClient, longPathCloses, longPathSent = scriptedClient "exclusive long path" [||]
+expectNotSent "exclusive oversized path" (Sftp.openExclusive longPathClient (String('a', Sftp.maxPacketBytes)) Sftp.emptyAttrs)
+assertEq "oversized path not sent" 1 longPathSent.Count
+assertEq "oversized path keeps transport" 0 longPathCloses.Value
+
+// readChunk enforces the requested length and separates empty DATA from EOF.
+let readReply (label: string) (reply: byte[]) (len: uint32) =
+    let c, _, _ = scriptedClient label reply
+    Sftp.readChunk c handle4 0UL len
+let dataFrame (n: int) = replyFrame (Sftp.Data (1u, fill n 7uy))
+assertEq "read exact" 4 (expectOk "read exact" (readReply "read exact" (dataFrame 4) 4u)).Length
+assertEq "read short" 2 (expectOk "read short" (readReply "read short" (dataFrame 2) 4u)).Length
+expectErr "read oversized DATA" (readReply "read oversized" (dataFrame 5) 4u)
+expectErr "read DATA above chunk cap" (readReply "read above cap" (dataFrame (Sftp.maxReadChunk + 1)) 100000u)
+expectErr "read empty DATA" (readReply "read empty" (dataFrame 0) 4u)
+assertEq "read zero requested" 0 (expectOk "read zero" (readReply "read zero" (dataFrame 0) 0u)).Length
+expectErr "read zero oversized" (readReply "read zero oversized" (dataFrame 1) 0u)
+assertEq "read EOF" 0 (expectOk "read EOF" (readReply "read EOF" (statusFrame 1u Sftp.SSH_FX_EOF) 4u)).Length
+expectErr "read failure status" (readReply "read failure" (statusFrame 1u Sftp.SSH_FX_FAILURE) 4u)
+
+// readAll and listDir report a failed CLOSE.
+let openEofClose (closeCode: uint32) =
+    Array.concat [ replyFrame (Sftp.Handle (1u, handle4)); statusFrame 2u Sftp.SSH_FX_EOF; statusFrame 3u closeCode ]
+let readCloseOk, _, _ = scriptedClient "readAll close ok" (openEofClose Sftp.SSH_FX_OK)
+assertEq "readAll close ok" 0 (expectOk "readAll close ok" (Sftp.readAll readCloseOk "/x" 10L)).Length
+let readCloseBad, _, _ = scriptedClient "readAll close error" (openEofClose Sftp.SSH_FX_FAILURE)
+expectErr "readAll close error" (Sftp.readAll readCloseBad "/x" 10L)
+let listCloseOk, _, _ = scriptedClient "listDir close ok" (openEofClose Sftp.SSH_FX_OK)
+assertEq "listDir close ok" 0 (expectOk "listDir close ok" (Sftp.listDir listCloseOk "/x")).Length
+let listCloseBad, _, _ = scriptedClient "listDir close error" (openEofClose Sftp.SSH_FX_FAILURE)
+expectErr "listDir close error" (Sftp.listDir listCloseBad "/x")
+
+// Only SSH_FX_EOF ends a directory: an empty NAME batch is an error, not a
+// silently truncated listing. The directory handle is still closed.
+let emptyBatchError : Result<Sftp.NameEntry[], string> = Error "SFTP server returned empty name batch without EOF"
+let emptyBatch, _, _ = scriptedClient "readDir empty batch" (replyFrame (Sftp.Name (1u, [||])))
+assertEq "readDir empty batch" emptyBatchError (Sftp.readDir emptyBatch handle4)
+let readDirEof, _, _ = scriptedClient "readDir EOF" (statusFrame 1u Sftp.SSH_FX_EOF)
+assertEq "readDir EOF" 0 (expectOk "readDir EOF" (Sftp.readDir readDirEof handle4)).Length
+
+let emptyMidReplies = [
+    replyFrame (Sftp.Handle (1u, handle4))
+    replyFrame (Sftp.Name (2u, [| nameEntry "first" |]))
+    replyFrame (Sftp.Name (3u, [||]))
+    statusFrame 4u Sftp.SSH_FX_OK
+]
+let emptyMidList, emptyMidCloses, emptyMidSent = scriptedClient "listDir empty batch" (Array.concat emptyMidReplies)
+assertEq "listDir empty batch" emptyBatchError (Sftp.listDir emptyMidList "/x")
+assertEq "listDir empty batch closes handle" 5 emptyMidSent.Count
+assertEq "listDir empty batch keeps transport" 0 emptyMidCloses.Value
+
+// A malformed filename is a malformed reply, so it also drops the transport.
+let badNameClient, badNameCloses, _ = scriptedClient "readDir malformed filename" (frameBytes (namePayloadWithRaw [| 0x61uy; 0xFFuy |]))
+expectErr "readDir malformed filename" (Sftp.readDir badNameClient handle4)
+assertEq "malformed filename closes transport" 1 badNameCloses.Value
 
 // ============================================================================
 // 4. Raw Sftp.Client round-trip with 1-byte drip Recv and >32 KiB file
@@ -203,8 +421,68 @@ expectOk "raw rename" (Sftp.rename rawClient "/work/rawdir/big.bin" "/work/rawdi
 expectErr "raw old name gone" (Sftp.stat rawClient "/work/rawdir/big.bin")
 expectOk "raw remove" (Sftp.remove rawClient "/work/rawdir/big2.bin")
 expectOk "raw rmdir" (Sftp.rmdir rawClient "/work/rawdir")
+
+// An open file handle follows its file across rename, path rebind, and unlink.
+let fileHandle = expectOk "open a" (Sftp.openFile rawClient "/work/a" (Sftp.SSH_FXF_READ ||| Sftp.SSH_FXF_WRITE ||| Sftp.SSH_FXF_CREAT) Sftp.emptyAttrs)
+expectOk "write a" (Sftp.writeChunk rawClient fileHandle 0UL (bytes "first") 0 5)
+expectOk "rename a to b" (Sftp.rename rawClient "/work/a" "/work/b")
+expectOk "rebind a" (Sftp.writeAll rawClient "/work/a" (bytes "replacement"))
+let renamedAttrs = expectOk "fstat renamed" (Sftp.fstat rawClient fileHandle)
+assertTrue "fstat is file" (Sftp.isFile renamedAttrs)
+assertEq "fstat follows original" 5UL renamedAttrs.Size
+expectOk "write through old handle" (Sftp.writeChunk rawClient fileHandle 5UL (bytes "+more") 0 5)
+assertEq "handle reads original" "first+more" (text (expectOk "read handle" (Sftp.readChunk rawClient fileHandle 0UL 100u)))
+assertEq "b has original" "first+more" (text (expectOk "read b" (Sftp.readAll rawClient "/work/b" 100L)))
+assertEq "a has replacement" "replacement" (text (expectOk "read a" (Sftp.readAll rawClient "/work/a" 100L)))
+expectOk "unlink b" (Sftp.remove rawClient "/work/b")
+assertEq "fstat after unlink" 10UL (expectOk "fstat unlinked" (Sftp.fstat rawClient fileHandle)).Size
+expectOk "close file handle" (Sftp.closeHandle rawClient fileHandle)
+expectErr "fstat closed handle" (Sftp.fstat rawClient fileHandle)
+assertTrue "status error keeps client open" (not rawClient.Closed)
+
+// Directory handles keep their identity too.
+expectOk "mkdir d1" (Sftp.mkdir rawClient "/work/d1" Sftp.emptyAttrs)
+expectOk "write d1/inside" (Sftp.writeAll rawClient "/work/d1/inside" (bytes "x"))
+let dirHandle = expectOk "opendir d1" (Sftp.openDir rawClient "/work/d1")
+expectOk "rename d1 to d2" (Sftp.rename rawClient "/work/d1" "/work/d2")
+expectOk "rebind d1" (Sftp.mkdir rawClient "/work/d1" Sftp.emptyAttrs)
+assertTrue "fstat directory" (Sftp.isDir (expectOk "fstat dir" (Sftp.fstat rawClient dirHandle)))
+let dirBatch = expectOk "readdir renamed" (Sftp.readDir rawClient dirHandle)
+assertTrue "dir handle follows original" (dirBatch |> Array.exists (fun e -> e.Filename = "inside"))
+expectOk "close dir handle" (Sftp.closeHandle rawClient dirHandle)
+
+// Exclusive create never touches an existing file.
+expectRejected "exclusive existing" Sftp.SSH_FX_FAILURE (Sftp.openExclusive rawClient "/work/a" Sftp.emptyAttrs)
+assertEq "existing not truncated" "replacement" (text (expectOk "reread a" (Sftp.readAll rawClient "/work/a" 100L)))
+expectRejected "exclusive missing parent" Sftp.SSH_FX_NO_SUCH_FILE (Sftp.openExclusive rawClient "/work/none/x" Sftp.emptyAttrs)
+let newHandle = expectOpened "exclusive new" (Sftp.openExclusive rawClient "/work/new" Sftp.emptyAttrs)
+expectOk "exclusive write" (Sftp.writeChunk rawClient newHandle 0UL (bytes "export") 0 6)
+assertEq "exclusive fstat" 6UL (expectOk "exclusive fstat" (Sftp.fstat rawClient newHandle)).Size
+expectOk "exclusive close" (Sftp.closeHandle rawClient newHandle)
+expectRejected "exclusive again" Sftp.SSH_FX_FAILURE (Sftp.openExclusive rawClient "/work/new" Sftp.emptyAttrs)
+assertEq "exclusive content kept" "export" (text (expectOk "read new" (Sftp.readAll rawClient "/work/new" 100L)))
+
 Sftp.closeClient rawClient
 expectErr "closed client rejects stat" (Sftp.stat rawClient "/work")
+
+// Connection lost after the server processed the OPEN: the outcome is uncertain,
+// and here the file really was created.
+let lostServer = SshFs.createLoopbackStream ()
+let mutable linkDown = false
+let lostStream : Sftp.SftpStream = {
+    Send = lostServer.Send
+    Recv = fun buf off len -> if linkDown then 0 else lostServer.Recv buf off len
+    Close = fun () -> ()
+}
+let lostClient = expectOk "lost init" (Sftp.init lostStream)
+linkDown <- true
+expectUncertain "exclusive reply lost" (Sftp.openExclusive lostClient "/work/lost" Sftp.emptyAttrs)
+assertTrue "lost reply closes client" lostClient.Closed
+let undelivered = Array.zeroCreate<byte> 4096
+assertTrue "server had replied" (lostServer.Recv undelivered 0 undelivered.Length > 0)
+let recheckClient = expectOk "recheck init" (Sftp.init lostServer)
+assertEq "file was created" 0UL (expectOk "recheck stat" (Sftp.stat recheckClient "/work/lost")).Size
+Sftp.closeClient recheckClient
 
 // ============================================================================
 // 5. SshFs.mount root canonicalization and validation

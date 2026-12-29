@@ -106,10 +106,23 @@ let ofArray (bytes: byte[]) : Source =
 // ones hold file data or a replayed image, and are never viewed as metadata.
 type private Staged = {
     Sector: int64
-    Raw: bool
+    mutable Raw: bool
     Image: byte[]
     Chain: Staged option
     mutable Later: Staged option
+}
+
+// Mount-local identity of one object that somebody has observed. All observers
+// of an object share it. Removing the object detaches it for good, so a reused
+// id gets a new one. Every first observation and every change takes a new value
+// of `Volume.Serial`, so a Revision or Location identifies one state of one
+// object. The journal's Sequence would not: it stands still between commits.
+type private Watch = {
+    Object: int64
+    mutable Revision: int64     // contents, length and attributes
+    mutable Location: int64     // parent and name
+    mutable Attached: bool
+    mutable Peer: Watch option
 }
 
 type Volume = private {
@@ -127,7 +140,8 @@ type Volume = private {
     Cache: byte[][]             // clean metadata, never modified in place
     Tags: int64[]
     Buckets: Staged option[]
-    Blank: byte[]               // what a failed view returns
+    Watches: Watch option[]     // by object number; outlives operations
+    Blank:byte[]               // what a failed view returns
     Work: byte[]                // superblock, redo header and descriptors
     Packed: byte[]
     Data: byte[]
@@ -137,6 +151,7 @@ type Volume = private {
     mutable Poisoned: bool
     mutable Failure: ErrorCode option
     mutable Sequence: int64
+    mutable Serial: int64       // last one given to a watch; never repeats in a mount
     mutable Hint: int64
     mutable First: Staged option
     mutable Last: Staged option
@@ -232,14 +247,23 @@ let private readSector (v: Volume) (sector: int64) (dst: byte[]) =
             true
         else false
 
-let private writeSector (v: Volume) (sector: int64) (src: byte[]) =
-    if v.PerBlock = 1 then accept v (v.Device.Write sector src)
+// A sector write in two steps: everything that can precede the device write,
+// then that write alone. No other device access may come between them.
+let private prepareSector (v: Volume) (sector: int64) (src: byte[]) =
+    if v.PerBlock = 1 then true
     else
         let block = sector / int64 v.PerBlock
         if accept v (v.Device.Read block v.Block) then
             Array.blit src 0 v.Block (int (sector - block * int64 v.PerBlock) * SectorBytes) SectorBytes
-            accept v (v.Device.Write block v.Block)
+            true
         else false
+
+let private putSector (v: Volume) (sector: int64) (src: byte[]) =
+    if v.PerBlock = 1 then accept v (v.Device.Write sector src)
+    else accept v (v.Device.Write (sector / int64 v.PerBlock) v.Block)
+
+let private writeSector (v: Volume) (sector: int64) (src: byte[]) =
+    prepareSector v sector src && putSector v sector src
 
 let private fence (v: Volume) = accept v (v.Device.Flush ())
 
@@ -279,6 +303,16 @@ let private reserve (v: Volume) (sector: int64) raw : byte[] =
         v.Last <- p
         v.Pending <- v.Pending + 1L
         p.Value.Image
+
+// The image of a block that will hold file data; the caller overwrites all of it.
+// Metadata freed in this transaction may still be staged there. Nothing refers to
+// it any more, and a sector may be published only once, so take its image over.
+let private rawImage (v: Volume) (sector: int64) : byte[] =
+    match staged v sector with
+    | Some hit ->
+        hit.Raw <- true
+        hit.Image
+    | None -> reserve v sector true
 
 // The memory form of an index is a 32-way radix page. Its disk form is an
 // ordered vector of (logical start, length, physical start) extents and a
@@ -340,6 +374,12 @@ let private load (v: Volume) (sector: int64) line =
             v.Cache.[line] <- page
             v.Tags.[line] <- sector
 
+// A metadata sector as it is on disk, without this transaction's changes.
+let private cleanView (v: Volume) (sector: int64) : byte[] =
+    let line = int (sector &&& int64 (cacheLines - 1))
+    if healthy v && v.Tags.[line] <> sector then load v sector line
+    if healthy v then v.Cache.[line] else v.Blank
+
 // A read-only view is a snapshot and stays valid. An edited view is the staged
 // image itself, shared by every later view in this operation until reset.
 let private view (v: Volume) (sector: int64) edit fresh : byte[] =
@@ -351,23 +391,24 @@ let private view (v: Volume) (sector: int64) edit fresh : byte[] =
         | None ->
             if fresh then reserve v sector false
             else
-                let line = int (sector &&& int64 (cacheLines - 1))
-                if v.Tags.[line] <> sector then load v sector line
-                if not (healthy v) then v.Blank
-                elif not edit then v.Cache.[line]
+                let page = cleanView v sector
+                if not (healthy v) || not edit then page
                 else
                     let dst = reserve v sector false
-                    if healthy v then Array.blit v.Cache.[line] 0 dst 0 SectorBytes
+                    if healthy v then Array.blit page 0 dst 0 SectorBytes
                     dst
 
 // ---- redo log ---------------------------------------------------------------
 
-let private logHeader (v: Volume) (count: int64) =
+let private headerImage (v: Volume) (count: int64) =
     clear v.Work 0 SectorBytes
     w32 v.Work 0 logMagic
     w64 v.Work 8 v.Sequence
     w64 v.Work 16 count
     seal v 1L v.Work
+
+let private logHeader (v: Volume) (count: int64) =
+    headerImage v count
     writeSector v 1L v.Work && fence v
 
 // Never trust even the first redo target until the *entire* published
@@ -409,7 +450,10 @@ let private checkpoint (v: Volume) =
     healthy v && fence v && logHeader v 0L
 
 // Index images are in disk form afterwards; inode images remain readable.
-let private commit (v: Volume) =
+// `live` is asked once, when only the write that publishes the transaction is
+// left. Refusing abandons it with Revoked: nothing changed and the volume stays
+// usable. `live` must be pure: neither raise, do I/O nor call the volume.
+let private commitWhen (v: Volume) (live: unit -> bool) =
     let mutable p = v.First
     let mutable i = 0L
     while healthy v && p.IsSome do
@@ -432,10 +476,63 @@ let private commit (v: Volume) =
     if healthy v && v.Pending = 0L then fail v Invalid
     if not (healthy v && fence v) then false
     else
-        v.Poisoned <- true
-        if logHeader v v.Pending && checkpoint v then v.Poisoned <- false
-        else v.Failure <- Some Uncertain
-        not v.Poisoned
+        headerImage v v.Pending
+        if not (prepareSector v 1L v.Work) then false
+        elif not (live ()) then
+            fail v (Storage BlockClient.Revoked)
+            false
+        else
+            v.Poisoned <- true
+            if putSector v 1L v.Work && fence v && checkpoint v then v.Poisoned <- false
+            else v.Failure <- Some Uncertain
+            not v.Poisoned
+
+let private always () = true
+let private commit (v: Volume) = commitWhen v always
+
+// ---- watches ----------------------------------------------------------------
+//
+// Only observed objects have one, kept until the object is removed. Operations
+// update them after a commit succeeded, never before, and never for a parent or
+// sibling whose links changed.
+
+let private nextSerial (v: Volume) =
+    v.Serial <- v.Serial + 1L
+    v.Serial
+
+let private findWatch (v: Volume) (id: int64) =
+    let mutable p = v.Watches.[bucket id]
+    while p.IsSome && p.Value.Object <> id do p <- p.Value.Peer
+    p
+
+/// The contents or attributes of `id` changed in the last transaction.
+let private touchWatch (v: Volume) (id: int64) =
+    match findWatch v id with
+    | Some w -> w.Revision <- nextSerial v
+    | None -> ()
+
+/// `id` got another parent or name in the last transaction.
+let private moveWatch (v: Volume) (id: int64) =
+    match findWatch v id with
+    | Some w -> w.Location <- nextSerial v
+    | None -> ()
+
+/// Detach and forget the watch of `id`, which was removed.
+let private dropWatch (v: Volume) (id: int64) =
+    let b = bucket id
+    let mutable prior : Watch option = None
+    let mutable p = v.Watches.[b]
+    while p.IsSome && p.Value.Object <> id do
+        prior <- p
+        p <- p.Value.Peer
+    match p with
+    | Some w ->
+        match prior with
+        | Some before -> before.Peer <- w.Peer
+        | None -> v.Watches.[b] <- w.Peer
+        w.Peer <- None
+        w.Attached <- false
+    | None -> ()
 
 // ---- allocation -------------------------------------------------------------
 
@@ -447,7 +544,11 @@ let private setBit (p: byte[]) bit on =
     let old = int p.[bit >>> 3]
     p.[bit >>> 3] <- byte (if on then old ||| mask else old &&& (~~~mask))
 
-let private allocExtent (v: Volume) wanted =
+// Up to `wanted` adjacent free blocks. A block freed by this transaction still
+// belongs to the published state, so only logged images may go there. Blocks to
+// be written before publication are allocated `privately`: they are free on disk
+// as well, and finding none gives id 0 rather than a failure.
+let private allocExtent (v: Volume) wanted privately =
     let mutable left = v.Limit - 1L
     let mutable id = 0L
     let mutable run = 0
@@ -455,10 +556,12 @@ let private allocExtent (v: Volume) wanted =
         if v.Hint >= v.Limit then v.Hint <- 1L
         let sector = mapFor v v.Hint
         let p = view v sector false false
+        let published = if privately then cleanView v sector else p
         let mutable bit = bitFor v.Hint
-        while bit < mapBits && v.Hint < v.Limit && left > 0L && occupied p bit do
+        while bit < mapBits && v.Hint < v.Limit && left > 0L && (occupied p bit || occupied published bit) do
             let step =
-                if (bit &&& 7) = 0 && left >= 8L && v.Hint + 8L <= v.Limit && p.[bit >>> 3] = 255uy then 8 else 1
+                if (bit &&& 7) = 0 && left >= 8L && v.Hint + 8L <= v.Limit &&
+                   (p.[bit >>> 3] ||| published.[bit >>> 3]) = 255uy then 8 else 1
             v.Hint <- v.Hint + int64 step
             left <- left - int64 step
             bit <- bit + step
@@ -466,15 +569,15 @@ let private allocExtent (v: Volume) wanted =
             let bitmap = view v sector true false
             id <- v.Hint
             while healthy v && run < wanted && bit + run < mapBits && v.Hint < v.Limit &&
-                  not (occupied bitmap (bit + run)) do
+                  not (occupied bitmap (bit + run) || occupied published (bit + run)) do
                 setBit bitmap (bit + run) true
                 run <- run + 1
                 v.Hint <- v.Hint + 1L
-    if id = 0L then fail v Full
+    if id = 0L && not privately then fail v Full
     struct (id, run)
 
 let private alloc v =
-    let struct (id, _) = allocExtent v 1
+    let struct (id, _) = allocExtent v 1 false
     id
 
 let private free (v: Volume) id =
@@ -722,7 +825,7 @@ let private writePart (v: Volume) (p: byte[]) (offset: int64) (source: Source) (
         if healthy v && old = 0L then
             let stop = min (32 - int (key &&& 31L)) ((rest + within + 511) / SectorBytes)
             while wanted < stop && i64 leaf.Page (leaf.At + wanted * 12) = 0L do wanted <- wanted + 1
-        let struct (firstBlock, run) = if old = 0L then allocExtent v wanted else struct (old, 1)
+        let struct (firstBlock, run) = if old = 0L then allocExtent v wanted false else struct (old, 1)
         let full =
             match direct with
             | Some d when healthy v ->
@@ -780,6 +883,76 @@ let private readPart (v: Volume) (p: byte[]) (offset: int64) (count: int64) (sin
             if healthy v && not (sink.Put at v.Data within length) then fail v Transfer
         at <- at + int64 length
 
+// Patches of at most this many sectors log their changes to existing sectors.
+let private rawPatchSectors = 16L
+
+// Stage a whole patch on the inode image `p`: keep a prefix of the old contents,
+// leave a hole up to the final length and overlay the sorted, disjoint ranges.
+// Only the sectors of ranges and of a cut tail are visited. New sectors, and all
+// of a large patch, go to private blocks that nothing published refers to. A few
+// existing sectors, or any once private blocks run out, go through the redo log.
+let private stagePatch (v: Volume) (p: byte[]) (patch: VfsScope.DraftPatch) =
+    let ranges = patch.Ranges
+    let size = i64 p 16
+    let keep = min patch.BaseLength (min size patch.FinalLength)
+    let tail = int (keep &&& 511L)
+    let tailKey = keep >>> 9
+    // The cut sector, until it is done: its old bytes past `keep` must not
+    // reappear, even if no range touches it. Bytes past an uncut end are zero.
+    let mutable cut = -1L
+    if healthy v && keep < size then
+        trim v p 32 (i32 p 40) (tailKey + (if tail = 0 then 0L else 1L))
+        if tail > 0 && slotId (slot v p tailKey false false) <> 0L then cut <- tailKey
+    let mutable dirty = 0L
+    for r = 0 to ranges.Length - 1 do
+        let first = ranges.[r].Offset
+        dirty <- dirty + ((first + int64 ranges.[r].Bytes.Length - 1L) >>> 9) - (first >>> 9) + 1L
+    let mutable spare = true        // private blocks may be left
+    let mutable r = 0
+    let mutable at = 0              // within range r
+    while healthy v && (cut >= 0L || r < ranges.Length) do
+        let next = if r < ranges.Length then (ranges.[r].Offset + int64 at) >>> 9 else maxInt64
+        let key = if cut >= 0L then min cut next else next
+        if key = cut then cut <- -1L
+        let leaf = slot v p key true true
+        let old = slotId leaf
+        let whole =
+            key = next && ((ranges.[r].Offset + int64 at) &&& 511L) = 0L &&
+            ranges.[r].Bytes.Length - at >= SectorBytes
+        if healthy v && not whole then dataRead v leaf.Page leaf.At v.Data
+        if tail > 0 && key = tailKey then clear v.Data tail (SectorBytes - tail)
+        let mutable more = (key = next)
+        while more do
+            let bytes = ranges.[r].Bytes
+            let within = int ((ranges.[r].Offset + int64 at) &&& 511L)
+            let n = min (SectorBytes - within) (bytes.Length - at)
+            Array.blit bytes at v.Data within n
+            at <- at + n
+            if at = bytes.Length then
+                r <- r + 1
+                at <- 0
+            more <- r < ranges.Length && ((ranges.[r].Offset + int64 at) >>> 9) = key
+        let mutable block = 0L
+        if healthy v && spare && (old = 0L || dirty > rawPatchSectors) then
+            let struct (id, _) = allocExtent v 1 true
+            block <- id
+            spare <- id <> 0L
+        if healthy v then
+            if block <> 0L then
+                // The block may have been metadata once and still be cached as such.
+                let sector = physical v block
+                v.Tags.[int (sector &&& int64 (cacheLines - 1))] <- 0L
+                if writeSector v sector v.Data && old <> 0L then free v old
+            else
+                block <- if old <> 0L then old else alloc v
+                if healthy v then
+                    let image = rawImage v (physical v block)
+                    if healthy v then Array.blit v.Data 0 image 0 SectorBytes
+        if healthy v then
+            w64 leaf.Page leaf.At block
+            w32 leaf.Page (leaf.At + 8) (checksum v v.Data 0 SectorBytes)
+    if healthy v then w64 p 16 patch.FinalLength
+
 // ---- attributes -------------------------------------------------------------
 //
 // One sector: +0 magic, +4 count, +8 records as in `Attributes`, up to +496.
@@ -823,6 +996,7 @@ let private changeAttribute (v: Volume) id (key: byte[]) (value: byte[] option) 
             kept <- kept + 1
             dst <- dst + size
         pos <- pos + size
+    let changed = value.IsSome || kept <> i32 page 4
     match value with
     | Some bytes ->
         if dst + 2 + key.Length + bytes.Length > mapBytes then fail v Full
@@ -846,7 +1020,7 @@ let private changeAttribute (v: Volume) id (key: byte[]) (value: byte[] option) 
             if healthy v then
                 let image = view v (physical v block) true true
                 Array.blit next 0 image 0 SectorBytes
-    commit v |> ignore
+    if commit v && changed then touchWatch v id
 
 // ---- ownership audit --------------------------------------------------------
 
@@ -894,7 +1068,10 @@ let rec private markTree (v: Volume) (audit: Audit) isDir id depth =
             for i = 0 to 31 do markTree v audit isDir (i64 p (entryAt i)) (depth - 1)
         elif not isDir then mark v audit id
 
-let private auditAll (v: Volume) directories =
+// `allowed` decides, by name, which directories may sit directly under the root.
+// Anything below an allowed one is reached only through it, so needs no check of
+// its own; every structural check applies throughout.
+let private auditAll (v: Volume) (allowed: byte[] -> bool) =
     let audit = { Seen = Array.create bucketCount None; Held = 0L }
     let mutable frames : Frame option = None
     let mutable id = RootId
@@ -910,7 +1087,8 @@ let private auditAll (v: Volume) directories =
             if not linked then fail v Corrupt
             elif id <> RootId then
                 let name = Array.sub p 96 (i32 p 44)
-                if (isDir && not directories) || not (validName name) || find v parent name <> id then fail v Corrupt
+                if not (validName name) || (isDir && parent = RootId && not (allowed name)) ||
+                   find v parent name <> id then fail v Corrupt
         let attr = i64 p 80
         if attr <> 0L then
             mark v audit attr
@@ -992,6 +1170,7 @@ let private describe (device: BlockClient.Device) (room: int64 -> bool) : Result
                      Cache = Array.create cacheLines (newSector ())
                      Tags = Array.create cacheLines 0L
                      Buckets = Array.create bucketCount None
+                     Watches = Array.create bucketCount None
                      Blank = newSector ()
                      Work = newSector ()
                      Packed = newSector ()
@@ -1002,6 +1181,7 @@ let private describe (device: BlockClient.Device) (room: int64 -> bool) : Result
                      Poisoned = false
                      Failure = None
                      Sequence = 0L
+                     Serial = 0L
                      Hint = 1L
                      First = None
                      Last = None
@@ -1048,7 +1228,7 @@ let format (device: BlockClient.Device) : Result<unit, ErrorCode> =
 
 /// Check the geometry and replay a published transaction. None means that the
 /// first sector is blank, so the device may be formatted. A recovered volume
-/// accepts only `audit`, `activate` and `close`.
+/// accepts only `audit`, `auditRoot`, `rootMarker`, `activate` and `close`.
 ///
 /// `room` is the owner's memory policy: may one operation retain this many
 /// bytes in total? A refusal fails the operation with NoMemory (or Journal
@@ -1090,7 +1270,40 @@ let private run (v: Volume) ready (action: unit -> 'T) : Result<'T, ErrorCode> =
 /// every allocated object is reachable. File data is not read: its CRCs are
 /// always checked on access. Without `directories` only the root may be one.
 let audit (v: Volume) (directories: bool) : Result<unit, ErrorCode> =
-    run v false (fun () -> auditAll v directories)
+    run v false (fun () -> auditAll v (fun _ -> directories))
+
+/// The same proof as `audit`, but a directory directly under the root must have a
+/// name that `allowed` accepts; its whole subtree is then permitted. Any other
+/// top-level directory gives Corrupt. Regular files in the root are always
+/// permitted. `allowed` must neither raise nor call the volume.
+let auditRoot (v: Volume) (allowed: byte[] -> bool) : Result<unit, ErrorCode> =
+    run v false (fun () -> auditAll v allowed)
+
+/// Before activation: is the root entry `name` a regular file holding exactly
+/// `expected`? A missing entry, another kind, length or content is Ok false. A bad
+/// name is Invalid; storage and corruption errors propagate. Nothing is read
+/// unless the length matches, and then one sector at a time, always to the end:
+/// a mismatch never hides a damaged sector.
+let rootMarker (v: Volume) (name: byte[]) (expected: byte[]) : Result<bool, ErrorCode> =
+    // `find` would resolve "." and "..", so they are refused here.
+    if not (validName name) || isNull expected then Error Invalid
+    else
+        run v false (fun () ->
+            let id = find v RootId name
+            if id = 0L then false
+            else
+                let p = node v id false
+                if not (healthy v) || i32 p 4 <> FileKind || i64 p 16 <> int64 expected.Length then false
+                else
+                    let equal : bool ref = ref true
+                    let compare : Sink =
+                        { Put = fun at src offset count ->
+                            if not (withinArray expected at count && same src offset expected (int at) count) then
+                                equal.Value <- false
+                            true
+                          Fill = None }
+                    readPart v p 0L (int64 expected.Length) compare
+                    equal.Value)
 
 /// Check the root, count the mount and accept file operations.
 let activate (v: Volume) : Result<unit, ErrorCode> =
@@ -1199,7 +1412,7 @@ let replace (v: Volume) (dir: int64) (name: byte[]) (length: int64) (source: Sou
                 w64 p 16 0L
                 writePart v p 0L source 0L length true
                 dropTree v prior depth
-                commit v |> ignore
+                if commit v then touchWatch v id
                 id
             else 0L)
 
@@ -1232,6 +1445,7 @@ let write (v: Volume) (id: int64) (offset: int64) (count: int64) (source: Source
                 let p = file v id true
                 if healthy v then writePart v p (offset + at) source at n false
                 if healthy v && commit v then
+                    touchWatch v id
                     at <- at + n
                     if at < count then reset v
             // The next operation still reports Uncertain if publication did.
@@ -1258,7 +1472,7 @@ let truncate (v: Volume) (id: int64) (length: int64) : Result<unit, ErrorCode> =
                 trim v p 32 (i32 p 40) ((length >>> 9) + (if tail = 0 then 0L else 1L))
             if healthy v then
                 w64 p 16 length
-                commit v |> ignore)
+                if commit v then touchWatch v id)
 
 /// Remove an entry of the given kind. A directory must be empty.
 let remove (v: Volume) (dir: int64) (name: byte[]) (kind: int) : Result<unit, ErrorCode> =
@@ -1271,7 +1485,7 @@ let remove (v: Volume) (dir: int64) (name: byte[]) (kind: int) : Result<unit, Er
             let p = if healthy v then node v id true else v.Blank
             if healthy v && i32 p 4 <> kind then fail v Invalid
             if healthy v then destroy v p
-            if healthy v then commit v |> ignore)
+            if healthy v && commit v then dropWatch v id)
 
 /// Move an entry atomically. With `replacing`, an existing target of the same
 /// kind (and empty, if a directory) is removed in the same transaction.
@@ -1300,7 +1514,9 @@ let rename (v: Volume) (src: int64) (dst: int64) (oldName: byte[]) (newName: byt
                     if i32 victim 4 <> i32 child 4 then fail v Exists else destroy v victim
                 if healthy v then detach v child
                 if healthy v then link v dst child newName
-                if healthy v then commit v |> ignore)
+                if healthy v && commit v then
+                    if existing <> 0L then dropWatch v existing
+                    moveWatch v id)
 
 /// All attributes of a file or directory.
 let attributes (v: Volume) (id: int64) : Result<Attributes, ErrorCode> =
@@ -1338,6 +1554,38 @@ let removeAttribute (v: Volume) (id: int64) (key: byte[]) : Result<unit, ErrorCo
     if not (validKey key) then Error Invalid
     else run v true (fun () -> changeAttribute v id key None)
 
+// ---- observing objects ------------------------------------------------------
+//
+// For bindings that outlive one call. These helpers belong inside `run`, where a
+// callback of the owner cannot change the volume, only close it.
+
+// Heap cost of one watch, rounded up.
+let private watchBytes = 128L
+
+let private chargeWatch (v: Volume) =
+    if healthy v && not (v.Room watchBytes) then fail v NoMemory
+
+/// Start watching an object that has no watch. Cannot fail.
+let private addWatch (v: Volume) (id: int64) : Watch =
+    let b = bucket id
+    let serial = nextSerial v
+    let w : Watch =
+        { Object = id; Revision = serial; Location = serial; Attached = true; Peer = v.Watches.[b] }
+    v.Watches.[b] <- Some w
+    w
+
+/// The shared watch of an existing object; None only after a failure.
+let private observe (v: Volume) (id: int64) : Watch option =
+    match findWatch v id with
+    | Some w -> Some w
+    | None ->
+        chargeWatch v
+        if healthy v then Some (addWatch v id) else None
+
+// Pure, so usable in the predicate of `commitWhen`.
+let private volumeLive (v: Volume) =
+    v.Opened && v.Ready && not v.Poisoned && v.Device.IsLive ()
+
 // ---- scoped provider --------------------------------------------------------
 //
 // VfsScope speaks paths of printable ASCII components; the volume itself allows
@@ -1358,6 +1606,7 @@ let private scopeError (e: ErrorCode) : VfsScope.ScopeError =
     | Exists -> VfsScope.AlreadyExists
     | NotEmpty -> VfsScope.NotEmpty
     | Full -> VfsScope.QuotaExceeded
+    | Uncertain -> VfsScope.Uncertain
     | _ -> VfsScope.BackendError
 
 let private scopeDone (r: Result<unit, ErrorCode>) : VfsScope.ScopeResult<unit> =
@@ -1544,6 +1793,258 @@ let private scopeMove (v: Volume) replacing (oldPath: string[]) (newPath: string
             | Error Exists when replacing -> VfsScope.Err VfsScope.IsDirectory
             | result -> scopeDone result
 
+// ---- scoped documents -------------------------------------------------------
+//
+// Each hook resolves, checks and acts within one `run`, so nothing can change
+// between the check and the action. A path is only a place to look: the serials
+// of the watch found there decide whether it is still the expected object.
+
+// More components than any real path has. Also ends a cycle of damaged links.
+let private scopeMaxDepth = 4096
+
+// A failure of the volume takes precedence over the action's own answer.
+let private scopeRun (v: Volume) (action: unit -> VfsScope.ScopeResult<'T>) : VfsScope.ScopeResult<'T> =
+    match run v true action with
+    | Ok result -> result
+    | Error e -> VfsScope.Err (scopeError e)
+
+// For everything but publication: no answer once a callback closed the volume.
+let private scopeObserve (v: Volume) (action: unit -> VfsScope.ScopeResult<'T>) : VfsScope.ScopeResult<'T> =
+    scopeRun v (fun () ->
+        let result = action ()
+        if not (volumeLive v) then fail v Closed
+        result)
+
+// The object `name` in `dir`: 0 = absent, -1 = `dir` is not a directory.
+let private scopeChild (v: Volume) (dir: int64) (name: string) : int64 =
+    if i32 (node v dir false) 4 <> DirectoryKind then -1L else find v dir (scopeEncode name)
+
+// Like scopeWalk, but inside `run` and with the results of scopeChild.
+let private scopeFind (v: Volume) (path: string[]) count : int64 =
+    let mutable id = RootId
+    let mutable at = 0
+    while at < count && id > 0L && healthy v do
+        id <- scopeChild v id path.[at]
+        at <- at + 1
+    id
+
+let private scopeMissing (id: int64) = if id = 0L then VfsScope.NotFound else VfsScope.NotDirectory
+
+let private scopeFindFile (v: Volume) (path: string[]) : Result<int64, VfsScope.ScopeError> =
+    let id = scopeFind v path path.Length
+    if id <= 0L then Error (scopeMissing id)
+    elif i32 (node v id false) 4 <> FileKind then Error VfsScope.IsDirectory
+    else Ok id
+
+// The watch of the object at `path` if that is exactly the state `revision`.
+let private scopeExpected (v: Volume) (path: string[]) (revision: int64) : Watch option =
+    let id = scopeFind v path path.Length
+    match findWatch v id with
+    | Some w when healthy v && w.Revision = revision -> Some w
+    | _ -> None
+
+// Where the watched object is now, from its own parent links. Inside `run`.
+let private scopeLocate (v: Volume) (w: Watch) : VfsScope.ScopeResult<string[]> =
+    if not w.Attached then VfsScope.Err VfsScope.Changed
+    else
+        let names = ResizeArray<string>()
+        let mutable id = w.Object
+        while healthy v && id <> RootId do
+            let p = node v id false
+            let parent = i64 p 24
+            match scopeDecode (Array.sub p 96 (i32 p 44)) with
+            | Some name when names.Count < scopeMaxDepth ->
+                if scopeChild v parent name <> id then fail v Corrupt
+                names.Add name
+            | _ -> fail v Corrupt
+            id <- parent
+        let count = names.Count
+        VfsScope.Ok (Array.init count (fun i -> names.[count - 1 - i]))
+
+let private scopeResolve (v: Volume) (w: Watch) : VfsScope.ScopeResult<string[]> =
+    scopeObserve v (fun () -> scopeLocate v w)
+
+/// For the trusted owner of a mounted volume: the current absolute path of the
+/// regular file whose DocumentStamp has exactly this `revision`, or Changed if
+/// there is none any more. A revision is only a lookup key of this mount, never
+/// authority: the owner must already have checked session, grant and scope.
+let resolveRevision (v: Volume) (revision: int64) : VfsScope.ScopeResult<string[]> =
+    scopeObserve v (fun () ->
+        let mutable found : Watch option = None
+        let mutable b = 0
+        while found.IsNone && b < bucketCount do
+            found <- v.Watches.[b]
+            while found.IsSome && found.Value.Revision <> revision do found <- found.Value.Peer
+            b <- b + 1
+        match found with
+        | Some w when i32 (node v w.Object false) 4 = FileKind -> scopeLocate v w
+        | _ -> VfsScope.Err VfsScope.Changed)
+
+let private scopeStamp (v: Volume) (w: Watch) (length: int64) : VfsScope.DocumentStamp =
+    { Revision = w.Revision
+      Slot = w.Location
+      Length = length
+      Resolve = (fun () -> scopeResolve v w) }
+
+let private scopeProbe (v: Volume) (path: string[]) : VfsScope.ScopeResult<VfsScope.DocumentStamp> =
+    scopeObserve v (fun () ->
+        match scopeFindFile v path with
+        | Error e -> VfsScope.Err e
+        | Ok id ->
+            match observe v id with
+            | Some w -> VfsScope.Ok (scopeStamp v w (i64 (node v id false) 16))
+            | None -> VfsScope.Err VfsScope.BackendError)
+
+// The part of a window that lies within the file `p`.
+let private scopeSlice (v: Volume) (p: byte[]) (offset: int64) (count: int) : VfsScope.ScopeResult<byte[]> =
+    if offset < 0L || count < 0 then VfsScope.Err VfsScope.InvalidRange
+    else
+        let size = i64 p 16
+        let n = if offset >= size then 0L else min (int64 count) (size - offset)
+        if healthy v && (n > scopeMaxArray || not (v.Room n)) then fail v NoMemory
+        if not (healthy v) then VfsScope.Err VfsScope.BackendError
+        else
+            let data = Array.zeroCreate<byte> (int n)
+            readPart v p offset n (toArray data)
+            VfsScope.Ok data
+
+let private scopeReadRevision (v: Volume) (path: string[]) (stamp: VfsScope.DocumentStamp) (offset: int64) (count: int) : VfsScope.ScopeResult<byte[]> =
+    scopeObserve v (fun () ->
+        match scopeExpected v path stamp.Revision with
+        | Some w -> scopeSlice v (file v w.Object false) offset count
+        | None -> VfsScope.Err VfsScope.Changed)
+
+// A released binding is closed. A removed object is Changed, whatever has its id.
+let private scopeLive (v: Volume) (w: Watch) (bound: bool ref) (action: byte[] -> VfsScope.ScopeResult<'T>) : VfsScope.ScopeResult<'T> =
+    if not bound.Value then VfsScope.Err VfsScope.Closed
+    else
+        scopeObserve v (fun () ->
+            if not w.Attached then VfsScope.Err VfsScope.Changed
+            else action (file v w.Object false))
+
+let private scopeOpenLive (v: Volume) (path: string[]) : VfsScope.ScopeResult<VfsScope.LiveFile> =
+    scopeObserve v (fun () ->
+        match scopeFindFile v path with
+        | Error e -> VfsScope.Err e
+        | Ok id ->
+            match observe v id with
+            | None -> VfsScope.Err VfsScope.BackendError
+            | Some w ->
+                let bound : bool ref = ref true
+                let live : VfsScope.LiveFile =
+                    { SizeNow = (fun () -> scopeLive v w bound (fun p -> VfsScope.Ok (i64 p 16)))
+                      ReadAt = (fun offset count -> scopeLive v w bound (fun p -> scopeSlice v p offset count))
+                      Release = (fun () -> bound.Value <- false) }
+                VfsScope.Ok live)
+
+let private scopeImport (v: Volume) (path: string[]) (most: int) : VfsScope.ScopeResult<byte[]> =
+    scopeObserve v (fun () ->
+        match scopeFindFile v path with
+        | Error e -> VfsScope.Err e
+        | Ok id ->
+            let p = file v id false
+            if i64 p 16 > int64 most then VfsScope.Err VfsScope.QuotaExceeded
+            else scopeSlice v p 0L most)
+
+// Publish `patch` as one transaction. `authorize` may use the volume, so it runs
+// first; `live` then guards the write that publishes. A volume closed after that
+// write has still committed, hence scopeRun.
+let private scopePublish (v: Volume) (live: unit -> bool) (path: string[]) (expected: VfsScope.DocumentStamp option)
+                         (patch: VfsScope.DraftPatch) (authorize: unit -> VfsScope.ScopeResult<unit>) : VfsScope.ScopeResult<VfsScope.DocumentStamp> =
+    let publish () = commitWhen v (fun () -> volumeLive v && live ())
+    match authorize () with
+    | VfsScope.Err e -> VfsScope.Err e
+    | VfsScope.Ok () ->
+        scopeRun v (fun () ->
+            match expected with
+            | Some stamp ->
+                match scopeExpected v path stamp.Revision with
+                // Approval to replace a file also covers its place.
+                | Some w when not patch.IsSave || w.Location = stamp.Slot ->
+                    stagePatch v (file v w.Object true) patch
+                    if publish () then touchWatch v w.Object
+                    VfsScope.Ok (scopeStamp v w patch.FinalLength)
+                | _ -> VfsScope.Err VfsScope.Conflict
+            | None when path.Length = 0 -> VfsScope.Err VfsScope.IsDirectory
+            | None ->
+                let name = path.[path.Length - 1]
+                let dir = scopeFind v path (path.Length - 1)
+                let existing = if dir > 0L then scopeChild v dir name else 0L
+                if dir <= 0L then VfsScope.Err (scopeMissing dir)
+                elif existing > 0L then VfsScope.Err VfsScope.Conflict
+                elif existing < 0L then VfsScope.Err VfsScope.NotDirectory
+                else
+                    // Charged now: nothing may fail once the file is published.
+                    chargeWatch v
+                    let p = make v dir (scopeEncode name) FileKind true
+                    let id = i64 p 8
+                    stagePatch v p patch
+                    if publish () then VfsScope.Ok (scopeStamp v (addWatch v id) patch.FinalLength)
+                    else VfsScope.Err VfsScope.BackendError)
+
+// The watches of the root and of every directory of `path`, in that order. Inside
+// `run`; incomplete only after a failure.
+let private scopeDirectories (v: Volume) (path: string[]) : Result<ResizeArray<Watch>, VfsScope.ScopeError> =
+    let watches = ResizeArray<Watch>()
+    let mutable problem : VfsScope.ScopeError option = None
+    let mutable id = RootId
+    while watches.Count <= path.Length && healthy v && problem.IsNone do
+        if watches.Count > 0 then id <- scopeChild v id path.[watches.Count - 1]
+        if id <= 0L then problem <- Some (scopeMissing id)
+        elif i32 (node v id false) 4 <> DirectoryKind then problem <- Some VfsScope.NotDirectory
+        else
+            match observe v id with
+            | Some w -> watches.Add w
+            | None -> ()
+    match problem with
+    | Some e -> Error e
+    | None -> Ok watches
+
+// Pin every directory of `path`. The root can be neither moved nor removed. The
+// result is pure: it holds until one of them is, even if it later moves back.
+let private scopeAnchor (v: Volume) (path: string[]) : VfsScope.ScopeResult<unit -> bool> =
+    scopeObserve v (fun () ->
+        match scopeDirectories v path with
+        | Error e -> VfsScope.Err e
+        | Ok watches ->
+            let places = Array.init watches.Count (fun i -> watches.[i].Location)
+            VfsScope.Ok (fun () ->
+                let mutable i = 0
+                while i < watches.Count && watches.[i].Attached && watches.[i].Location = places.[i] do i <- i + 1
+                i = watches.Count && volumeLive v))
+
+/// For the trusted owner of a mounted volume: a stamp of the directory at an
+/// already validated `path`. It is the newest Location of the root and of every
+/// directory on the path. Whatever is moved or created there later gets a newer
+/// one, so for the same path an equal stamp means the same directories, never
+/// moved in between. Changes to their other entries do not affect it. Stamps of
+/// different paths are not comparable.
+let directoryStamp (v: Volume) (path: string[]) : VfsScope.ScopeResult<int64> =
+    scopeObserve v (fun () ->
+        match scopeDirectories v path with
+        | Error e -> VfsScope.Err e
+        | Ok watches ->
+            let mutable newest = 0L
+            for i = 0 to watches.Count - 1 do newest <- max newest watches.[i].Location
+            VfsScope.Ok newest)
+
+/// The document hooks of one session. `live` guards the write that publishes.
+/// Paths must be validated, and calls serialized by the owner of the volume.
+let documentHooks (v: Volume) (live: unit -> bool) : VfsScope.DocumentHooks =
+    let all : VfsScope.DocumentCapabilities =
+        { OpenFile = true
+          ImportBlob = true
+          ReadDocument = true
+          EditDocument = true
+          CreateTarget = true
+          ReplaceTarget = true }
+    { Capabilities = (fun _ -> all)
+      Probe = (fun path -> scopeProbe v path)
+      ReadRevision = (fun path stamp offset count -> scopeReadRevision v path stamp offset count)
+      Publish = (fun path expected patch authorize -> scopePublish v live path expected patch authorize)
+      OpenLive = (fun path -> scopeOpenLive v path)
+      Import = (fun path most -> scopeImport v path most) }
+
 /// Expose an activated volume through scoped grants. Grants die once the volume
 /// is closed, its device is revoked, or the outcome of a transaction is unknown.
 /// Calls through the provider are calls on the volume: the same owner must
@@ -1568,5 +2069,6 @@ let provider (volume: Volume) : VfsScope.Provider =
         (fun path offset data -> scopeWriteRange volume path offset data)
         (fun src dst -> scopeMove volume true src dst)
         flush
-    |> VfsScope.withLiveness (fun () ->
-        volume.Opened && volume.Ready && not volume.Poisoned && volume.Device.IsLive ())
+    |> VfsScope.withLiveness (fun () -> volumeLive volume)
+    |> VfsScope.withSessionDocumentHooks (documentHooks volume)
+    |> VfsScope.withDirectoryAnchor (fun path -> scopeAnchor volume path)

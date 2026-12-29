@@ -12,8 +12,7 @@ type Resources =
       Web: WebHost.Grants option
       Widget: byte[] * byte[] * byte[]
       Pages: PdfPages.Page[]
-      Document: byte[] option
-      Clipboard: byte[] option }
+      Document: byte[] option }
 type private Compositor =
     | FromProvider
     | BootObject of FrozenBuf
@@ -231,6 +230,12 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
                 None
     let applianceSlot = 12
     Option.iter (fun app -> builtin.[applianceSlot] <- ComponentApp.label app) appliance
+    // Boot configuration alone names the one component which may use the scoped
+    // clipboard and document chooser. It takes the same slot, never both.
+    let exchangeId = if appliance.IsSome then None else HvCompose.componentExchange linux
+    Option.iter (fun id -> builtin.[applianceSlot] <- "Component: " + id) exchangeId
+    // An exchange component always gets one window wired here, even without a GPU.
+    let exchangeWayland = exchangeId.IsSome && not (HvCompose.linuxUsesGpu linux)
     // Media and its registry belong to this desktop alone. Nested desktops
     // have no resources, hence no runner entries. The durable pool is opened
     // only for runner media, and by the process which owns their providers.
@@ -262,6 +267,15 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
     let children = Array.create labels.Length 0L<procidentity>
     let live i = int64 children.[i] <> 0L && not (rtProcRetired children.[i])
     let mutable exchange : Worker option = None
+    // The last document chooser. Only its client route moves to the guest.
+    let mutable chooser : Worker option = None
+    // The chooser's window, until the compositor attaches it.
+    let mutable pendingPicker : GpuServerPort option = None
+    // A nested Home has no VM grants and must not replace the root watcher.
+    let bridge =
+        match session.Resources with
+        | Some r when r.Linux.IsSome -> ringCreate 8
+        | _ -> 0
     let mutable pickCopy = false
     let mutable monitor = false
     let mutable documents = 0
@@ -370,9 +384,9 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
         | 4, _ when session.Depth > 0 -> childDesktop client
         | 5, _ -> app 2 [||] 0 None
         | 7, Some r ->
-            exchange <- if r.Document.IsSome || r.Clipboard.IsSome then RootEnv.exchange r.Document r.Clipboard else None
-            HvCompose.launchLinux r.Linux SystemLinux client (Option.map remote exchange)
-        | (12 | 13), Some r -> HvCompose.launchLinux r.Linux (Option.get (linuxKind slot)) client None
+            exchange <- if r.Document.IsSome then RootEnv.exchange r.Document else None
+            HvCompose.launchLinux r.Linux SystemLinux client (Option.map remote exchange) None
+        | (12 | 13), Some r -> HvCompose.launchLinux r.Linux (Option.get (linuxKind slot)) client None None
         | 8, Some r ->
             let index = if r.Web.IsSome then 6 else 4
             launchApp client 0 [||] session.Vault index (fun port _ _ env -> BrowserApp.startGuest r.Gate session.Clock port env r.Browser r.Web)
@@ -428,11 +442,60 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
                 Some (gpuMarkLinuxPort server marking.Label marking.AccentRgb)
             | Some _ -> None
             | None -> Some server
+    // Every launch gets a new clipboard lane, chooser window and document route.
+    // If any of them is missing, nothing starts.
+    let launchExchange x y =
+        let title = labels.[applianceSlot]
+        let unavailable () =
+            putS "[HOME] unavailable "; putS title; nl ()
+            None
+        let idle = pendingPicker.IsNone && (match chooser with Some worker -> retired worker | None -> true)
+        if not idle || bridge = 0 || not (HvCompose.linuxAvailable linux ComponentLinux) then unavailable ()
+        else
+            let documents =
+                match session.Vault with
+                | Some provider -> byName provider "powerbox" Empty
+                | None -> Error denied
+            match documents with
+            | Remote _ ->
+                let struct (plain, plainServer) = wireWindow title x y true
+                let struct (client, server) = gpuGrantPaste plain plainServer
+                let struct (dialog, dialogServer) = wireWindow "Choose a document" 128 92 true
+                let wired =
+                    gpuPortAvailable client && gpuPortAvailable dialog &&
+                    int64 server.PasteRequests <> 0L && int64 server.PasteReplies <> 0L
+                let worker =
+                    if wired then PowerboxWorker.launch dialog documents // consumes both, even on failure
+                    else
+                        gpuClosePort dialog
+                        release documents |> ignore
+                        None
+                let id =
+                    match worker with
+                    | Some _ ->
+                        chooser <- worker
+                        HvCompose.launchLinux linux ComponentLinux client None worker // consumes client
+                    | None ->
+                        gpuClosePort client
+                        0L<procidentity>
+                if int64 id = 0L then
+                    // Shutdown still awaits a stopped chooser.
+                    Option.iter (fun w -> stop w |> ignore) worker
+                    gpuCloseServerPorts [| server; dialogServer |]
+                    unavailable ()
+                else
+                    children.[applianceSlot] <- id
+                    pendingPicker <- Some dialogServer
+                    putS "[HOME] launch "; putS title; nl ()
+                    let marking = HvCompose.linuxMarking linux ComponentLinux
+                    Some (gpuMarkLinuxPort server title marking.AccentRgb)
+            | _ -> unavailable ()
     let launch slot x y =
         match appliance with
         | Some app when slot = applianceSlot ->
             launchAppliance app
             None
+        | None when slot = applianceSlot && exchangeId.IsSome -> launchExchange x y
         | _ -> launchWindow slot x y
     let showMonitor () =
         let rows = ResizeArray<string>()
@@ -467,7 +530,9 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
                     | Some app, _ when op = applianceSlot ->
                         ComponentApp.revoke app
                         putS "[HOME] stopping "; putS (ComponentApp.label app); nl ()
-                    | _, Some role when not (HvCompose.linuxUsesGpu linux) -> HvCompose.stopLinux linux role
+                    // Like a GPU guest, an exchange component ends with its own window.
+                    | _, Some role when not (HvCompose.linuxUsesGpu linux) && not exchangeWayland ->
+                        HvCompose.stopLinux linux role
                     | _ -> ()
                     None
                 elif active >= session.ChildLimit then
@@ -506,16 +571,31 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
                 if not monitor then panel <- model ()
                 None
     report ()
-    // A nested Home has no VM grants and must not replace the root watcher.
-    let bridge =
-        match session.Resources with
-        | Some r when r.Linux.IsSome -> ringCreate 8
-        | _ -> 0
     let wayland =
         if bridge = 0 then None
+        elif exchangeWayland then
+            // The component draws in the window launchExchange returned. Never watch
+            // or open bridge windows here; only the chooser's window is attached.
+            let attach () =
+                let port = pendingPicker
+                pendingPicker <- None
+                port
+            Some (Signaled (fun () -> pendingPicker.IsSome), attach)
         else
             hvWaylandBridgeWatch bridge
-            Some (Recv bridge, DesktopHome.openWaylandWindow session.Width session.Height)
+            let openWindow = DesktopHome.openWaylandWindow session.Width session.Height
+            if exchangeId.IsNone then Some (Recv bridge, openWindow)
+            else
+                // Launches and this event share the compositor's thread, so the queue
+                // needs no wake of its own. It goes first: a bridge word is taken only
+                // when no chooser window waits.
+                let attach () =
+                    match pendingPicker with
+                    | Some port ->
+                        pendingPicker <- None
+                        Some port
+                    | None -> openWindow ()
+                Some (Choose (Signaled (fun () -> pendingPicker.IsSome), Recv bridge), attach)
     let addServices =
         match menu, appliance with
         // An appliance boot admits no runner media, so its menu has no providers.
@@ -551,6 +631,9 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
     if bridge <> 0 then
         hvWaylandBridgeWatch 0
         ringFree bridge
+    // Never attached, so the compositor has not closed it.
+    Option.iter gpuCloseServerPort pendingPicker
+    pendingPicker <- None
     CompositImage.close instance
     // Before closeLinux withdraws the installation.
     Option.iter ComponentApp.revoke appliance
@@ -565,6 +648,8 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
         if int64 children.[i] <> 0L then Proc.waitRetired children.[i] deadlineNever |> ignore
     reapAppliance ()
     Option.iter awaitRetirement exchange
+    // The guest held the chooser's client route, which has closed with it.
+    Option.iter awaitRetirement chooser
     boxRelease image
     if session.Vault.IsSome then release target |> ignore
     Option.iter (fun route -> release route |> ignore) session.Vault
@@ -589,7 +674,7 @@ let start client directEditor vault gate linux browser web clock poolPages theme
             let resources =
                 { Gate = gate; Linux = linux; Media = media; Browser = browser; Web = web
                   Widget = ForeignApp.widgetFiles (); Pages = if pdf = 0L then [||] else AppHost.readPages pdf
-                  Document = seed "opt/fsc/home-document"; Clipboard = seed "opt/fsc/home-clipboard" }
+                  Document = seed "opt/fsc/home-document" }
             let image = if vault.IsSome then None else seed "opt/fsc/home" |> Option.bind Rbo.load
             let package = if vault.IsSome then noFrozenBuf else fwBootObject "opt/fsc/compositor" CompositImage.maxBytes
             let compositor = if vault.IsSome then FromProvider else BootObject package

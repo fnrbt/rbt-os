@@ -161,6 +161,26 @@ let normalizeNtPath (raw: string) : VfsScope.ScopeResult<string> =
                     out <- out + "/" + segs.[i]
                 VfsScope.Ok out
 
+/// Flat name of a session-mounted file: exactly `P:\name` or `\??\P:\name`.
+/// Every other drive, separator, stream, wildcard or dot form is rejected.
+let normalizeMountedName (raw: string) : VfsScope.ScopeResult<string> =
+    let start = if raw.Length >= 4 && raw.Substring(0, 4) = @"\??\" then 4 else 0
+    if raw.Length - start <= 3 ||
+       (int raw.[start] ||| 32) <> 112 || // 'P' / 'p'
+       int raw.[start + 1] <> 58 ||
+       int raw.[start + 2] <> 92 then
+        VfsScope.Err VfsScope.InvalidPath
+    else
+        let name = raw.Substring(start + 3)
+        let mutable flat = true
+        for i = 0 to name.Length - 1 do
+            if isSeparator (int name.[i]) then flat <- false
+        if not flat then VfsScope.Err VfsScope.InvalidPath
+        else
+            match normalizeNtPath name with
+            | VfsScope.Ok p when p = name -> VfsScope.Ok name
+            | _ -> VfsScope.Err VfsScope.InvalidPath
+
 let private normalizeFilePath (raw: string) : NtResult<string> =
     match normalizeNtPath raw with
     | VfsScope.Err _ -> NtErr InvalidNtPath

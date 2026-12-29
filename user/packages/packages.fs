@@ -1356,6 +1356,10 @@ let private isGrantLive (grant: ClosureGrant) : bool =
 let private isViewLive (view: PackageView) : bool =
     view.Profile.RevokeEpoch = view.RevokeEpoch
 
+/// Live, and its exact package has not been garbage-collected.
+let private isViewInstalled (view: PackageView) : bool =
+    isViewLive view && findInstalledByRef view.Store.Packages view.Ref >= 0
+
 let private loadViewBlob (view: PackageView) : PackageResult<DecodedBlob> =
     if not (isViewLive view) then Err Revoked
     else
@@ -2654,8 +2658,7 @@ let openAssetBlob (view: PackageView) (path: string) : PackageResult<Blob.Blob> 
             | Ok (struct (assetOff, assetSize)) ->
                 let ct = "application/octet-stream"
                 let maxVolBytes = int64 (view.BlobBytes + BlockSize)
-                let checkLive () =
-                    isViewLive view && findInstalledByRef view.Store.Packages view.Ref >= 0
+                let checkLive () = isViewInstalled view
                 let statFn () =
                     if not (checkLive ()) then Blob.Err Blob.Revoked
                     else Blob.Ok ({ Size = assetSize; DigestHex = ""; ContentType = ct; ReadOnly = true } : Blob.BlobStat)
@@ -2930,24 +2933,24 @@ let requireTrustedRboHandle (minter: RboMinter) (view: PackageView) (path: strin
             | None -> Err CorruptStore
 #endif
 
+let private mapPkgErrToVfs (e: PackageError) : VfsScope.ScopeError =
+    match e with
+    | Revoked -> VfsScope.Revoked
+    | NotFound -> VfsScope.NotFound
+    | InvalidAsset -> VfsScope.InvalidPath
+    | Denied -> VfsScope.Denied
+    | _ -> VfsScope.BackendError
+
 /// Project a PackageView as a read-only VfsScope.BackingStore with synthesized
 /// subdirectories. WriteFile, Delete, and Mkdir always return VfsScope.Err VfsScope.Denied.
 let asReadOnlyVfs (view: PackageView) : VfsScope.BackingStore =
-    let mapErr (e: PackageError) : VfsScope.ScopeError =
-        match e with
-        | Revoked -> VfsScope.Revoked
-        | NotFound -> VfsScope.NotFound
-        | InvalidAsset -> VfsScope.InvalidPath
-        | Denied -> VfsScope.Denied
-        | _ -> VfsScope.BackendError
-
     let statPath (segs: string[]) : VfsScope.ScopeResult<VfsScope.Stat> =
         if not (isViewLive view) then VfsScope.Err VfsScope.Revoked
         elif not (areValidSegments segs) then VfsScope.Err VfsScope.InvalidPath
         elif segs.Length = 0 then VfsScope.Ok { Kind = VfsScope.Dir; Size = 0L }
         else
             match listAssets view with
-            | Err e -> VfsScope.Err (mapErr e)
+            | Err e -> VfsScope.Err (mapPkgErrToVfs e)
             | Ok assets ->
                 let mutable isDir = false
                 let mutable fileSize = -1L
@@ -2968,7 +2971,7 @@ let asReadOnlyVfs (view: PackageView) : VfsScope.BackingStore =
         elif not (areValidSegments segs) then VfsScope.Err VfsScope.InvalidPath
         else
             match listAssets view with
-            | Err e -> VfsScope.Err (mapErr e)
+            | Err e -> VfsScope.Err (mapPkgErrToVfs e)
             | Ok assets ->
                 let tmp = Array.zeroCreate<VfsScope.DirEntry> assets.Length
                 let mutable count = 0
@@ -3011,7 +3014,7 @@ let asReadOnlyVfs (view: PackageView) : VfsScope.BackingStore =
             | VfsScope.Ok _ ->
                 match openAsset view relPath with
                 | Ok bytes -> VfsScope.Ok bytes
-                | Err e -> VfsScope.Err (mapErr e)
+                | Err e -> VfsScope.Err (mapPkgErrToVfs e)
 
     { Stat = statPath
       List = listPath
@@ -3019,3 +3022,46 @@ let asReadOnlyVfs (view: PackageView) : VfsScope.BackingStore =
       WriteFile = fun _ _ -> VfsScope.Err VfsScope.Denied
       Delete = fun _ -> VfsScope.Err VfsScope.Denied
       Mkdir = fun _ -> VfsScope.Err VfsScope.Denied }
+
+/// Project a PackageView as a read-only VfsScope.Provider over asReadOnlyVfs.
+/// Its grants die with the view or once the package is uninstalled. Assets can
+/// be imported as bounded blobs; live files, documents and saves are unsupported.
+/// Like openAssetBlob, an import reads only the package's metadata and the
+/// asset's own blocks, so it does not verify the package digest.
+let asReadOnlyProvider (view: PackageView) : VfsScope.Provider =
+    let store = asReadOnlyVfs view
+    let live () = isViewInstalled view
+
+    // Packages are immutable, so a directory stays the same one while `live`.
+    let anchorDirectory (segs: string[]) : VfsScope.ScopeResult<unit -> bool> =
+        match store.Stat segs with
+        | VfsScope.Err e -> VfsScope.Err e
+        | VfsScope.Ok s when s.Kind = VfsScope.Dir -> VfsScope.Ok live
+        | VfsScope.Ok _ -> VfsScope.Err VfsScope.NotDirectory
+
+    let importAsset (segs: string[]) (maxBytes: int) : VfsScope.ScopeResult<byte[]> =
+        if not (live ()) then VfsScope.Err VfsScope.Revoked
+        elif not (areValidSegments segs) then VfsScope.Err VfsScope.InvalidPath
+        elif segs.Length = 0 then VfsScope.Err VfsScope.IsDirectory
+        else
+            match locateAssetInVolume view (joinSegments segs) with
+            | Err e -> VfsScope.Err (mapPkgErrToVfs e)
+            | Ok (struct (assetOff, assetSize)) ->
+                // Checked before the read allocates; also makes the narrowing safe.
+                if assetSize > int64 maxBytes then VfsScope.Err VfsScope.QuotaExceeded
+                else
+                    match readVolumeRange view.Store.Catalog view.Store.Scratch view.Ref.DigestHex assetOff (int assetSize) (int64 view.BlobBytes) with
+                    | Err e -> VfsScope.Err (mapPkgErrToVfs e)
+                    | Ok _ when not (live ()) -> VfsScope.Err VfsScope.Revoked
+                    | Ok bytes -> VfsScope.Ok bytes
+
+    let hooks =
+        { VfsScope.noDocumentHooks with
+            VfsScope.Capabilities = (fun _ -> { VfsScope.noDocumentCapabilities with VfsScope.ImportBlob = true })
+            VfsScope.Import = importAsset }
+
+    VfsScope.createProvider store
+    |> VfsScope.withWritePolicy (fun _ -> false)
+    |> VfsScope.withLiveness live
+    |> VfsScope.withDirectoryAnchor anchorDirectory
+    |> VfsScope.withDocumentHooks hooks

@@ -14,8 +14,9 @@ module NtCapBridge
 //      openDevice/ioControl on explicit granted handles into CapRpc-style
 //      service dispatch (e.g. Fonts/1, Packages/1, Clipboard/1), rejecting
 //      ungranted or revoked devices with STATUS_ACCESS_DENIED.
-//   4. Powerbox VfsScope single-file grant injection modeling trusted
-//      GetOpenFileName / GetSaveFileName dialogs without ambient C:\ access.
+//   4. Per-session Powerbox file mounts. A mount holds one opaque VfsScope
+//      Document or SaveTarget, never a provider, grant or path. Writes stage in
+//      private drafts and publish atomically on close or replace.
 //
 // Zero global mutable state, zero ambient lookups, zero raw IPC.
 // Compiles under both rbtc (#if !HOST_TEST) and dotnet fsi (--define:HOST_TEST).
@@ -31,6 +32,16 @@ let statusObjectNameInvalid : int<status> = -1073741773<status>    // 0xC0000033
 let statusQuotaExceeded : int<status> = -1073741756<status>        // 0xC0000044
 let statusProcessIsTerminating : int<status> = -1073741558<status> // 0xC000010A
 let statusNotFound : int<status> = -1073741275<status>             // 0xC0000225
+let statusCancelled : int<status> = -1073741536<status>            // 0xC0000120
+let statusDeviceBusy : int<status> = -2147483631<status>           // 0x80000011
+let statusSharingViolation : int<status> = -1073741757<status>     // 0xC0000043
+let statusIoDeviceError : int<status> = -1073741435<status>        // 0xC0000185
+
+// Document commit outcomes, each distinct from every other status above.
+let statusDocumentChanged : int<status> = -1073741672<status>      // 0xC0000098 FILE_INVALID
+let statusDocumentConflict : int<status> = -1073741740<status>     // 0xC0000054 FILE_LOCK_CONFLICT
+let statusDocumentUncertain : int<status> = -1073741278<status>    // 0xC0000222 LOST_WRITEBEHIND_DATA
+let statusDocumentUnsupported : int<status> = -1073741637<status>  // 0xC00000BB NOT_SUPPORTED
 
 // Access right bitmasks for capability devices, Powerbox files, and Job Objects.
 let rightRead : int<access> = 0x0001<access>
@@ -79,6 +90,17 @@ let private sharedHandleBase = 0x54000000
 let private handleSlotMask = 0xFF
 let private handleGenShift = 8
 let private maxHandleGen = 0xFFFF
+// File tokens carry a launcher-wide serial instead of a slot. It never wraps.
+let private maxFileSerial = 0xFFFFFF
+// Index of the scratch draft, after one draft per file handle slot.
+let private scratchDraft = maxOpenFileHandles
+let private rightReadWrite : int<access> = 0x0003<access>
+let private pickerName = "Picker"
+let private ioctlChoose = 0x222018
+let private pickerReplyBytes = 128
+// normalizeNtPath never yields ':', so opaque keys cannot match a legacy alias.
+let private opaqueKeyPrefix = "P:/"
+let private scratchSuffix = ".tmp"
 
 // ----------------------------------------------------------------------------
 // Common result & helper types
@@ -172,6 +194,21 @@ let private failIo (code: int<status>) : IoResult =
 let private failWrite (code: int<status>) : WriteResult =
     { Status = code; BytesWritten = 0 }
 
+let private scopeStatus (error: VfsScope.ScopeError) : int<status> =
+    match error with
+    | VfsScope.NotFound -> nameNotFound
+    | VfsScope.AlreadyExists -> nameCollision
+    | VfsScope.InvalidPath -> statusObjectNameInvalid
+    | VfsScope.InvalidRange -> invalidParameter
+    | VfsScope.QuotaExceeded
+    | VfsScope.EntryLimitExceeded -> statusQuotaExceeded
+    | VfsScope.BackendError -> statusIoDeviceError
+    | VfsScope.Changed -> statusDocumentChanged
+    | VfsScope.Conflict -> statusDocumentConflict
+    | VfsScope.Uncertain -> statusDocumentUncertain
+    | VfsScope.Unsupported -> statusDocumentUnsupported
+    | _ -> accessDenied
+
 let private encodeToken (baseTag: int) (slot: int) (gen: int) : int<handle> =
     (baseTag ||| (gen <<< handleGenShift) ||| (slot + 1)) * 1<handle>
 
@@ -222,13 +259,27 @@ type DeviceGrant = private {
     Parent: DeviceGrant option
 }
 
+type private FileObject =
+    | DocumentObject of VfsScope.Document
+    | TargetObject of VfsScope.SaveTarget
+
+// One selected file, mounted in one session. It owns every draft staged through
+// it, so releasing the grant aborts them all.
 type FileGrant = private {
-    Backing: VfsScope.Grant
-    CanonicalPath: string
-    Writable: bool
+    Id: int64
+    Object: FileObject
+    Drafts: VfsScope.Draft option[]
+    mutable ScratchOpen: bool
     mutable Active: bool
-    mutable Generation: int64
-    Parent: FileGrant option
+}
+
+// One Picker installation. Unmount and retirement clear Open for good.
+type private PickerInstall = {
+    Client: Powerbox.Client
+    EditOpen: bool
+    RunModal: unit -> unit
+    mutable Busy: bool
+    mutable Open: bool
 }
 
 type private SharedEventMount = {
@@ -250,12 +301,8 @@ type private DeviceMount = {
 }
 
 type private FileMount = {
-    mutable Active: bool
-    mutable NtAlias: string
+    mutable Key: string
     mutable Grant: FileGrant option
-    mutable GrantGen: int64
-    mutable Rights: int<access>
-    mutable MountGen: int64
 }
 
 type private SharedEventHandleSlot = {
@@ -276,14 +323,21 @@ type private DeviceHandleSlot = {
     mutable Rights: int<access>
 }
 
+// Handles name their grant directly, so a reused mount slot cannot revive one.
 type private FileHandleSlot = {
     mutable Active: bool
-    mutable HandleGen: int
-    mutable MountIndex: int
-    mutable MountGen: int64
-    mutable GrantGen: int64
+    mutable Token: int<handle>
+    mutable Grant: FileGrant option
     mutable Mode: NtVfsBridge.NtOpenMode
-    mutable Cursor: int64
+    mutable DraftIndex: int
+    mutable Dirty: bool
+    mutable Failure: int<status>
+}
+
+// Explicit launcher state (no top-level mutable globals anywhere in module).
+type Launcher = private {
+    mutable NextId: int64
+    mutable NextFileSerial: int
 }
 
 // Per-domain isolated NT Object Manager namespace.
@@ -300,6 +354,7 @@ type Namespace = private {
 // Isolated NT process session bound to one private Namespace.
 type CapSession = private {
     SessionId: int64
+    Launcher: Launcher
     Namespace: Namespace
     NtSession: NtObjects.Session
     SharedHandles: SharedEventHandleSlot[]
@@ -307,7 +362,7 @@ type CapSession = private {
     FileHandles: FileHandleSlot[]
     mutable NextSharedGen: int
     mutable NextDeviceGen: int
-    mutable NextFileGen: int
+    mutable Picker: PickerInstall option
     mutable AssignedJobId: int64
     mutable ReservedPages: int
     mutable ReservedThreads: int
@@ -349,13 +404,8 @@ type JobInfo = {
     Rights: int<access>
 }
 
-// Explicit launcher state (no top-level mutable globals anywhere in module).
-type Launcher = private {
-    mutable NextId: int64
-}
-
 let createLauncher () : Launcher =
-    { NextId = 1L }
+    { NextId = 1L; NextFileSerial = 1 }
 
 let private nextId (launcher: Launcher) : int64 =
     let id = launcher.NextId
@@ -381,7 +431,7 @@ let private emptyDeviceMount () : DeviceMount =
     { Active = false; Name = ""; Grant = None; GrantGen = 0L; Rights = 0<access>; MountGen = 0L }
 
 let private emptyFileMount () : FileMount =
-    { Active = false; NtAlias = ""; Grant = None; GrantGen = 0L; Rights = 0<access>; MountGen = 0L }
+    { Key = ""; Grant = None }
 
 let private emptySharedHandle () : SharedEventHandleSlot =
     { Active = false; HandleGen = 0; MountIndex = -1; MountGen = 0L; GrantGen = 0L; Rights = 0<access> }
@@ -390,7 +440,8 @@ let private emptyDeviceHandle () : DeviceHandleSlot =
     { Active = false; HandleGen = 0; MountIndex = -1; MountGen = 0L; GrantGen = 0L; Rights = 0<access> }
 
 let private emptyFileHandle () : FileHandleSlot =
-    { Active = false; HandleGen = 0; MountIndex = -1; MountGen = 0L; GrantGen = 0L; Mode = NtVfsBridge.OpenRead; Cursor = 0L }
+    { Active = false; Token = 0<handle>; Grant = None; Mode = NtVfsBridge.OpenRead
+      DraftIndex = 0; Dirty = false; Failure = success }
 
 let createNamespace (launcher: Launcher) : Namespace =
     { Id = nextId launcher
@@ -407,6 +458,7 @@ let createIsolatedSession (launcher: Launcher) (rights: int<access>) : CapSessio
     let ns = createNamespace launcher
     let ntSession = NtObjects.newSession true ns.Directory maxSessionEventHandles rights
     { SessionId = nextId launcher
+      Launcher = launcher
       Namespace = ns
       NtSession = ntSession
       SharedHandles = Array.init maxOpenSharedHandles (fun _ -> emptySharedHandle ())
@@ -414,7 +466,7 @@ let createIsolatedSession (launcher: Launcher) (rights: int<access>) : CapSessio
       FileHandles = Array.init maxOpenFileHandles (fun _ -> emptyFileHandle ())
       NextSharedGen = 1
       NextDeviceGen = 1
-      NextFileGen = 1
+      Picker = None
       AssignedJobId = 0L
       ReservedPages = 0
       ReservedThreads = 0
@@ -438,6 +490,39 @@ let private sameSession (a: CapSession) (b: CapSession) : bool =
     a.Mark <- saved
     same
 
+let private closeFileObject (selected: FileObject) : unit =
+    match selected with
+    | DocumentObject doc -> VfsScope.closeDocument doc
+    | TargetObject target -> VfsScope.closeSaveTarget target
+
+/// Permanently end a file grant, aborting everything staged through it.
+let private releaseFileGrant (grant: FileGrant) : unit =
+    if grant.Active then
+        grant.Active <- false
+        grant.ScratchOpen <- false
+        for i = 0 to grant.Drafts.Length - 1 do
+            match grant.Drafts.[i] with
+            | Some draft ->
+                grant.Drafts.[i] <- None
+                VfsScope.abortDraft draft
+            | None -> ()
+        closeFileObject grant.Object
+
+let private dropFileHandle (h: FileHandleSlot) : unit =
+    h.Active <- false
+    h.Token <- 0<handle>
+    h.Grant <- None
+    h.Dirty <- false
+    h.Failure <- success
+
+let private closePicker (s: CapSession) : unit =
+    match s.Picker with
+    | Some picker ->
+        s.Picker <- None
+        picker.Open <- false
+        Powerbox.close picker.Client
+    | None -> ()
+
 let private clearSessionHandles (s: CapSession) : unit =
     for i = 0 to s.SharedHandles.Length - 1 do
         let h = s.SharedHandles.[i]
@@ -448,10 +533,7 @@ let private clearSessionHandles (s: CapSession) : unit =
         h.Active <- false
         h.MountIndex <- -1
     for i = 0 to s.FileHandles.Length - 1 do
-        let h = s.FileHandles.[i]
-        h.Active <- false
-        h.MountIndex <- -1
-        h.Cursor <- 0L
+        dropFileHandle s.FileHandles.[i]
 
 /// Deterministically retire a single session, closing its NtObjects handles,
 /// clearing all mounted capability/file handles, and invoking its retire hook.
@@ -470,8 +552,12 @@ let retireSession (s: CapSession) (exitStatus: int<status>) : unit =
             s.Namespace.DeviceMounts.[i].Active <- false
             s.Namespace.DeviceMounts.[i].Grant <- None
         for i = 0 to s.Namespace.FileMounts.Length - 1 do
-            s.Namespace.FileMounts.[i].Active <- false
-            s.Namespace.FileMounts.[i].Grant <- None
+            match s.Namespace.FileMounts.[i].Grant with
+            | Some grant ->
+                s.Namespace.FileMounts.[i].Grant <- None
+                releaseFileGrant grant
+            | None -> ()
+        closePicker s
         NtObjects.rundown s.NtSession
         match cleanup with
         | Some f -> f ()
@@ -1002,6 +1088,8 @@ let unmountDevice (s: CapSession) (name: string) : int<status> =
             mounts.[idx].Active <- false
             mounts.[idx].Grant <- None
             mounts.[idx].MountGen <- nextMountGen s.Namespace
+            // While a Powerbox picker is installed, it is the only "Picker" mount.
+            if sameAsciiIgnoreCase name pickerName then closePicker s
             success
 
 /// Open a virtual NT capability device (\Device\RbtCap\<name>).
@@ -1153,25 +1241,66 @@ let private normalizePowerboxAlias (alias: string) : CapResult<string> =
     | VfsScope.Ok "" -> CapErr statusObjectNameInvalid
     | VfsScope.Ok p -> CapOk p
 
-let rec private isFileGrantLive (grant: FileGrant) : bool =
-    grant.Active &&
-    VfsScope.isLive grant.Backing &&
-    match grant.Parent with
-    | None -> true
-    | Some p -> isFileGrantLive p
+/// Mount key of a guest path: an opaque `P:\name`, or a legacy Powerbox alias.
+let private fileMountKey (raw: string) : CapResult<string> =
+    match NtVfsBridge.normalizeMountedName raw with
+    | VfsScope.Ok name -> CapOk (opaqueKeyPrefix + name)
+    | VfsScope.Err _ -> normalizePowerboxAlias raw
 
-let revokeFileGrant (grant: FileGrant) : unit =
-    grant.Active <- false
-    grant.Generation <- grant.Generation + 1L
+let revokeFileGrant (grant: FileGrant) : unit = releaseFileGrant grant
 
-let private injectSingleFileGrant
-    (launcher: Launcher)
+let private isMountLive (m: FileMount) : bool =
+    match m.Grant with
+    | Some grant -> grant.Active
+    | None -> false
+
+/// Equal names, or one is the other's scratch name.
+let private keysOverlap (a: string) (b: string) : bool =
+    sameAsciiIgnoreCase a b ||
+    sameAsciiIgnoreCase (a + scratchSuffix) b ||
+    sameAsciiIgnoreCase a (b + scratchSuffix)
+
+/// Free mount slot for a new key. Slots of released grants are reusable.
+let private fileMountSlot (session: CapSession) (key: string) : CapResult<int> =
+    let mounts = session.Namespace.FileMounts
+    let mutable overlap = false
+    let mutable free = -1
+    for i = 0 to mounts.Length - 1 do
+        if isMountLive mounts.[i] then
+            if keysOverlap mounts.[i].Key key then overlap <- true
+        elif free < 0 then
+            free <- i
+    if overlap then CapErr nameCollision
+    elif free < 0 then CapErr noResources
+    else CapOk free
+
+/// Mount a selected object, taking ownership: it is closed on every failure.
+let private mountFileObject (session: CapSession) (key: string) (selected: FileObject) : CapResult<FileGrant> =
+    let slot = if isSessionActive session then fileMountSlot session key else CapErr invalidHandle
+    match slot with
+    | CapErr e ->
+        closeFileObject selected
+        CapErr e
+    | CapOk i ->
+        let grant : FileGrant =
+            { Id = nextId session.Launcher
+              Object = selected
+              Drafts = Array.create (maxOpenFileHandles + 1) None
+              ScratchOpen = false
+              Active = true }
+        let m = session.Namespace.FileMounts.[i]
+        m.Key <- key
+        m.Grant <- Some grant
+        CapOk grant
+
+/// Resolve a launcher-chosen path once. Only the opened object is kept.
+let private injectFileObject
     (session: CapSession)
     (backing: VfsScope.Grant)
     (rawChosenPath: string)
     (rawNtAlias: string)
     (writable: bool)
-    (requireExists: bool)
+    (openObject: string -> VfsScope.ScopeResult<FileObject>)
     : CapResult<FileGrant> =
     if not (isSessionActive session) then CapErr invalidHandle
     elif not (VfsScope.isLive backing) then CapErr accessDenied
@@ -1183,225 +1312,463 @@ let private injectSingleFileGrant
         | VfsScope.Ok chosenPath ->
             match normalizePowerboxAlias rawNtAlias with
             | CapErr e -> CapErr e
-            | CapOk alias ->
-                let statOk =
-                    match VfsScope.stat backing chosenPath with
-                    | VfsScope.Ok s when s.Kind = VfsScope.File -> CapOk ()
-                    | VfsScope.Ok _ -> CapErr accessDenied // Never inject a directory as a single-file Powerbox grant.
-                    | VfsScope.Err VfsScope.NotFound ->
-                        if requireExists then CapErr nameNotFound else CapOk ()
-                    | VfsScope.Err VfsScope.Revoked -> CapErr accessDenied
-                    | VfsScope.Err _ -> CapErr accessDenied
-                match statOk with
+            | CapOk key ->
+                match fileMountSlot session key with
                 | CapErr e -> CapErr e
-                | CapOk () ->
-                    let mounts = session.Namespace.FileMounts
-                    let mutable dup = false
-                    let mutable free = -1
-                    for i = 0 to mounts.Length - 1 do
-                        if mounts.[i].Active then
-                            if sameAsciiIgnoreCase mounts.[i].NtAlias alias then dup <- true
-                        elif free < 0 then
-                            free <- i
-                    if dup then CapErr nameCollision
-                    elif free < 0 then CapErr noResources
-                    else
-                        let rights = if writable then (int rightRead ||| int rightWrite) * 1<access> else rightRead
-                        let grant = {
-                            Backing = backing
-                            CanonicalPath = chosenPath
-                            Writable = writable
-                            Active = true
-                            Generation = nextId launcher
-                            Parent = None
-                        }
-                        let m = mounts.[free]
-                        m.Active <- true
-                        m.NtAlias <- alias
-                        m.Grant <- Some grant
-                        m.GrantGen <- grant.Generation
-                        m.Rights <- rights
-                        m.MountGen <- nextMountGen session.Namespace
-                        CapOk grant
+                | CapOk _ ->
+                    match openObject chosenPath with
+                    | VfsScope.Err e -> CapErr (scopeStatus e)
+                    | VfsScope.Ok selected -> mountFileObject session key selected
 
 /// Model trusted GetOpenFileName: inject ONLY the chosen existing file into
 /// session's private NT namespace (read-only or read-write, revocable).
 let powerboxOpenFile
-    (launcher: Launcher)
+    (_launcher: Launcher)
     (session: CapSession)
     (backing: VfsScope.Grant)
     (chosenPath: string)
     (ntAlias: string)
     (writable: bool)
     : CapResult<FileGrant> =
-    injectSingleFileGrant launcher session backing chosenPath ntAlias writable true
+    let rights = if writable then VfsScope.ReadWrite else VfsScope.ReadOnly
+    injectFileObject session backing chosenPath ntAlias writable (fun path ->
+        match VfsScope.openDocument backing session.SessionId path rights with
+        | VfsScope.Ok doc -> VfsScope.Ok (DocumentObject doc)
+        | VfsScope.Err e -> VfsScope.Err e)
 
-/// Model trusted GetSaveFileName: inject ONLY the chosen target file path
-/// (may not exist yet) as a writable revocable Powerbox grant.
+/// Model trusted GetSaveFileName: inject ONLY a new file, write-only and
+/// revocable. An existing file is a name collision, never an implicit replace.
 let powerboxSaveFile
-    (launcher: Launcher)
+    (_launcher: Launcher)
     (session: CapSession)
     (backing: VfsScope.Grant)
     (chosenPath: string)
     (ntAlias: string)
     : CapResult<FileGrant> =
-    injectSingleFileGrant launcher session backing chosenPath ntAlias true false
+    injectFileObject session backing chosenPath ntAlias true (fun path ->
+        match VfsScope.openSaveTarget backing session.SessionId path VfsScope.CreateOnly with
+        | VfsScope.Ok target -> VfsScope.Ok (TargetObject target)
+        | VfsScope.Err e -> VfsScope.Err e)
 
+/// Unmount a file, invalidating its handles and aborting its drafts.
 let unmountFile (session: CapSession) (rawNtAlias: string) : int<status> =
     if not (isSessionActive session) then invalidHandle
     else
-        match normalizePowerboxAlias rawNtAlias with
+        match fileMountKey rawNtAlias with
         | CapErr e -> e
-        | CapOk alias ->
+        | CapOk key ->
             let mounts = session.Namespace.FileMounts
-            let mutable idx = -1
-            let mutable i = 0
-            while i < mounts.Length && idx < 0 do
-                if mounts.[i].Active && sameAsciiIgnoreCase mounts.[i].NtAlias alias then idx <- i
-                i <- i + 1
-            if idx < 0 then nameNotFound
-            else
-                mounts.[idx].Active <- false
-                mounts.[idx].Grant <- None
-                mounts.[idx].MountGen <- nextMountGen session.Namespace
-                success
+            let mutable status = nameNotFound
+            for i = 0 to mounts.Length - 1 do
+                match mounts.[i].Grant with
+                | Some grant when sameAsciiIgnoreCase mounts.[i].Key key ->
+                    mounts.[i].Grant <- None
+                    releaseFileGrant grant
+                    status <- success
+                | _ -> ()
+            status
 
 let private modeRequiredRights (mode: NtVfsBridge.NtOpenMode) : int<access> =
     match mode with
     | NtVfsBridge.OpenRead -> rightRead
     | NtVfsBridge.OpenWriteTruncate -> rightWrite
-    | NtVfsBridge.OpenReadWrite -> (int rightRead ||| int rightWrite) * 1<access>
+    | NtVfsBridge.OpenReadWrite -> rightReadWrite
+
+let private fileObjectRights (selected: FileObject) : int<access> =
+    match selected with
+    | TargetObject _ -> rightWrite
+    | DocumentObject doc ->
+        if VfsScope.documentRights doc = VfsScope.ReadWrite then rightReadWrite else rightRead
+
+let private findFileGrant (session: CapSession) (key: string) : FileGrant option =
+    let mounts = session.Namespace.FileMounts
+    let mutable found = None
+    for i = 0 to mounts.Length - 1 do
+        if isMountLive mounts.[i] && sameAsciiIgnoreCase mounts.[i].Key key then
+            found <- mounts.[i].Grant
+    found
+
+/// Resolve a guest path to a live grant, and whether it names that grant's
+/// private scratch (the mounted name plus exactly one ".tmp").
+let private resolveMountedName (session: CapSession) (raw: string) : CapResult<FileGrant * bool> =
+    match fileMountKey raw with
+    | CapErr _ -> CapErr accessDenied
+    | CapOk key ->
+        match findFileGrant session key with
+        | Some grant -> CapOk (grant, false)
+        | None ->
+            let stem = key.Length - scratchSuffix.Length
+            if stem <= 0 || not (sameAsciiIgnoreCase (key.Substring(stem)) scratchSuffix) then CapErr accessDenied
+            else
+                match findFileGrant session (key.Substring(0, stem)) with
+                | Some grant -> CapOk (grant, true)
+                | None -> CapErr accessDenied
+
+let private hasScratch (grant: FileGrant) : bool =
+    grant.ScratchOpen || grant.Drafts.[scratchDraft].IsSome
+
+let private hasDraft (grant: FileGrant) : bool =
+    let mutable found = false
+    for i = 0 to grant.Drafts.Length - 1 do
+        if grant.Drafts.[i].IsSome then found <- true
+    found
+
+let private beginFileDraft (selected: FileObject) (truncate: bool) : VfsScope.ScopeResult<VfsScope.Draft> =
+    match selected with
+    | TargetObject target -> VfsScope.beginSave target
+    | DocumentObject doc ->
+        match VfsScope.beginDraft doc with
+        | VfsScope.Err e -> VfsScope.Err e
+        | VfsScope.Ok draft ->
+            if not truncate then VfsScope.Ok draft
+            else
+                match VfsScope.truncateDraft draft 0L with
+                | VfsScope.Ok () -> VfsScope.Ok draft
+                | VfsScope.Err e ->
+                    VfsScope.abortDraft draft
+                    VfsScope.Err e
+
+/// Check the object for reading, or stage the draft this handle will write.
+let private stageOpen (grant: FileGrant) (mode: NtVfsBridge.NtOpenMode) (index: int) : int<status> =
+    if mode = NtVfsBridge.OpenRead then
+        match grant.Object with
+        | TargetObject _ -> accessDenied
+        | DocumentObject doc ->
+            match VfsScope.documentSize doc with
+            | VfsScope.Ok _ -> success
+            | VfsScope.Err e -> scopeStatus e
+    else
+        match beginFileDraft grant.Object (mode = NtVfsBridge.OpenWriteTruncate) with
+        | VfsScope.Err e -> scopeStatus e
+        | VfsScope.Ok draft ->
+            if grant.Active then
+                grant.Drafts.[index] <- Some draft
+                success
+            else
+                VfsScope.abortDraft draft
+                accessDenied
 
 /// Open a file strictly from the session's explicitly injected Powerbox mounts.
-/// Ambient C:\, UNC, parent dirs, and sibling files are always denied.
+/// Ambient C:\, UNC, parent dirs, and sibling files are always denied. Writes,
+/// including the initial truncation, stay private until closeMountedFile.
 let openMountedFile (session: CapSession) (rawNtAlias: string) (mode: NtVfsBridge.NtOpenMode) : HandleResult =
     if not (isSessionActive session) then failHandle invalidHandle
     else
-        match normalizePowerboxAlias rawNtAlias with
-        | CapErr _ -> failHandle accessDenied
-        | CapOk alias ->
-            let mounts = session.Namespace.FileMounts
-            let mutable idx = -1
-            let mutable i = 0
-            while i < mounts.Length && idx < 0 do
-                if mounts.[i].Active && sameAsciiIgnoreCase mounts.[i].NtAlias alias then idx <- i
-                i <- i + 1
-            if idx < 0 then failHandle accessDenied
+        match resolveMountedName session rawNtAlias with
+        | CapErr e -> failHandle e
+        | CapOk (grant, scratch) ->
+            if not (allows (fileObjectRights grant.Object) (modeRequiredRights mode)) then failHandle accessDenied
+            elif scratch && mode <> NtVfsBridge.OpenWriteTruncate then failHandle accessDenied
+            elif mode <> NtVfsBridge.OpenRead && (hasScratch grant || (scratch && hasDraft grant)) then
+                failHandle statusSharingViolation // A scratch is the mount's only writer.
             else
-                let m = mounts.[idx]
-                match m.Grant with
-                | None -> failHandle accessDenied
-                | Some grant ->
-                    let req = modeRequiredRights mode
-                    if not (isFileGrantLive grant) || grant.Generation <> m.GrantGen then failHandle accessDenied
-                    elif not (allows m.Rights req) then failHandle accessDenied
-                    elif (mode <> NtVfsBridge.OpenRead) && not grant.Writable then failHandle accessDenied
+                let mutable slot = -1
+                for i = 0 to session.FileHandles.Length - 1 do
+                    if slot < 0 && not session.FileHandles.[i].Active then slot <- i
+                let serial = session.Launcher.NextFileSerial
+                if slot < 0 || serial > maxFileSerial then failHandle noResources
+                else
+                    session.Launcher.NextFileSerial <- serial + 1
+                    let token = (fileHandleBase ||| serial) * 1<handle>
+                    let h = session.FileHandles.[slot]
+                    h.Active <- true
+                    h.Token <- token
+                    h.Grant <- Some grant
+                    h.Mode <- mode
+                    h.DraftIndex <- if scratch then scratchDraft else slot
+                    h.Dirty <- (mode = NtVfsBridge.OpenWriteTruncate)
+                    h.Failure <- success
+                    if scratch then grant.ScratchOpen <- true
+                    let status = stageOpen grant mode h.DraftIndex
+                    if status = success then { Status = success; Handle = token }
                     else
-                        let mutable slot = -1
-                        let mutable j = 0
-                        while j < session.FileHandles.Length && slot < 0 do
-                            if not session.FileHandles.[j].Active then slot <- j
-                            j <- j + 1
-                        if slot < 0 then failHandle noResources
-                        else
-                            let initOk =
-                                match mode with
-                                | NtVfsBridge.OpenWriteTruncate ->
-                                    match VfsScope.write grant.Backing grant.CanonicalPath [||] with
-                                    | VfsScope.Ok () -> true
-                                    | VfsScope.Err _ -> false
-                                | _ -> true
-                            if not initOk then failHandle accessDenied
-                            else
-                                let gen = session.NextFileGen
-                                session.NextFileGen <- nextSlotGen gen
-                                let h = session.FileHandles.[slot]
-                                h.Active <- true
-                                h.HandleGen <- gen
-                                h.MountIndex <- idx
-                                h.MountGen <- m.MountGen
-                                h.GrantGen <- grant.Generation
-                                h.Mode <- mode
-                                h.Cursor <- 0L
-                                { Status = success; Handle = encodeToken fileHandleBase slot gen }
+                        if scratch then grant.ScratchOpen <- false
+                        dropFileHandle h
+                        failHandle status
+
+let private findFileHandle (session: CapSession) (token: int<handle>) : FileHandleSlot option =
+    let mutable found = None
+    if isSessionActive session then
+        for i = 0 to session.FileHandles.Length - 1 do
+            let h = session.FileHandles.[i]
+            if h.Active && h.Token = token then found <- Some h
+    found
 
 let private resolveFileHandle (session: CapSession) (token: int<handle>) (required: int<access>) : CapResult<FileHandleSlot * FileGrant> =
-    if not (isSessionActive session) then CapErr invalidHandle
-    else
-        let struct (slot, gen) = decodeToken fileHandleBase session.FileHandles.Length token
-        if slot < 0 then CapErr invalidHandle
-        else
-            let h = session.FileHandles.[slot]
-            if not h.Active || h.HandleGen <> gen then CapErr invalidHandle
-            else
-                let m = session.Namespace.FileMounts.[h.MountIndex]
-                if not m.Active || m.MountGen <> h.MountGen then CapErr accessDenied
-                else
-                    match m.Grant with
-                    | None -> CapErr accessDenied
-                    | Some grant ->
-                        if not (isFileGrantLive grant) || grant.Generation <> h.GrantGen then CapErr accessDenied
-                        elif not (allows (modeRequiredRights h.Mode) required) then CapErr accessDenied
-                        elif (required = rightWrite) && not grant.Writable then CapErr accessDenied
-                        else CapOk (h, grant)
+    match findFileHandle session token with
+    | None -> CapErr invalidHandle
+    | Some h ->
+        match h.Grant with
+        | Some grant when grant.Active && allows (modeRequiredRights h.Mode) required -> CapOk (h, grant)
+        | _ -> CapErr accessDenied
 
+/// Read at most maxCapPayloadBytes. A read-write handle sees its own draft.
 let readMountedFile (session: CapSession) (token: int<handle>) (offset: int64) (len: int) : IoResult =
     match resolveFileHandle session token rightRead with
     | CapErr e -> failIo e
-    | CapOk (_, grant) ->
-        if offset < 0L || len < 0 then failIo invalidParameter
+    | CapOk (h, grant) ->
+        if offset < 0L || len < 0 || len > maxCapPayloadBytes then failIo invalidParameter
         else
-            match VfsScope.read grant.Backing grant.CanonicalPath with
-            | VfsScope.Err VfsScope.NotFound -> failIo nameNotFound
-            | VfsScope.Err _ -> failIo accessDenied
-            | VfsScope.Ok data ->
-                if offset > int64 data.Length then failIo invalidParameter
+            let draft = grant.Drafts.[h.DraftIndex]
+            let size =
+                match draft, grant.Object with
+                | Some d, _ -> VfsScope.draftSize d
+                | None, DocumentObject doc -> VfsScope.documentSize doc
+                | None, TargetObject _ -> VfsScope.Err VfsScope.Denied
+            match size with
+            | VfsScope.Err e -> failIo (scopeStatus e)
+            | VfsScope.Ok total ->
+                if offset > total then failIo invalidParameter
                 else
-                    let avail = min len (data.Length - int offset)
-                    if avail <= 0 then { Status = success; Data = [||] }
-                    else
-                        let out = Array.zeroCreate<byte> avail
-                        copyBytes data (int offset) out 0 avail
-                        { Status = success; Data = out }
+                    let count = if total - offset < int64 len then int (total - offset) else len
+                    let result =
+                        if count = 0 then VfsScope.Ok [||]
+                        else
+                            match draft, grant.Object with
+                            | Some d, _ -> VfsScope.readDraft d offset count
+                            | None, DocumentObject doc -> VfsScope.readDocument doc offset count
+                            | None, TargetObject _ -> VfsScope.Err VfsScope.Denied
+                    match result with
+                    | VfsScope.Ok data -> { Status = success; Data = data }
+                    | VfsScope.Err e -> failIo (scopeStatus e)
 
+/// Apply one change to a handle's draft. The first failure is sticky, so close
+/// can never publish a file that is missing a write the guest asked for.
+let private stageChange (h: FileHandleSlot) (grant: FileGrant) (valid: bool) (change: VfsScope.Draft -> VfsScope.ScopeResult<bool>) : int<status> =
+    if h.Failure = success then
+        if not valid then h.Failure <- invalidParameter
+        else
+            match grant.Drafts.[h.DraftIndex] with
+            | None -> h.Failure <- accessDenied
+            | Some draft ->
+                match change draft with
+                | VfsScope.Ok changed -> if changed then h.Dirty <- true
+                | VfsScope.Err e -> h.Failure <- scopeStatus e
+    h.Failure
+
+/// Stage at most maxCapPayloadBytes at any offset the draft accepts.
 let writeMountedFile (session: CapSession) (token: int<handle>) (offset: int64) (data: byte[]) : WriteResult =
     match resolveFileHandle session token rightWrite with
     | CapErr e -> failWrite e
-    | CapOk (_, grant) ->
-        if offset < 0L || data.Length > maxCapPayloadBytes || offset > int64 maxCapPayloadBytes - int64 data.Length then
-            failWrite invalidParameter
-        else
-            let existing =
-                match VfsScope.read grant.Backing grant.CanonicalPath with
-                | VfsScope.Ok bytes -> bytes
-                | VfsScope.Err VfsScope.NotFound -> [||]
-                | VfsScope.Err _ -> [||]
-            let endPos = int offset + data.Length
-            let newLen = if endPos > existing.Length then endPos else existing.Length
-            let next = Array.zeroCreate<byte> newLen
-            if existing.Length > 0 then
-                copyBytes existing 0 next 0 existing.Length
-            if data.Length > 0 then
-                copyBytes data 0 next (int offset) data.Length
-            match VfsScope.write grant.Backing grant.CanonicalPath next with
-            | VfsScope.Ok () -> { Status = success; BytesWritten = data.Length }
-            | VfsScope.Err VfsScope.QuotaExceeded
-            | VfsScope.Err VfsScope.EntryLimitExceeded -> failWrite statusQuotaExceeded
-            | VfsScope.Err _ -> failWrite accessDenied
+    | CapOk (h, grant) ->
+        let valid =
+            offset >= 0L && data.Length <= maxCapPayloadBytes &&
+            offset <= 0x7FFFFFFFFFFFFFFFL - int64 data.Length
+        let status =
+            stageChange h grant valid (fun draft ->
+                if data.Length = 0 then VfsScope.Ok false
+                else
+                    match VfsScope.writeDraft draft offset data with
+                    | VfsScope.Ok () -> VfsScope.Ok true
+                    | VfsScope.Err e -> VfsScope.Err e)
+        if status = success then { Status = success; BytesWritten = data.Length }
+        else failWrite status
 
+/// Stage a new file size.
+let truncateMountedFile (session: CapSession) (token: int<handle>) (size: int64) : int<status> =
+    match resolveFileHandle session token rightWrite with
+    | CapErr e -> e
+    | CapOk (h, grant) ->
+        stageChange h grant (size >= 0L) (fun draft ->
+            match VfsScope.draftSize draft with
+            | VfsScope.Err e -> VfsScope.Err e
+            | VfsScope.Ok current ->
+                if current = size then VfsScope.Ok false
+                else
+                    match VfsScope.truncateDraft draft size with
+                    | VfsScope.Ok () -> VfsScope.Ok true
+                    | VfsScope.Err e -> VfsScope.Err e)
+
+/// Consume a draft already removed from its grant. A save target allows one
+/// draft, so its mount ends here too.
+let private finishDraft (grant: FileGrant) (draft: VfsScope.Draft) (publish: bool) : int<status> =
+    let status =
+        if not publish then
+            VfsScope.abortDraft draft
+            success
+        else
+            match VfsScope.commitDraft draft with
+            | VfsScope.Ok () -> success
+            | VfsScope.Err e ->
+                VfsScope.abortDraft draft
+                scopeStatus e
+    match grant.Object with
+    | TargetObject _ -> releaseFileGrant grant
+    | DocumentObject _ -> ()
+    status
+
+let private endFileHandle (session: CapSession) (token: int<handle>) (publish: bool) : int<status> =
+    match findFileHandle session token with
+    | None -> invalidHandle
+    | Some h ->
+        let owner = h.Grant
+        let index = h.DraftIndex
+        let dirty = h.Dirty
+        let failure = h.Failure
+        dropFileHandle h // The slot is reusable whatever happens to the draft.
+        match owner with
+        | None -> invalidHandle
+        | Some grant ->
+            if index = scratchDraft then grant.ScratchOpen <- false
+            let keep = publish && failure = success
+            match grant.Drafts.[index] with
+            | None ->
+                if not publish || not dirty then (if publish then failure else success)
+                elif failure <> success then failure
+                else accessDenied // Revoked with changes still staged.
+            | Some _ when keep && index = scratchDraft -> success // Waits for replaceMountedFile.
+            | Some draft ->
+                grant.Drafts.[index] <- None
+                let status = finishDraft grant draft (keep && dirty)
+                if publish && failure <> success then failure else status
+
+/// Close a handle, atomically publishing its changes. An unchanged read-write
+/// handle writes nothing. The handle is gone even when publishing fails.
 let closeMountedFile (session: CapSession) (token: int<handle>) : int<status> =
+    endFileHandle session token true
+
+/// Close a handle and drop everything it staged.
+let abortMountedFile (session: CapSession) (token: int<handle>) : int<status> =
+    endFileHandle session token false
+
+/// Remove a closed scratch from its grant so that it can be used only once.
+let private takeScratch (grant: FileGrant) : CapResult<VfsScope.Draft> =
+    if grant.ScratchOpen then CapErr statusSharingViolation
+    else
+        match grant.Drafts.[scratchDraft] with
+        | None -> CapErr nameNotFound
+        | Some draft ->
+            grant.Drafts.[scratchDraft] <- None
+            CapOk draft
+
+/// Atomically publish a closed scratch over the file it was opened beside. The
+/// scratch is consumed even when the commit fails.
+let replaceMountedFile (session: CapSession) (scratchNtPath: string) (destinationNtPath: string) : int<status> =
     if not (isSessionActive session) then invalidHandle
     else
-        let struct (slot, gen) = decodeToken fileHandleBase session.FileHandles.Length token
-        if slot < 0 then invalidHandle
+        match resolveMountedName session scratchNtPath, resolveMountedName session destinationNtPath with
+        | CapOk (grant, true), CapOk (destination, false) when grant.Id = destination.Id ->
+            match takeScratch grant with
+            | CapErr e -> e
+            | CapOk draft -> finishDraft grant draft true
+        | _ -> accessDenied
+
+/// Drop a closed scratch without publishing it.
+let discardMountedScratch (session: CapSession) (scratchNtPath: string) : int<status> =
+    if not (isSessionActive session) then invalidHandle
+    else
+        match resolveMountedName session scratchNtPath with
+        | CapOk (grant, true) ->
+            match takeScratch grant with
+            | CapErr e -> e
+            | CapOk draft -> finishDraft grant draft false
+        | _ -> accessDenied
+
+// ----------------------------------------------------------------------------
+// Powerbox picker (\Device\RbtCap\Picker, IOCTL_RBTCAP_CHOOSE)
+// ----------------------------------------------------------------------------
+
+let private decimalText (value: int64) : string =
+    let mutable rest = value
+    let mutable text = ""
+    while rest > 0L do
+        text <- "0123456789".Substring(int (rest % 10L), 1) + text
+        rest <- rest / 10L
+    text
+
+/// Accept only the selection that was asked for, made for this client.
+let private acceptSelection (picker: PickerInstall) (save: bool) (selection: Powerbox.Selection) : CapResult<FileObject> =
+    let holder = Powerbox.holder picker.Client
+    let rights = if picker.EditOpen then VfsScope.ReadWrite else VfsScope.ReadOnly
+    match selection with
+    | Powerbox.SelectedDocument doc ->
+        if not save && VfsScope.documentHolder doc = holder && VfsScope.documentRights doc = rights then
+            CapOk (DocumentObject doc)
         else
-            let h = session.FileHandles.[slot]
-            if not h.Active || h.HandleGen <> gen then invalidHandle
-            else
-                h.Active <- false
-                h.MountIndex <- -1
-                h.Cursor <- 0L
-                success
+            VfsScope.closeDocument doc
+            CapErr accessDenied
+    | Powerbox.SelectedTarget target ->
+        if save && VfsScope.saveTargetHolder target = holder then CapOk (TargetObject target)
+        else
+            VfsScope.closeSaveTarget target
+            CapErr accessDenied
+    | Powerbox.SelectedFolder folder ->
+        VfsScope.revoke folder
+        CapErr accessDenied
+    | Powerbox.SelectedFile file ->
+        VfsScope.closeOpenFile file
+        CapErr accessDenied
+    | Powerbox.Imported blob ->
+        VfsScope.closeBlob blob
+        CapErr accessDenied
+
+let private runPicker (session: CapSession) (picker: PickerInstall) (save: bool) : CapResult<byte[]> =
+    let alias = "rbt-" + decimalText (nextId session.Launcher) + ".dat"
+    let key = opaqueKeyPrefix + alias
+    let kind =
+        if save then Powerbox.SaveAs
+        elif picker.EditOpen then Powerbox.EditDocument
+        else Powerbox.OpenDocument
+    match fileMountSlot session key with
+    | CapErr e -> CapErr e // Never prompt for a file that cannot be mounted.
+    | CapOk _ ->
+        match Powerbox.request picker.Client kind with
+        | VfsScope.Err e -> CapErr (scopeStatus e)
+        | VfsScope.Ok ticket ->
+            picker.RunModal ()
+            match Powerbox.poll ticket with
+            | Powerbox.Pending ->
+                Powerbox.cancel ticket
+                CapErr statusCancelled
+            | Powerbox.Cancelled -> CapErr statusCancelled
+            | Powerbox.Failed e -> CapErr (scopeStatus e)
+            | Powerbox.Granted selection ->
+                match acceptSelection picker save selection with
+                | CapErr e -> CapErr e
+                | CapOk selected ->
+                    // The pump may have unmounted, remounted or retired this Picker.
+                    if not picker.Open || not (isSessionActive session) then
+                        closeFileObject selected
+                        CapErr accessDenied
+                    else
+                        match mountFileObject session key selected with
+                        | CapErr e -> CapErr e
+                        | CapOk _ ->
+                            let reply = Array.zeroCreate<byte> pickerReplyBytes
+                            let name = utf16LeOfAscii alias
+                            copyBytes name 0 reply 0 name.Length
+                            CapOk reply
+
+let private choosePowerboxFile (session: CapSession) (picker: PickerInstall) (input: byte[]) : CapResult<byte[]> =
+    if input.Length <> 4 || input.[0] > 1uy || input.[1] <> 0uy || input.[2] <> 0uy || input.[3] <> 0uy then
+        CapErr invalidParameter
+    elif not picker.Open || not (isSessionActive session) then CapErr accessDenied
+    elif picker.Busy then CapErr statusDeviceBusy
+    else
+        picker.Busy <- true
+        let result = runPicker session picker (input.[0] = 1uy)
+        picker.Busy <- false
+        result
+
+/// Install the trusted chooser as this session's \Device\RbtCap\Picker. The
+/// device grant never leaves this module, so it cannot be mounted elsewhere.
+/// On success the session owns the client and closes it at unmount or
+/// retirement. On failure the caller still owns it.
+let mountPowerboxPicker
+    (launcher: Launcher)
+    (session: CapSession)
+    (client: Powerbox.Client)
+    (editOpen: bool)
+    (runModal: unit -> unit)
+    : int<status> =
+    let picker : PickerInstall =
+        { Client = client; EditOpen = editOpen; RunModal = runModal; Busy = false; Open = true }
+    match createDeviceGrant launcher pickerName "Powerbox/1" rightIoctl [| ioctlChoose |] (fun _ input -> choosePowerboxFile session picker input) with
+    | CapErr e -> e
+    | CapOk grant ->
+        let status = mountDevice session grant rightIoctl
+        if status = success then session.Picker <- Some picker
+        status
 
 // ----------------------------------------------------------------------------
 // Deterministic KVM / Host boot probe
@@ -1414,115 +1781,6 @@ let private emitLine (msg: string) : unit =
     putS msg
     nl ()
 #endif
-
-// Minimal in-memory VfsScope backing store used strictly inside bootProbe.
-type private ProbeEntry = {
-    mutable Active: bool
-    mutable Path: string
-    mutable IsDir: bool
-    mutable Data: byte[]
-}
-
-let private makeProbeBackingStore () : VfsScope.BackingStore =
-    let entries = Array.init 16 (fun _ -> { Active = false; Path = ""; IsDir = false; Data = [||] })
-    let join (segs: string[]) =
-        if segs.Length = 0 then ""
-        else
-            let mutable s = segs.[0]
-            for i = 1 to segs.Length - 1 do s <- s + "/" + segs.[i]
-            s
-    let find p =
-        let mutable idx = -1
-        let mutable i = 0
-        while i < entries.Length && idx < 0 do
-            if entries.[i].Active && entries.[i].Path = p then idx <- i
-            i <- i + 1
-        idx
-    let containsSlash (s: string) : bool =
-        let mutable found = false
-        let mutable i = 0
-        while not found && i < s.Length do
-            if s.[i] = '/' then found <- true
-            i <- i + 1
-        found
-    let isImmediateChild (dir: string) (p: string) : bool =
-        if dir = "" then
-            p.Length > 0 && not (containsSlash p)
-        elif p.Length > dir.Length + 1 && p.Substring(0, dir.Length) = dir && p.[dir.Length] = '/' then
-            let rest = p.Substring(dir.Length + 1)
-            rest.Length > 0 && not (containsSlash rest)
-        else false
-    {
-        Stat = fun segs ->
-            let p = join segs
-            if p = "" then VfsScope.Ok ({ Kind = VfsScope.Dir; Size = 0L } : VfsScope.Stat)
-            else
-                let idx = find p
-                if idx < 0 then VfsScope.Err VfsScope.NotFound
-                else
-                    let e = entries.[idx]
-                    VfsScope.Ok ({ Kind = (if e.IsDir then VfsScope.Dir else VfsScope.File); Size = int64 e.Data.Length } : VfsScope.Stat)
-        List = fun segs ->
-            let dir = join segs
-            let mutable count = 0
-            for i = 0 to entries.Length - 1 do
-                if entries.[i].Active && isImmediateChild dir entries.[i].Path then count <- count + 1
-            let out = Array.zeroCreate<VfsScope.DirEntry> count
-            let mutable k = 0
-            for i = 0 to entries.Length - 1 do
-                if entries.[i].Active && isImmediateChild dir entries.[i].Path then
-                    let e = entries.[i]
-                    let name = if dir = "" then e.Path else e.Path.Substring(dir.Length + 1)
-                    out.[k] <- ({ Name = name; Kind = (if e.IsDir then VfsScope.Dir else VfsScope.File); Size = int64 e.Data.Length } : VfsScope.DirEntry)
-                    k <- k + 1
-            VfsScope.Ok out
-        ReadFile = fun segs ->
-            let idx = find (join segs)
-            if idx < 0 then VfsScope.Err VfsScope.NotFound
-            elif entries.[idx].IsDir then VfsScope.Err VfsScope.IsDirectory
-            else VfsScope.Ok (Array.copy entries.[idx].Data)
-        WriteFile = fun segs data ->
-            let p = join segs
-            let idx = find p
-            if idx >= 0 then
-                if entries.[idx].IsDir then VfsScope.Err VfsScope.IsDirectory
-                else
-                    entries.[idx].Data <- Array.copy data
-                    VfsScope.Ok ()
-            else
-                let mutable free = -1
-                for i = 0 to entries.Length - 1 do
-                    if free < 0 && not entries.[i].Active then free <- i
-                if free < 0 then VfsScope.Err VfsScope.BackendError
-                else
-                    entries.[free].Active <- true
-                    entries.[free].Path <- p
-                    entries.[free].IsDir <- false
-                    entries.[free].Data <- Array.copy data
-                    VfsScope.Ok ()
-        Delete = fun segs ->
-            let idx = find (join segs)
-            if idx < 0 then VfsScope.Err VfsScope.NotFound
-            else
-                entries.[idx].Active <- false
-                entries.[idx].Path <- ""
-                entries.[idx].Data <- [||]
-                VfsScope.Ok ()
-        Mkdir = fun segs ->
-            let p = join segs
-            if find p >= 0 then VfsScope.Err VfsScope.AlreadyExists
-            else
-                let mutable free = -1
-                for i = 0 to entries.Length - 1 do
-                    if free < 0 && not entries.[i].Active then free <- i
-                if free < 0 then VfsScope.Err VfsScope.BackendError
-                else
-                    entries.[free].Active <- true
-                    entries.[free].Path <- p
-                    entries.[free].IsDir <- true
-                    entries.[free].Data <- [||]
-                    VfsScope.Ok ()
-    }
 
 /// Deterministic self-test suitable for KVM boot verification.
 let bootProbe () : bool =
@@ -1608,8 +1866,7 @@ let bootProbe () : bool =
     retireSession sDev success
 
     // 4. Powerbox VfsScope single-file grant injection & revocation.
-    let store = makeProbeBackingStore ()
-    let prov = VfsScope.createProvider store
+    let prov = VfsScope.createMemProvider ()
     let pboxOk =
         match VfsScope.issueRootGrant prov 1L "" VfsScope.ReadWrite 4096L 8 with
         | VfsScope.Err _ -> false

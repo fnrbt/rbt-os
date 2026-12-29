@@ -44,7 +44,6 @@ extern int rbt_wl_handle_host_readable(rbt_wl_conn_t *c);
 extern int rbt_wl_shim_flush_pool(rbt_wl_conn_t *c, uint32_t pool_id,
                                   uint32_t offset, uint32_t length);
 
-extern int rbt_portal_validate_rel_path(const char *path);
 extern int rbt_portal_validate_default_name(const char *name);
 extern int rbt_portal_validate_uri(const char *uri);
 extern int rbt_portal_validate_request(uint16_t msg_type,
@@ -880,26 +879,580 @@ static void test_wl_shim_pipe_and_limits(void) {
 
 /* ---------- Test 3: rbt_portal_shim ---------- */
 
+#define T_OPEN      RBT_CTL_PORTAL_FILE_OPEN
+#define T_SAVE      RBT_CTL_PORTAL_FILE_SAVE
+#define T_OK        RBT_CTL_RESP_OK
+#define T_ERR       RBT_CTL_RESP_ERR
+#define T_POLL      "{\"op\":\"poll\"}"
+#define T_CANCEL    "{\"op\":\"cancel\"}"
+#define T_COMMIT    "{\"op\":\"commit\"}"
+#define T_READ2     "{\"op\":\"read\",\"offset\":\"0\",\"count\":\"2\"}"
+#define T_WRITE2    "{\"op\":\"write\",\"offset\":\"0\",\"data\":\"00ff\"}"
+#define T_PENDING   "{\"state\":\"pending\"}"
+#define T_DOCUMENT  "{\"state\":\"document\"}"
+#define T_SAVING    "{\"state\":\"save\"}"
+#define T_STAGED    "{\"state\":\"staged\"}"
+#define T_COMMITTED "{\"state\":\"committed\"}"
+#define T_CLOSED    "{\"state\":\"closed\"}"
+#define T_BAD_START "{\"error\":\"invalid_file_chooser_request\"}"
+#define T_BAD_REQ   "{\"error\":\"invalid_file_request\"}"
+#define T_BAD_HOST  "{\"error\":\"invalid_host_reply\"}"
+#define T_NO_HOST   "{\"error\":\"host_unavailable\"}"
+
+typedef struct t_ctl_msg {
+    uint16_t type; /* 0 terminates a list */
+    const char *json;
+} t_ctl_msg_t;
+
+typedef struct t_file_session {
+    const char *name;
+    int rc;
+    t_ctl_msg_t client[8];      /* queued by the client, then EOF */
+    t_ctl_msg_t host[8];        /* queued by the host, then EOF */
+    t_ctl_msg_t want_host[8];   /* everything the host must receive */
+    t_ctl_msg_t want_client[8]; /* everything the client must receive */
+} t_file_session_t;
+
+static void t_queue_msgs(int fd, const t_ctl_msg_t *msgs) {
+    size_t i;
+    for (i = 0; i < 8u && msgs[i].type != 0u; i++) {
+        CHECK(t_send_ctl_frame(fd, msgs[i].type, msgs[i].json, strlen(msgs[i].json)) == 0);
+    }
+    CHECK(shutdown(fd, SHUT_WR) == 0);
+}
+
+static void t_expect_msgs(int fd, const t_ctl_msg_t *msgs) {
+    rbt_ctl_header_t hdr;
+    char *got = NULL;
+    size_t i;
+    for (i = 0; i < 8u && msgs[i].type != 0u; i++) {
+        int rc = t_recv_ctl_frame(fd, &hdr, &got);
+        CHECK(rc == 0);
+        if (rc != 0) {
+            return;
+        }
+        CHECK(hdr.msg_type == msgs[i].type && strcmp(got, msgs[i].json) == 0);
+        free(got);
+        got = NULL;
+    }
+    /* Nothing else may have been sent. */
+    CHECK(t_recv_ctl_frame(fd, &hdr, &got) != 0);
+}
+
+static void t_run_file_session(const t_file_session_t *s) {
+    int cp[2], hp[2];
+    int fails = g_fail;
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, cp) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, hp) == 0);
+    t_queue_msgs(cp[0], s->client);
+    t_queue_msgs(hp[1], s->host);
+    CHECK(rbt_portal_serve_one_fd(cp[1], hp[0]) == s->rc);
+    /* Close the shim ends, as main does, so the reads below cannot block. */
+    close(cp[1]);
+    close(hp[0]);
+    t_expect_msgs(hp[1], s->want_host);
+    t_expect_msgs(cp[0], s->want_client);
+    close(cp[0]);
+    close(hp[1]);
+    if (g_fail != fails) {
+        fprintf(stderr, "  in file session: %s\n", s->name);
+    }
+}
+
+/* A malformed or out-of-phase message must end the session unforwarded. */
+static void t_reject_file_msg(uint16_t type, const char *bad) {
+    const char *active = type == T_OPEN ? T_DOCUMENT : T_SAVING;
+    t_file_session_t s = {
+        .name = bad,
+        .client = {{type, "{}"}, {type, T_POLL}, {type, bad}, {type, T_CANCEL}},
+        .host = {{T_OK, T_PENDING}, {T_OK, active}, {T_OK, T_CLOSED}},
+        .want_host = {{type, "{}"}, {type, T_POLL}},
+        .want_client = {{T_OK, T_PENDING}, {T_OK, active}, {T_ERR, T_BAD_REQ}},
+    };
+    t_run_file_session(&s);
+}
+
+static void test_portal_file_sessions(void) {
+    static const t_file_session_t sessions[] = {
+        {.name = "open: hints stripped, poll, read, EOF, cancel",
+         .client = {{T_OPEN, "{\"title\":\"Open\",\"default_name\":\"a.txt\"}"},
+                    {T_OPEN, T_POLL}, {T_OPEN, T_POLL},
+                    {T_OPEN, "{ \"count\":\"2\", \"offset\":\"0\", \"op\":\"read\" }"},
+                    {T_OPEN, T_READ2}, {T_OPEN, T_CANCEL}},
+         .host = {{T_OK, T_PENDING}, {T_OK, T_PENDING}, {T_OK, T_DOCUMENT},
+                  {T_OK, "{\"data\":\"00ff\"}"}, {T_OK, "{\"data\":\"\"}"},
+                  {T_OK, T_CLOSED}},
+         .want_host = {{T_OPEN, "{}"}, {T_OPEN, T_POLL}, {T_OPEN, T_POLL},
+                       {T_OPEN, T_READ2}, {T_OPEN, T_READ2}, {T_OPEN, T_CANCEL}},
+         .want_client = {{T_OK, T_PENDING}, {T_OK, T_PENDING}, {T_OK, T_DOCUMENT},
+                         {T_OK, "{\"data\":\"00ff\"}"}, {T_OK, "{\"data\":\"\"}"},
+                         {T_OK, T_CLOSED}}},
+        {.name = "save: write, truncate, commit is terminal",
+         .client = {{T_SAVE, "{\"title\":\"Save\"}"}, {T_SAVE, T_POLL},
+                    {T_SAVE, T_WRITE2},
+                    {T_SAVE, "{\"op\":\"truncate\",\"size\":\"1\"}"},
+                    {T_SAVE, T_COMMIT}, {T_SAVE, T_WRITE2}},
+         .host = {{T_OK, T_PENDING}, {T_OK, T_SAVING}, {T_OK, T_STAGED},
+                  {T_OK, T_STAGED}, {T_OK, T_COMMITTED}, {T_OK, T_STAGED}},
+         .want_host = {{T_SAVE, "{}"}, {T_SAVE, T_POLL}, {T_SAVE, T_WRITE2},
+                       {T_SAVE, "{\"op\":\"truncate\",\"size\":\"1\"}"},
+                       {T_SAVE, T_COMMIT}},
+         .want_client = {{T_OK, T_PENDING}, {T_OK, T_SAVING}, {T_OK, T_STAGED},
+                         {T_OK, T_STAGED}, {T_OK, T_COMMITTED}}},
+        {.name = "cancel while pending",
+         .client = {{T_SAVE, "{}"}, {T_SAVE, T_CANCEL}},
+         .host = {{T_OK, T_PENDING}, {T_OK, T_CLOSED}},
+         .want_host = {{T_SAVE, "{}"}, {T_SAVE, T_CANCEL}},
+         .want_client = {{T_OK, T_PENDING}, {T_OK, T_CLOSED}}},
+        {.name = "client disconnect cancels",
+         .client = {{T_OPEN, "{}"}},
+         .host = {{T_OK, T_PENDING}},
+         .want_host = {{T_OPEN, "{}"}},
+         .want_client = {{T_OK, T_PENDING}}},
+        {.name = "read before grant",
+         .client = {{T_OPEN, "{}"}, {T_OPEN, T_READ2}},
+         .host = {{T_OK, T_PENDING}, {T_OK, "{\"data\":\"00\"}"}},
+         .want_host = {{T_OPEN, "{}"}},
+         .want_client = {{T_OK, T_PENDING}, {T_ERR, T_BAD_REQ}}},
+        {.name = "message type switched mid-session",
+         .client = {{T_OPEN, "{}"}, {T_SAVE, T_POLL}},
+         .host = {{T_OK, T_PENDING}, {T_OK, T_SAVING}},
+         .want_host = {{T_OPEN, "{}"}},
+         .want_client = {{T_OK, T_PENDING}, {T_ERR, T_BAD_REQ}}},
+        {.name = "legacy relative path reply",
+         .client = {{T_OPEN, "{}"}},
+         .host = {{T_OK, "{\"path\":\"shared/a.txt\"}"}},
+         .want_host = {{T_OPEN, "{}"}},
+         .want_client = {{T_ERR, T_BAD_HOST}}},
+        {.name = "legacy path reply to poll",
+         .client = {{T_SAVE, "{}"}, {T_SAVE, T_POLL}},
+         .host = {{T_OK, T_PENDING}, {T_OK, "{\"path\":\"../escape\"}"}},
+         .want_host = {{T_SAVE, "{}"}, {T_SAVE, T_POLL}},
+         .want_client = {{T_OK, T_PENDING}, {T_ERR, T_BAD_HOST}}},
+        {.name = "host grants before pending",
+         .client = {{T_OPEN, "{}"}},
+         .host = {{T_OK, T_DOCUMENT}},
+         .want_host = {{T_OPEN, "{}"}},
+         .want_client = {{T_ERR, T_BAD_HOST}}},
+        {.name = "host grants save for open",
+         .client = {{T_OPEN, "{}"}, {T_OPEN, T_POLL}},
+         .host = {{T_OK, T_PENDING}, {T_OK, T_SAVING}},
+         .want_host = {{T_OPEN, "{}"}, {T_OPEN, T_POLL}},
+         .want_client = {{T_OK, T_PENDING}, {T_ERR, T_BAD_HOST}}},
+        {.name = "host grants document for save",
+         .client = {{T_SAVE, "{}"}, {T_SAVE, T_POLL}},
+         .host = {{T_OK, T_PENDING}, {T_OK, T_DOCUMENT}},
+         .want_host = {{T_SAVE, "{}"}, {T_SAVE, T_POLL}},
+         .want_client = {{T_OK, T_PENDING}, {T_ERR, T_BAD_HOST}}},
+        {.name = "host returns more than count",
+         .client = {{T_OPEN, "{}"}, {T_OPEN, T_POLL}, {T_OPEN, T_READ2}},
+         .host = {{T_OK, T_PENDING}, {T_OK, T_DOCUMENT}, {T_OK, "{\"data\":\"001122\"}"}},
+         .want_host = {{T_OPEN, "{}"}, {T_OPEN, T_POLL}, {T_OPEN, T_READ2}},
+         .want_client = {{T_OK, T_PENDING}, {T_OK, T_DOCUMENT}, {T_ERR, T_BAD_HOST}}},
+        {.name = "host returns non-hex data",
+         .client = {{T_OPEN, "{}"}, {T_OPEN, T_POLL}, {T_OPEN, T_READ2}},
+         .host = {{T_OK, T_PENDING}, {T_OK, T_DOCUMENT}, {T_OK, "{\"data\":\"0G\"}"}},
+         .want_host = {{T_OPEN, "{}"}, {T_OPEN, T_POLL}, {T_OPEN, T_READ2}},
+         .want_client = {{T_OK, T_PENDING}, {T_OK, T_DOCUMENT}, {T_ERR, T_BAD_HOST}}},
+        {.name = "host error code relayed and terminal",
+         .client = {{T_OPEN, "{}"}, {T_OPEN, T_POLL}},
+         .host = {{T_ERR, "{\"error\":\"unsupported_stream\"}"}, {T_OK, T_PENDING}},
+         .want_host = {{T_OPEN, "{}"}},
+         .want_client = {{T_ERR, "{\"error\":\"unsupported_stream\"}"}}},
+        {.name = "host error text not passed through",
+         .client = {{T_OPEN, "{}"}},
+         .host = {{T_ERR, "{\"error\":\"open /home/user/a.txt failed\"}"}},
+         .want_host = {{T_OPEN, "{}"}},
+         .want_client = {{T_ERR, T_BAD_HOST}}},
+        {.name = "host replies with a request type",
+         .client = {{T_OPEN, "{}"}},
+         .host = {{T_OPEN, T_PENDING}},
+         .want_host = {{T_OPEN, "{}"}},
+         .want_client = {{T_ERR, T_BAD_HOST}}},
+        {.name = "host disconnect",
+         .rc = -1,
+         .client = {{T_OPEN, "{}"}},
+         .want_host = {{T_OPEN, "{}"}},
+         .want_client = {{T_ERR, T_NO_HOST}}},
+    };
+    static const char *const bad_starts[] = {
+        "{\"path\":\"welcome.txt\"}",
+        "{\"op\":\"read\",\"path\":\"welcome.txt\"}",
+        T_POLL,
+        "{\"id\":\"1\"}",
+        "{\"title\":\"a\",\"title\":\"b\"}",
+        "{\"default_name\":\"../x\"}",
+        "[]",
+        "",
+    };
+    static const char *const bad_open_msgs[] = {
+        T_POLL, /* only valid while pending */
+        T_WRITE2,
+        T_COMMIT,
+        "{}",
+        "{\"op\":\"stat\"}",
+        "{\"op\":\"read\",\"offset\":\"0\"}",
+        "{\"op\":\"read\",\"offset\":\"0\",\"count\":\"0\"}",
+        "{\"op\":\"read\",\"offset\":\"0\",\"count\":\"4097\"}",
+        "{\"op\":\"read\",\"offset\":\"0\",\"count\":2}",
+        "{\"op\":\"read\",\"offset\":\"00\",\"count\":\"2\"}",
+        "{\"op\":\"read\",\"offset\":\"-1\",\"count\":\"2\"}",
+        "{\"op\":\"read\",\"offset\":\"\",\"count\":\"2\"}",
+        "{\"op\":\"read\",\"offset\":\"9223372036854775808\",\"count\":\"2\"}",
+        "{\"op\":\"read\",\"offset\":\"0\",\"offset\":\"0\",\"count\":\"2\"}",
+        "{\"op\":\"read\",\"offset\":\"0\",\"count\":\"2\",\"path\":\"a\"}",
+        "{\"op\":\"cancel\",\"size\":\"1\"}",
+    };
+    static const char *const bad_save_msgs[] = {
+        T_READ2, /* a save grant is never readable */
+        "{\"op\":\"write\",\"offset\":\"0\",\"data\":\"\"}",
+        "{\"op\":\"write\",\"offset\":\"0\",\"data\":\"0\"}",
+        "{\"op\":\"write\",\"offset\":\"0\",\"data\":\"FF\"}",
+        "{\"op\":\"write\",\"offset\":\"9223372036854775807\",\"data\":\"00\"}",
+        "{\"op\":\"truncate\",\"size\":\"9223372036854775808\"}",
+        "{\"op\":\"truncate\",\"offset\":\"1\"}",
+    };
+    const char *err = NULL;
+    size_t i;
+
+    for (i = 0; i < sizeof(sessions) / sizeof(sessions[0]); i++) {
+        t_run_file_session(&sessions[i]);
+    }
+    for (i = 0; i < sizeof(bad_starts) / sizeof(bad_starts[0]); i++) {
+        t_file_session_t s = {
+            .name = bad_starts[i],
+            .client = {{T_OPEN, bad_starts[i]}},
+            .host = {{T_OK, T_PENDING}},
+            .want_client = {{T_ERR, T_BAD_START}},
+        };
+        t_run_file_session(&s);
+    }
+    for (i = 0; i < sizeof(bad_open_msgs) / sizeof(bad_open_msgs[0]); i++) {
+        t_reject_file_msg(T_OPEN, bad_open_msgs[i]);
+    }
+    for (i = 0; i < sizeof(bad_save_msgs) / sizeof(bad_save_msgs[0]); i++) {
+        t_reject_file_msg(T_SAVE, bad_save_msgs[i]);
+    }
+
+    /* Largest write and read fit; one byte more, or an oversized frame, does not */
+    {
+        char hex[8195];
+        char req[8449];
+        char reply[8449];
+        char huge[8450];
+        memset(hex, 'a', sizeof(hex));
+        hex[8192] = '\0';
+        (void)snprintf(req, sizeof(req),
+                       "{\"op\":\"write\",\"offset\":\"0\",\"data\":\"%s\"}", hex);
+        (void)snprintf(reply, sizeof(reply), "{\"data\":\"%s\"}", hex);
+        memset(huge, ' ', sizeof(huge));
+        huge[0] = '{';
+        huge[8448] = '}';
+        huge[8449] = '\0';
+        {
+            t_file_session_t s = {
+                .name = "4096-byte write",
+                .client = {{T_SAVE, "{}"}, {T_SAVE, T_POLL}, {T_SAVE, req}},
+                .host = {{T_OK, T_PENDING}, {T_OK, T_SAVING}, {T_OK, T_STAGED}},
+                .want_host = {{T_SAVE, "{}"}, {T_SAVE, T_POLL}, {T_SAVE, req}},
+                .want_client = {{T_OK, T_PENDING}, {T_OK, T_SAVING}, {T_OK, T_STAGED}},
+            };
+            t_run_file_session(&s);
+        }
+        {
+            const char *read_max = "{\"op\":\"read\",\"offset\":\"0\",\"count\":\"4096\"}";
+            t_file_session_t s = {
+                .name = "4096-byte read",
+                .client = {{T_OPEN, "{}"}, {T_OPEN, T_POLL}, {T_OPEN, read_max}},
+                .host = {{T_OK, T_PENDING}, {T_OK, T_DOCUMENT}, {T_OK, reply}},
+                .want_host = {{T_OPEN, "{}"}, {T_OPEN, T_POLL}, {T_OPEN, read_max}},
+                .want_client = {{T_OK, T_PENDING}, {T_OK, T_DOCUMENT}, {T_OK, reply}},
+            };
+            t_run_file_session(&s);
+        }
+        {
+            t_file_session_t s = {
+                .name = "oversized start frame",
+                .client = {{T_OPEN, huge}},
+                .want_client = {{T_ERR, T_BAD_START}},
+            };
+            t_run_file_session(&s);
+        }
+        {
+            t_file_session_t s = {
+                .name = "oversized host frame",
+                .client = {{T_OPEN, "{}"}},
+                .host = {{T_OK, huge}},
+                .want_host = {{T_OPEN, "{}"}},
+                .want_client = {{T_ERR, T_BAD_HOST}},
+            };
+            t_run_file_session(&s);
+        }
+        t_reject_file_msg(T_OPEN, huge);
+        hex[8192] = 'a';
+        hex[8194] = '\0';
+        (void)snprintf(req, sizeof(req),
+                       "{\"op\":\"write\",\"offset\":\"0\",\"data\":\"%s\"}", hex);
+        t_reject_file_msg(T_SAVE, req);
+    }
+
+    /* Undecodable header mid-session; both sockets get bounded I/O timeouts */
+    {
+        static const t_ctl_msg_t host[8] = {{T_OK, T_PENDING}};
+        static const t_ctl_msg_t want_client[8] = {{T_OK, T_PENDING}, {T_ERR, T_BAD_REQ}};
+        uint8_t junk[RBT_CTL_HEADER_SIZE];
+        struct timeval tv = {0, 0};
+        socklen_t tv_len = sizeof(tv);
+        int cp[2], hp[2];
+        memset(junk, 'X', sizeof(junk));
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, cp) == 0);
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, hp) == 0);
+        CHECK(t_send_ctl_frame(cp[0], T_OPEN, "{}", 2u) == 0);
+        CHECK(t_write_all(cp[0], junk, sizeof(junk)) == 0);
+        t_queue_msgs(hp[1], host);
+        CHECK(rbt_portal_serve_one_fd(cp[1], hp[0]) == 0);
+        CHECK(getsockopt(cp[1], SOL_SOCKET, SO_RCVTIMEO, &tv, &tv_len) == 0 && tv.tv_sec > 0);
+        tv.tv_sec = 0;
+        tv_len = sizeof(tv);
+        CHECK(getsockopt(hp[0], SOL_SOCKET, SO_RCVTIMEO, &tv, &tv_len) == 0 && tv.tv_sec > 0);
+        close(cp[1]);
+        close(hp[0]);
+        t_expect_msgs(cp[0], want_client);
+        close(cp[0]);
+        close(hp[1]);
+    }
+
+    /* Public validators cover the session start and its reply only */
+    CHECK(rbt_portal_validate_request(T_OPEN, (const uint8_t *)"{}", 2u, &err) == 0);
+    CHECK(rbt_portal_validate_request(T_SAVE, (const uint8_t *)T_COMMIT,
+                                      strlen(T_COMMIT), &err) < 0);
+    CHECK(rbt_portal_validate_response(T_OPEN, T_OK, (const uint8_t *)T_PENDING,
+                                       strlen(T_PENDING), &err) == 0);
+    CHECK(rbt_portal_validate_response(T_OPEN, T_OK, (const uint8_t *)T_DOCUMENT,
+                                       strlen(T_DOCUMENT), &err) < 0);
+    CHECK(rbt_portal_validate_response(T_OPEN, T_ERR, (const uint8_t *)T_NO_HOST,
+                                       strlen(T_NO_HOST), &err) == 0);
+    CHECK(rbt_portal_validate_response(T_OPEN, T_ERR, NULL, 0u, &err) < 0);
+}
+
+#define T_CLIP_GET     RBT_CTL_PORTAL_CLIPBOARD_GET
+#define T_CLIP_SET     RBT_CTL_PORTAL_CLIPBOARD_SET
+#define T_CLIP_OK      "{\"ok\":true}"
+#define T_CLIP_PENDING "{\"pending\":\"1\"}"
+#define T_CLIP_DENIED  "{\"error\":\"clipboard_denied\"}"
+#define T_CLIP_MAX_SET 32700u
+/* Guest request, host wire and guest delivery forms */
+#define T_CLIP_REQ(rest)      "{\"mime\":\"text/plain\"," rest "}"
+#define T_CLIP_HEX(hex)       "{\"mime\":\"text/plain;charset=utf-8\",\"hex\":\"" hex "\"}"
+#define T_CLIP_OFFER(hex, s)  "{\"mime\":\"text/plain;charset=utf-8\",\"hex\":\"" hex \
+                              "\",\"sensitive\":\"" s "\"}"
+#define T_CLIP_TEXT(data)     "{\"mime\":\"text/plain;charset=utf-8\",\"data\":\"" data "\"}"
+#define T_CLIP_KDE(value)     "\"application/x-kde-passwordManagerHint\":\"" value "\""
+
+/* Like t_run_file_session, but a client EOF would cancel, so keep it open. */
+static void t_run_paste(const t_file_session_t *s) {
+    int cp[2], hp[2];
+    int fails = g_fail;
+    size_t i;
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, cp) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, hp) == 0);
+    for (i = 0; i < 8u && s->client[i].type != 0u; i++) {
+        CHECK(t_send_ctl_frame(cp[0], s->client[i].type, s->client[i].json,
+                               strlen(s->client[i].json)) == 0);
+    }
+    t_queue_msgs(hp[1], s->host);
+    CHECK(rbt_portal_serve_one_fd(cp[1], hp[0]) == s->rc);
+    close(cp[1]);
+    close(hp[0]);
+    t_expect_msgs(hp[1], s->want_host);
+    t_expect_msgs(cp[0], s->want_client);
+    close(cp[0]);
+    close(hp[1]);
+    if (g_fail != fails) {
+        fprintf(stderr, "  in clipboard transaction: %s\n", s->name);
+    }
+}
+
+/* An invalid request is refused without the host hearing of it. */
+static void t_reject_paste(uint16_t type, const char *bad) {
+    const char *err = NULL;
+    t_file_session_t s = {
+        .name = bad,
+        .client = {{type, bad}},
+        .host = {{T_OK, T_CLIP_OK}},
+        .want_client = {{T_ERR, T_CLIP_DENIED}},
+    };
+    CHECK(rbt_portal_validate_request(type, (const uint8_t *)bad, strlen(bad), &err) < 0);
+    t_run_paste(&s);
+}
+
+static void t_repeat(char *out, const char *head, const char *unit, size_t count,
+                     const char *tail) {
+    size_t pos = strlen(head);
+    size_t ulen = strlen(unit);
+    memcpy(out, head, pos);
+    for (; count > 0u; count--, pos += ulen) {
+        memcpy(out + pos, unit, ulen);
+    }
+    memcpy(out + pos, tail, strlen(tail) + 1u);
+}
+
+static void test_portal_paste(void) {
+    static const t_file_session_t cases[] = {
+        {.name = "set: plain text",
+         .client = {{T_CLIP_SET, T_CLIP_REQ("\"data\":\"line1\\nline2\"")}},
+         .host = {{T_OK, T_CLIP_OK}},
+         .want_host = {{T_CLIP_SET, T_CLIP_OFFER("6c696e65310a6c696e6532", "0")}},
+         .want_client = {{T_OK, T_CLIP_OK}}},
+        {.name = "set: UTF-8, explicitly sensitive",
+         .client = {{T_CLIP_SET,
+                     "{\"sensitive\":\"1\",\"mime\":\"text/plain;charset=utf-8\","
+                     "\"data\":\"\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\"}"}},
+         .host = {{T_OK, T_CLIP_OK}},
+         .want_host = {{T_CLIP_SET, T_CLIP_OFFER("c3a9e282acf09f9880", "1")}},
+         .want_client = {{T_OK, T_CLIP_OK}}},
+        {.name = "set: KDE hint before sensitive 0",
+         .client = {{T_CLIP_SET, T_CLIP_REQ(T_CLIP_KDE("secret")
+                                            ",\"sensitive\":\"0\",\"data\":\"hi\"")}},
+         .host = {{T_OK, T_CLIP_OK}},
+         .want_host = {{T_CLIP_SET, T_CLIP_OFFER("6869", "1")}},
+         .want_client = {{T_OK, T_CLIP_OK}}},
+        {.name = "set: KDE hint of any value after sensitive 0",
+         .client = {{T_CLIP_SET, T_CLIP_REQ("\"data\":\"hi\",\"sensitive\":\"0\","
+                                            T_CLIP_KDE(""))}},
+         .host = {{T_OK, T_CLIP_OK}},
+         .want_host = {{T_CLIP_SET, T_CLIP_OFFER("6869", "1")}},
+         .want_client = {{T_OK, T_CLIP_OK}}},
+        {.name = "get: denied right after a sensitive set leaks nothing",
+         .client = {{T_CLIP_GET, "{}"}},
+         .host = {{T_OK, T_CLIP_PENDING}, {T_ERR, "{\"error\":\"hi from other app\"}"}},
+         .want_host = {{T_CLIP_GET, "{}"}, {T_CLIP_GET, T_POLL}},
+         .want_client = {{T_ERR, T_CLIP_DENIED}}},
+        {.name = "get: pending, poll, escaped UTF-8 text",
+         .client = {{T_CLIP_GET, "{}"}},
+         .host = {{T_OK, T_CLIP_PENDING}, {T_OK, T_CLIP_HEX("61225c0a0d09c3a9e282ac")}},
+         .want_host = {{T_CLIP_GET, "{}"}, {T_CLIP_GET, T_POLL}},
+         .want_client = {{T_OK, T_CLIP_TEXT("a\\\"\\\\\\n\\r\\t\xc3\xa9\xe2\x82\xac")}}},
+        {.name = "get: still pending after a poll",
+         .client = {{T_CLIP_GET, "{}"}},
+         .host = {{T_OK, T_CLIP_PENDING}, {T_OK, T_CLIP_PENDING}, {T_OK, T_CLIP_HEX("6869")}},
+         .want_host = {{T_CLIP_GET, "{}"}, {T_CLIP_GET, T_POLL}, {T_CLIP_GET, T_POLL}},
+         .want_client = {{T_OK, T_CLIP_TEXT("hi")}}},
+        {.name = "get: text before pending",
+         .client = {{T_CLIP_GET, "{}"}},
+         .host = {{T_OK, T_CLIP_HEX("6869")}},
+         .want_host = {{T_CLIP_GET, "{}"}},
+         .want_client = {{T_ERR, T_CLIP_DENIED}}},
+        {.name = "set: host error text not passed through",
+         .client = {{T_CLIP_SET, T_CLIP_REQ("\"data\":\"hi\"")}},
+         .host = {{T_ERR, "{\"error\":\"held by other app\"}"}},
+         .want_host = {{T_CLIP_SET, T_CLIP_OFFER("6869", "0")}},
+         .want_client = {{T_ERR, T_CLIP_DENIED}}},
+        {.name = "set: inexact host success",
+         .client = {{T_CLIP_SET, T_CLIP_REQ("\"data\":\"hi\"")}},
+         .host = {{T_OK, "{\"ok\":true,\"hex\":\"00\"}"}},
+         .want_host = {{T_CLIP_SET, T_CLIP_OFFER("6869", "0")}},
+         .want_client = {{T_ERR, T_CLIP_DENIED}}},
+    };
+    static const t_file_session_t client_gone = {
+        .name = "clipboard get: client EOF while pending",
+        .rc = -1,
+        .client = {{T_CLIP_GET, "{}"}},
+        .host = {{T_OK, T_CLIP_PENDING}, {T_OK, T_CLIP_HEX("6869")}},
+        .want_host = {{T_CLIP_GET, "{}"}},
+    };
+    static const char *const bad_replies[] = {
+        T_CLIP_HEX(""),
+        T_CLIP_HEX("686"),
+        T_CLIP_HEX("6G"),
+        T_CLIP_HEX("C3A9"),
+        T_CLIP_HEX("c328"), /* invalid UTF-8 */
+        T_CLIP_HEX("6869\",\"extra\":\"1"),
+        T_CLIP_TEXT("hi"),
+        "{\"mime\":\"text/html\",\"hex\":\"6869\"}",
+        T_CLIP_OK,
+        "",
+    };
+    static const char *const bad_gets[] = {"", "[]", "{ }", T_POLL, T_CLIP_REQ("\"data\":\"hi\"")};
+    static const char *const bad_sets[] = {
+        "",
+        "{}",
+        "{\"mime\":\"text/plain\"}",
+        "{\"data\":\"hi\"}",
+        T_CLIP_REQ("\"data\":\"\""),
+        "{\"mime\":\"text/html\",\"data\":\"hi\"}",
+        "{\"mime\":\"TEXT/PLAIN\",\"data\":\"hi\"}",
+        "{\"mime\":\"text/plain; charset=utf-8\",\"data\":\"hi\"}",
+        T_CLIP_REQ("\"data\":\"\xc3(\""),
+        T_CLIP_REQ("\"data\":\"\xc3\""),
+        T_CLIP_REQ("\"data\":\"\xc0\xaf\""),
+        T_CLIP_REQ("\"data\":\"\xed\xa0\x80\""),
+        T_CLIP_REQ("\"data\":\"\xf4\x90\x80\x80\""),
+        T_CLIP_REQ("\"data\":\"hi\",\"sensitive\":\"2\""),
+        T_CLIP_REQ("\"data\":\"hi\",\"sensitive\":\"\""),
+        T_CLIP_REQ("\"data\":\"hi\",\"sensitive\":true"),
+        T_CLIP_REQ("\"data\":\"hi\"," T_CLIP_KDE("secret") "," T_CLIP_KDE("secret")),
+        T_CLIP_REQ("\"data\":\"hi\",\"data\":\"yo\""),
+        T_CLIP_REQ("\"data\":\"hi\",\"mime\":\"text/plain\""),
+        T_CLIP_REQ("\"data\":\"hi\",\"sensitive\":\"1\",\"sensitive\":\"0\""),
+        T_CLIP_REQ("\"data\":\"hi\",\"hex\":\"6869\""),
+        T_CLIP_REQ("\"data\":\"hi\",\"app\":\"other\""),
+        T_CLIP_OFFER("6869", "0"),
+    };
+    static char req[T_CLIP_MAX_SET + 64u];
+    static char offer[2u * T_CLIP_MAX_SET + 128u];
+    const char *req_head = "{\"mime\":\"text/plain\",\"data\":\"";
+    const char *err = NULL;
+    size_t i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        t_run_paste(&cases[i]);
+    }
+    t_run_file_session(&client_gone);
+    for (i = 0; i < sizeof(bad_replies) / sizeof(bad_replies[0]); i++) {
+        t_file_session_t s = {
+            .name = bad_replies[i],
+            .client = {{T_CLIP_GET, "{}"}},
+            .host = {{T_OK, T_CLIP_PENDING}, {T_OK, bad_replies[i]}},
+            .want_host = {{T_CLIP_GET, "{}"}, {T_CLIP_GET, T_POLL}},
+            .want_client = {{T_ERR, T_CLIP_DENIED}},
+        };
+        t_run_paste(&s);
+    }
+    for (i = 0; i < sizeof(bad_gets) / sizeof(bad_gets[0]); i++) {
+        t_reject_paste(T_CLIP_GET, bad_gets[i]);
+    }
+    for (i = 0; i < sizeof(bad_sets) / sizeof(bad_sets[0]); i++) {
+        t_reject_paste(T_CLIP_SET, bad_sets[i]);
+    }
+
+    /* The largest offer fits; one byte more does not */
+    t_repeat(req, req_head, "A", T_CLIP_MAX_SET, "\"}");
+    t_repeat(offer, "{\"mime\":\"text/plain;charset=utf-8\",\"hex\":\"", "41",
+             T_CLIP_MAX_SET, "\",\"sensitive\":\"0\"}");
+    CHECK(rbt_portal_validate_request(T_CLIP_GET, (const uint8_t *)"{}", 2u, &err) == 0);
+    CHECK(rbt_portal_validate_request(T_CLIP_SET, (const uint8_t *)req,
+                                      strlen(req), &err) == 0);
+    {
+        t_file_session_t s = {
+            .name = "set: 32700 bytes",
+            .client = {{T_CLIP_SET, req}},
+            .host = {{T_OK, T_CLIP_OK}},
+            .want_host = {{T_CLIP_SET, offer}},
+            .want_client = {{T_OK, T_CLIP_OK}},
+        };
+        t_run_paste(&s);
+    }
+    t_repeat(req, req_head, "A", T_CLIP_MAX_SET + 1u, "\"}");
+    t_reject_paste(T_CLIP_SET, req);
+}
+
 static void test_portal_shim(void) {
     int cpair[2], hpair[2];
     rbt_ctl_header_t hdr;
     char *resp = NULL;
-    char *big_json;
-    const char *err = NULL;
 
-    /* Path validators */
-    CHECK(rbt_portal_validate_rel_path("docs/report.pdf") == 0);
-    CHECK(rbt_portal_validate_rel_path("file.txt") == 0);
-    CHECK(rbt_portal_validate_rel_path("../secret") < 0);
-    CHECK(rbt_portal_validate_rel_path("docs/../../etc/passwd") < 0);
-    CHECK(rbt_portal_validate_rel_path("/etc/passwd") < 0);
-    CHECK(rbt_portal_validate_rel_path("foo\\bar") < 0);
-    CHECK(rbt_portal_validate_rel_path("foo//bar") < 0);
-    CHECK(rbt_portal_validate_rel_path("dir/") < 0);
-    CHECK(rbt_portal_validate_rel_path("") < 0);
-    CHECK(rbt_portal_validate_rel_path("bad\x01name") < 0);
-    CHECK(rbt_portal_validate_rel_path("bad\x7fname") < 0);
-
+    /* Local name hint validator */
     CHECK(rbt_portal_validate_default_name("notes.md") == 0);
     CHECK(rbt_portal_validate_default_name("../x") < 0);
     CHECK(rbt_portal_validate_default_name("a/b") < 0);
@@ -921,57 +1474,12 @@ static void test_portal_shim(void) {
     CHECK(rbt_portal_validate_uri("https://example.com/\r\n") < 0);
     CHECK(rbt_portal_validate_uri("https://example.com/\x7f") < 0);
 
-    /* Oversized clipboard rejection (256 KiB allowed, 256 KiB + 1 rejected) */
-    big_json = (char *)malloc(RBT_CLIPBOARD_MAX_BYTES + 64u);
-    CHECK(big_json != NULL);
-    if (big_json != NULL) {
-        memcpy(big_json, "{\"data\":\"", 9u);
-        memset(big_json + 9u, 'A', RBT_CLIPBOARD_MAX_BYTES);
-        memcpy(big_json + 9u + RBT_CLIPBOARD_MAX_BYTES, "\"}", 3u);
-        CHECK(rbt_portal_validate_request(RBT_CTL_PORTAL_CLIPBOARD_SET,
-                                          (const uint8_t *)big_json,
-                                          strlen(big_json), &err) == 0);
-        memset(big_json + 9u, 'A', RBT_CLIPBOARD_MAX_BYTES + 1u);
-        memcpy(big_json + 9u + RBT_CLIPBOARD_MAX_BYTES + 1u, "\"}", 3u);
-        CHECK(rbt_portal_validate_request(RBT_CTL_PORTAL_CLIPBOARD_SET,
-                                          (const uint8_t *)big_json,
-                                          strlen(big_json), &err) < 0);
-        free(big_json);
-    }
+    test_portal_file_sessions();
+    test_portal_paste();
 
     /* End-to-end AF_UNIX loopback round-trips */
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, cpair) == 0);
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, hpair) == 0);
-
-    /* FileChooser open -> valid granted relative path */
-    {
-        const char *req = "{\"title\":\"Open\",\"default_name\":\"a.txt\"}";
-        const char *ok_resp = "{\"path\":\"shared/a.txt\"}";
-        CHECK(t_send_ctl_frame(cpair[0], RBT_CTL_PORTAL_FILE_OPEN, req, strlen(req)) == 0);
-        CHECK(t_send_ctl_frame(hpair[1], RBT_CTL_RESP_OK, ok_resp, strlen(ok_resp)) == 0);
-        CHECK(rbt_portal_serve_one_fd(cpair[1], hpair[0]) == 0);
-        CHECK(t_recv_ctl_frame(hpair[1], &hdr, &resp) == 0);
-        CHECK(hdr.msg_type == RBT_CTL_PORTAL_FILE_OPEN && strcmp(resp, req) == 0);
-        free(resp);
-        CHECK(t_recv_ctl_frame(cpair[0], &hdr, &resp) == 0);
-        CHECK(hdr.msg_type == RBT_CTL_RESP_OK && strcmp(resp, ok_resp) == 0);
-        free(resp);
-    }
-
-    /* Spoofed host returning traversal path MUST be blocked by shim */
-    {
-        const char *req = "{\"title\":\"Save\"}";
-        const char *bad_resp = "{\"path\":\"../escape\"}";
-        CHECK(t_send_ctl_frame(cpair[0], RBT_CTL_PORTAL_FILE_SAVE, req, strlen(req)) == 0);
-        CHECK(t_send_ctl_frame(hpair[1], RBT_CTL_RESP_OK, bad_resp, strlen(bad_resp)) == 0);
-        CHECK(rbt_portal_serve_one_fd(cpair[1], hpair[0]) == 0);
-        CHECK(t_recv_ctl_frame(hpair[1], &hdr, &resp) == 0);
-        free(resp);
-        CHECK(t_recv_ctl_frame(cpair[0], &hdr, &resp) == 0);
-        CHECK(hdr.msg_type == RBT_CTL_RESP_ERR);
-        CHECK(strstr(resp, "invalid_granted_path") != NULL);
-        free(resp);
-    }
 
     /* OpenURI valid + invalid scheme rejected without contacting host */
     {
@@ -991,29 +1499,6 @@ static void test_portal_shim(void) {
         CHECK(rbt_portal_serve_one_fd(cpair[1], hpair[0]) == 0);
         CHECK(t_recv_ctl_frame(cpair[0], &hdr, &resp) == 0);
         CHECK(hdr.msg_type == RBT_CTL_RESP_ERR);
-        free(resp);
-    }
-
-    /* Clipboard set/get round-trip with escaped newline */
-    {
-        const char *req = "{\"mime\":\"text/plain\",\"data\":\"line1\\nline2\"}";
-        const char *ok_resp = "{\"mime\":\"text/plain\",\"data\":\"hello\\tworld\"}";
-        CHECK(t_send_ctl_frame(cpair[0], RBT_CTL_PORTAL_CLIPBOARD_SET, req, strlen(req)) == 0);
-        CHECK(t_send_ctl_frame(hpair[1], RBT_CTL_RESP_OK, "{\"ok\":true}", 11u) == 0);
-        CHECK(rbt_portal_serve_one_fd(cpair[1], hpair[0]) == 0);
-        CHECK(t_recv_ctl_frame(hpair[1], &hdr, &resp) == 0);
-        free(resp);
-        CHECK(t_recv_ctl_frame(cpair[0], &hdr, &resp) == 0);
-        CHECK(hdr.msg_type == RBT_CTL_RESP_OK);
-        free(resp);
-
-        CHECK(t_send_ctl_frame(cpair[0], RBT_CTL_PORTAL_CLIPBOARD_GET, "{}", 2u) == 0);
-        CHECK(t_send_ctl_frame(hpair[1], RBT_CTL_RESP_OK, ok_resp, strlen(ok_resp)) == 0);
-        CHECK(rbt_portal_serve_one_fd(cpair[1], hpair[0]) == 0);
-        CHECK(t_recv_ctl_frame(hpair[1], &hdr, &resp) == 0);
-        free(resp);
-        CHECK(t_recv_ctl_frame(cpair[0], &hdr, &resp) == 0);
-        CHECK(hdr.msg_type == RBT_CTL_RESP_OK && strcmp(resp, ok_resp) == 0);
         free(resp);
     }
 
@@ -2452,16 +2937,20 @@ static void test_clipboard_and_audio_forwarding(void) {
     close(sp[1]);
 }
 
-int main(void) {
-    test_proto_headers();
-    test_wl_shim_memfd_and_lifecycle();
-    test_wl_shim_pipe_and_limits();
-    test_portal_shim();
-    test_system_linux_agent();
-    test_system_linux_profiles();
-    test_system_linux_cli_and_live_exec();
-    test_virgl_gpu_forwarding();
-    test_clipboard_and_audio_forwarding();
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--portal-only") == 0) {
+        test_portal_shim();
+    } else {
+        test_proto_headers();
+        test_wl_shim_memfd_and_lifecycle();
+        test_wl_shim_pipe_and_limits();
+        test_portal_shim();
+        test_system_linux_agent();
+        test_system_linux_profiles();
+        test_system_linux_cli_and_live_exec();
+        test_virgl_gpu_forwarding();
+        test_clipboard_and_audio_forwarding();
+    }
 
     printf("test_linux_guest: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

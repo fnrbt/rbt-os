@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # HOME_RBO=... B_PINS='efi qemu nonative' tools/build/b run bash harness/hv/home_linux.sh
 # An existing INITRD must be a standalone mkdesktop.sh --agent-oracle payload.
-# PRIVATE=1 omits the network, block volume and document. Clipboard only.
+# PRIVATE=1 omits the network, block volume and document.
+# Neither mode grants a clipboard; the guest proves that its own stays private.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
@@ -21,7 +22,6 @@ if [[ -z ${INITRD:-} ]]; then
     TMPDIR=$work bash harness/hv/mkdesktop.sh --agent-oracle "$INITRD"
 fi
 initrd=$(realpath "$INITRD")
-printf 'host clipboard λ 0\n' >"$work/clipboard"
 export PRIVATE=${PRIVATE:-0}
 grants=()
 if [[ $PRIVATE == 1 ]]; then
@@ -49,7 +49,7 @@ python3 -B harness/hv/home_linux.py "$work" "$seconds" "$qemu" \
     -global fw_cfg_io.x-file-slots=64 \
     -fw_cfg "name=opt/fsc/home,file=${home//,/,,}" -fw_cfg name=opt/fsc/home-linux,string=1 \
     -fw_cfg "name=opt/fsc/compositor,file=${package//,/,,}" \
-    -fw_cfg "name=opt/fsc/home-clipboard,file=${work//,/,,}/clipboard" "${grants[@]}" \
+    "${grants[@]}" \
     -fw_cfg name=opt/fsc/hv,string=linux -fw_cfg "name=opt/fsc/hv/kernel,file=${kernel//,/,,}" \
     -fw_cfg "name=opt/fsc/hv/initrd,file=${initrd//,/,,}" -fw_cfg "name=opt/fsc/hv/cmdline,string=loglevel=4 $proof=1" \
     -fw_cfg name=opt/fsc/hv/gpu,string=800x600 -fw_cfg name=opt/fsc/hv/agent,string=1 \

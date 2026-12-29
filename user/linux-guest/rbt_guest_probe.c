@@ -6,7 +6,7 @@
  *      verifies write fails with EROFS.
  *   2. AF_VSOCK CID 2 port 5000 (RWL1): SHM_CREATE, SHM_DATA, wl_surface.commit WIRE,
  *      SHM_CLOSE.
- *   3. AF_VSOCK CID 2 port 5001 (portal RCT1): read welcome.txt -> OK, traversal -> ERR.
+ *   3. AF_VSOCK CID 2 port 5001 (portal RCT1): any direct path access -> ERR.
  *   4. AF_VSOCK CID 2 port 5002 (system-linux RCT1): health -> OK, shell -> ERR.
  *
  * Prints "[LINUX-GUEST-PROBE] ALL PASS" and exits 0 when all checks pass.
@@ -251,31 +251,41 @@ static int probe_rwl1_vsock(void) {
     return 0;
 }
 
-static int probe_portal_vsock(void) {
+/* An ERR ends a portal stream, so every denial is probed on its own connection. */
+static int probe_portal_denied(uint16_t msg_type, const char *json) {
     int fd = connect_vsock_host(RBT_PORTAL_VSOCK_PORT);
     uint16_t rtype = 0u;
-    char resp[PROBE_RESP_MAX];
+    char resp[PROBE_RESP_MAX] = {0};
+    int rc = 0;
 
     if (fd < 0) {
         return -1;
     }
-    if (send_ctl_json(fd, RBT_CTL_PORTAL_FILE_OPEN, "{\"op\":\"read\",\"path\":\"welcome.txt\"}") != 0 ||
-        recv_ctl_json(fd, &rtype, resp, sizeof(resp)) != 0 ||
-        rtype != RBT_CTL_RESP_OK ||
-        strstr(resp, "rbt-os") == NULL) {
-        fprintf(stderr, "[LINUX-GUEST-PROBE] portal read failed type=0x%x resp=%s\n", (unsigned)rtype, resp);
-        close(fd);
-        return -1;
-    }
-    if (send_ctl_json(fd, RBT_CTL_PORTAL_FILE_OPEN, "{\"op\":\"read\",\"path\":\"../secret\"}") != 0 ||
+    if (send_ctl_json(fd, msg_type, json) != 0 ||
         recv_ctl_json(fd, &rtype, resp, sizeof(resp)) != 0 ||
         rtype != RBT_CTL_RESP_ERR) {
-        fprintf(stderr, "[LINUX-GUEST-PROBE] portal traversal did not fail closed type=0x%x resp=%s\n",
-                (unsigned)rtype, resp);
-        close(fd);
-        return -1;
+        fprintf(stderr, "[LINUX-GUEST-PROBE] portal path access did not fail closed "
+                "req=%s type=0x%x resp=%s\n", json, (unsigned)rtype, resp);
+        rc = -1;
     }
     close(fd);
+    return rc;
+}
+
+static int probe_portal_vsock(void) {
+    static const char *const denied[] = {
+        "{\"op\":\"read\",\"path\":\"welcome.txt\"}",
+        "{\"path\":\"welcome.txt\"}",
+        "{\"op\":\"read\",\"path\":\"../secret\"}",
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(denied) / sizeof(denied[0]); i++) {
+        if (probe_portal_denied(RBT_CTL_PORTAL_FILE_OPEN, denied[i]) != 0 ||
+            probe_portal_denied(RBT_CTL_PORTAL_FILE_SAVE, denied[i]) != 0) {
+            return -1;
+        }
+    }
     printf("[LINUX-GUEST-PROBE] vsock port 5001 portal OK\n");
     return 0;
 }

@@ -28,13 +28,18 @@ type Painter =
       Ink: Face -> int -> int -> int -> string -> unit }
 
 // As AppCanvas.App, plus Scroll by a number of lines. Revision changes with
-// every edit, undo and redo, but not with the caret, selection or search.
+// every attach, edit, undo and redo, but not with the caret, selection or search.
+// CopySelection and PasteTarget serve the host's explicit clipboard, never the
+// private one. A target applies only to the revision and selection it was
+// requested for, and returns false without any change otherwise.
 type View =
     { Draw: Painter -> unit
       Revision: unit -> int
       Key: int -> int -> bool
       Pointer: int -> int -> bool -> bool
-      Scroll: int -> bool }
+      Scroll: int -> bool
+      CopySelection: unit -> byte[] option
+      PasteTarget: unit -> (byte[] -> bool) option }
 
 let console: Metrics =
     { Cell = 8; Row = 18; Baseline = 14; Measure = (fun _ (s: string) -> s.Length * 8) }
@@ -66,6 +71,7 @@ let private barBase = 19
 let private textY = bar + 4
 let private tabCells = 4
 let private maxLength = documentBytes - stateHeaderBytes
+let private maxTransfer = 65536
 
 type private Prompt = Closed | Find | FindForReplace | Replacement | LineNumber
 
@@ -108,6 +114,13 @@ let rec private write dest offset doc =
         write dest offset left
         write dest (offset + Rope.length left) right
 
+let private flatten doc =
+    let bytes = Array.zeroCreate<byte> (Rope.length doc)
+    let copy offset (leaf: string) =
+        for i = 0 to leaf.Length - 1 do bytes.[offset + i] <- byte leaf.[i]
+    write copy 0 doc
+    bytes
+
 let private save state =
     match state.Document with
     | None -> ()
@@ -117,6 +130,8 @@ let private save state =
     true
 
 let private attach state document =
+    // Before loading, so that no earlier paste target outlives the old document.
+    state.Revision <- state.Revision + 1
     state.Document <- Some document
     let loaded =
         document.Load (fun source ->
@@ -147,6 +162,51 @@ let private restore state redo =
         save state
 
 let private insert state content = commit state (replaceSelection state.Doc state.Sel content)
+
+let private transferable c = c = '\t' || c = '\n' || c = '\r' || (c >= ' ' && c <= '~')
+
+let private busy state = state.Prompt <> Closed || state.Dragging
+
+let private copySelection state =
+    if busy state || selIsEmpty state.Sel then None
+    else
+        let doc = selectedRope state.Doc state.Sel
+        let n = Rope.length doc
+        if n < 1 || n > maxTransfer then None
+        else
+            let mutable i = 0
+            while i < n && transferable (Rope.charAt i doc) do i <- i + 1
+            if i = n then Some (flatten doc) else None
+
+// Equal revisions mean equal text, so equal cursors select the same range.
+let private paste state revision (target: Selection) (data: byte[]) =
+    let sel = state.Sel
+    let n = data.Length
+    if busy state || state.Revision <> revision || n < 1 || n > maxTransfer then false
+    elif sel.Anchor.Line <> target.Anchor.Line || sel.Anchor.Col <> target.Anchor.Col then false
+    elif sel.Focus.Line <> target.Focus.Line || sel.Focus.Col <> target.Focus.Col then false
+    else
+        let lo, hi = selOrdered sel
+        let replaced = cursorToOffset state.Doc hi - cursorToOffset state.Doc lo
+        if Rope.length state.Doc - replaced + n > maxLength then false
+        else
+            let chars = Array.zeroCreate<char> n
+            let mutable valid = true
+            for i = 0 to n - 1 do
+                let c = char (int data.[i])
+                if not (transferable c) then valid <- false
+                chars.[i] <- c
+            if not valid then false
+            else
+                state.Reveal <- true
+                insert state (Rope.ofString (System.String(chars)))
+
+let private pasteTarget state =
+    if busy state then None
+    else
+        let revision = state.Revision
+        let target = state.Sel
+        Some (fun data -> paste state revision target data)
 
 let private beginPrompt state prompt =
     state.Prompt <- prompt
@@ -581,26 +641,32 @@ let private init (metrics: Metrics) (name: string) source =
           Reveal = true; Chars = [||]; Colors = [||]; Metrics = metrics }
     state
 
-let create () : App =
-    let state = init console "Scratch.fsx" sample
+let private createState () = init console "Scratch.fsx" sample
+
+let private createApp state : App =
     let draw canvas = paint state (consolePainter canvas)
     { Attach = attach state; Paint = draw; Key = key state; Pointer = pointer state }
+
+let private createView state : View =
+    { Draw = paint state; Revision = (fun () -> state.Revision)
+      Key = key state; Pointer = pointer state; Scroll = scroll state
+      CopySelection = (fun () -> copySelection state)
+      PasteTarget = (fun () -> pasteTarget state) }
+
+let create () : App = createApp (createState ())
+
+// Both share one document, for hosts which also offer an explicit clipboard.
+let createWithView () : struct (App * View) =
+    let state = createState ()
+    struct (createApp state, createView state)
 
 // Build from an immutable snapshot only when explicitly requested, not on
 // every keystroke. Keep the normal editor's history, selection and search.
 let workspace metrics name source =
     let state = init metrics name source
     state.Status <- ""
-    let snapshot () =
-        let bytes = Array.zeroCreate<byte> (Rope.length state.Doc)
-        let copy offset (leaf: string) =
-            for i = 0 to leaf.Length - 1 do bytes.[offset + i] <- byte leaf.[i]
-        write copy 0 state.Doc
-        bytes
-    let view: View =
-        { Draw = paint state; Revision = (fun () -> state.Revision)
-          Key = key state; Pointer = pointer state; Scroll = scroll state }
-    struct (view, snapshot)
+    let snapshot () = flatten state.Doc
+    struct (createView state, snapshot)
 
 // The Development window around a workspace: command buttons, the editor and
 // compiler output. The caller runs the commands and owns the pixels. Without

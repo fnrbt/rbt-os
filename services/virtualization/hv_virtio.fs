@@ -1090,12 +1090,17 @@ type HvAgentTest = {
 }
 
 // A real desktop never executes the acceptance script or receives its
-// fixtures. Its only operations are bounded one-use clipboard/file grants.
-type HvAgentGrant = HvAgentProof of HvAgentTest | HvAgentDesktop
+// fixtures. HvAgentDesktop true permits only explicit one-shot offers and
+// pastes; false permits only the isolated document (slot 2) exchange.
+type HvAgentGrant = HvAgentProof of HvAgentTest | HvAgentDesktop of bool
 
 let hvExchangeLimit = 1016<bytes>
 let hvExchangeSync = 20<vmop>
 let hvExchangeAwait = 25<vmop>
+// (op, pending request ID, frozen text or zero to cancel, 0)
+let hvPasteDeliver = 26<vmop>
+// Explicit paste mode follows this word with (kind, grant or zero, request
+// ID): 1 offer, 2 sensitive offer, 3 paste request.
 let hvExchangeReady = 5
 let hvExchangeImported = 1
 let hvExchangeSame = 2
@@ -1118,6 +1123,8 @@ let private agentFailed = -2
 // unsolicited frame is the exact (opcode=0, id=0, empty) ready record.
 type private HvAgentSession = {
     Grant: HvAgentGrant
+    Paste: bool
+    mutable Pending: int // the one paste request the host may still answer
     Shadow: KPtr
     mutable ExchangeSlot: int
     mutable ImportSize: int<bytes>
@@ -1141,7 +1148,7 @@ type private HvAgentSession = {
 let private hvAgentLog s ok =
     putcLineAcquire ()
     putS "[HV-AGENT] guest="
-    match s.Grant with HvAgentProof test -> putd test.Guest | HvAgentDesktop -> putS "desktop"
+    match s.Grant with HvAgentProof test -> putd test.Guest | HvAgentDesktop _ -> putS "desktop"
     if ok then putS " PASS\n"
     else
         putS " FAIL step="; putd s.Step; nl ()
@@ -1153,6 +1160,10 @@ let private hvAgentReply port value =
     | None -> ()
 
 let private hvAgentComplete s =
+    s.Pending <- 0
+    if s.Paste then
+        kZero s.Incoming (4<bytes> + agentMaxPayload)
+        kZero s.Outgoing (4<bytes> + agentMaxPayload)
     s.Client <- 0<vmop>
     s.OutSize <- 0<bytes>
     s.InCount <- 0<bytes>
@@ -1180,6 +1191,13 @@ let private hvAgentRequest s op body code data =
     s.Due <- deadlineNever
     s.ExpectCode <- code
     s.ExpectData <- data
+
+// Request IDs authorize pastes, so they never wrap or restart.
+let private agentLastSerial = 0x7FFFFFFF
+
+let private hvAgentWatch s port =
+    if s.Paste && s.Serial = agentLastSerial then hvAgentFail s port
+    else hvAgentRequest s (if s.Paste then 10 else 8) 0 0 ""
 
 let private hvAgentApp s op =
     if op = vmAppStart then
@@ -1275,7 +1293,8 @@ let private hvExchangeBegin s (server: VmServer) word =
     let n = bufFrozenLength input * 1<bytes>
     let p = s.Outgoing
     let staging = kAdd s.Shadow 2048<bytes>
-    if word <> int hvExchangeSync || (slot <> 1 && slot <> 2) ||
+    // Slot 1, the clipboard, is never synchronized.
+    if word <> int hvExchangeSync || slot <> 2 ||
        n <= 0<bytes> || n > hvExchangeLimit || not (bufFrozenCopyOut input 0<bytes> staging n) then
         vmReply server vmDenied |> ignore
     elif s.Step <> agentDone then vmReply server (if s.Step = agentFailed then vmFailed else vmBadState) |> ignore
@@ -1343,6 +1362,62 @@ let private hvExchangeFrame s port op code n =
             hvAgentComplete s
         else hvAgentFail s port
 
+// Any command consumes the pending request, even one that is then refused.
+// The staged text lives only in Outgoing, until hvAgentComplete wipes it.
+let private hvPasteBegin s (server: VmServer) word =
+    let struct (received, token, handle, extra) = endpointTryRead3 server.Commands
+    let input = if received = 1 then bufFrozenReceive server.Commands handle else noFrozenBuf
+    let n = if handle = 0 then 0<bytes> else bufFrozenLength input * 1<bytes>
+    let pending = s.Pending
+    s.Pending <- 0
+    if received <> 1 || word <> int hvPasteDeliver || extra <> 0 || pending = 0 || token <> pending ||
+       s.Step <> agentDone || s.Serial = agentLastSerial || n > hvExchangeLimit ||
+       (handle <> 0 && (n <= 0<bytes> || not (bufFrozenCopyOut input 0<bytes> (kAdd s.Outgoing 13<bytes>) n))) then
+        vmReply server (if s.Step = agentFailed then vmFailed else vmDenied) |> ignore
+    else
+        s.Client <- hvPasteDeliver
+        kWr32 s.Outgoing 9<bytes> pending
+        hvAgentRequest s 11 (4 + int n) 0 ""
+        s.Expiry <- deadlineInMs 5000L<ms>
+    bufFrozenRelease input
+
+let private hvPasteOffer (server: VmServer) kind serial data n =
+    let h = bufAllocPrivate n
+    if h = 0 then false
+    else
+        kCopy (bufAddrPtr h) data n
+        let grant = bufFreeze h
+        if grant = noFrozenBuf then
+            kZero (bufAddrPtr h) n
+            bufRelease h
+            false
+        else
+            let sent = bufFrozenSend4 server.Responses hvExchangeReady kind grant serial
+            bufFrozenRelease grant
+            sent
+
+// The caller has matched the request ID and opcode to the live request.
+let private hvPasteFrame s port code n =
+    if s.Client = hvPasteDeliver then
+        if n = 0<bytes> && (code = 0 || code = 2) then
+            hvAgentAbort s port (if code = 0 then hvExchangeImported else vmDenied)
+        else hvAgentFail s port
+    elif s.Client <> hvExchangeAwait || code <> 0 || n < 1<bytes> || n > hvExchangeLimit + 1<bytes> then
+        hvAgentFail s port
+    else
+        let kind = kRd8 s.Incoming 10<bytes>
+        let sent =
+            match port with
+            | Some server when n = 1<bytes> && kind = 3 ->
+                endpointTrySend4 server.Responses hvExchangeReady kind 0 s.Serial = 1
+            | Some server when n > 1<bytes> && (kind = 1 || kind = 2) ->
+                hvPasteOffer server kind s.Serial (kAdd s.Incoming 11<bytes>) (n - 1<bytes>)
+            | _ -> false
+        if sent then
+            hvAgentComplete s
+            if kind = 3 then s.Pending <- s.Serial
+        else hvAgentFail s port
+
 // Only the console worker touches this parser. A bad length or transaction
 // poisons the session; never scan attacker-chosen bytes for a new header.
 let private hvAgentFrame s port =
@@ -1352,10 +1427,10 @@ let private hvAgentFrame s port =
     if s.Step = 0 then
         if s.FrameSize = 9<bytes> && op = 0 && id = 0 then
             match s.Grant with
-            | HvAgentDesktop ->
+            | HvAgentDesktop _ ->
                 s.Step <- agentDone
                 s.Expiry <- deadlineNever
-                if s.Client = hvExchangeAwait then hvAgentRequest s 8 0 0 ""
+                if s.Client = hvExchangeAwait then hvAgentWatch s port
             | HvAgentProof _ ->
                 s.Step <- 1
                 s.Expiry <- deadlineInMs 15000L<ms>
@@ -1368,7 +1443,8 @@ let private hvAgentFrame s port =
         let code = kRd8 p 9<bytes>
         let n = s.FrameSize - 10<bytes>
         s.OutSize <- 0<bytes>
-        if s.Client = hvExchangeSync then hvExchangeFrame s port op code n
+        if s.Paste then hvPasteFrame s port code n
+        elif s.Client = hvExchangeSync then hvExchangeFrame s port op code n
         elif s.Client = hvExchangeAwait then
             if op = 136 && code = 0 && n = 0<bytes> then hvAgentAbort s port hvExchangeReady
             else hvAgentFail s port
@@ -1462,11 +1538,15 @@ let hvAgentConProc ring vmmRing slot grant port =
     let bounded scope =
         scope.Bound >= 1<bytes> && scope.Bound <= hvExchangeLimit &&
         strByteLen scope.Seed <= scope.Bound && strByteLen scope.Input <= scope.Bound
-    let shadow = match grant with HvAgentDesktop -> pageAllocK () | _ -> kptrNull
+    let struct (isDesktop, paste) =
+        match grant with
+        | HvAgentDesktop explicitPaste -> struct (true, explicitPaste)
+        | HvAgentProof _ -> struct (false, false)
+    let shadow = if isDesktop && not paste then pageAllocK () else kptrNull
     let valid =
         match grant with
         | HvAgentProof test -> bounded test.Clipboard && bounded test.Exchange && strByteLen test.Readme <= 64<bytes>
-        | HvAgentDesktop -> not (kIsNull shadow) && Option.isSome port
+        | HvAgentDesktop _ -> (paste || not (kIsNull shadow)) && Option.isSome port
     let page = if valid then pageAllocK () else kptrNull
     if kIsNull page then vioBackendSend vmmRing slot VIO_CODE_FAILED
     else
@@ -1477,13 +1557,16 @@ let hvAgentConProc ring vmmRing slot grant port =
         let scratch = kAdd page 512<bytes>
         let tx = { head = -1; desc = 0; walked = 0; offset = 0<bytes> }
         let s = { Grant = grant; Incoming = kAdd page 1024<bytes>; Outgoing = kAdd page 2112<bytes>
+                  Paste = paste; Pending = 0
                   Shadow = shadow; ExchangeSlot = 0; ImportSize = 0<bytes>; Unconfirmed = 0; Verify = false
                   Step = 0; Serial = 0; InCount = 0<bytes>; FrameSize = 4<bytes>; OutSize = 0<bytes>
                   Sent = 0<bytes>
                   Expiry = deadlineNever
                   Due = deadlineNever
                   ExpectCode = 0; ExpectData = ""; Client = 0<vmop> }
-        let consume = hvAgentRead s port
+        let consume buf size =
+            hvAgentRead s port buf size
+            if paste then kZero buf size
         let command = Recv ring
         let mutable source = false
         let mutable connected = Option.isSome port
@@ -1503,13 +1586,16 @@ let hvAgentConProc ring vmmRing slot grant port =
             let busy = paused = 0 && (txPending || (rxPending && s.Sent < s.OutSize))
             let wait =
                 if busy then work
-                elif paused = 0 && connected && s.Client = 0<vmop> && (s.Step < 0 || not (kIsNull shadow)) then client
+                elif paused = 0 && connected && s.Client = 0<vmop> && (s.Step < 0 || isDesktop) then client
                 else command
             let limit = if paused = 0 then deadlineEarliest s.Expiry s.Due else deadlineNever
             let x = syncUntil wait limit
             if source then
-                if x = ENDPOINT_CLOSED then connected <- false
-                elif x = int hvExchangeAwait && not (kIsNull shadow) then
+                if x = ENDPOINT_CLOSED then
+                    connected <- false
+                    s.Pending <- 0
+                elif x = int hvExchangeAwait && isDesktop then
+                    s.Pending <- 0
                     if s.Step = agentFailed then hvAgentReply port vmFailed
                     elif s.Verify then
                         s.Verify <- false
@@ -1517,12 +1603,12 @@ let hvAgentConProc ring vmmRing slot grant port =
                     else
                         s.Client <- hvExchangeAwait
                         if s.Step = agentDone then
-                            hvAgentRequest s 8 0 0 ""
+                            hvAgentWatch s port
                             rxPending <- true
-                elif x >= 0 && not (kIsNull shadow) then
+                elif x >= 0 && isDesktop then
                     match port with
                     | Some server ->
-                        hvExchangeBegin s server x
+                        if paste then hvPasteBegin s server x else hvExchangeBegin s server x
                         rxPending <- true
                     | None -> connected <- false
                 elif x >= 0 then
@@ -1601,7 +1687,7 @@ let hvAgentConProc ring vmmRing slot grant port =
                 if deadlinePassed s.Due then
                     match grant with
                     | HvAgentProof test -> hvAgentSchedule s test
-                    | HvAgentDesktop -> ()
+                    | HvAgentDesktop _ -> ()
                     rxPending <- true
                 if rxPending && s.Sent < s.OutSize then
                     let struct (published, more, failed) = hvAgentWrite s rxq
@@ -1610,6 +1696,7 @@ let hvAgentConProc ring vmmRing slot grant port =
                     if failed then hvAgentFail s port
                 vioBackendQueuesUsed vmmRing slot used
                 if busy then yield_ ()
+        if paste then kZero page 4096<bytes>
         pageFreeK page
         vioBackendSend vmmRing slot VIO_CODE_GONE
     if not (kIsNull shadow) then pageFreeK shadow

@@ -121,6 +121,8 @@ EXPORTS
     IsClipboardFormatAvailable
     GetClipboardData
     SetClipboardData
+    RegisterClipboardFormatA
+    RegisterClipboardFormatW
     CreateDialogParamW
     CreateDialogIndirectParamW
     DialogBoxIndirectParamW

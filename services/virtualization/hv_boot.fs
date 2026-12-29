@@ -44,6 +44,9 @@ type HvBootInput = {
     LinuxX11: bool
     // One isolated component VM for the root Home (opt/fsc/home-appliance).
     HomeAppliance: bool
+    // The host asserts that ComponentId is an isolated single-application image
+    // (opt/fsc/hv/component-exchange). Never inferred from guest metadata.
+    ComponentExchange: bool
     ComponentId: string
     // Which of an appliance's untrusted surfaces to display. A filter only: it
     // grants nothing. Empty except in the boot value of an appliance's one start
@@ -85,6 +88,7 @@ let hvLinuxTransport (boot: HvBootInput) =
 let hvLinuxSessionArgs (boot: HvBootInput) =
     match boot.LinuxKind with
     | SystemLinux -> " rbt.session=1 rbt.kind=system"
+    | ComponentLinux when boot.ComponentExchange -> " rbt.session=1 rbt.kind=component rbt.component-exchange=1"
     | ComponentLinux -> " rbt.session=1 rbt.kind=component"
     | EphemeralLinux -> " rbt.session=1 rbt.kind=ephemeral"
 
@@ -92,7 +96,8 @@ let hvLinuxSessionArgs (boot: HvBootInput) =
 // standalone console script and desktop exchange belong to System Linux.
 let hvLinuxSibling (boot: HvBootInput) kind =
     { boot with LinuxKind = kind; GpuMode = 0; FbMode = 0; Agent = false
-                ConsoleSync = false; Media = { boot.Media with InputSize = 0<bytes> } }
+                ComponentExchange = false; ConsoleSync = false
+                Media = { boot.Media with InputSize = 0<bytes> } }
 
 let hvShareBootMedia (media: HvBootMedia) identity = bufFrozenShare media.Bytes identity
 let hvTakeBootMedia (media: HvBootMedia) = bufFrozenTake media.Bytes
@@ -229,12 +234,11 @@ let private fwSwitch (name: string) =
         if value >= 0 && value <= 9 && (tail = 0 || tail = 10) then value else 0
     else 0
 
-// A persistent grant must be bound before the first request. Otherwise
-// whichever component starts first could claim another installation's data.
-let private fwComponentId () =
-    let file = hvFwcfgFile "opt/fsc/hv/component-id"
+// A component identity, or "" if malformed.
+let private fwComponentName (name: string) absent =
+    let file = hvFwcfgFile name
     let size = fwFileSize file
-    if file = 0L then "dev-work"
+    if file = 0L then absent
     elif size < 1L || size > 49L then ""
     else
         fwcfgSel (fwFileSel file)
@@ -252,6 +256,10 @@ let private fwComponentId () =
         if not valid || n > 48 then ""
         elif n = chars.Length then System.String(chars)
         else System.String(Array.init n (fun i -> chars.[i]))
+
+// A persistent grant must be bound before the first request. Otherwise
+// whichever component starts first could claim another installation's data.
+let private fwComponentId () = fwComponentName "opt/fsc/hv/component-id" "dev-work"
 
 let private fwRamMiB (name: string) fallback =
     let file = hvFwcfgFile name
@@ -446,6 +454,66 @@ let private fwApplianceFault linux =
     elif not (fwApplianceFilesOnly ()) then "an unrelated hv, vm or home option is present"
     else ""
 
+// The exchange profile has its own closed set. It excludes home-appliance, a
+// second or COW disk, PCI, managed guests, networking, sound, console and probes.
+let private fwExchangeFilesOnly () =
+    let allowed =
+        [| "opt/fsc/home"; "opt/fsc/home-linux"; "opt/fsc/home-document"; "opt/fsc/home-clipboard"
+           "opt/fsc/hv/component-exchange"; "opt/fsc/hv/component-id"; "opt/fsc/hv/linux-kind"
+           "opt/fsc/hv/boots"; "opt/fsc/hv/smp"; "opt/fsc/hv/ram-mib"; "opt/fsc/hv/gpu"
+           "opt/fsc/hv/x11"; "opt/fsc/hv/agent"; "opt/fsc/hv/kernel"; "opt/fsc/hv/initrd"
+           "opt/fsc/hv/cmdline"; "opt/fsc/hv/disk" |]
+    fwcfgSel 0x19
+    let count = fwcfgBE 4
+    let name = Array.zeroCreate<int> 56
+    let mutable ok = count > 0 && count <= 4096
+    let mutable i = 0
+    while ok && i < count do
+        let _ = fwcfgBE 4
+        let _ = fwcfgBE 2
+        let _ = fwcfgBE 2
+        for j = 0 to name.Length - 1 do name.[j] <- fwcfgByte ()
+        if fwNameStarts name "opt/fsc/hv/" || fwNameStarts name "opt/fsc/vm/" || fwNameStarts name "opt/fsc/home" then
+            let mutable known = false
+            for j = 0 to allowed.Length - 1 do
+                if fwNameEquals name allowed.[j] then known <- true
+            if not known then ok <- false
+        i <- i + 1
+    ok
+
+// "" if the requested exchange profile is well formed, otherwise the reason to
+// refuse it. Like fwApplianceFault, it adds to the usual checks in hvBoot.
+// With a gpu option the guest has a virtual display, and X11 exactly when it has
+// an agent. Without one it shows a single Wayland window, and may have neither.
+let private fwExchangeFault linux gpu =
+    let size name = fwFileSize (hvFwcfgFile name)
+    let absent name = hvFwcfgFile name = 0L
+    let disk = size "opt/fsc/hv/disk"
+    let cpus = fwSwitch "opt/fsc/hv/smp"
+    let id = fwComponentName "opt/fsc/hv/component-id" ""
+    let x11 = fwSwitch "opt/fsc/hv/x11" = 1
+    if not linux then "hv=linux is required"
+    elif id.Length = 0 then "a valid component-id is required"
+    elif fwComponentName "opt/fsc/hv/component-exchange" "" <> id then "component-exchange must equal component-id"
+    elif absent "opt/fsc/home" || absent "opt/fsc/home-linux" then "home and home-linux are required"
+    // Either one takes the guest away from Home (see mixedDesktop in kernel.fs).
+    elif not (absent "opt/fsc/engine-screen") || not (absent "opt/fsc/win-probe") then "another desktop is requested"
+    elif fwSwitch "opt/fsc/hv/linux-kind" <> 2 then "linux-kind=2 is required"
+    elif fwSwitch "opt/fsc/hv/boots" <> 1 then "boots=1 is required"
+    // Present but empty, zero or malformed is a mistake, not the Wayland variant.
+    elif not (absent "opt/fsc/hv/gpu") && gpu <= 0 then "gpu must be a valid mode if present"
+    elif absent "opt/fsc/hv/gpu" && (not (absent "opt/fsc/hv/x11") || not (absent "opt/fsc/hv/agent")) then
+        "x11 and agent require a gpu mode"
+    elif disk < 1L || disk > 37L then "one disk label is required"
+    elif not (absent "opt/fsc/hv/smp") && (cpus < 1 || cpus > 8) then "smp must be 1..8"
+    elif not (absent "opt/fsc/hv/x11") && not x11 then "x11 must be 1 if present"
+    elif not (absent "opt/fsc/hv/agent") && fwSwitch "opt/fsc/hv/agent" <> 1 then "agent must be 1 if present"
+    elif absent "opt/fsc/hv/x11" <> absent "opt/fsc/hv/agent" then "x11 and agent require each other"
+    // fwMedia drops an oversized command line. Do not boot without it.
+    elif size "opt/fsc/hv/cmdline" >= 3000L then "cmdline is too long"
+    elif not (fwExchangeFilesOnly ()) then "an unrelated hv, vm or home option is present"
+    else ""
+
 // Kernel composition only, before the first proc dispatch. None never
 // touches virtualization hardware. The result owns one media reference.
 let hvBoot () =
@@ -475,9 +543,15 @@ let hvBoot () =
         let iommu = pci && fwSwitch "opt/fsc/hv/iommu" = 1
         let appliance = hvFwcfgFile "opt/fsc/home-appliance" <> 0L
         let applianceFault = if appliance then fwApplianceFault linux else ""
+        let componentExchange = hvFwcfgFile "opt/fsc/hv/component-exchange" <> 0L
+        let exchangeFault = if componentExchange then fwExchangeFault linux gpu else ""
         if applianceFault <> "" then
             // Nothing runs instead: a refused appliance is not another role.
             putS "[HV] home appliance refused: "; putS applianceFault; nl ()
+            None
+        elif exchangeFault <> "" then
+            // Likewise, never fall back to a component without the exchange.
+            putS "[HV] component exchange refused: "; putS exchangeFault; nl ()
             None
         elif kind < 1 || kind > 3 || (managed <> 0 && kind <> 2) then
             putS "[HV] linux-kind: 1=System Linux, 2=component, 3=ephemeral; managed requires components\n"
@@ -513,7 +587,7 @@ let hvBoot () =
             let pauseTest = linux && fwSwitch "opt/fsc/hv/pause-test" = 1
             let eduProbe = linux && hvFwcfgFile "opt/fsc/hv/edu-test" <> 0L
             let consoleSync = linux && hvFwcfgFile "opt/fsc/hv/input/sync" <> 0L
-            let agent = linux && (kind = 1 || managed <> 0) && fwSwitch "opt/fsc/hv/agent" = 1
+            let agent = linux && (kind = 1 || managed <> 0 || (componentExchange && x11)) && fwSwitch "opt/fsc/hv/agent" = 1
             match fwMedia "opt/fsc/hv/" linux true with
             | None -> None
             | Some media ->
@@ -522,7 +596,8 @@ let hvBoot () =
                 Some { Mode = mode; RamMiB = mib
                        LinuxKind = if kind = 1 then SystemLinux elif kind = 2 then ComponentLinux else EphemeralLinux
                        LinuxSession = explicitKind || x11; LinuxX11 = x11
-                       HomeAppliance = appliance; ComponentId = componentId; PresentationId = ""
+                       HomeAppliance = appliance; ComponentExchange = componentExchange
+                       ComponentId = componentId; PresentationId = ""
                        CpuCount = if sn >= 1 && sn <= 8 then sn else 1
                        MaxBoots = if bn >= 1 then bn else 4
                        Repeats = if repeats >= 1 && repeats <= 99 then repeats else 1
@@ -567,7 +642,7 @@ let hvConsoleBoot () : HvBootInput option =
             | None -> None
             | Some media ->
                 Some { Mode = 2; LinuxKind = ComponentLinux; LinuxSession = false; LinuxX11 = false
-                       HomeAppliance = false; ComponentId = "machine-console"; PresentationId = ""
+                       HomeAppliance = false; ComponentExchange = false; ComponentId = "machine-console"; PresentationId = ""
                        RamMiB = mib; CpuCount = cpus
                        MaxBoots = 4; Repeats = 1
                        PciProfile = true; BridgeXhci = false; Viommu = false
@@ -591,7 +666,7 @@ let hvNativeBoot (image: FrozenBuf) (length: int<bytes>) (ramMiB: int) : HvBootI
     if not (hvNativeLimits (int length) ramMiB) || image = noFrozenBuf || bufFrozenLength image < int length then None
     else
         Some { Mode = 3; LinuxKind = EphemeralLinux; LinuxSession = false; LinuxX11 = false
-               HomeAppliance = false; ComponentId = ""; PresentationId = ""; RamMiB = ramMiB; CpuCount = 1
+               HomeAppliance = false; ComponentExchange = false; ComponentId = ""; PresentationId = ""; RamMiB = ramMiB; CpuCount = 1
                MaxBoots = 1; Repeats = 1
                PciProfile = false; BridgeXhci = false; Viommu = false
                Managed = 0; ManagedLifecycle = false; ManagerMiB = 0; ManagerCpus = 0

@@ -1136,6 +1136,27 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
     let struct (guestB, guestInB) =
         if mixed then wireGraphics guestGrant "ReactOS 2" 984 (-48) guest1
         else wireGraphics guestGrant (if applications then "Application 2" else "") 448 72 guest1
+    // Boot firmware alone selects which Windows application halves get a clipboard.
+    let struct (pasteA, pasteB) =
+        if applications && not mixed && guest0 && guest1
+           && guestGrant = Presentation.Grant.Window && proof = RenderProbeOff then
+            let key = fwcfgFind "opt/fsc/win-paste"
+            if key <> 0 && fwcfgFind "opt/fsc/win-probe" <> 0
+               && fwcfgFind "opt/fsc/win-left" <> 0 && fwcfgFind "opt/fsc/win-right" <> 0 then
+                // Select last: every fwcfgFind moves the selector. Reads past the end return 0.
+                fwcfgSel key
+                match fwcfgBE 4 with
+                | 0x6C656674 when fwcfgByte () = 0 -> struct (true, false)                         // "left"
+                | 0x72696768 when fwcfgByte () = 0x74 && fwcfgByte () = 0 -> struct (false, true)  // "right"
+                | 0x626F7468 when fwcfgByte () = 0 -> struct (true, true)                          // "both"
+                | _ -> struct (false, false)
+            else struct (false, false)
+        else struct (false, false)
+    // Shadow the pairs, so the move, the result and the cleanup all use the granted ones.
+    let struct (guestA, guestInA) =
+        if pasteA then gpuGrantPaste guestA guestInA else struct (guestA, guestInA)
+    let struct (guestB, guestInB) =
+        if pasteB then gpuGrantPaste guestB guestInB else struct (guestB, guestInB)
     let struct (linux, linuxIn) = wireWindow "Linux VM" 560 448 mixed
     let struct (console, consoleIn) = wireGraphics Presentation.Grant.Display "" 0 0 (presentation <> GpuSurfaceProof)
     let nested = proof <> RenderProbeOff && proof <> RenderProbeVirgl3d

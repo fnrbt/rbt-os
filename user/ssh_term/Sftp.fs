@@ -194,6 +194,7 @@ type Packet =
     | Read of requestId: uint32 * handle: byte[] * offset: uint64 * len: uint32
     | Write of requestId: uint32 * handle: byte[] * offset: uint64 * data: byte[]
     | Lstat of requestId: uint32 * path: string
+    | Fstat of requestId: uint32 * handle: byte[]
     | Stat of requestId: uint32 * path: string
     | OpenDir of requestId: uint32 * path: string
     | ReadDir of requestId: uint32 * handle: byte[]
@@ -213,6 +214,18 @@ type Client = {
     mutable ServerVersion: uint32
     mutable Closed: bool
 }
+
+/// Outcome of an exclusive create (WRITE | CREAT | EXCL).
+type ExclusiveOpenResult =
+    /// The server returned an open handle to the newly created file.
+    | ExclusiveOpened of handle: byte[]
+    /// The server answered with a definite failure status. SFTP v3 has no
+    /// "already exists" code, so FAILURE must not be reported as a conflict.
+    | ExclusiveRejected of status: StatusInfo
+    /// The request never reached the transport (client closed or not encodable).
+    | ExclusiveNotSent of message: string
+    /// The request may have reached the server; the file may or may not exist.
+    | ExclusiveUncertain of message: string
 
 // ============================================================================
 // Pure-F# formatting and UTF-8 helpers (no System.String(char[]), no sprintf)
@@ -565,6 +578,24 @@ type private ByteReader(data: byte[], offset: int, length: int) =
                 pos <- pos + n
                 Ok s
 
+    /// ReadString for names later used as paths: malformed UTF-8 is an error,
+    /// since its '?' replacement could name a different file. The decoder never
+    /// consumes a raw '?' inside a malformed sequence, so the name is exact iff
+    /// every decoded '?' has a raw one.
+    member this.ReadFilename(maxAllowed: int) : Result<string, string> =
+        let start = pos + 4 // past the length prefix
+        match this.ReadString maxAllowed with
+        | Error e -> Error e
+        | Ok s ->
+            let mutable unmatched = 0
+            for i = 0 to s.Length - 1 do
+                if s.[i] = '?' then unmatched <- unmatched + 1
+            if unmatched > 0 then
+                for i = start to pos - 1 do
+                    if data.[i] = 0x3Fuy then unmatched <- unmatched - 1
+            if unmatched <> 0 then Error "SFTP filename is not valid UTF-8"
+            else Ok s
+
     member this.SkipBytes(maxAllowed: int) : Result<unit, string> =
         match this.ReadU32() with
         | Error e -> Error e
@@ -696,6 +727,12 @@ let encodePacket (pkt: Packet) : Result<byte[], string> =
         w.WriteByte SSH_FXP_LSTAT
         w.WriteU32 id
         w.WriteString path
+    | Fstat (id, handle) ->
+        if handle.Length > maxHandleBytes then err <- Some "SFTP handle too long"
+        else
+            w.WriteByte SSH_FXP_FSTAT
+            w.WriteU32 id
+            w.WriteBytes handle
     | Stat (id, path) ->
         w.WriteByte SSH_FXP_STAT
         w.WriteU32 id
@@ -851,6 +888,13 @@ let decodePacket (payload: byte[]) : Result<Packet, string> =
                     match r.ReadString maxPacketBytes with
                     | Error e -> Error e
                     | Ok path -> Ok (Lstat (id, path))
+            | SSH_FXP_FSTAT ->
+                match r.ReadU32() with
+                | Error e -> Error e
+                | Ok id ->
+                    match r.ReadBytes maxHandleBytes with
+                    | Error e -> Error e
+                    | Ok handle -> Ok (Fstat (id, handle))
             | SSH_FXP_STAT ->
                 match r.ReadU32() with
                 | Error e -> Error e
@@ -953,7 +997,7 @@ let decodePacket (payload: byte[]) : Result<Packet, string> =
                             let mutable i = 0
                             let mutable err : string option = None
                             while err = None && i < n do
-                                match r.ReadString maxPacketBytes with
+                                match r.ReadFilename maxPacketBytes with
                                 | Error e -> err <- Some e
                                 | Ok fname ->
                                     match r.ReadString maxPacketBytes with
@@ -1042,24 +1086,56 @@ let private nextId (c: Client) : uint32 =
     c.NextRequestId <- id + 1u
     id
 
-let private roundTrip (c: Client) (reqId: uint32) (pkt: Packet) : Result<Packet, string> =
-    if c.Closed then Error "SFTP client closed"
+/// Mark the client closed and close its stream (at most once).
+let closeClient (client: Client) : unit =
+    if not client.Closed then
+        client.Closed <- true
+        client.Stream.Close ()
+
+type private RequestFailure =
+    | RequestNotSent of string
+    | RequestUncertain of string
+
+// The stream position can no longer be trusted: drop the transport so a late
+// or partial reply is never matched against a later request.
+let private failTransport (c: Client) (msg: string) : Result<Packet, RequestFailure> =
+    closeClient c
+    Error (RequestUncertain msg)
+
+let private isConnectionStatus (code: uint32) : bool =
+    code = SSH_FX_NO_CONNECTION || code = SSH_FX_CONNECTION_LOST
+
+let private exchange (c: Client) (reqId: uint32) (pkt: Packet) : Result<Packet, RequestFailure> =
+    if c.Closed then Error (RequestNotSent "SFTP client closed")
     else
-        match sendPacket c.Stream pkt with
-        | Error e -> Error e
-        | Ok () ->
-            match recvPacket c.Stream with
-            | Error e -> Error e
-            | Ok reply ->
-                let replyId =
-                    match reply with
-                    | Status (id, _) | Handle (id, _) | Data (id, _) | Name (id, _) | Attrs (id, _) -> Some id
-                    | _ -> None
-                match replyId with
-                | None -> Error "SFTP unexpected reply packet type"
-                | Some id when id <> reqId ->
-                    Error ("SFTP request-id mismatch: expected " + u32ToDec reqId + ", got " + u32ToDec id)
-                | Some _ -> Ok reply
+        match encodePacket pkt with
+        | Error e -> Error (RequestNotSent e)
+        | Ok payload ->
+            match writeFrame c.Stream payload with
+            | Error e -> failTransport c e
+            | Ok () ->
+                match recvPacket c.Stream with
+                | Error e -> failTransport c e
+                | Ok reply ->
+                    let replyId =
+                        match reply with
+                        | Status (id, _) | Handle (id, _) | Data (id, _) | Name (id, _) | Attrs (id, _) -> Some id
+                        | _ -> None
+                    match replyId with
+                    | None -> failTransport c "SFTP unexpected reply packet type"
+                    | Some id when id <> reqId ->
+                        failTransport c ("SFTP request-id mismatch: expected " + u32ToDec reqId + ", got " + u32ToDec id)
+                    | Some _ ->
+                        match reply with
+                        | Status (_, st) when isConnectionStatus st.Code -> closeClient c
+                        | _ -> ()
+                        Ok reply
+
+let private roundTrip (c: Client) (reqId: uint32) (pkt: Packet) : Result<Packet, string> =
+    match exchange c reqId pkt with
+    | Ok reply -> Ok reply
+    | Error (RequestNotSent e) -> Error e
+    | Error (RequestUncertain e) -> Error e
 
 let private expectOkStatus (reply: Packet) : Result<unit, string> =
     match reply with
@@ -1101,16 +1177,33 @@ let init (stream: SftpStream) : Result<Client, string> =
                 }
         | Ok _ -> Error "SFTP expected SSH_FXP_VERSION"
 
-let closeClient (client: Client) : unit =
-    if not client.Closed then
-        client.Closed <- true
-        client.Stream.Close ()
-
 let openFile (client: Client) (path: string) (pflags: uint32) (attrs: FileAttrs) : Result<byte[], string> =
     let id = nextId client
     match roundTrip client id (Open (id, path, pflags, attrs)) with
     | Error e -> Error e
     | Ok reply -> expectHandle reply
+
+// Statuses that definitely fail an OPEN. OK without a handle, EOF, BAD_MESSAGE,
+// connection statuses, and unknown codes do not settle whether it took effect.
+let private isDefiniteOpenFailure (code: uint32) : bool =
+    code = SSH_FX_NO_SUCH_FILE ||
+    code = SSH_FX_PERMISSION_DENIED ||
+    code = SSH_FX_FAILURE ||
+    code = SSH_FX_OP_UNSUPPORTED
+
+/// Create a new file for writing with a single OPEN (WRITE | CREAT | EXCL).
+/// Never truncates, stats, renames, or retries.
+let openExclusive (client: Client) (path: string) (attrs: FileAttrs) : ExclusiveOpenResult =
+    let id = nextId client
+    let pflags = SSH_FXF_WRITE ||| SSH_FXF_CREAT ||| SSH_FXF_EXCL
+    match exchange client id (Open (id, path, pflags, attrs)) with
+    | Error (RequestNotSent e) -> ExclusiveNotSent e
+    | Error (RequestUncertain e) -> ExclusiveUncertain e
+    | Ok (Handle (_, handle)) -> ExclusiveOpened handle
+    | Ok (Status (_, st)) ->
+        if isDefiniteOpenFailure st.Code then ExclusiveRejected st
+        else ExclusiveUncertain (formatStatusError st)
+    | Ok _ -> ExclusiveUncertain "SFTP expected SSH_FXP_HANDLE or SSH_FXP_STATUS"
 
 let closeHandle (client: Client) (handle: byte[]) : Result<unit, string> =
     let id = nextId client
@@ -1118,13 +1211,17 @@ let closeHandle (client: Client) (handle: byte[]) : Result<unit, string> =
     | Error e -> Error e
     | Ok reply -> expectOkStatus reply
 
-/// Read up to len bytes at offset. Returns Ok [||] on SSH_FX_EOF.
+/// Read up to len bytes at offset (capped at maxReadChunk); never returns more.
+/// For len > 0, Ok [||] means SSH_FX_EOF only: an empty DATA reply is an error.
 let readChunk (client: Client) (handle: byte[]) (offset: uint64) (len: uint32) : Result<byte[], string> =
     let capped = if len > uint32 maxReadChunk then uint32 maxReadChunk else len
     let id = nextId client
     match roundTrip client id (Read (id, handle, offset, capped)) with
     | Error e -> Error e
-    | Ok (Data (_, data)) -> Ok data
+    | Ok (Data (_, data)) ->
+        if uint32 data.Length > capped then Error "SFTP server returned more data than requested"
+        elif data.Length = 0 && capped > 0u then Error "SFTP server returned empty data without EOF"
+        else Ok data
     | Ok (Status (_, st)) when st.Code = SSH_FX_EOF -> Ok [||]
     | Ok (Status (_, st)) -> Error (formatStatusError st)
     | Ok _ -> Error "SFTP expected SSH_FXP_DATA or SSH_FXP_STATUS"
@@ -1152,12 +1249,15 @@ let openDir (client: Client) (path: string) : Result<byte[], string> =
     | Error e -> Error e
     | Ok reply -> expectHandle reply
 
-/// Read a batch of directory entries. Returns Ok [||] on SSH_FX_EOF.
+/// Read a batch of directory entries.
+/// Ok [||] means SSH_FX_EOF only: an empty NAME reply is an error.
 let readDir (client: Client) (handle: byte[]) : Result<NameEntry[], string> =
     let id = nextId client
     match roundTrip client id (ReadDir (id, handle)) with
     | Error e -> Error e
-    | Ok (Name (_, entries)) -> Ok entries
+    | Ok (Name (_, entries)) ->
+        if entries.Length = 0 then Error "SFTP server returned empty name batch without EOF"
+        else Ok entries
     | Ok (Status (_, st)) when st.Code = SSH_FX_EOF -> Ok [||]
     | Ok (Status (_, st)) -> Error (formatStatusError st)
     | Ok _ -> Error "SFTP expected SSH_FXP_NAME or SSH_FXP_STATUS"
@@ -1171,6 +1271,13 @@ let stat (client: Client) (path: string) : Result<FileAttrs, string> =
 let lstat (client: Client) (path: string) : Result<FileAttrs, string> =
     let id = nextId client
     match roundTrip client id (Lstat (id, path)) with
+    | Error e -> Error e
+    | Ok reply -> expectAttrs reply
+
+/// Stat an open handle. The server may omit fields; check hasSize / hasPermissions.
+let fstat (client: Client) (handle: byte[]) : Result<FileAttrs, string> =
+    let id = nextId client
+    match roundTrip client id (Fstat (id, handle)) with
     | Error e -> Error e
     | Ok reply -> expectAttrs reply
 
@@ -1198,6 +1305,10 @@ let rename (client: Client) (oldPath: string) (newPath: string) : Result<unit, s
     | Error e -> Error e
     | Ok reply -> expectOkStatus reply
 
+// Largest byte[] length readAll may assemble (host array limit, below int max).
+[<Literal>]
+let private maxReadAllBytes = 0x7FFFFFC7L
+
 /// Open, read entire file up to maxBytes (failing cleanly if larger), and close handle.
 let readAll (client: Client) (path: string) (maxBytes: int64) : Result<byte[], string> =
     if maxBytes < 0L then Error "SFTP negative maxBytes"
@@ -1218,23 +1329,29 @@ let readAll (client: Client) (path: string) (maxBytes: int64) : Result<byte[], s
                     if chunk.Length = 0 then doneRead <- true
                     elif int64 chunk.Length > maxBytes - total then
                         err <- Some "SFTP file exceeds maxBytes limit"
+                    elif int64 chunk.Length > maxReadAllBytes - total then
+                        err <- Some "SFTP file exceeds maximum buffer size"
                     else
                         let newTotal = int (total + int64 chunk.Length)
                         if newTotal > cap then
-                            while cap < newTotal do cap <- cap * 2
+                            while cap < newTotal do
+                                cap <- if cap > 0x3FFFFFFF then int maxReadAllBytes else cap * 2
                             let grown = Array.zeroCreate<byte> cap
                             copyBytes buf 0 grown 0 (int total)
                             buf <- grown
                         copyBytes chunk 0 buf (int total) chunk.Length
                         total <- total + int64 chunk.Length
                         offset <- offset + uint64 chunk.Length
-            let _ = closeHandle client handle
+            let closeRes = closeHandle client handle
             match err with
             | Some e -> Error e
             | None ->
-                let out = Array.zeroCreate<byte> (int total)
-                copyBytes buf 0 out 0 (int total)
-                Ok out
+                match closeRes with
+                | Error e -> Error e
+                | Ok () ->
+                    let out = Array.zeroCreate<byte> (int total)
+                    copyBytes buf 0 out 0 (int total)
+                    Ok out
 
 /// Open (create/truncate), write entire buffer in bounded chunks, and close handle.
 let writeAll (client: Client) (path: string) (data: byte[]) : Result<unit, string> =
@@ -1282,10 +1399,13 @@ let listDir (client: Client) (path: string) : Result<NameEntry[], string> =
                     for i = 0 to batch.Length - 1 do
                         out.[count] <- batch.[i]
                         count <- count + 1
-        let _ = closeHandle client handle
+        let closeRes = closeHandle client handle
         match err with
         | Some e -> Error e
         | None ->
-            let trimmed = Array.zeroCreate<NameEntry> count
-            for i = 0 to count - 1 do trimmed.[i] <- out.[i]
-            Ok trimmed
+            match closeRes with
+            | Error e -> Error e
+            | Ok () ->
+                let trimmed = Array.zeroCreate<NameEntry> count
+                for i = 0 to count - 1 do trimmed.[i] <- out.[i]
+                Ok trimmed

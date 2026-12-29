@@ -8,6 +8,13 @@ JFS_MAGIC, LOG_MAGIC, DESC_MAGIC = 0x4A465332, 0x4A4C4732, 0x4A445332
 INODE, INDEX, ATTR = 0x494E4F32, 0x49445832, 0x58415432
 MAP_BITS = 496 * 8
 
+# The one directory a provisioned root may hold, and the root-level tokens beside
+# it. The limits bound the Documents grant: like VfsScope, the entry count leaves
+# out Documents itself, while the depth is a whole path and so includes it.
+DOCUMENTS, TREE_MARKER, POWERBOX, GRANTS = b'Documents', b'powerbox-tree', b'powerbox', b'grants'
+GRANTED, REVOKED = b'\1\1', b'\1\0'
+DOCUMENT_BYTES, DOCUMENT_ENTRIES, DOCUMENT_DEPTH = 16 << 20, 1024, 32
+
 
 def require(ok, message):
     if not ok:
@@ -80,6 +87,11 @@ def valid_name(name):
     return 1 <= len(name) <= 255 and b'/' not in name and b'\0' not in name and name not in (b'.', b'..')
 
 
+def valid_scope_name(name):
+    """A JFS name that is also one VfsScope.validatePath component."""
+    return valid_name(name) and all(32 <= c < 127 and c != 0x5C for c in name)
+
+
 def pack_index(page):
     raw = record('II', INDEX, u32(page, 4))
     runs = 0
@@ -100,7 +112,10 @@ def pack_index(page):
 
 
 class Builder:
-    """Build a flat seed in memory so validation precedes exclusive image creation."""
+    """Build a seed in memory so validation precedes exclusive image creation.
+
+    Entries go in the root unless given a parent, a node returned by mkdir. The
+    caller must not add one name twice to the same directory."""
     def __init__(self, geometry):
         self.geo = geometry
         self.objects = []
@@ -114,8 +129,8 @@ class Builder:
             self.metadata.add(len(self.objects))
         return len(self.objects)
 
-    def inode(self, kind):
-        p = record('IIQQQ', INODE, kind, len(self.objects) + 1, 0, 1)
+    def inode(self, kind, parent=1):
+        p = record('IIQQQ', INODE, kind, len(self.objects) + 1, 0, parent)
         self.new(p)
         return p
 
@@ -139,18 +154,26 @@ class Builder:
                 struct.pack_into('<Q', page, pos, child)
             page = self.objects[child - 1]
 
-    def add(self, name, data):
+    def link(self, name, kind, parent):
         require(valid_name(name), 'invalid JFS name')
-        node = self.inode(1)
+        parent = self.root if parent is None else parent
+        node = self.inode(kind, u64(parent, 8))
         obj = u64(node, 8)
-        first = u64(self.root, 72)
+        first = u64(parent, 72)
         if first:
             struct.pack_into('<Q', self.objects[first - 1], 56, obj)
-        struct.pack_into('<Q', self.root, 72, obj)
-        struct.pack_into('<Q', self.root, 16, u64(self.root, 16) + 1)
-        previous = self.insert(self.root, zlib.crc32(name) & 0xfffff, obj)
+        struct.pack_into('<Q', parent, 72, obj)
+        struct.pack_into('<Q', parent, 16, u64(parent, 16) + 1)
+        previous = self.insert(parent, zlib.crc32(name) & 0xfffff, obj)
         struct.pack_into('<IQQQ', node, 44, len(name), first, 0, previous)
         node[96:96 + len(name)] = name
+        return node
+
+    def mkdir(self, name, parent=None):
+        return self.link(name, 2, parent)
+
+    def add(self, name, data, parent=None):
+        node = self.link(name, 1, parent)
         struct.pack_into('<Q', node, 16, len(data))
         for i in range(0, len(data), SECTOR):
             raw = data[i:i + SECTOR].ljust(SECTOR, b'\0')
@@ -277,7 +300,15 @@ class Volume:
         require(current == 0 and len(entries) == u64(root, 16), 'wrong directory length')
         return entries
 
-    def snapshot(self, reserved=0):
+    def snapshot(self, reserved=0, powerbox_documents=False):
+        """Check the whole volume and return its files by name.
+
+        Any directory is an error, unless powerbox_documents is set. The volume
+        must then hold a provisioned Documents tree within its limits: the
+        immutable tree marker enabled, and the grants and powerbox records each
+        exactly granted or revoked. Revocation does not affect integrity, and a
+        successful check conveys no authority. Nested files are named by
+        slash-joined paths; each directory is listed as 'path/' with value None."""
         owners = set()
         def claim(obj):
             self.geo.physical(obj)
@@ -291,13 +322,34 @@ class Volume:
         claim(1)
         attrs(self.meta(1))
         files = {}
-        for name, node in self.directory(1, claim).items():
-            attrs(node)
-            require(u32(node, 4) == 1 and u64(node, 16) <= self.geo.total * SECTOR, 'not a flat seed file')
-            data = bytearray(u64(node, 16))
-            for offset, part in self.contents(node, claim):
-                data[offset:offset + len(part)] = part
-            files[name.decode()] = bytes(data)
+        entries = size = 0
+        def walk(directory, path):
+            nonlocal entries, size
+            for name, node in self.directory(directory, claim).items():
+                attrs(node)
+                full = path + (name,)
+                if path:
+                    entries += 1
+                    require(valid_scope_name(name) and len(full) <= DOCUMENT_DEPTH and entries <= DOCUMENT_ENTRIES,
+                            f'document name, depth or entry limit: {name!r}')
+                if powerbox_documents and u32(node, 4) == 2 and (path or name == DOCUMENTS):
+                    files[b'/'.join(full).decode() + '/'] = None
+                    walk(u64(node, 8), full)
+                    continue
+                require(u32(node, 4) == 1 and u64(node, 16) <= self.geo.total * SECTOR, 'not a flat seed file')
+                if path:
+                    size += u64(node, 16)
+                    require(size <= DOCUMENT_BYTES, 'documents exceed the byte limit')
+                data = bytearray(u64(node, 16))
+                for offset, part in self.contents(node, claim):
+                    data[offset:offset + len(part)] = part
+                files[b'/'.join(full).decode()] = bytes(data)
+        walk(1, ())
+        if powerbox_documents:
+            require(DOCUMENTS.decode() + '/' in files and
+                    files.get(TREE_MARKER.decode()) == GRANTED and
+                    all(files.get(name.decode()) in (GRANTED, REVOKED) for name in (GRANTS, POWERBOX)),
+                    'not a provisioned Documents tree')
         maps = bytearray(self.geo.maps * 496)
         for obj in owners:
             maps[(obj - 1) // 8] |= 1 << ((obj - 1) % 8)

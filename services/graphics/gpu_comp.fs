@@ -165,8 +165,19 @@ type private RenderSession =
       mutable Leases: RenderLease[]
       mutable Serving: bool }
 
+// The clipboard of one output. Allows says whether the focused window in this slot
+// may open the chooser now.
+type private PasteSeat = { Chooser: PasteDesktop.State; mutable Allows: int -> bool }
+
+// Slot is the client's focused window, or -1. Client is None once the session ended.
+type private PasteAccess = { mutable Slot: int; mutable Client: Paste.Client option }
+
+type private PasteSession =
+    { Server: PasteWire.Server; Binding: PasteService.Binding; Access: PasteAccess }
+
 type private GpuServerClient =
-    { Port: GpuServerPort; Render: RenderSession option; mutable Sender: int; mutable Retired: bool }
+    { Port: GpuServerPort; Render: RenderSession option; Paste: PasteSession option
+      mutable Sender: int; mutable Retired: bool }
 
 let private gpuDropLease (lease: RenderLease) =
     bufRelease lease.LeaseImage
@@ -285,9 +296,49 @@ let private gpuRenderEvents (client: GpuServerClient) (events: ResizeArray<Event
         add (ReceiverClosed s.Replies) (fun _ -> gpuRenderClose s)
     | _ -> ()
 
+// Only the composer's name identifies the app, so a lane without one is refused. The
+// title of a marked lane may come from its guest: use the label, even if it is empty.
+let private gpuPasteSession (seat: PasteSeat) (port: GpuServerPort) : PasteSession option =
+    let access : PasteAccess = { Slot = -1; Client = None }
+    let name = match port.Marking with Some (struct (label, _)) -> label | None -> port.AppTitle
+    match gpuPasteServer port (fun () -> if access.Slot >= 0 then access.Client else None) with
+    | Some server when name <> "" ->
+        let binding = PasteDesktop.connect seat.Chooser name
+        let granted = PasteService.client binding
+        // Only a new request needs a quiet seat. Refusing a poll would cancel it.
+        access.Client <-
+            Some (Paste.makeClient
+                    (fun (sensitive: bool) (data: byte[]) -> Paste.offer granted sensitive data)
+                    (fun () -> if seat.Allows access.Slot then Paste.request granted else None)
+                    (fun () -> Paste.close granted))
+        Some { Server = server; Binding = binding; Access = access }
+    | Some server ->
+        PasteWire.close server
+        None
+    | None -> None
+
+// The window lost the focus: cancel its ticket and the prompt.
+let private gpuPasteLeave (chooser: PasteDesktop.State) (s: PasteSession) =
+    if s.Access.Slot >= 0 then
+        s.Access.Slot <- -1
+        PasteWire.invalidate s.Server
+        PasteDesktop.blur chooser
+
+let private gpuPasteClose (chooser: PasteDesktop.State) (s: PasteSession) =
+    gpuPasteLeave chooser s
+    if s.Access.Client.IsSome then
+        s.Access.Client <- None
+        PasteService.disconnect s.Binding
+        PasteWire.close s.Server
+
+let private gpuPasteEvents (client: GpuServerClient) (events: ResizeArray<Event>) =
+    match client.Paste with
+    | Some s when s.Access.Client.IsSome && not client.Retired -> PasteWire.addRequests s.Server events
+    | _ -> ()
+
 // A render channel which cannot be served is closed at once, so that its client
 // does not wait for it.
-let private gpuServerClient (renders: RenderSource option) (port: GpuServerPort) : GpuServerClient =
+let private gpuServerClient (seat: PasteSeat) (renders: RenderSource option) (port: GpuServerPort) : GpuServerClient =
     let retired = int64 port.Request = 0L
     let session =
         match renders with
@@ -297,7 +348,8 @@ let private gpuServerClient (renders: RenderSource option) (port: GpuServerPort)
         | _ ->
             gpuCloseRenderPort port
             None
-    { Port = port; Render = session; Sender = 0; Retired = retired }
+    { Port = port; Render = session; Paste = (if retired then None else gpuPasteSession seat port)
+      Sender = 0; Retired = retired }
 
 type private DeviceSeat(rx: RecvEndpoint) =
     interface GraphicsCaps.ISeat with
@@ -549,6 +601,8 @@ type private GpuSurfaceState = {
     Surfaces: KPtr
     Titles: string[]
     Clients: GpuServerClient[]
+    // Shared by the clients of this output only.
+    Paste: PasteDesktop.State
     // Composes layered nested frames. Granted by whoever started this output, a
     // physical one or a hosted desktop. No client can name it.
     SceneLane: Render.Port option
@@ -636,7 +690,7 @@ type private GpuSurfaceState = {
     Prism: PrismOutput
 }
 
-let private gpuSurfaceState surfaces clients console drawing applicationDesktop (parent: ParentSurface option) width height shell uiFonts desktop =
+let private gpuSurfaceState surfaces clients (paste: PasteDesktop.State) console drawing applicationDesktop (parent: ParentSurface option) width height shell uiFonts desktop =
     match parent with
     | Some p ->
         p.Dirty <- gpuDamageStorage surfaces
@@ -646,6 +700,7 @@ let private gpuSurfaceState surfaces clients console drawing applicationDesktop 
     { Surfaces = surfaces
       Titles = Array.create gpuSurfMax ""
       Clients = clients
+      Paste = paste
       SceneLane = None
       Drawing = drawing
       Parent = parent
@@ -1034,6 +1089,12 @@ let private gpuExecuteBox (state: GpuSurfaceState) boxes collect preserve bx by 
         let blit = (Option.get state.Overlay).Blit
         if collect then Slices.occludeOverlay state.Images state.Covered state.Width state.Height blit
         else Drawing.overlay state.Drawing blit bx by br bb
+    // The trusted chooser covers everything but the cursor. Like other rasters it
+    // needs a pass which can blend, or a reservation of its box for one.
+    if alpha || reserve then
+        match PasteDesktop.image state.Paste state.Width state.Height with
+        | Some (struct (x, y, pixels)) -> tile x y pixels
+        | None -> ()
     if cursor then tile state.PointerX state.PointerY state.Cursor
 
 let private gpuDrawBox (state: GpuSurfaceState) preserve bx by br bb =
@@ -1316,6 +1377,8 @@ let private gpuSurfFlushDirty (state: GpuSurfaceState) =
         | None ->
             p.SceneSubmitted <- (match scene with Some frame -> frame.SceneShow | None -> 0L)
             FrameClient.notify state.Desktop (int64 now) FrameWire.Submitted |> ignore
+            // Painting skipped for a changed look may have been the chooser's.
+            if not state.LookDamage then PasteDesktop.submitted state.Paste
             gpuPrismSent state
             gpuRegionClear p.Dirty
         | Some event ->
@@ -1323,6 +1386,9 @@ let private gpuSurfFlushDirty (state: GpuSurfaceState) =
             p.Blocked <- event
     | DrawWire.PresentDisplay, None when dirty ->
         if gpuPresentDisplay state then
+            if not state.LookDamage then
+                PasteDesktop.submitted state.Paste
+                PasteDesktop.replied state.Paste true
             let elapsed = int64 (nowUs () - now)
             displayLastUs <- elapsed
             displayMaxUs <- max displayMaxUs elapsed
@@ -1699,8 +1765,23 @@ let private gpuFlushConfigure (state: GpuSurfaceState) sid =
         p.ConfigHeld <- p.ConfigHeld &&& ~~~bit
         if gpuConfigPending state sid then gpuEventControl state sid
 
+// Every transition revokes the clipboard first, even one back to the same window.
+// Then only the client which owns the focused surface gets it.
+let private gpuPasteFocus (state: GpuSurfaceState) sid active =
+    for client in state.Clients do Option.iter (gpuPasteLeave state.Paste) client.Paste
+    let owner = if active then gpuSurfGet state sid 7 else 0
+    if owner > 0 then
+        let client = state.Clients.[owner - 1]
+        match client.Paste with
+        | Some s when not client.Retired && s.Access.Client.IsSome && not (PasteWire.closed s.Server) ->
+            PasteWire.invalidate s.Server
+            PasteDesktop.focus state.Paste s.Binding sid
+            s.Access.Slot <- sid
+        | _ -> ()
+
 let private gpuQueueFocus state sid focused =
     let active = focused && (match state.Parent with None -> true | Some p -> p.Focused)
+    gpuPasteFocus state sid active
     // Any focus transition ends capture, including one caused by the parent.
     state.Relative <- RelativePointer.revoke state.Relative
     // Either way the previous input session is over.
@@ -1907,7 +1988,8 @@ let private gpuWindowContent (state: GpuSurfaceState) sid = gpuContentAt state s
 let private gpuCursorRefresh (state: GpuSurfaceState) () =
     if state.PointerOn then
         let hidden =
-            if RelativePointer.active state.Relative then true
+            if PasteDesktop.active state.Paste then false
+            elif RelativePointer.active state.Relative then true
             else
                 let s = if state.GrabSid >= 0 then state.GrabSid else gpuWindowHit state state.PointerX state.PointerY
                 s >= 0 && (state.GrabSid >= 0 || gpuWindowContent state s) &&
@@ -1915,6 +1997,33 @@ let private gpuCursorRefresh (state: GpuSurfaceState) () =
         if state.PointerHidden <> hidden then
             state.PointerHidden <- hidden
             gpuSurfComposeBox state state.PointerX state.PointerY (state.PointerX + state.Cursor.W) (state.PointerY + state.Cursor.H)
+
+// Repaint all of the desktop when the chooser opens, changes or closes. That also
+// absorbs partial damage, so no frame shows only a part of the change.
+let private gpuPasteRefresh (state: GpuSurfaceState) =
+    if PasteDesktop.refresh state.Paste then
+        Server.request state.Desktop
+        gpuCursorRefresh state ()
+
+// The chooser follows every key of the seat, also while it is closed: a release
+// belongs to whoever got the press.
+let private gpuPasteKey (state: GpuSurfaceState) code value mods =
+    let consumed = PasteDesktop.key state.Paste code value mods
+    if consumed then gpuPasteRefresh state
+    consumed
+
+// Once per wake, before damage is judged: expiry, and lanes which have closed.
+// True if there were any, so that their events must be withdrawn.
+let private gpuPasteWork (state: GpuSurfaceState) =
+    let mutable ended = false
+    for client in state.Clients do
+        match client.Paste with
+        | Some s when s.Access.Client.IsSome && PasteWire.closed s.Server ->
+            gpuPasteClose state.Paste s
+            ended <- true
+        | _ -> ()
+    gpuPasteRefresh state
+    ended
 
 // An idle desktop reads no clock here. A lapsed lease ends before the input
 // that found it is routed, so that input reaches the desktop as usual.
@@ -2757,7 +2866,9 @@ let private gpuPointerApply (state: GpuSurfaceState) (source: GpuInputSource) st
         if redrawOld then gpuSurfComposeBox state ox oy (ox + state.Cursor.W) (oy + state.Cursor.H)
         if not state.PointerHidden then
             gpuSurfComposeBox state state.PointerX state.PointerY (state.PointerX + state.Cursor.W) (state.PointerY + state.Cursor.H)
-        let hovers = s < 0 && state.GrabSid < 0 && not (gpuTouchHeld state)
+        // Under the chooser the cursor moves, but nothing is hovered or focused.
+        let modal = PasteDesktop.active state.Paste
+        let hovers = s < 0 && state.GrabSid < 0 && not modal && not (gpuTouchHeld state)
         match state.Layer with
         | Some layer when hovers -> Shell.panelMove layer state.PointerX state.PointerY
         | None when hovers ->
@@ -2767,7 +2878,7 @@ let private gpuPointerApply (state: GpuSurfaceState) (source: GpuInputSource) st
                     gpuComposeOverlay state ov
             | None -> ()
         | _ -> ()
-        if s < 0 then gpuPointerDeliver state stamp (first || ox <> state.PointerX || oy <> state.PointerY)
+        if s < 0 && not modal then gpuPointerDeliver state stamp (first || ox <> state.PointerX || oy <> state.PointerY)
 
 let private gpuSwitch state ws move =
     let current = WM.focused state.Desktop
@@ -2937,8 +3048,22 @@ let private gpuWindowButton (state: GpuSurfaceState) lane button down stamp =
                 elif down = 0 then gpuWindowFocus state -1
         gpuCursorRefresh state ()
 
+// A button of the pointer, which the chooser sees first. It takes other buttons only
+// while it is open, but never the release of a press which a window has seen.
+let private gpuPointerButton (state: GpuSurfaceState) lane button down stamp =
+    let chooser = state.Paste
+    let held = button >= 0 && button < 5 && (state.Buttons &&& (1 <<< button)) <> 0
+    let consumed =
+        if button = 0 then PasteDesktop.pointer chooser state.PointerX state.PointerY (down = 1)
+        else PasteDesktop.active chooser && (down = 1 || not held)
+    if consumed then
+        gpuNoteInput state stamp
+        gpuPasteRefresh state
+    else gpuWindowButton state lane button down stamp
+
 let private gpuScroll (state: GpuSurfaceState) wheel horizontal stamp =
     match state.Layer with
+    | _ when PasteDesktop.active state.Paste -> ()
     | Some layer when state.GrabSid < 0 && shellCaptures state state.PointerY ->
         Shell.panelScroll layer state.PointerX state.PointerY (-wheel) |> ignore
     | _ ->
@@ -2952,7 +3077,10 @@ let private gpuScroll (state: GpuSurfaceState) wheel horizontal stamp =
 let private gpuRelativeButton (state: GpuSurfaceState) button down stamp =
     gpuNoteInput state stamp
     let sid = state.Relative.Slot
-    if button = 0 then state.PanelLane <- -1
+    if button = 0 then
+        state.PanelLane <- -1
+        // Capture excludes the chooser, which only has to know who got this press.
+        PasteDesktop.pointer state.Paste state.PointerX state.PointerY (down = 1) |> ignore
     if button >= 0 && button < 5 then
         let mask = 1 <<< button
         if down = 1 || (state.Buttons &&& mask) <> 0 then
@@ -3003,6 +3131,21 @@ let private gpuRelativeInput (state: GpuSurfaceState) (source: GpuInputSource) k
 let private gpuTouchBusy (state: GpuSurfaceState) =
     state.GrabSid >= 0 || state.DragSid >= 0 || state.Buttons <> 0 || state.PanelLane >= 0 ||
     gpuTouchHeld state || gpuRelativeCaptured state
+
+// May the client focused in this slot open the chooser? Not during a press, drag,
+// touch or capture, nor over an input method's candidates or an open menu. This runs
+// inside a service event, so it only looks.
+let private gpuPasteAllows (state: GpuSurfaceState) sid =
+    let mutable touched = gpuTouchHeld state
+    for i = 0 to TouchSeat.Capacity - 1 do
+        if TouchSeat.onSurface state.Touch i sid then touched <- true
+    // A contact which holds any frame is a drag, though it is never primary.
+    for other = 0 to gpuSurfMax - 1 do
+        if TouchSeat.chrome state.Touch other >= 0 then touched <- true
+    sid >= 0 && sid = WM.focused state.Desktop && gpuVisible state sid && gpuFocusReady state sid &&
+    (match state.Parent with Some p -> p.Focused | None -> true) &&
+    not touched && state.GrabSid < 0 && state.DragSid < 0 && state.Buttons = 0 && state.PanelLane < 0 &&
+    not (RelativePointer.active state.Relative) && state.Candidate.IsNone && state.PopupBottom = 0
 
 // Measure a contact from this point and the window's box where it is seen, which during
 // a glide is not yet its logical origin. A resized axis also takes the extent which is
@@ -3206,7 +3349,9 @@ let private gpuTouchInput (state: GpuSurfaceState) lane device slot phase px py 
     let y = gpuClamp py 0 (state.Height - 1)
     if phase = TouchSeat.Down then
         // A second DOWN without an UP neither retargets nor presses again.
-        if index < 0 && x = px && y = py then gpuTouchDown state lane device slot x y stamp
+        // Nor does a new contact reach what the chooser covers, be it content or a frame.
+        if index < 0 && x = px && y = py && not (PasteDesktop.active state.Paste) then
+            gpuTouchDown state lane device slot x y stamp
     elif index >= 0 && (TouchSeat.contact state.Touch index).Kind = TouchSeat.Chrome then
         if phase = TouchSeat.Move || TouchSeat.ends phase then gpuTouchChrome state index x y phase stamp
     elif index >= 0 then
@@ -3620,6 +3765,7 @@ let private gpuReap (state: GpuSurfaceState) slot disconnected =
     let client = state.Clients.[slot]
     let port = client.Port
     client.Retired <- true
+    Option.iter (gpuPasteClose state.Paste) client.Paste
     gpuCliDropSurfaces state (slot + 1)
     Option.iter gpuRenderClose client.Render
     gpuCloseServerPort port
@@ -3703,7 +3849,8 @@ let private gpuRelativePointer (state: GpuSurfaceState) owner token serial opera
                 (gpuSurfGet state sid gpuSurfFlags &&& COMP_F_NO_FOCUS) = 0
             if operation = RelativePointer.Acquire then
                 let allowed =
-                    eligible && not (gpuConfigPending state sid) && state.DragSid < 0 && not (gpuTouchHeld state) &&
+                    eligible && not (PasteDesktop.active state.Paste) &&
+                    not (gpuConfigPending state sid) && state.DragSid < 0 && not (gpuTouchHeld state) &&
                     TouchSeat.chrome state.Touch sid < 0 && (state.GrabSid < 0 || state.GrabSid = sid) &&
                     state.PopupBottom = 0 && not (shellCaptures state state.PointerY)
                 let struct (next, rc) =
@@ -3941,6 +4088,7 @@ let private gpuDisplayResized (state: GpuSurfaceState) w h top store =
     state.Width <- w
     state.Height <- h
     state.Relative <- RelativePointer.revoke state.Relative
+    PasteDesktop.resize state.Paste
     Slices.forget state.Covered
     gpuWallpaper state |> ignore
     match state.Overlay with
@@ -4159,6 +4307,10 @@ let private gpuShortcut (state: GpuSurfaceState) code value mods =
 let private gpuNestedDesktop (state: GpuSurfaceState) sid =
     sid >= 0 && gpuSurfGet state sid gpuSurfFlags &&& COMP_F_NESTED_SEAT <> 0
 
+// A press of Alt+Tab. The desktop comes before the chooser here, which ends with the
+// change of focus. If the desktop does not switch, the chooser takes the key.
+let private gpuCycleKey code value mods = value = 1 && code = 15 && mods &&& 0x44 <> 0
+
 // One physical key from the parent of this nested desktop.
 let private gpuParentKey (state: GpuSurfaceState) code value stamp mods =
     let shell = state.Prism.On && (state.Layer.IsSome || state.OverlayKeys)
@@ -4166,9 +4318,13 @@ let private gpuParentKey (state: GpuSurfaceState) code value stamp mods =
     match SourceSeat.route state.InputSeat code value mods shell nested with
     | SourceSeat.Cycle -> gpuChangeSource state (SourceSeat.next state.InputSeat)
     | SourceSeat.Drop -> ()
-    | SourceSeat.Nested -> gpuForwardKey state code value stamp mods
+    | SourceSeat.Nested ->
+        if not (gpuPasteKey state code value mods) then gpuForwardKey state code value stamp mods
     | SourceSeat.Pass ->
-        if not (gpuShortcut state code value mods) then gpuForwardKey state code value stamp mods
+        let used =
+            if gpuCycleKey code value mods then gpuShortcut state code value mods || gpuPasteKey state code value mods
+            else gpuPasteKey state code value mods || gpuShortcut state code value mods
+        if not used then gpuForwardKey state code value stamp mods
 
 // The same shortcuts on a physical output, for a window which it frames itself.
 // Desktop Home, nested compositors, fullscreen and capturing windows get their
@@ -4211,19 +4367,28 @@ let private gpuWindowKey (state: GpuSurfaceState) (source: GpuInputSource) heade
     let tracked = usage >= 0 && usage < source.Taken.Length
     let taken = tracked && value <> 1 && source.Taken.[usage]
     if tracked && (value = 0 || value = 1) then source.Taken.[usage] <- false
+    let code = inputEvdevKey usage
+    let mods = SeatWire.modifiers reply
+    let action = SeatWire.action reply
     let shortcut () =
-        let used = tracked && value = 1 && gpuPhysicalShortcut state (inputEvdevKey usage) (SeatWire.modifiers reply)
+        let used = tracked && value = 1 && gpuPhysicalShortcut state code mods
         if used then source.Taken.[usage] <- true
         used
-    match SeatWire.action reply with
-    | _ when taken -> ()
+    // The seat's own shortcuts work over the chooser. It sees every other key, even one
+    // already taken or bound for the console, so that no release is lost or leaked.
+    let cycles = gpuCycleKey code value mods
+    let system =
+        cycles || action = SeatWire.Unfocus || action = SeatWire.Fullscreen || action = SeatWire.CycleSource
+    let chosen = not system && gpuPasteKey state code value mods
+    match action with
+    | _ when taken || chosen -> ()
     | SeatWire.Console -> inputSendAt state.ConsoleOutput header value (stamp * 1L<tsc>)
     | SeatWire.Unfocus -> gpuWindowFocus state -1
     | SeatWire.Fullscreen -> gpuWindowFullscreen state sid
     | SeatWire.CycleSource -> gpuChangeSource state (SourceSeat.next state.InputSeat)
     | SeatWire.Forward ->
-        if not (shortcut ()) then
-            gpuForwardKey state (inputEvdevKey usage) value stamp (SeatWire.modifiers reply)
+        if not (shortcut ()) && not (cycles && gpuPasteKey state code value mods) then
+            gpuForwardKey state code value stamp mods
     | _ -> if sid < 0 then shortcut () |> ignore
 
 let private gpuDesktopInput (state: GpuSurfaceState) (source: GpuInputSource) header value stamp =
@@ -4255,7 +4420,7 @@ let private gpuDesktopInput (state: GpuSurfaceState) (source: GpuInputSource) he
         gpuCursorRefresh state ()
     elif kind = INPUT_BTN then
         gpuPointerApply state source stamp
-        gpuWindowButton state source.Index code (if value = 0 then 0 else 1) stamp
+        gpuPointerButton state source.Index code (if value = 0 then 0 else 1) stamp
     elif kind = INPUT_REL && (code = 6 || code = 8) then
         gpuPointerApply state source stamp
         // Native REL_WHEEL is opposite to the compositor convention.
@@ -4331,7 +4496,7 @@ let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) (source: 
             elif gpuTypedMsg data length COMP_EV_BUTTON_SIZE COMP_EV_BUTTON_HDR then
                 let q = kStruct<CompEvButton> data
                 if source.Pending then gpuPointerApply state source q.Tsc
-                gpuWindowButton state source.Index (q.Code - 0x110) q.Value q.Tsc
+                gpuPointerButton state source.Index (q.Code - 0x110) q.Value q.Tsc
             elif gpuTypedMsg data length COMP_EV_AXIS_SIZE COMP_EV_AXIS_HDR then
                 let q = kStruct<CompEvAxis> data
                 if source.Pending then gpuPointerApply state source q.Tsc
@@ -4473,6 +4638,11 @@ let private gpuWaitLoop (state: GpuSurfaceState) input ready consoleReady (captu
     // Until the parent is ready its reply or the plan's delay wakes the loop;
     // a passed motion deadline would spin.
     let due = if state.Prism.Moving <> 0 && gpuPrismReady state now then deadlineEarliest due state.Prism.NextFrame else due
+    // Requests, approvals and clipboard contents expire without any event, even with the
+    // chooser closed. The work step of each wake looks. An empty clipboard needs no wake.
+    let due =
+        if PasteDesktop.hasExpiry state.Paste then deadlineEarliest due (deadlineAtUs (now + 250000L<us>))
+        else due
     // A held CONFIGURE is due even while the parent blocks motion. The work step
     // of that wake ends the hold, so a passed deadline cannot spin.
     let mutable due = due
@@ -4521,6 +4691,7 @@ let private gpuParentReply (state: GpuSurfaceState) (p: ParentSurface) (started:
     p.SceneAccepted <- (if event = FrameWire.Accepted then p.SceneSubmitted else 0L)
     p.SceneSubmitted <- 0L
     gpuPrismReplied state (event = FrameWire.Accepted)
+    PasteDesktop.replied state.Paste (event = FrameWire.Accepted)
     state.MaxPresentUs <- max state.MaxPresentUs (FrameClient.latency reply)
     match int reply with
     | FrameWire.Redamage -> parentMarkDirty p 0 0 state.Width state.Height
@@ -4604,7 +4775,10 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
                 | Some factory -> Some { Factory = factory; LastKey = 0 }
                 | None -> None
             | None -> None
-        let clients = Array.map (fun port -> gpuServerClient renders port) ports
+        // Requests are refused until the desktop exists.
+        let paste : PasteSeat =
+            { Chooser = PasteDesktop.create (fun () -> int64 (nowUs ()) / 1000L); Allows = (fun _ -> false) }
+        let clients = Array.map (fun port -> gpuServerClient paste renders port) ports
         let struct (drawing, capturePorts, inputs, console, renderer, audio, parent, physical, scene) =
             match display with
             | Scanout (device, capture, seat, keys, gt, sound, lane) ->
@@ -4612,9 +4786,10 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
                 struct (target, capture, seat, keys, gt, Some sound, None, Some device, lane)
             | Hosted p ->
                 struct (Drawing.surface p.Pixels width, None, [p.Events], 0L<sendendpoint>, None, None, Some p, None, p.RenderLane)
-        let state0 = gpuSurfaceState surfaces clients console drawing applicationDesktop parent width height shell uiFonts desktop
+        let state0 = gpuSurfaceState surfaces clients paste.Chooser console drawing applicationDesktop parent width height shell uiFonts desktop
         let overlayKeys = overlay.IsSome && shell.IsNone && parent.IsSome
         let state = { state0 with Overlay = overlay; OverlayKeys = overlayKeys; Display = physical; SceneLane = scene }
+        paste.Allows <- gpuPasteAllows state
         let notify = Theme.onChanged
         Theme.onChanged <- (fun theme ->
             notify theme
@@ -4630,7 +4805,7 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
             for slot = 0 to initial.Length - 1 do
                 match initial.[slot] with
                 | Some bootPort when slot < clients.Length && clients.[slot].Retired ->
-                    clients.[slot] <- gpuServerClient renders bootPort
+                    clients.[slot] <- gpuServerClient paste renders bootPort
                 | Some bootPort -> gpuCloseServerPort bootPort
                 | None -> ()
         | _ -> ()
@@ -4665,21 +4840,25 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
                 | Some (ev, attach) -> [| ev, (fun _ -> gpuWithoutDesktop attach) |]
                 | None -> [||]
             | _ -> [||]
-        // Launcher services follow the fixed set, then the render channels of the
-        // current clients. Only these are ever renumbered.
+        // Launcher services follow the fixed set, then the render and clipboard channels
+        // of the current clients. Only these are ever renumbered.
         let serviceIndex = overlayIndex + wakes.Length
-        let addServices =
-            let own = match shell with Some app -> app.AddServices | None -> None
-            if renders.IsNone then own
-            else
-                Some (fun (services: ResizeArray<Event>) ->
-                    match own with
-                    | Some add -> add services
-                    | None -> ()
-                    for client in clients do gpuRenderEvents client services)
-        let mutable servicesChanged = addServices.IsSome
+        let own = match shell with Some app -> app.AddServices | None -> None
+        // Without these, only a client with a clipboard changes the services.
+        let managed = own.IsSome || renders.IsSome
+        let addServices (services: ResizeArray<Event>) =
+            match own with
+            | Some add -> add services
+            | None -> ()
+            for client in clients do
+                gpuRenderEvents client services
+                gpuPasteEvents client services
+        let mutable servicesChanged = managed
+        for client in clients do
+            if client.Paste.IsSome then servicesChanged <- true
+        let serviceSlots = if servicesChanged then gpuServiceSlots else 0
         let mutable events =
-            Array.init (serviceIndex + (if addServices.IsSome then gpuServiceSlots else 0)) (fun i ->
+            Array.init (serviceIndex + serviceSlots) (fun i ->
                 if i >= serviceIndex then Never
                 elif i < clientCount then
                     let client = clients.[i]
@@ -4723,9 +4902,7 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
                 if servicesChanged then
                     servicesChanged <- false
                     let services = ResizeArray<Event>()
-                    match addServices with
-                    | Some add -> add services
-                    | None -> ()
+                    addServices services
                     // Withdraw the old subscriptions before replacing them.
                     sourcesClose ready
                     let missing = serviceIndex + services.Count - events.Length
@@ -4745,6 +4922,7 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
                 actions <- WM.invoke desktop (Loop.wake input.Source word (word = ENDPOINT_CLOSED) due)
             | Loop.PlanWork ->
                 gpuPrismWork state
+                if gpuPasteWork state then servicesChanged <- true
                 let mutable facts =
                     match parent with
                     | Some p when not p.Open -> Loop.Closing
@@ -4782,6 +4960,10 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
                     gpuSurfSet state sid gpuSurfDelivery 0
                     // Nobody reads this lane any more.
                     TouchSeat.drop state.Touch sid
+                    for client in clients do
+                        match client.Paste with
+                        | Some s when s.Access.Slot = sid -> gpuPasteLeave state.Paste s
+                        | _ -> ()
                 else
                     gpuEventControl state sid
                     gpuTouchRetry state sid
@@ -4794,7 +4976,8 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
                 let client = clients.[i]
                 gpuReap state i (msg = ENDPOINT_CLOSED)
                 events.[i] <- Never
-                if client.Render.IsSome || client.Port.RenderApp.IsSome then servicesChanged <- addServices.IsSome
+                if client.Paste.IsSome || (managed && (client.Render.IsSome || client.Port.RenderApp.IsSome)) then
+                    servicesChanged <- true
             | Loop.Drain when i >= clientCount && i < captureIndex ->
                 let budget = int actions &&& 255
                 actions <- actions >>> 8
@@ -4842,7 +5025,7 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
                     match launch, shell, state.PendingAttach with
                     | true, Some app, _ when app.Pending >= 0 ->
                         // Even a failed launch may have changed the services.
-                        servicesChanged <- addServices.IsSome
+                        if managed then servicesChanged <- true
                         gpuLaunch state app
                     | false, _, Some incoming ->
                         state.PendingAttach <- None
@@ -4850,8 +5033,8 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
                     | _ -> failwith "missing compositor client grant"
                 match port with
                 | Some p ->
-                    clients.[slot] <- gpuServerClient renders p
-                    if clients.[slot].Render.IsSome then servicesChanged <- true
+                    clients.[slot] <- gpuServerClient paste renders p
+                    if clients.[slot].Render.IsSome || clients.[slot].Paste.IsSome then servicesChanged <- true
                     events.[slot] <- gpuRecv input slot (endpointRecvEvent p.Request)
                 | None -> ()
             // A pending service rebuild registers every source anyway.
@@ -4863,6 +5046,7 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
             | _ -> failwith "invalid compositor action"
         Theme.onChanged <- notify
         sourcesClose ready
+        PasteDesktop.shutdown paste.Chooser
         Option.iter gpuCloseServerPort state.PendingAttach
         for i = 0 to clients.Length - 1 do
             if not clients.[i].Retired then gpuReap state i false

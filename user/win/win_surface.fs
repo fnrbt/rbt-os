@@ -11,6 +11,10 @@ let private pagesFor w h = pagesOf (w * h * 4<bytes>)
 let grantBase : UserVa = umUserWindowBase + 0x2000000L<userva>
 let grantPages = pagesFor maxWidth maxHeight
 
+// The private clipboard mailbox of an opted-in launch, mapped on first use.
+let clipboardBase : UserVa = umUserWindowBase + 0x2600000L<userva>
+let clipboardPages = pagesOf 65536<bytes>
+
 type private PixelGrant = { Token: int; Frames: KPtr[] }
 
 let private copyGrant (grant: PixelGrant) offset target length =
@@ -39,10 +43,20 @@ type private SurfaceEventKind =
 type private SurfaceEvent =
     { Kind: SurfaceEventKind; X: int; Y: int; Code: int; Value: int; Mods: int; Stamp: int64<tsc> }
 
+// Exists only if the compositor granted this launch a paste channel. The
+// graphics client owns that channel, so closing the client revokes it.
+type private Clipboard =
+    { PasteClient: Paste.Client
+      Live: unit -> bool
+      MapMailbox: unit -> bool
+      ReadMailbox: int -> int
+      WriteMailbox: int -> int -> unit }
+
 // The endpoint translator has no compositor handles. An offscreen consumer
 // can exercise the same record decoder and page reader without compositor IPC.
 type private Surface =
-    { OpenWindow: int -> int -> bool -> bool
+    { Clipboard: Clipboard option
+      OpenWindow: int -> int -> bool -> bool
       Present: PixelGrant -> int64
       Render: PixelGrant -> int -> int64
       ReadEvent: unit -> SurfaceEvent
@@ -237,12 +251,26 @@ module private CompositorSurface =
                     msgRelease m
                     if e.Kind = SurfaceEventKind.Configure then configure s e else e
 
-    let create port renderer =
+    // Without a paste channel the mailbox grant is never even created.
+    let private clipboard client (mailbox: unit -> struct (KPtr[] * (int -> bool))) =
+        match gpuPaste client with
+        | None -> None
+        | Some channel ->
+            let struct (frames, ensure) = mailbox ()
+            let page = int pageBytes
+            Some { PasteClient = channel
+                   Live = (fun () -> gpuClientAvailable client)
+                   MapMailbox = (fun () -> ensure clipboardPages)
+                   ReadMailbox = (fun offset -> kRd8 frames.[offset / page] ((offset % page) * 1<bytes>))
+                   WriteMailbox = (fun offset value -> kWr8 frames.[offset / page] ((offset % page) * 1<bytes>) value) }
+
+    let create port renderer mailbox =
         let client = gpuOpen port
         let s =
             { Client = client; Events = gpuFrameEvents client; Sid = -1; Serial = 0
               ViewW = 0; ViewH = 0 }
-        { OpenWindow = openWindow s; Present = present s; Render = render s renderer
+        { Clipboard = clipboard client mailbox
+          OpenWindow = openWindow s; Present = present s; Render = render s renderer
           ReadEvent = (fun () -> readEvent s); DestroyWindow = (fun () -> destroyWindow s)
           Ready = Readable s.Events
           Dispose = (fun () -> dispose s) }
@@ -300,6 +328,8 @@ type State = private {
     // Command bytes granted by WinReserveGpu since this window opened.
     mutable Reserved: int
     Keys: int[]; mutable Focused: bool; mutable AltMenuTap: bool
+    // The host consumed the current V press as a paste; the guest never saw it.
+    mutable PasteHeld: bool
     mutable MouseX: int; mutable MouseY: int; mutable Buttons: int
     mutable ClickButton: int; mutable ClickX: int; mutable ClickY: int; mutable ClickAt: int64<tsc> }
 
@@ -308,10 +338,12 @@ let private withSurface surface token frames ensure =
       EnsurePages = ensure; Width = 0; Height = 0; Reserved = 0
       Open = false; Retired = false; Paint = false
       Keys = Array.zeroCreate (194 / 32 + 1); Focused = false; AltMenuTap = false
+      PasteHeld = false
       MouseX = -1; MouseY = -1; Buttons = 0
       ClickButton = 0; ClickX = 0; ClickY = 0; ClickAt = 0L<tsc> }
 
-let create (port: GpuPort) renderer token frames ensure = withSurface (CompositorSurface.create port renderer) token frames ensure
+let create (port: GpuPort) renderer token frames ensure mailbox =
+    withSurface (CompositorSurface.create port renderer mailbox) token frames ensure
 
 let retire state =
     if not state.Retired then
@@ -322,6 +354,7 @@ let retire state =
 let private resetInput state =
     state.Focused <- false
     state.AltMenuTap <- false
+    state.PasteHeld <- false
     state.MouseX <- -1
     state.MouseY <- -1
     state.Buttons <- 0
@@ -370,9 +403,35 @@ let private buttonMessage state (e: SurfaceEvent) =
             state.ClickAt <- e.Stamp
             mouseMessage state down
 
+// True if this V event belongs to a host paste: a fresh Ctrl+V press without
+// Shift, Alt or Meta, or its repeats and release, even if Ctrl came up first.
+let private pasteStroke state vk (e: SurfaceEvent) =
+    if vk <> 0x56 || Option.isNone state.Surface.Clipboard then false
+    elif e.Value = 1 then
+        let held = (state.Keys.[e.Code >>> 5] &&& (1 <<< (e.Code &&& 31))) <> 0
+        state.PasteHeld <- not held && (e.Mods &&& 0x11) <> 0 && (e.Mods &&& 0xEE) = 0
+        state.PasteHeld
+    else
+        let consumed = state.PasteHeld
+        if e.Value = 0 then state.PasteHeld <- false
+        consumed
+
+// WM_PASTE once the trusted chooser delivers, otherwise 0: a cancelled or
+// failed paste is consumed and never reaches the guest as a key.
+let private paste state =
+    match state.Surface.Clipboard with
+    | None -> 0L
+    | Some board ->
+        let deadline = deadlineInMs 60000L<ms>
+        let wait () =
+            syncUntil Never (deadlineInMs 20L<ms>) |> ignore
+            board.Live () && not (deadlinePassed deadline)
+        WinClipboard.paste board.PasteClient board.MapMailbox board.WriteMailbox wait
+
 let private keyMessage state (e: SurfaceEvent) =
     let struct (vk, scan) = winKey e.Code
     if vk = 0 then 0L
+    elif pasteStroke state vk e then (if e.Value = 1 then paste state else 0L)
     else
         let word = e.Code >>> 5
         let bit = 1 <<< (e.Code &&& 31)
@@ -461,6 +520,12 @@ let private dispatch state op hwnd a b c d e reserved : int64 =
         if a <> state.Grant.Token || b <> 0 || c <> int (stride * state.Height) ||
            d <> int stride || e <> COMP_FMT_XRGB8888 then -1L
         else state.Surface.Present state.Grant
+    elif op = 9 || op = 10 then
+        // Map the mailbox or offer from it. No request can ask for a paste.
+        match state.Surface.Clipboard with
+        | Some board when state.Focused && board.Live () ->
+            WinClipboard.dispatch board.PasteClient board.MapMailbox board.ReadMailbox op a b c d e reserved
+        | _ -> -1L
     elif b <> 0 || c <> 0 || d <> 0 || e <> 0 then -1L
     elif op = 4 && a >= -1 then
         let deadline = if a < 0 then deadlineNever else deadlineInMs (int64 a * 1L<ms>)
@@ -474,6 +539,7 @@ let private dispatch state op hwnd a b c d e reserved : int64 =
         let closed = state.Surface.DestroyWindow ()
         state.Open <- false
         state.Reserved <- 0
+        resetInput state
         if closed then
             putS "[WIN] closed hwnd=1\n"
             1L
@@ -535,7 +601,8 @@ let checkOffscreen () =
                 if n = 0 then event SurfaceEventKind.Empty
                 else decodeEvent sid payload n
             let target viewW viewH display readEvent =
-                { OpenWindow = (fun w h _ -> w = viewW && h = viewH)
+                { Clipboard = None
+                  OpenWindow = (fun w h _ -> w = viewW && h = viewH)
                   Present = (fun grant ->
                       copyGrant grant across page 8<bytes>
                       copyGrant grant (grantSize - 4<bytes>) (kAdd page 8<bytes>) 4<bytes>

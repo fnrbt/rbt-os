@@ -20,6 +20,17 @@ let FS_ABSENT = 2
 let FS_RENAME = 18
 let FS_TRUNCATE = 19
 let FS_SYNC = 20
+// Document frames, root mount only. Each hop reuses this message as its reply:
+// [op, mount, handle, length, lane, sender] -> [status, length, handle, ...].
+// The client's sender word can only disown a stale request. VFS stamps both
+// identity words before forwarding.
+let FS_DOCUMENTS = 21
+let fsDocumentsBytes = 24
+// Lanes are logical client numbers, not VFS slot indices: 0..18 are ordinary
+// connections and 19..21 may carry nothing but document frames.
+let fsOrdinaryLanes = 19
+let fsDelegatedLanes = 3
+let fsDocumentLanes = fsOrdinaryLanes + fsDelegatedLanes
 // IPC length field, not a limit on files or on disk geometry.
 let jfsPutLimit = FS_HANDLE_MODE - 1
 
@@ -55,6 +66,61 @@ let fsSendReadReply (ring: int) (h: int) (n: int) =
             msgWriteI32 resp 8 0
             fsSendReply ring resp
         elif sent < 0 then msgRelease resp
+
+// As fsTrySendBufMsg, but only to `reader`. If the ring is rebound after the
+// check, the grant still names `reader`, so the new process cannot take it.
+let fsTrySendBufTo (ring: int) (reader: int) (msg: int) (h: int) =
+    if reader <= 0 || ringReaderSerial ring <> reader || bufGiveTo h reader <> 1 then 0
+    elif ringTryWriteWake ring msg = 1 then 1
+    else
+        bufReclaim h reader
+        -1
+
+// A reply, or a value <= 0 once `peer` has exited without sending one.
+let rec fsAwaitReply (ring: int) (peer: int) : int =
+    let r = syncUntil (Recv ring) (deadlineInMs 1000L<ms>)
+    if r <> NOT_READY then r
+    elif procSerialAlive peer = 1 then fsAwaitReply ring peer
+    else trySync (Recv ring) // it may have replied just before exiting
+
+// Fill a held buf from its start and set its length. The caller keeps h.
+let fsBufWrite (h: int) (bytes: byte[]) : bool =
+    let n = bytes.Length
+    if n > bufCap h then false
+    else
+        let mutable off = 0
+        let mutable ok = true
+        if n > 0 && bufIsContig h = 1 then
+            let dst = bufAtPtr h 0 n
+            if kIsNull dst then ok <- false
+            else
+                Rt.bytesCopyIn bytes dst
+                off <- n
+        while ok && off < n do
+            let span = min (n - off) (bufSpan h off)
+            let dst = if span <= 0 then kptrNull else bufAtPtr h off span
+            if kIsNull dst then ok <- false
+            else
+                kCopyArrayBytes dst bytes off span
+                off <- off + span
+        if ok then bufSetLen h n
+        ok
+
+// Copy the first n bytes of a held buf. The caller keeps h.
+let fsBufRead (h: int) (n: int) : byte[] option =
+    if n < 0 || n > bufLen h then None
+    else
+        let bytes = Array.zeroCreate<byte> n
+        let mutable off = 0
+        let mutable ok = true
+        while ok && off < n do
+            let span = min (n - off) (bufSpan h off)
+            let src = if span <= 0 then kptrNull else bufAtPtr h off span
+            if kIsNull src then ok <- false
+            else
+                for i = 0 to span - 1 do bytes.[off + i] <- byte (kRd8 src (i * 1<bytes>))
+                off <- off + span
+        if ok then Some bytes else None
 
 let private ioResult status : Result<unit, BlockClient.BlockError> =
     if status = 0 then Ok ()
@@ -135,6 +201,23 @@ let private idOrZero (r: Result<int64, Jfs2.ErrorCode>) =
     | Ok id -> id
     | Error _ -> 0L
 
+let private nameIs (name: byte[]) (text: string) =
+    let mutable same = name.Length = int (strByteLen text)
+    let mutable i = 0
+    while same && i < name.Length do
+        same <- int name.[i] = strByteAt text i
+        i <- i + 1
+    same
+
+// Only offline provisioning grants document authority. A root PUT never
+// touches the tree marker, and may only leave a powerbox token disabled.
+// The caller holds the sole reference to h.
+let private rootPutAllowed (name: byte[]) (h: int) =
+    if nameIs name "powerbox-tree" then false
+    elif nameIs name "powerbox" || nameIs name "inner-powerbox" || nameIs name "inner-inner-powerbox" then
+        bufLen h = 2 && bufRd8 h 0 = 1 && bufRd8 h 1 = 0
+    else true
+
 // Partition length in 512-byte sectors; 0 = unusable.
 let private jfsSectors pi =
     if pi < 0 || pi >= partCount then 0L
@@ -152,7 +235,10 @@ let jfsHeap (pi: int) : HeapSize =
     // Audit and allocation maps, then the radix tree of the largest whole-file
     // PUT (see Jfs2.recover), then collector headroom.
     let largestPut = min (int64 jfsPutLimit) (512L * min sectors 0x40000000L)
-    let need = sectors / 4L + largestPut / 20L + 262144L
+    // The root also holds a document request, its reply and their decoded copies.
+    let documents =
+        if sectors > 0L && partKind pi = PART_ROOT_JFS then 4L * int64 MountedDocuments.maxFrame else 0L
+    let need = sectors / 4L + largestPut / 20L + 262144L + documents
     // Address space beyond every frame the allocator can hand out is useless.
     // The span it never hands out leaves room below maxPages for the literals
     // the runtime adds; the linker keeps those within the boot window.
@@ -190,7 +276,11 @@ let jfsProc (tag: string) (pi: int) (fsReqRing: int) (fsRespRing: int) (scratch:
         match recovered with
         | Ok (Some volume) ->
             putS "[JFS] mount: journal=1\n"
-            if (not rootDisk || succeeded (Jfs2.audit volume developmentJfs)) && succeeded (Jfs2.activate volume) then
+            let audited =
+                if not rootDisk then true
+                elif developmentJfs then succeeded (Jfs2.audit volume true)
+                else MountedDocuments.auditRoot volume
+            if audited && succeeded (Jfs2.activate volume) then
                 Some volume
             else None
         | Error Jfs2.Journal ->
@@ -333,7 +423,43 @@ let jfsProc (tag: string) (pi: int) (fsReqRing: int) (fsRespRing: int) (scratch:
             if n > 0 then kCopy (msgAtK r 12 (n * 264)) buf (n * 264<bytes>)
             fsSendReply fsRespRing r
 
-    let dispatch volume req =
+    // Consumes req. Its buf carries the reply too whenever the reply fits.
+    let documentsCall (documents: int -> int -> (unit -> bool) -> byte[] -> byte[]) req =
+        let vfs = ringReaderSerial fsRespRing
+        let framed = msgSize req = fsDocumentsBytes
+        let get off = if framed then msgReadI32 req off else 0
+        let h = get 8
+        let held = h <> 0 && bufTakeFrom h vfs = 1
+        let n = if held then bufLen h else 0
+        let lane = get 16
+        let sender = get 20
+        let alive () = procSerialAlive sender = 1
+        let valid =
+            held && rootDisk && get 4 = 0 && bufRefs h = 1 &&
+            n > 0 && n <= MountedDocuments.maxFrame && get 12 = n &&
+            lane >= 0 && lane < fsDocumentLanes && sender > 0 && alive ()
+        let request = if valid then fsBufRead h n else None
+        let reply =
+            match request with
+            | Some bytes -> documents lane sender alive bytes
+            | None -> Array.zeroCreate<byte> 0
+        let length = reply.Length
+        let out =
+            if length = 0 || length > MountedDocuments.maxFrame then 0
+            elif bufCap h >= length then h
+            else bufAlloc length
+        let filled = out <> 0 && fsBufWrite out reply
+        if held && out <> h then bufRelease h
+        if filled then
+            msgWriteI32 req 0 1
+            msgWriteI32 req 4 length
+            msgWriteI32 req 8 out
+        if not filled || fsTrySendBufTo fsRespRing vfs req out <> 1 then
+            if out <> 0 then bufRelease out
+            msgWriteI32 req 0 0
+            fsSendReply fsRespRing req
+
+    let dispatch volume documents req =
         let size = msgSize req
         let get off = if off + 4 <= size then msgReadI32 req off else 0
         let wide off = if off + 8 <= size then kRd64 (msgPayloadK req) (off * 1<bytes>) else -1L
@@ -351,10 +477,12 @@ let jfsProc (tag: string) (pi: int) (fsReqRing: int) (fsRespRing: int) (scratch:
             let dir = if op = FS_PUT then Jfs2.RootId else id
             let ok = held && allowed && name.Length > 0 && size = 16 + n &&
                      bufRefs h = 1 && bufLen h <= jfsPutLimit &&
+                     (op <> FS_PUT || rootPutAllowed name h) &&
                      succeeded (Jfs2.replace volume dir name (int64 (bufLen h)) (bufSource bdh h))
             if held then bufRelease h
             msgWriteI32 req 0 (if ok then 1 else 0)
             fsSendReply fsRespRing req
+        elif op = FS_DOCUMENTS then documentsCall documents req
         elif op = FS_GET && rootDisk && n > 0 && n <= 255 && size = 12 + n then
             match Jfs2.lookup volume Jfs2.RootId (nameAt 12) with
             | Ok child ->
@@ -446,10 +574,14 @@ let jfsProc (tag: string) (pi: int) (fsReqRing: int) (fsRespRing: int) (scratch:
         if bdh <> 0 then bdevClose bdh
         ringTryWriteWake fsRespRing 0 |> ignore
     | Some volume ->
+        // One owner per mount: its state spans every lane and request.
+        let documents =
+            if rootDisk then MountedDocuments.owner volume
+            else fun _ _ _ _ -> Array.zeroCreate<byte> 0
         putS "[JFS] mount OK\n"
         bufCapStrict ()
         ringSetReader fsReqRing
         ringTryWriteWake fsRespRing 1 |> ignore
         while true do
             let req = sync (Recv fsReqRing) 0
-            if req > 0 then dispatch volume req
+            if req > 0 then dispatch volume documents req
