@@ -54,6 +54,8 @@ let Face = 55
 let SupportsViewport = 56
 [<Literal>]
 let NoWallClock = 57
+[<Literal>]
+let SetSource = 58
 
 // Poll returns zero or one command (argument in the low 32 bits). All
 // other replies have a low 32-bit result and independent notification bits.
@@ -67,6 +69,8 @@ let Switch = 3
 let Exit = 4
 [<Literal>]
 let AppearanceChanged = 5
+[<Literal>]
+let SelectSource = 6
 [<Literal>]
 let Repaint = 0x100000000L
 [<Literal>]
@@ -94,6 +98,26 @@ let scroll x y delta = CompositWire.request Scroll delta (x ||| (y <<< 12))
 // NoWallClock: no argument, valid only before Start. The times in Start and Tick
 // are then elapsed time only, so the panel shows no clock or calendar. Replies 1;
 // older guests ignore it and reply 0.
+// SetSource: scalar, the desktop's input source: 0 US, 1 CN, 2 TW, 3 JA, 4 RU. The
+// first must precede Start and offers the user a choice; the guest shows no source
+// button without it, so it never sends SelectSource to a host that does not know it.
+// Later ones report changes. Replies 1, or 0 for another value, for a first one after
+// Start, and from older guests, which must not be sent more.
+// SelectSource: the user asks for the source in its argument. It answers only a Press
+// or a key press; nothing changes in the guest until the host sends SetSource.
+[<Literal>]
+let SourceCount = 5
+
+let validSource (id: int64) : bool = id >= 0L && id < int64 SourceCount
+
+/// Host side: the source that `command`, a SelectSource polled right after `request`,
+/// asks for, or -1 if its argument is no source or `request` was not the user's act.
+let selectedSource (request: int64) (command: int64) : int =
+    let op = int (request >>> 56)
+    let acted = op = Press || (op = Key && (request >>> 32) &&& 0xFFFFFFL <> 0L)
+    let id = payload command
+    if acted && validSource id then int id else -1
+
 [<Literal>]
 let MaxAppearanceBytes = 128
 [<Literal>]

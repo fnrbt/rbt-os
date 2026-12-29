@@ -7,7 +7,7 @@ let private MaxBytes = 1024
 
 /// First and Last delimit the active clause in UTF-8 bytes of Preedit. If equal, they
 /// are the caret.
-type Snapshot = { Source: int; Preedit: string; First: int; Last: int; Commit: string }
+type Snapshot = { Preedit: string; First: int; Last: int; Commit: string }
 
 type T =
     private
@@ -82,16 +82,15 @@ let append (t: T) field octet =
 
 /// Finish with a textDone or textRange word and start over. None if it is malformed.
 let complete (t: T) (word: int64) : Snapshot option =
-    let source = int word
+    let reserved = int word
     let first = int (word >>> 44) &&& 4095
     let last = int (word >>> 32) &&& 4095
     let size = if t.Field = 0 then t.Bytes else t.PreeditBytes
-    let result =
-        if t.Remaining <> 0 || source < 0 || source > 4 || first > last || last > size then None
+    let result : Snapshot option =
+        if t.Remaining <> 0 || reserved <> 0 || first > last || last > size then None
         else
             // Zero, zero puts the caret at the end.
-            Some { Source = source
-                   Preedit = (if t.Field = 0 then contents t else t.Preedit)
+            Some { Preedit = (if t.Field = 0 then contents t else t.Preedit)
                    First = (if last = 0 then size else first)
                    Last = (if last = 0 then size else last)
                    Commit = (if t.Field = 1 then contents t else "") }

@@ -1391,8 +1391,8 @@ let private gpuSurfPresent (state: GpuSurfaceState) (owner: int) (sid: int) (buf
         gpuSurfRelease state buf
         0
     else
-        let w = gpuSurfGet state sid 4
-        let h = gpuSurfGet state sid 5
+        // The grant, which for a fixed projection is not the viewport.
+        let struct (w, h) = gpuBufferSize state sid
         let stride = if stride0 > 0 then stride0 else w * 4
         if not (gpuSurfFits buf stride w h) then
             gpuSurfRelease state buf
@@ -1557,7 +1557,10 @@ let private gpuWindowContent (state: GpuSurfaceState) sid =
     else
         let x = gpuShownX state sid
         let y = gpuShownY state sid
-        Composit.ScenePolicy.contains x y (gpuSurfGet state sid 4) (gpuSurfGet state sid 5) state.PointerX state.PointerY
+        // The margin of a viewport larger than its grant is not the client's.
+        let struct (grantW, grantH) = gpuBufferSize state sid
+        Composit.ScenePolicy.contains x y (PrismLayout.viewportExtent (gpuSurfGet state sid 4) grantW)
+            (PrismLayout.viewportExtent (gpuSurfGet state sid 5) grantH) state.PointerX state.PointerY
 
 let private gpuCursorRefresh (state: GpuSurfaceState) () =
     if state.PointerOn then
@@ -1717,11 +1720,10 @@ let private gpuPrismMoves (state: GpuSurfaceState) sid =
     gpuSurfGet state sid 0 = 1 && gpuSurfGet state sid gpuSurfWindow = 1 && gpuSurfGet state sid gpuSurfFull <> 1 &&
     (gpuSurfGet state sid gpuSurfFlags &&& (COMP_F_DECORATED ||| COMP_F_NO_FOCUS)) = COMP_F_DECORATED
 
-// Only a client which negotiates its size can be given a tile. Projections
-// of fixed grants still launch and glide, but keep the size they were given.
+// The layout places viewports. A negotiating client is asked to fill its own;
+// a fixed projection, such as a nested desktop, keeps its grant and is clipped.
 let private gpuPrismTileable (state: GpuSurfaceState) sid =
-    state.Prism.On && gpuPrismMoves state sid && gpuSurfGet state sid gpuSurfFull = 0 &&
-    gpuDesktopNegotiatesSize state (gpuSurfGet state sid gpuSurfFlags)
+    state.Prism.On && state.ApplicationDesktop && gpuPrismMoves state sid && gpuSurfGet state sid gpuSurfFull = 0
 
 // The layout owns this geometry; the client may not move or resize it.
 let private gpuPrismManaged (state: GpuSurfaceState) sid =
@@ -1754,12 +1756,14 @@ let private gpuPrismArrange (state: GpuSurfaceState) ws tiling slots held : Pris
     if ws >= 0 && ws < p.Workspaces.Length && mw >= CompositWire.MinContent && mh >= CompositWire.MinContent then
         let layout = p.Workspaces.[ws]
         let struct (left, title, border) = frameInsets ()
-        let struct (minW, minH) = gpuPrismMinimum ()
         PrismLayout.beginLayout layout tiling
             (PrismLayout.bounds (lx - left) (ly - title) (mw + left + border) (mh + title + border)) p.Gap
+        let struct (minW, minH) = gpuPrismMinimum ()
         for sid = 0 to gpuSurfMax - 1 do
             if slots &&& (1 <<< sid) <> 0 then
-                PrismLayout.includeWindow layout p.Windows.[sid] (gpuPrismOuter state sid) minW minH
+                if gpuFixedProjection state sid then
+                    PrismLayout.includeProjection layout p.Windows.[sid] (gpuPrismOuter state sid) minW minH
+                else PrismLayout.includeWindow layout p.Windows.[sid] (gpuPrismOuter state sid) minW minH
         PrismLayout.arrange layout
         for sid = 0 to gpuSurfMax - 1 do
             if slots &&& (1 <<< sid) <> 0 then
@@ -1798,11 +1802,18 @@ let private gpuPrismRestore (state: GpuSurfaceState) unsnap =
 let private gpuPrismRound (value: float) =
     if value >= 0.0 then int (value + 0.5) else -(int (0.5 - value))
 
+// Whether a motion step could be presented now. A hosted output has to wait
+// for its parent's reply, which wakes the loop by itself.
+let private gpuPrismReady (state: GpuSurfaceState) (now: int64<us>) =
+    state.Parent.IsNone || FrameClient.poll state.Desktop (int64 now) true = 0L
+
 // One motion step for the whole output. Move every slot first, so that each
 // damaged box is painted once with all windows at their new positions.
 let private gpuPrismAdvance (state: GpuSurfaceState) =
     let p = state.Prism
     p.Kick <- false
+    // Otherwise only adopt new targets and follow the pointer.
+    let ready = gpuPrismReady state (nowUs ())
     let now = int64 (nowMs ())
     let focused = WM.focused state.Desktop
     // Classic frames have no intermediate focus state to paint.
@@ -1826,7 +1837,8 @@ let private gpuPrismAdvance (state: GpuSurfaceState) =
                 PrismMotion.reset m
             else gpuPrismUnhold p sid
             // A held launch needs no frames of its own; the reply starts it.
-            if PrismMotion.update m now p.Identity.[sid] (gpuSurfGet state sid 2) (gpuSurfGet state sid 3)
+            let time = PrismMotion.pace m now dragging ready
+            if PrismMotion.update m time p.Identity.[sid] (gpuSurfGet state sid 2) (gpuSurfGet state sid 3)
                    (gpuSurfGet state sid 4) (gpuSurfGet state sid 5) (glow && sid = focused) dragging false p.Reduced &&
                not hold then
                 moving <- moving ||| bit
@@ -1853,7 +1865,10 @@ let private gpuPrismAdvance (state: GpuSurfaceState) =
                 p.Live <- p.Live &&& ~~~bit
                 if gpuSurfGet state sid 0 = 1 then gpuProject state sid
     p.Moving <- moving
-    p.NextFrame <- if moving = 0 then deadlineNever else deadlineInMs 16L<ms>
+    p.NextFrame <-
+        if moving = 0 then deadlineNever
+        elif ready then deadlineInMs 16L<ms>
+        else deadlineEarliest p.NextFrame (deadlineInMs 16L<ms>)
     if changed <> 0 then
         for sid = 0 to gpuSurfMax - 1 do
             if changed &&& (1 <<< sid) <> 0 then
@@ -1901,7 +1916,8 @@ let private gpuPrismWork (state: GpuSurfaceState) =
             p.SeenHidden <- state.Hidden
             p.Reflow <- true
         if p.Reflow then gpuPrismReflow state -1 |> ignore
-        if p.Kick || (p.Moving <> 0 && deadlinePassed p.NextFrame) then gpuPrismAdvance state
+        if p.Kick || (p.Moving <> 0 && deadlinePassed p.NextFrame && gpuPrismReady state (nowUs ())) then
+            gpuPrismAdvance state
 
 // Windows revealed by a workspace change slide in from its side. A window
 // which came along with the user is already on screen.
@@ -1934,9 +1950,11 @@ let private gpuPrismDragMoved (state: GpuSurfaceState) sid pressX pressY =
         p.ClickSid <- -1
         if gpuPrismTileable state sid then
             let win = p.Windows.[sid]
-            if PrismLayout.isTiled win then
+            // A client which resizes keeps the size of its snap. A projection
+            // would stay clipped to it, so give its own size back.
+            if PrismLayout.isTiled win || (PrismLayout.isSnapped win && gpuFixedProjection state sid) then
                 let from = gpuPrismOuter state sid
-                PrismLayout.toggleFloating win
+                PrismLayout.detach win
                 match gpuPrismReflow state sid with
                 | Some b when state.DragEdges = 0u ->
                     // Back to its floating size, still held at the same
@@ -2069,8 +2087,10 @@ let private gpuEventKey (state: GpuSurfaceState) sid code value stamp mods =
     DeliveryClient.key (gpuEventTarget state sid) code value stamp mods
 
 let private gpuEventPointer (state: GpuSurfaceState) sid stamp priority =
-    let x = gpuClamp (state.PointerX - gpuShownX state sid) 0 (gpuSurfGet state sid 4 - 1)
-    let y = gpuClamp (state.PointerY - gpuShownY state sid) 0 (gpuSurfGet state sid 5 - 1)
+    // A grab may leave the viewport, but never points into hidden content.
+    let struct (grantW, grantH) = gpuBufferSize state sid
+    let x = PrismLayout.viewportPoint (gpuShownX state sid) (gpuSurfGet state sid 4) grantW state.PointerX
+    let y = PrismLayout.viewportPoint (gpuShownY state sid) (gpuSurfGet state sid 5) grantH state.PointerY
     DeliveryClient.pointer (gpuEventTarget state sid) x y state.Buttons stamp priority
 
 let private gpuEventButton (state: GpuSurfaceState) sid button value stamp =
@@ -2325,10 +2345,11 @@ let private gpuOverlayAction (state: GpuSurfaceState) (act: HostedOverlayAction)
     match act with
     | OverlayNone -> ()
     | OverlaySelectSource id ->
-        // Preserve this desktop's own selection across parent focus changes.
-        // Each subsequent physical shortcut still advances by exactly one.
-        state.SourceOffset <- (state.SourceOffset + id - state.InputSource + 5) % 5
-        gpuChangeSource state id
+        if id >= 0 && id <= 4 then
+            // Preserve this desktop's own selection across parent focus changes.
+            // Each subsequent physical shortcut still advances by exactly one.
+            state.SourceOffset <- (state.SourceOffset + id - state.InputSource + 5) % 5
+            gpuChangeSource state id
     | OverlayFocusWindow sid ->
         if gpuSurfOk state sid = 1 && gpuSurfGet state sid gpuSurfWindow = 1 then
             gpuShowWindow state sid
@@ -3555,7 +3576,7 @@ let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) (source: 
                 parentMarkDirty p 0 0 state.Width state.Height
         elif gpuTypedMsg data length COMP_EV_SOURCE_SIZE COMP_EV_SOURCE_HDR then
             let id = (kStruct<CompEvSource> data).Source
-            gpuChangeSource state ((id + state.SourceOffset) % 5)
+            if id >= 0 && id <= 4 then gpuChangeSource state ((id + state.SourceOffset) % 5)
         elif gpuTypedMsg data length COMP_EV_FOCUS_SIZE COMP_EV_FOCUS_HDR then
             if source.Pending then gpuPointerApply state source ptrStamp
             let sid = WM.focused state.Desktop
@@ -3610,7 +3631,9 @@ let private gpuStartShell state (desktop: DesktopShell) (parent: ParentSurface) 
                        (fun index -> desktop.Pending <- index) focus (fun ws -> gpuSwitch state ws false)
                        (fun () ->
                            if parent.Open then parent.Closed <- true
-                           parent.Open <- false) request desktop.UiFaces
+                           parent.Open <- false) request
+                       (fun id -> if parent.Open && parent.Focused then gpuOverlayAction state (OverlaySelectSource id))
+                       state.InputSource desktop.UiFaces
     if state.Layer.IsNone then
         putS "[HOME] shell initialization failed\n"
         parent.Closed <- false
@@ -3649,7 +3672,7 @@ let private gpuTickShell state capture =
                         { Id = sid; Title = title; AppId = title; Focused = sid = focused }
                     windows <- info :: windows
             Shell.updateWindows layer (WM.workspace state.Desktop) windows
-        if Shell.tick layer then
+        if Shell.tick layer state.InputSource then
             layer.Invalid <- true
             Server.request state.Desktop
 
@@ -3724,7 +3747,9 @@ let private gpuWaitLoop (state: GpuSurfaceState) input ready consoleReady (captu
     let due = if state.Parent.IsNone && gpuDirtyAny = 1 then deadlineEarliest due state.ImageRetry else due
     let due = deadlineEarliest animation due
     // Motion owns no other wake. Each step rearms this until all are at rest.
-    let due = if state.Prism.Moving <> 0 then deadlineEarliest due state.Prism.NextFrame else due
+    // Until the parent is ready its reply or the plan's delay wakes the loop;
+    // a passed motion deadline would spin.
+    let due = if state.Prism.Moving <> 0 && gpuPrismReady state now then deadlineEarliest due state.Prism.NextFrame else due
     let struct (control, fences) = gpuControlWait state input interests
     let extra =
         match state.Parent with

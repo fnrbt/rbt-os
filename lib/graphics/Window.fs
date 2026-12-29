@@ -31,8 +31,7 @@ let private region kind r = Wire.rect kind r.X r.Y r.Width r.Height
 type Configuration = { Serial: int; Bounds: Rect; States: int }
 /// Unicode scalar arrays; a commit is a delta, not part of the preedit.
 type Composition =
-    { Source: int
-      Preedit: int[]
+    { Preedit: int[]
       StartByte: int
       EndByte: int
       Commit: int[] }
@@ -187,14 +186,14 @@ type private Input() =
                     length <- length + 1
             ok
     member _.Complete (word:int64) =
-        let source = int word
+        let reserved = int word
         let first = int (word >>> 44) &&& 4095
         let last = int (word >>> 32) &&& 4095
         let size = if field = 0 then bytes else preeditBytes
-        if remaining <> 0 || source < 0 || source > 4 || first > last || last > size then None
+        if remaining <> 0 || reserved <> 0 || first > last || last > size then None
         else
             let snapshot =
-                { Source = source; Preedit = if field = 0 then contents () else preedit
+                { Preedit = if field = 0 then contents () else preedit
                   StartByte = if last = 0 then size else first
                   EndByte = if last = 0 then size else last
                   Commit = if field = 1 then contents () else Array.empty }

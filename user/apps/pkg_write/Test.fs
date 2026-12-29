@@ -41,7 +41,9 @@ let inter =
 type Guest(faces, disk: byte[][]) =
     let semispace = 16 * 1024 * 1024 // as PkgAppHost
     let heap = new NativeHeap(semispace, permBytes = plan.Layout.LiteralSize)
-    let page = Marshal.AllocHGlobal(8192 + w * h * 4)
+    let page = Marshal.AllocHGlobal(8192 + 1280 * 960 * 4)
+    let mutable width = w
+    let mutable height = h
     let scratch, pixels = page + 4096n, page + 8192n
     let put values = values |> List.iter (fun (offset, value: int) -> Marshal.WriteInt32(page, offset, value))
     let call word =
@@ -73,7 +75,7 @@ type Guest(faces, disk: byte[][]) =
     // NativeWindowHost.paintText, with the atlas from its file.
     let paintText (frame: int[]) =
         hosted.Clear()
-        let mutable clip = W.rect W.clipTag 0 0 w h
+        let mutable clip = W.rect W.clipTag 0 0 width height
         let mutable color = 0
         let mutable total = 0
         let mutable more = true
@@ -86,7 +88,7 @@ type Guest(faces, disk: byte[][]) =
                 let kind = W.tag word
                 if kind = W.brushTag && uint32 (word >>> 24) = 0u then color <- int word &&& 0xffffff
                 elif kind = W.clipTag && W.width word > 0 && W.height word > 0 &&
-                     W.x word + W.width word <= w && W.y word + W.height word <= h then clip <- word
+                     W.x word + W.width word <= width && W.y word + W.height word <= height then clip <- word
                 elif kind = W.textGlyphTag && W.validScalar (int word &&& 0xffffff) then
                     let scalar, x, y, ink = int word &&& 0xffffff, W.first word, W.second word, color
                     let left, top = W.x clip, W.y clip
@@ -95,13 +97,16 @@ type Guest(faces, disk: byte[][]) =
                         left top (left + W.width clip) (top + W.height clip)
                         (fun px py coverage ->
                             if coverage > 0 then
-                                let at = py * w + px
+                                let at = py * width + px
                                 frame.[at] <- if coverage = 255 then ink else UiTextBlend.blend ink frame.[at] coverage)
                 else failwithf "Rejected glyph command %x" word
             total <- total + count
             more <- count > 0
     do
         image.Initialize heap
+        expect "can resize" 1L (call (ShellWire.pack 10 0L))
+        expect "size accepted before Init" 1L (call (ShellWire.pack 10 (600L ||| (710L <<< 16))))
+        expect "size refused before Init" 0L (call (ShellWire.pack 10 (1281L ||| (710L <<< 16))))
         let adopted =
             ShellWire.offerFaces faces (fun role data offset count ->
                 put [ 0, role; 4, data.Length; 8, offset; 12, count ]
@@ -117,16 +122,25 @@ type Guest(faces, disk: byte[][]) =
         let live = call (CompositWire.request CompositWire.Collect 0 0)
         expect "collection" (before + 1L) heap.GcCount
         if live <= 0L || live >= int64 semispace then failwithf "Live bytes %d" live
-    /// The host's input source, as it reports it with each snapshot.
-    member val Source = 0 with get, set
     /// x, y and scalar of the glyphs that the host added to the last frame.
     member _.Hosted = List.ofSeq hosted
-    /// Low 24 bits of every pixel, with the host's glyphs.
-    member _.Paint() =
+    /// The payload of Resize as is. The reply is never a block request.
+    member _.ResizeWord(payload: int64) : int64 = call (ShellWire.pack 10 payload)
+    member g.Resize(newWidth: int, newHeight: int) =
+        expect "resize" 1L (g.ResizeWord(int64 newWidth ||| (int64 newHeight <<< 16)))
+        width <- newWidth
+        height <- newHeight
+    /// The reply to a Paint of any size, and whether it wrote the first pixel.
+    member _.TryPaint(paintWidth: int, paintHeight: int) : int64 * bool =
         Marshal.WriteInt64(page, 0, int64 pixels)
-        put [ 8, w * 4; 12, w; 16, h ]
-        expect "paint" 1L (call (ShellWire.pack 2 (int64 page)))
-        let frame = Array.zeroCreate<int> (w * h)
+        Marshal.WriteInt32(pixels, 0x12345678)
+        put [ 8, paintWidth * 4; 12, paintWidth; 16, paintHeight ]
+        let reply = call (ShellWire.pack 2 (int64 page))
+        reply, Marshal.ReadInt32 pixels <> 0x12345678
+    /// Low 24 bits of every pixel, with the host's glyphs.
+    member g.Paint() =
+        expect "paint" (1L, true) (g.TryPaint(width, height))
+        let frame = Array.zeroCreate<int> (width * height)
         Marshal.Copy(pixels, frame, 0, frame.Length)
         let frame = frame |> Array.map (fun p -> p &&& 0xffffff)
         paintText frame
@@ -149,7 +163,7 @@ type Guest(faces, disk: byte[][]) =
         for field, text in [ 0, preedit; 1, commit ] do
             for octet in Text.Encoding.UTF8.GetBytes text do
                 expect "text byte" W.idle (g.Text(W.textByte field (int octet)))
-        g.Text(W.textRange g.Source first last)
+        g.Text(W.textRange first last)
     member g.Compose(preedit, first, last, commit) =
         expect "composition" W.redraw (g.Snapshot(preedit, first, last, commit))
     member g.Edit command = expect (sprintf "edit %x" command) W.redraw (g.Text(W.edit command))
@@ -162,7 +176,7 @@ type Guest(faces, disk: byte[][]) =
         expect "focus" W.redraw (g.Text(W.focus (if inside then 1 else 0)))
         if inside then
             expect "text target" W.caretTag (W.tag (g.Text W.textTarget))
-            expect "input source" W.redraw (g.Snapshot("", 0, 0, ""))
+            expect "initial empty snapshot" W.idle (g.Snapshot("", 0, 0, ""))
         else expect "no text target" W.textInactive (g.Text W.textTarget)
     member g.Move(x, y) = g.Send(0x02000000 ||| (y <<< 12) ||| x, x, y, 0, 0)
     member g.Press(x, y) = expect "press" 1L (g.Send(0x03010110, x, y, 0, 0))
@@ -325,7 +339,7 @@ let ime () =
     let saved, savedGlyphs =
         use g = new Guest(inter, disk)
         let refused () =
-            for word in [ W.textByte 1 65; W.textDone 3; W.edit 8; W.edit W.editTab ] do
+            for word in [ W.textByte 1 65; W.textDone; W.edit 8; W.edit W.editTab ] do
                 expect "text without focus" W.fault (g.Text word)
         expect "opts in without focus" W.textInactive (g.Text W.textTarget)
         refused ()
@@ -333,11 +347,10 @@ let ime () =
         expect "release" (1L, "") (g.Release(40, 88, 0))
         expect "a press alone gives no focus" W.textInactive (g.Text W.textTarget)
         let blurred = g.Paint()
-        g.Source <- 3
         g.Focus true
         let empty = g.Paint()
         expect "caret of an empty page" (target 32 76 1) (g.Text W.textTarget)
-        differ "source in the footer" (footer blurred) (footer empty)
+        expect "focus leaves the footer alone" true (footer blurred = footer empty)
 
         // A preedit is shown, but is not in the document.
         g.Compose("にほんご", 0, 0, "")
@@ -376,14 +389,14 @@ let ime () =
         g.Key(44, ctrl ||| shift, 0)
         expect "redo both clauses" (body committed) (body (g.Paint()))
 
-        // Another source drops the composition, not the text.
+        // An empty snapshot, as when the host switches sources, drops the composition,
+        // not the text.
         g.Compose("かな", 0, 0, "")
         differ "preedit" (body committed) (body (g.Paint()))
-        g.Source <- 4
-        expect "switch sources" W.redraw (g.Snapshot("", 0, 0, ""))
-        let switched = g.Paint()
-        expect "switching drops the preedit" (body committed) (body switched)
-        differ "new source in the footer" (footer committed) (footer switched)
+        expect "cancel" W.redraw (g.Snapshot("", 0, 0, ""))
+        let cancelled = g.Paint()
+        expect "cancelling drops the preedit" (body committed) (body cancelled)
+        expect "cancelling leaves the footer alone" true (footer committed = footer cancelled)
         expect "nothing new" W.idle (g.Snapshot("", 0, 0, ""))
 
         // Direct Cyrillic is in Inter, and is undone by words.
@@ -396,13 +409,12 @@ let ime () =
         g.Key(44, ctrl, 0)
         expect "undo a word" (body spaced) (body (g.Paint()))
         g.Key(44, ctrl, 0)
-        expect "undo a space" (body switched) (body (g.Paint()))
+        expect "undo a space" (body cancelled) (body (g.Paint()))
         g.Key(44, ctrl ||| shift, 0)
         g.Key(44, ctrl ||| shift, 0)
         expect "redo a word" (body russian) (body (g.Paint()))
 
         // Blur drops both a composition and half a snapshot.
-        g.Source <- 3
         g.Compose("ねこ", 0, 0, "")
         expect "half a snapshot" W.idle (g.Text(W.textByte 1 0xe3))
         g.Focus false
@@ -452,26 +464,110 @@ let ime () =
     for stream in [ [ 0x80 ]; [ 0xc1 ]; [ 0xf5 ]; [ 0xe0; 0x80; 0x80 ]; [ 0xed; 0xa0; 0x80 ] ] do
         let replies = stream |> List.map (fun octet -> g.Text(W.textByte 1 octet))
         expect "malformed UTF-8" (List.replicate (stream.Length - 1) W.idle @ [ W.fault ]) replies
-    for words in [ [ W.textByte 1 0xe3; W.textDone 3 ]      // truncated
+    for words in [ [ W.textByte 1 0xe3; W.textDone ]        // truncated
                    [ W.textByte 1 65; W.textByte 0 65 ]     // out of order
-                   [ W.textByte 0 65; W.textRange 3 0 2 ]   // past the end
-                   [ W.textDone 5 ]; [ W.next ] ] do
+                   [ W.textByte 0 65; W.textRange 0 2 ]     // past the end
+                   // The low 32 bits are reserved.
+                   [ W.textDone ||| 1L ]; [ W.textDone ||| 5L ]; [ W.textDone ||| 0x80000000L ]
+                   [ W.textByte 1 65; W.textDone ||| 3L ]
+                   [ W.textByte 0 65; W.textRange 0 1 ||| 3L ]
+                   [ W.next ] ] do
         expect "malformed snapshot" W.fault (words |> List.map g.Text |> List.last)
     expect "malformed text is dropped" (body before) (body (g.Paint()))
 
 // More glyphs than one page holds: 72 halfwidth cells a row, and the last 13 of 14 rows.
 let batches () =
     use g = new Guest(inter, blankDisk ())
-    g.Source <- 3
     g.Focus true
     for _ in 1 .. 3 do g.Compose("", 0, 0, String.replicate 320 "ｱ")
     g.Paint() |> ignore
     expect "glyphs in two batches" (12 * 72 + 24) (inEditor g).Length
     expect "caret on the last row" (target (32 + 24 * 8) (76 + 12 * 24) 1) (g.Text W.textTarget)
 
+let resizing () =
+    let disk = blankDisk ()
+    let pack width height = int64 width ||| (int64 height <<< 16)
+    let badSizes =
+        [ pack 0 440; pack 640 0; pack 1281 440; pack 640 961; pack 1920 1080; pack 65535 65535
+          (1L <<< 32) ||| pack 640 440; -1L ]
+    // Without the toolbar, which shows the undo history. That is not stored.
+    let below (frame: int[]) = Array.skip (600 * 54) frame
+    let saved =
+        use g = new Guest(inter, disk)
+        // An older host changes the size with Paint alone.
+        expect "resize by painting" (1L, true) (g.TryPaint(600, 710))
+        g.Focus true
+        g.Type prose
+        g.Press(33, 88)
+        expect "drag" 1L (g.Move(150, 88))
+        expect "drop" (1L, "") (g.Release(150, 88, 0))
+        let before = g.Paint()
+        let caret = g.Text W.textTarget
+        if count selection before < 1000 then failwith "Nothing is selected"
+        let mutable oldW = w
+        let mutable oldH = h
+        for _ in 1 .. 3 do
+            let mutable spine: int[] = [||] // the 550x720 frame from before 24x24
+            for newW, newH in [ 600, 710; 320, 240; 1280, 960; 240, 180; 550, 720; 24, 24; 550, 720; 600, 710; w, h ] do
+                let what = sprintf "%dx%d: " newW newH
+                g.Resize(newW, newH)
+                // The new layout holds before the first Paint.
+                let area = g.Text W.textTarget
+                expect (what + "caret") W.caretTag (W.tag area)
+                expect (what + "caret inside the window") true
+                    (W.width area > 0 && W.height area > 0 &&
+                     W.x area + W.width area <= newW && W.y area + W.height area <= newH)
+                expect (what + "late frame") (0L, false) (g.TryPaint(oldW, oldH))
+                for bad in badSizes do expect (what + "bad size") 0L (g.ResizeWord bad)
+                expect (what + "still resizable") 1L (g.ResizeWord 0L)
+                expect (what + "same caret") area (g.Text W.textTarget)
+                let frame = g.Paint()
+                if newW >= 240 then
+                    let edge y = frame.[y * newW] = paper && frame.[y * newW + newW - 1] = paper
+                    expect (what + "side margins") true (Array.forall edge [| 0 .. newH - 1 |])
+                    expect (what + "selection") true (count selection frame > 0)
+                if newW = 550 then
+                    let caretAt y = frame.[y * newW + W.x area] = accent
+                    expect (what + "visible caret") true
+                        (Array.exists caretAt [| W.y area .. W.y area + W.height area - 1 |])
+                    if spine.Length = 0 then spine <- frame
+                    else expect (what + "same frame after 24x24") true (frame = spine)
+                oldW <- newW
+                oldH <- newH
+            g.Compact()
+            expect "restored caret" caret (g.Text W.textTarget)
+            expect "restored frame" true (g.Paint() = before)
+        g.Resize(600, 710)
+        let selected = below (g.Paint())
+        g.Type "X"
+        differ "typing over the selection" selected (below (g.Paint()))
+        g.Key(44, ctrl, 0)
+        expect "undo restores text and selection" true (selected = below (g.Paint()))
+        expect "resizing stores nothing" true (disk |> Array.forall (Array.forall ((=) 0uy)))
+        let result, trace = g.Input(0x0101001f, 0, 0, ctrl, 0, 0)
+        expect "Ctrl+S" 1L result
+        expect "durable save" true (trace.Contains "W" && trace.EndsWith "F")
+        g.Key(102, ctrl, 0) // Home
+        g.Focus false
+        below (g.Paint())
+    let stored = disk |> Array.map Array.copy
+    use reopened = new Guest(inter, disk)
+    reopened.Resize(600, 710)
+    expect "reopened at the new size" true (saved = below (reopened.Paint()))
+    expect "reopening stores nothing" true (disk = stored)
+
+    // A composition outlives a resize.
+    use g = new Guest(inter, blankDisk ())
+    g.Focus true
+    g.Compose("にほん", 0, 0, "")
+    for newW, newH in [ 600, 710; w, h ] do
+        g.Resize(newW, newH)
+        expect "area of the preedit" (target 32 76 48) (g.Text W.textTarget)
+        g.Paint() |> ignore
+        expect "preedit after a resize" (glyphsAt 32 79 "にほん") (inEditor g)
+
 let mixed (path: string) =
     use g = new Guest(inter, blankDisk ())
-    g.Source <- 3
     g.Focus true
     g.Type
         ("Заметки · Notes · 日本語\n\n" +
@@ -486,6 +582,7 @@ try
     run ()
     ime ()
     batches ()
+    resizing ()
     args |> Array.tryItem 1 |> Option.iter mixed
 finally image.Release()
-printfn "PASS managed Write: typing, selection, clipboard, undo, refused and durable saves, reopen, Inter, input method text"
+printfn "PASS managed Write: typing, selection, clipboard, undo, refused and durable saves, reopen, Inter, input method text, resizing"

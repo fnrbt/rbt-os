@@ -277,6 +277,9 @@ let private noteInput (s: Client) stamp =
         putS " us="; putd (int (ticks / rate))
         putS " max-ready-us="; putd (int (int64 stats.MaxReadyTicks / rate)); nl ()
 
+// Too large a source window stays open, unpainted, until it is resized again.
+let private paintable (s: Client) = not s.Sourced || s.Length * 1<bytes> <= UmSection.maxSize
+
 let private decodeEvent (s: Client) p n =
     if n < 12 then scalar 0
     else
@@ -285,13 +288,22 @@ let private decodeEvent (s: Client) p n =
             if evSid <> s.Sid then scalar 0
             elif n = COMP_EV_CONFIGURE_SIZE && compMsgOk p COMP_EV_CONFIGURE_HDR = 1 then
                 let q = kStruct<CompEvConfigure> p
+                let same = q.W = s.Width && q.H = s.Height
                 if q.Serial < 0 || q.Serial < s.Serial then scalar 0
+                // The same serial must not change the size.
+                elif s.Resizable && s.Sourced && q.Serial = s.Serial then scalar 0
+                elif s.Resizable && (q.W <= 0 || q.W > 4096 || q.H <= 0 || q.H > 4096) then scalar -1
                 else
+                    // A new serial drops any frame in flight, even at the same size.
+                    let renewed = s.Sourced && s.Serial >= 0 && q.Serial > s.Serial
                     if s.Serial < 0 then s.InitialFocus <- (q.States &&& COMP_ST_FOCUSED) <> 0
                     s.Serial <- q.Serial
-                    s.Configured <- q.W = s.Width && q.H = s.Height
-                    if not s.Resizable || s.Configured then scalar 0
-                    elif q.W <= 0 || q.W > 4096 || q.H <= 0 || q.H > 4096 then scalar -1
+                    if not s.Resizable then
+                        s.Configured <- same
+                        scalar 0
+                    elif same then
+                        s.Configured <- paintable s
+                        scalar (if renewed then resizeTag else 0)
                     else
                         // In-flight frames keep their own references. New slots
                         // must be sized for this serial, not the former stride.
@@ -300,7 +312,7 @@ let private decodeEvent (s: Client) p n =
                         s.Height <- q.H
                         s.Stride <- q.W * 4
                         s.Length <- s.Stride * q.H
-                        s.Configured <- true
+                        s.Configured <- paintable s
                         scalar resizeTag
             elif n = COMP_EV_CLOSE_SIZE && compMsgOk p COMP_EV_CLOSE_HDR = 1 then scalar closeTag
             elif n = COMP_EV_FOCUS_SIZE && compMsgOk p COMP_EV_FOCUS_HDR = 1 then
@@ -468,7 +480,7 @@ let private awaitConfigure (s: Client) =
         count <- count + 1
     // CONFIGURE carries the starting focus state. The new reader owns no
     // input state before that message; subsequent events are read by poll.
-    s.Configured && not s.CloseRequested
+    (s.Configured || (s.Resizable && s.Serial >= 0)) && not s.CloseRequested
 
 let private awaitSlotConfigure (s: Client) idx =
     let slot = s.Slots.[idx]
@@ -537,6 +549,11 @@ let openResizableClient (port: GpuPort) (width: int) (height: int) : Client opti
 /// that runs the input method itself.
 let openSourceClient (port: GpuPort) (width: int) (height: int) : Client option =
     openWindow port 96 96 0 false true width height
+
+/// The same, but resizable. Its first size may already differ from the one asked for.
+/// resizeTag also reports a new configure of the same size, which needs a new frame.
+let openResizableSourceClient (port: GpuPort) (width: int) (height: int) : Client option =
+    openWindow port 96 96 0 true true width height
 
 /// The input source and the lease of its latest grant, zeros before the first.
 let inputSource (s: Client) : struct (int * int64) = struct (s.Source, s.SourceLease)

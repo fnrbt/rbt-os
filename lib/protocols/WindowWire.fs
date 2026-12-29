@@ -46,10 +46,12 @@ let textInactive = 4L
 // Atomic UTF-8 snapshot: preedit then commit. Empty fields are omitted.
 // Two 12-bit offsets delimit the active preedit segment in bytes (each
 // field is <= 1024 bytes). Zero/zero places the caret at the end.
+// The low 32 bits are reserved and must be zero. The host's input source is
+// not part of the contract. An empty snapshot cancels any composition.
 let textByte kind octet = input 27 kind 0 octet
-let textDone source = message 28 source
-let textRange source (first:int) (last:int) =
-    textDone source ||| (int64 first <<< 44) ||| (int64 last <<< 32)
+let textDone = 0x1c00000000000000L
+let textRange (first:int) (last:int) =
+    textDone ||| (int64 first <<< 44) ||| (int64 last <<< 32)
 let edit key = message 29 key
 // Disjoint from IME commands 0x110001..0x110008.
 let editLeft = 0x110010

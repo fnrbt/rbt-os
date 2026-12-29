@@ -90,6 +90,7 @@ type private State =
       mutable FirstLine: int
       mutable FirstCell: int
       mutable Rows: int
+      mutable Cols: int
       mutable TextX: int
       // Scrolling leaves the caret behind until the next key or click.
       mutable Reveal: bool
@@ -491,6 +492,9 @@ let private paint state (p: Painter) =
     if state.Chars.Length < cols then
         state.Chars <- Array.zeroCreate<char> cols
         state.Colors <- Array.zeroCreate<int> cols
+    // Added width uncovers text to the left; the right edge stays put.
+    if cols > state.Cols then state.FirstCell <- max 0 (state.FirstCell - (cols - state.Cols))
+    state.Cols <- cols
     if state.Reveal then
         state.FirstLine <- reveal state.FirstLine rows focus.Line
         state.FirstCell <- reveal state.FirstCell cols caret
@@ -573,7 +577,7 @@ let private init (metrics: Metrics) (name: string) source =
           Document = None; Status = "In memory"
           Prompt = Closed; Query = ""; Pattern = None; ReplacementText = ""; Number = ""; Info = ""
           History = History.create 200
-          Dragging = false; FirstLine = 0; FirstCell = 0; Rows = 1; TextX = 28 + 3 * metrics.Cell
+          Dragging = false; FirstLine = 0; FirstCell = 0; Rows = 1; Cols = 1; TextX = 28 + 3 * metrics.Cell
           Reveal = true; Chars = [||]; Colors = [||]; Metrics = metrics }
     state
 

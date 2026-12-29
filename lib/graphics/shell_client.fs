@@ -19,6 +19,11 @@ type Layer =
       Switch: int -> unit
       Exit: unit -> unit
       Request: unit -> unit
+      SelectSource: int -> unit
+      // The guest offers a choice of input source. Older ones do not.
+      Sources: bool
+      // The input source it was last told.
+      mutable Source: int
       mutable Invalid: bool }
 
 /// The guest's current theme, or None if the reply is not a well-formed spec.
@@ -56,6 +61,9 @@ let private invoke layer word =
             | Switch -> layer.Switch (int command)
             | Exit -> layer.Exit ()
             | AppearanceChanged -> adoptAppearance layer
+            | SelectSource ->
+                let id = selectedSource word command
+                if id >= 0 then layer.SelectSource id
             | _ -> failwith "Invalid managed desktop command"
             command <- CompositImage.invoke layer.Server (pack Poll 0L)
     int reply
@@ -118,14 +126,19 @@ let lendMono (page: KPtr) op (call: int64 -> int64) (face: byte[] option) : bool
 /// startup; a guest that refuses it draws with its embedded Noto.
 /// `epoch` is the local Unix ms at boot. A host without a civil clock passes zero or
 /// less: elapsed time still runs, but the guest shows no clock or calendar.
-let create server width height epoch stats catalog launch focus switch exit request (uiFaces: (byte[] * byte[]) option) =
+/// `source` is the current input source. `selectSource` gets a valid one that the user
+/// chose; the guest shows it only once `tick` reports it as current.
+let create server width height epoch stats catalog launch focus switch exit request selectSource (source: int)
+           (uiFaces: (byte[] * byte[]) option) =
     let page = pageAllocK ()
     if kIsNull page then None
     else
         let now = int64 (nowMs ())
+        let offered = int (CompositImage.invoke server (pack SetSource (int64 source))) = 1
         let layer =
             { Server = server; Page = page; Epoch = epoch; ReadStats = stats; Sampled = now
-              Launch = launch; Focus = focus; Switch = switch; Exit = exit; Request = request; Invalid = true }
+              Launch = launch; Focus = focus; Switch = switch; Exit = exit; Request = request
+              SelectSource = selectSource; Sources = offered; Source = source; Invalid = true }
         // First: these borrow the page that Start's fields are about to fill.
         sendAppearance layer (bootAppearance ())
         lendFaces page Face (CompositImage.invoke server) uiFaces |> ignore
@@ -161,8 +174,12 @@ let updateWindows layer workspace (windows: WindowInfo list) =
     write windows |> ignore
     send layer Windows |> ignore
 
-let tick layer =
+let tick layer (source: int) =
     let now = int64 (nowMs ())
+    // Before Tick, whose reply then asks for the repaint.
+    if layer.Sources && source <> layer.Source then
+        layer.Source <- source
+        invoke layer (pack SetSource (int64 source)) |> ignore
     if now - layer.Sampled >= 1000L then
         layer.Sampled <- now
         writeStats layer.Page (layer.ReadStats ())

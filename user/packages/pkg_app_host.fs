@@ -44,6 +44,8 @@ let private opText = 8 // one WindowWire word at +0, only its reply comes back
 [<Literal>]
 let private opGlyphs = 9 // only for an app that opted in with opText
 [<Literal>]
+let private opResize = 10 // see acceptsSize; only for an app without a render session
+[<Literal>]
 let private RenderBytes = 262144 // most that one Render/1 envelope may take
 [<Literal>]
 let private BtnLeftDown = 0x03010110
@@ -346,6 +348,23 @@ let private syncPanel (text: TextInput) (surface: RawSurface.Client) =
             gpuSetCandidate client sid serial 0L 0L 0 0 0 |> ignore)
     |> ignore
 
+// An app opts in to resizing by answering 1 to Resize with payload 0, before its window
+// opens; older guests reply 0. Any other payload is a size, width | height <<< 16. The
+// reply 1 accepts it, and 0 leaves the app as it was. Before Init this only checks the
+// size. Afterwards the app lays itself out at once, without block requests, and from
+// then on it refuses to paint at any other size.
+let private acceptsSize (img: Image) (heap: ManagedWindow) (w: int) (h: int) =
+    w * h * 4<bytes> <= UmSection.maxSize && // RawSurface bounds both by 4096
+    callGuest img heap (pack opResize (int64 w ||| (int64 h <<< 16))) = 1L
+
+// What still reaches an app that refused the size of its window: focus, input sources
+// and button releases, so that no grab or lease outlives a missed event.
+let private unsized scalar =
+    match scalar >>> 24 with
+    | 0x05 | 0x08 -> true
+    | 0x03 -> scalar &&& 0x10000 = 0
+    | _ -> false
+
 // Init control page: +0 width, +4 height, +8 generation, +12 blocks,
 // +16 version length (ASCII, 1..32; hosts without a version write 0),
 // +20 digest length, +24 digest text, +88 scratch pointer, +96 version text.
@@ -389,7 +408,12 @@ let private runWindow (root: Root) =
                 putS "[PKG-APP] FAIL missing entry root\n"
             else
                 // The window opens before the app can opt in, so all of them get sources.
-                match RawSurface.openSourceClient gpuPort safeW safeH with
+                let granted = int64 root.RenderSend <> 0L
+                let resizable = not granted && callGuest img heap (pack opResize 0L) = 1L
+                let opened =
+                    if resizable then RawSurface.openResizableSourceClient gpuPort safeW safeH
+                    else RawSurface.openSourceClient gpuPort safeW safeH
+                match opened with
                 | None ->
                     rtManagedClose heap
                     pageFreeK ctrl
@@ -411,9 +435,15 @@ let private runWindow (root: Root) =
                     putS pkg.Name
                     putS (if adopted then " ui=yes" else " ui=no")
                     putS (if monoAdopted then " mono=yes\n" else " mono=no\n")
+                    // The app's own size. While it refuses that of the window, it keeps
+                    // its last one and nothing is painted.
+                    let struct (openW, openH) = RawSurface.size surface
+                    let mutable fits = not resizable || acceptsSize img heap openW openH
+                    let mutable w = if fits then openW else safeW
+                    let mutable h = if fits then openH else safeH
                     let dLen = min 64 digestPrefix.Length
-                    kWr32 ctrl 0<bytes> safeW
-                    kWr32 ctrl 4<bytes> safeH
+                    kWr32 ctrl 0<bytes> w
+                    kWr32 ctrl 4<bytes> h
                     kWr32 ctrl 8<bytes> gen
                     kWr32 ctrl 12<bytes> blocks
                     kWr32 ctrl 16<bytes> version.Length
@@ -423,7 +453,6 @@ let private runWindow (root: Root) =
                     kWr64 ctrl 88<bytes> (int64 page)
                     for i = 0 to version.Length - 1 do
                         kWr8 ctrl ((96 + i) * 1<bytes>) (int version.[i])
-                    let granted = int64 root.RenderSend <> 0L
                     let renderer = if granted then openRenderer root.RenderSend root.RenderReceive else None
                     let ready = granted = renderer.IsSome
                     if not ready then putS "[PKG-APP] FAIL render session\n"
@@ -435,7 +464,7 @@ let private runWindow (root: Root) =
                         putS "[PKG-APP] FAIL guest init\n"
                     else
                         let text = openText img heap ctrl
-                        let paint () = paintFrame img heap ctrl surface renderer text.IsSome safeW safeH
+                        let paint w h = paintFrame img heap ctrl surface renderer text.IsSome w h
                         // A left press is also sent as the older Click. A guest
                         // handles one of the two ops and replies 0 to the other.
                         let raw x y (ev: RawSurface.RawInput) =
@@ -449,13 +478,13 @@ let private runWindow (root: Root) =
                         // Before the first key, so that the session knows it is a text app.
                         let entered =
                             match text with
-                            | Some t -> refreshText t safeW safeH WindowWire.idle
+                            | Some t -> refreshText t w h WindowWire.idle
                             | None -> WindowWire.idle
                         if text.IsSome then putS "[PKG-APP] text input\n"
                         let began = nowMs ()
                         // A rendered app is painted only on a tick, so that a burst of
                         // input queues no draws. Others are painted after each input.
-                        let mutable stale = not (paint ())
+                        let mutable stale = not (fits && paint w h)
                         putS "[PKG-APP] dynamic .rbo ready sha256="
                         putS digestPrefix
                         putS " gen="
@@ -471,28 +500,43 @@ let private runWindow (root: Root) =
                         let mutable running = live entered
                         let mutable due = if renderer.IsSome then deadlineInUs framePeriod else deadlineNever
                         while running do
-                            // Returns waiting input even once the tick is due.
-                            let ev = RawSurface.pollUntil surface due
+                            // Returns waiting input even once the tick is due. A released
+                            // frame ends it too, but memory for a missed one comes silently.
+                            let wake = if resizable && fits && stale then deadlineInMs 100L<ms> else due
+                            let ev = RawSurface.pollUntil surface wake
                             let s = ev.Scalar
                             if s = -1 || s = 0x06000000 then running <- false
                             else
                                 if (s >>> 24) = 0x02 then
                                     px <- s &&& 0xFFF
                                     py <- (s >>> 12) &&& 0xFFF
+                                let resized = resizable && s = RawSurface.resizeTag
+                                if resized then
+                                    let struct (newW, newH) = RawSurface.size surface
+                                    fits <- acceptsSize img heap newW newH
+                                    if fits then
+                                        w <- newW
+                                        h <- newH
+                                        px <- min px (w - 1)
+                                        py <- min py (h - 1)
                                 let handled =
                                     if s = 0 then 0L // the tick, or a released frame
+                                    elif resized then (if fits then 1L else 0L)
+                                    elif not fits && not (unsized s) then 0L
                                     else
                                         match text with
                                         | Some t -> textEvent t surface (raw px py) ev
                                         | None -> if (s >>> 24) = 0x08 then 0L else raw px py ev
                                 let result =
                                     match text with
-                                    | Some t -> refreshText t safeW safeH handled
-                                    | None -> handled
+                                    | Some t when fits -> refreshText t w h handled
+                                    | _ -> handled
                                 if result <> 0L && result <> 1L then running <- false
-                                elif result = 1L then
-                                    if renderer.IsSome then stale <- true else paint () |> ignore
-                            if running then
+                                elif result = 1L && renderer.IsSome then stale <- true
+                                elif fits && (result = 1L || (resizable && stale)) then
+                                    stale <- not (paint w h)
+                            // The caret of a refused size may lie outside the window.
+                            if running && fits then
                                 match text with
                                 | Some t -> syncPanel t surface
                                 | None -> ()
@@ -500,7 +544,7 @@ let private runWindow (root: Root) =
                                 kWr32 ctrl 0<bytes> (int (min 0x7FFFFFFFL (int64 (nowMs () - began))))
                                 let tick = send (pack opTick (int64 ctrl))
                                 if tick <> 0L && tick <> 1L then running <- false
-                                elif tick = 1L || stale then stale <- not (paint ())
+                                elif tick = 1L || stale then stale <- not (paint w h)
                                 let next = deadlineNext due framePeriod
                                 due <- if remainingUs next < inputShare then deadlineInUs inputShare else next
                         // Retiring the window takes its panel down with it.

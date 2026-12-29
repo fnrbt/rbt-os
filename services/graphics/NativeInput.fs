@@ -81,7 +81,10 @@ let refresh session width height status =
                 if session.Active then status
                 else
                     session.Active <- true
-                    session.Send (Wire.textDone session.Source)
+                    // An empty snapshot may change nothing. Its idle reply must
+                    // not hide a redraw that is already pending.
+                    let reply = session.Send Wire.textDone
+                    if reply = Wire.idle then status else reply
 
 let private invoke actor word =
     match rtActorCall actor word with
@@ -95,7 +98,7 @@ let cancel session =
         session.Panel <- false
         session.Dirty <- session.Presented
         match session.Actor with
-        | Some actor when invoke actor ImeWire.reset = 0L -> session.Send (Wire.textDone session.Source)
+        | Some actor when invoke actor ImeWire.reset = 0L -> session.Send Wire.textDone
         | _ -> Wire.fault
 
 let private append session field value =
@@ -131,7 +134,7 @@ let private publish session actor panel =
             if ok then word <- invoke actor ImeWire.next
     session.Panel <- panel
     session.Dirty <- session.Presented || panel
-    if ok then session.Send (Wire.textRange session.Source first last) else Wire.fault
+    if ok then session.Send (Wire.textRange first last) else Wire.fault
 
 // Candidate control and frame acknowledgements share one reply lane. Keep
 // only the latest desired panel until the application's frame credit returns.
@@ -245,5 +248,5 @@ let key session code value mods =
                 let cleared = cancel session
                 if not (live cleared) then cleared
                 elif k >= 32 && k <= 0x10ffff && k <> 127 then
-                    if append session 1 k then session.Send (Wire.textDone session.Source) else Wire.fault
+                    if append session 1 k then session.Send Wire.textDone else Wire.fault
                 else session.Send (Wire.edit k)

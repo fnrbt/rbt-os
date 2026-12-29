@@ -593,6 +593,189 @@ let private exerciseWallClock (fresh: ((int64 -> int64) -> unit) -> unit) =
     finally
         Marshal.FreeHGlobal page
 
+// The input source menu of a nested desktop as GuestDesktop runs it: 960x600 and no
+// wall clock. Positions are found by comparing frames, so no layout is fixed here.
+let private exerciseSources (fresh: ((int64 -> int64) -> (unit -> unit) -> unit) -> unit) =
+    let w, h = ShellWire.ViewportWidth, ShellWire.ViewportHeight
+    let stride = w * 4
+    let size = 4096 + stride * h
+    let page = Marshal.AllocHGlobal size
+    let zero = Array.zeroCreate<byte> size
+    let put offset (value: int) = Marshal.WriteInt32(page, offset, value)
+    let send (call: int64 -> int64) op arg = call (ShellWire.pack op arg)
+    let poll call = send call ShellWire.Poll 0L
+    let setSource call id = int (send call ShellWire.SetSource id)
+    let captured (call: int64 -> int64) = int (call (CompositWire.request ShellWire.Captures (w / 2) (h - 1)))
+    let key (call: int64 -> int64) code down = call (CompositWire.request ShellWire.Key code down)
+    // `source` below zero is a host that never offers one.
+    let start call (spec: string) source =
+        if spec <> "" then
+            let data = System.Text.Encoding.UTF8.GetBytes spec
+            put 0 data.Length
+            Marshal.Copy(data, 0, page + 4n, data.Length)
+            expect "source desktop theme" 1 (int (send call ShellWire.SetAppearance (int64 page)))
+        if source >= 0 then expect "source offered" 1 (setSource call (int64 source))
+        expect "source desktop has no wall clock" 1 (int (send call ShellWire.NoWallClock 0L))
+        Marshal.Copy(zero, 0, page, size)
+        put 0 w
+        put 4 h
+        Marshal.WriteInt64(page, 8, 1000L)
+        expect "source desktop start" 1 (int (send call ShellWire.Start (int64 page)))
+    let tick call = int (send call ShellWire.Tick 1000L)
+    let frame call =
+        tick call |> ignore
+        Marshal.Copy(zero, 0, page, size)
+        Marshal.WriteInt64(page, 0, int64 (page + 4096n))
+        [ 8, stride; 12, w; 16, h; 28, w; 32, h; 36, 1 ] |> List.iter (fun (offset, value) -> put offset value)
+        expect "source desktop frame" 1 (int (send call ShellWire.Blit (int64 page)))
+        let copy = Array.zeroCreate<int> (w * h)
+        Marshal.Copy(page + 4096n, copy, 0, copy.Length)
+        copy
+    // Bounds of the pixels at or below row `top` that differ.
+    let changed what top (a: int[]) (b: int[]) =
+        let at = [| top * w .. w * h - 1 |] |> Array.filter (fun i -> a.[i] <> b.[i])
+        if at.Length = 0 then failwithf "%s changed no pixels" what
+        let xs, ys = at |> Array.map (fun i -> i % w), at |> Array.map (fun i -> i / w)
+        Array.min xs, Array.min ys, Array.max xs, Array.max ys
+    let press (call: int64 -> int64) x y = call (CompositWire.request ShellWire.Press x y)
+    let click call x y =
+        let reply = press call x y
+        call (CompositWire.request ShellWire.Release x y) |> ignore
+        reply
+    // What the host decides: only a user's act may choose, and only a real source.
+    let chosen = ShellWire.pack ShellWire.SelectSource
+    let pressed = CompositWire.request ShellWire.Press 700 100
+    let keyed = CompositWire.request ShellWire.Key 28 1
+    for id in 0 .. ShellWire.SourceCount - 1 do
+        for request in [ pressed; keyed ] do
+            expect "host accepts a choice" id (ShellWire.selectedSource request (chosen (int64 id)))
+        for request in [ CompositWire.request ShellWire.Key 28 0; CompositWire.request ShellWire.Move 700 100
+                         ShellWire.pack ShellWire.Tick 1000L; ShellWire.pack ShellWire.SetSource 1L ] do
+            expect "host refuses a choice without an act" -1 (ShellWire.selectedSource request (chosen (int64 id)))
+    // The last ones are valid in their low 32 bits alone.
+    let outOfRange = [ -1L; 5L; 0x7FFFFFFFL; 0x100000000L; 0x80000000000003L ]
+    for id in outOfRange do
+        expect "host refuses an unknown source" -1 (ShellWire.selectedSource pressed (chosen id))
+    try
+        for name, spec in [ "classic", ""; "Prism", "prism::::1:0:12"; "Spine", "prism::spine::1:0:12" ] do
+            let expect what expected actual = expect (name + ": " + what) expected actual
+            let without = ref (Array.empty<int>)
+            fresh (fun call _ ->
+                for id in outOfRange do expect "unknown source offers nothing" 0 (setSource call id)
+                start call spec -1
+                without.Value <- frame call
+                expect "no source after start" 0 (setSource call 1L)
+                if frame call <> without.Value then failwithf "%s: a refused source changed the panel" name)
+            fresh (fun call compact ->
+                start call spec 0
+                let us = frame call
+                if us = without.Value then failwithf "%s: missing source button" name
+                expect "source change" 1 (setSource call 3L)
+                expect "source change repaints" 1 (tick call)
+                expect "host source is not echoed" 0L (poll call)
+                let x0, y0, x1, y1 = changed "Source" 0 us (frame call)
+                let reserved = int (send call ShellWire.ReservedTop 0L)
+                if y1 >= reserved then failwithf "%s: source label outside the panel" name
+                for id in outOfRange do expect "unknown source" 0 (setSource call id)
+                expect "source restored" 1 (setSource call 0L)
+                if frame call <> us then failwithf "%s: source label did not follow the host" name
+                // Real clicks from here on. Opening the menu asks for nothing.
+                let openMenu () =
+                    expect "menu starts closed" 0 (captured call)
+                    click call ((x0 + x1) / 2) ((y0 + y1) / 2) |> ignore
+                    expect "menu open" 1 (captured call)
+                    expect "opening chooses nothing" 0L (poll call)
+                openMenu ()
+                let opened = frame call
+                let left, top, right, bottom = changed "Menu" reserved us opened
+                if left < w / 2 || top < reserved || right >= w || bottom >= h - 1 || right - left >= 312 then
+                    failwithf "%s: menu out of bounds: %d,%d %d,%d" name left top right bottom
+                // Down moves the highlight by one row, which shows where the rows are.
+                expect "Down is taken" 1 (int (key call 108 1))
+                expect "Down release is taken" 1 (int (key call 108 0))
+                let _, rowsTop, _, rowsEnd = changed "Highlight" reserved opened (frame call)
+                let gap = 3
+                let rowHeight = (rowsEnd - rowsTop + 1 - gap) / 2
+                let rowX = (left + right) / 2
+                let rowY row = rowsTop + rowHeight / 2 + row * (rowsEnd - rowsTop + 1 + gap) / 2
+                if rowHeight < 16 || rowY 4 + rowHeight / 2 > bottom then
+                    failwithf "%s: rows out of the menu: height %d from %d" name rowHeight rowsTop
+                expect "Up is taken" 1 (int (key call 103 1))
+                if frame call <> opened then failwithf "%s: Up did not undo Down" name
+                // Text typed over the menu goes nowhere, nor do its releases.
+                expect "typing is taken" 1 (int (key call 30 1))
+                expect "moving chooses nothing" 0L (poll call)
+                // Up from the first row wraps to the last, which Enter chooses once.
+                key call 103 1 |> ignore
+                let enter = key call 28 1
+                expect "Enter pending" ShellWire.Pending (enter &&& ShellWire.Pending)
+                expect "Enter chooses" (ShellWire.pack ShellWire.SelectSource 4L) (poll call)
+                expect "Enter chooses once" 0L (poll call)
+                expect "Enter closes the menu" 0 (captured call)
+                expect "Enter repeat is taken" 1 (int (key call 28 1))
+                expect "Enter repeat chooses nothing" 0L (poll call)
+                for code in [ 28; 30; 103 ] do
+                    expect "release after the menu is taken" 1 (int (key call code 0))
+                expect "next key reaches the window" 0 (int (key call 30 1))
+                expect "next release reaches the window" 0 (int (key call 30 0))
+                // The label shows the host's source, which has not changed.
+                if frame call <> us then failwithf "%s: the panel adopted a source by itself" name
+                // Escape, a press outside and the host's loss of focus choose nothing.
+                openMenu ()
+                expect "Escape is taken" 1 (int (key call 1 1))
+                expect "Escape closes the menu" 0 (captured call)
+                expect "Escape release is taken" 1 (int (key call 1 0))
+                openMenu ()
+                expect "press outside is taken" 1 (int (press call (w / 4) (h - 40)))
+                expect "press outside closes the menu" 0 (captured call)
+                openMenu ()
+                key call 42 1 |> ignore
+                send call ShellWire.Dismiss 0L |> ignore
+                expect "lost focus closes the menu" 0 (captured call)
+                expect "lost focus forgets held keys" 0 (int (key call 42 0))
+                expect "dismissing chooses nothing" 0L (poll call)
+                // Every row, clicked. The host answers as gpu_comp does.
+                let frames =
+                    [ for row in 1 .. ShellWire.SourceCount do
+                        let id = row % ShellWire.SourceCount
+                        openMenu ()
+                        compact ()
+                        let y = rowY id
+                        expect "click pending" ShellWire.Pending (click call rowX y &&& ShellWire.Pending)
+                        let command = poll call
+                        expect "clicked source" (ShellWire.pack ShellWire.SelectSource (int64 id)) command
+                        expect "click chooses once" 0L (poll call)
+                        expect "click closes the menu" 0 (captured call)
+                        let accepted = ShellWire.selectedSource (CompositWire.request ShellWire.Press rowX y) command
+                        expect "host adopts the click" 1 (setSource call (int64 accepted))
+                        yield frame call ]
+                if (List.distinct frames).Length <> frames.Length then failwithf "%s: sources share a label" name
+                if List.last frames <> us then failwithf "%s: the first source did not return" name
+                // The offer ends with its desktop.
+                expect "dispose source desktop" 1 (int (send call ShellWire.Dispose 0L))
+                start call spec -1
+                if frame call <> without.Value then failwithf "%s: the source button outlived its desktop" name)
+            // Two live desktops share code, but neither a source nor a menu.
+            fresh (fun first _ ->
+                fresh (fun second _ ->
+                    start first spec 0
+                    start second spec 3
+                    let us, ja = frame first, frame second
+                    let x0, y0, x1, y1 = changed "Sibling source" 0 us ja
+                    click first ((x0 + x1) / 2) ((y0 + y1) / 2) |> ignore
+                    expect "own menu" 1 (captured first)
+                    expect "sibling menu stays closed" 0 (captured second)
+                    expect "sibling keeps its keys" 0 (int (key second 108 1))
+                    key first 108 1 |> ignore
+                    key first 28 1 |> ignore
+                    expect "no sibling choice" 0L (poll second)
+                    expect "own choice" (ShellWire.pack ShellWire.SelectSource 1L) (poll first)
+                    expect "own source" 1 (setSource first 1L)
+                    if frame first = us then failwithf "%s: own source did not change" name
+                    if frame second <> ja then failwithf "%s: sibling source changed" name))
+    finally
+        Marshal.FreeHGlobal page
+
 let runCompositor file =
     let bytes = System.IO.File.ReadAllBytes file
     let valid =
@@ -639,6 +822,7 @@ let runCompositor file =
     let plain = desktop (fun call compact _ _ -> exerciseViewport call compact)
     desktop (fun call compact _ _ -> exerciseViewportFaces plain call compact)
     exerciseWallClock (fun run -> desktop (fun call _ _ _ -> run call))
+    exerciseSources (fun run -> desktop (fun call compact _ _ -> run call compact))
     printfn "Composit.rbo: max sampled live with UI faces=%d" largestLive
     desktop (fun outer collectOuter code _ ->
         desktop (fun inner collectInner innerCode heap ->

@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 testfile=$(mktemp --suffix=.fsx)
 trap 'rm -f "$testfile"' EXIT
 {
+printf '#load "%s"\n' "$PWD/lib/protocols/Wire.fs" "$PWD/lib/protocols/Graphics.protocol.fs"
 cat <<'FS'
 [<Measure>] type bytes
 type KPtr = int
@@ -28,7 +29,12 @@ let gpuFbWidth = intelModeW
 let gpuFbHeight = intelModeH
 FS
 sed -n '/^let gpuMin /p; /^let gpuMax /p; /^let gpuClamp /p; /^let private gpuRegionMax /,/^\/\/ XRGB8888/p' drivers/graphics/gpu_drv.fs
-sed -n '/^let private gpuNestedMaxBoxes /,/^let private gpuNestedPresent /{ /^let private gpuNestedPresent /!p; }; /^let private gpuParentRepair /,/^let private gpuParentPresent /{ /^let private gpuParentPresent /!p; }' services/graphics/gpu_comp.fs
+echo 'module WireIpc ='
+sed -n 's/^let share /    &/p' lib/protocols/WireIpc.fs
+sed -n '/^let private gpuDecodeDamage /,/^let private gpuReadScene /{ /^let private gpuReadScene /!p; }' services/graphics/gpu_comp.fs
+# Keep the parent's packing, but return the record instead of sending it.
+sed -n '/^let private gpuParentRepair /,/Image = WireIpc.share buf }/{ s/(client: GpuClient) //; p; }' services/graphics/gpu_comp.fs
+echo '    regions'
 sed -n '/^let private intelPendingRegions /,/^\/\/ Damage drawn during/p' drivers/graphics/intel/gpu_intel.fs
 cat <<'FS'
 let check condition msg = if not condition then failwith msg
@@ -36,7 +42,6 @@ let boxes r = [for i in 0 .. gpuRegionCount r - 1 -> gpuRegionBox r i]
 let covered r x y = boxes r |> List.exists (fun struct (l,t,u,v) -> x >= l && x < u && y >= t && y < v)
 let dirty = pageAllocK ()
 let slot i = kAdd dirty (i * gpuRegionBytes)
-let packet = slot 4
 let incoming = slot 3
 let cursor = struct (42,50,60,70)
 let clock = struct (1800,0,1920,22)
@@ -69,13 +74,22 @@ add dirty clock
 add dirty cursor
 gpuRegionAdd dirty 20 10 20 30
 gpuRegionAdd dirty 50 55 51 56
-gpuEncodeDamage packet dirty
-check (gpuDecodeDamage packet 32 1920 1080 incoming && boxes incoming = [clock;cursor]) "sparse wire roundtrip"
-for n in [0;16;20;28;68;72] do
-    check (not (gpuDecodeDamage packet n 1920 1080 incoming)) "bad record length"
+let packet = gpuParentPresent 0 1 0 dirty
+check (gpuDecodeDamage packet 1920 1080 incoming && boxes incoming = [clock;cursor]) "sparse wire roundtrip"
+// Empty, missing first box, boxes after the terminator, and truncated boxes.
+let malformed: Graphics.Regions list =
+    [ { packet with A = 0L; B = 0L }
+      { packet with A = 0L }
+      { packet with B = 0L; C = packet.B }
+      { packet with D = packet.B }
+      { packet with E = packet.B }
+      { packet with B = packet.B &&& 0xFFFFL }
+      { packet with B = packet.B &&& 0xFFFFFFFFFFFFL } ]
+for bad in malformed do
+    check (not (gpuDecodeDamage bad 1920 1080 incoming)) "malformed record"
 for finish in [0;42 ||| (65 <<< 16); 1921 ||| (70 <<< 16); 60 ||| (1081 <<< 16)] do
-    kWr32 packet 28<bytes> finish
-    check (not (gpuDecodeDamage packet 32 1920 1080 incoming)) "invalid trailing box"
+    let bad: Graphics.Regions = { packet with B = (packet.B &&& 0xFFFFFFFFL) ||| (int64 finish <<< 32) }
+    check (not (gpuDecodeDamage bad 1920 1080 incoming)) "invalid trailing box"
 
 gpuRegionClear dirty
 for x in [0;2;1] do gpuRegionAdd dirty x 0 (x+1) 1
@@ -86,9 +100,8 @@ let points = [for i in 0..63 -> (i % 8 * 10, i / 8 * 10)] @ [1919,1079]
 for x,y in points do
     gpuRegionAdd dirty x y (x+1) (y+1)
     check (gpuRegionCount dirty <= 16 && gpuRegionCount (slot 1) = 12345) "region overflow"
-gpuRegionLimit dirty gpuNestedMaxBoxes
-gpuEncodeDamage packet dirty
-check (gpuDecodeDamage packet (16 + 8 * gpuRegionCount dirty) 1920 1080 incoming) "reduced packet invalid"
+let reduced = gpuParentPresent 0 1 0 dirty
+check (gpuRegionCount dirty <= 5 && gpuDecodeDamage reduced 1920 1080 incoming) "reduced packet invalid"
 for x,y in points do check (covered incoming x y) "overflow lost damage"
 check (not (covered incoming 900 500)) "overflow collapsed distant boxes"
 

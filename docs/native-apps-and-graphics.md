@@ -193,9 +193,13 @@ The older `user/components/operator.fsx` experiment accepts one text page with n
 
 Run from the composed tree with KVM. The application check uses `image.map` beside the EFI. The 2D control uses pinned QEMU. For VirGL the pinned build here lacks the GL device, so the test explicitly selects stock QEMU, an isolated Xvfb display and Mesa software GL. This checks the command path, not physical GPU acceleration or performance. The SDL capture checks the visible window instead of assuming a GL texture is mirrored into QEMU's software screendump.
 
+The `GL=1` run also needs the ring-3 render worker. `GPU_WORKER` must be the absolute path of an ELF that `user/gpu-worker/build.sh` made from the same tree as the EFI. The test passes it as `opt/fsc/gpu-worker` and looks for no other copy. A signed installed desktop is separate: it takes its worker only from its running generation and ignores that file.
+
 ```sh
 B_PINS='efi qemu nonative' tools/build/b run bash scripts/test_app_probe.sh
 GL=0 B_PINS='efi qemu nonative' tools/build/b run bash scripts/test_render_probe.sh
+export GPU_WORKER=$PWD/.cache/gpu-worker.elf
+bash user/gpu-worker/build.sh "$GPU_WORKER"
 GL=1 GL_DISPLAY=sdl,gl=on QEMU_BIN=/usr/bin/qemu-system-x86_64 \
   B_PINS='efi nonative' tools/build/b run bash scripts/test_render_probe.sh
 ```
@@ -206,6 +210,6 @@ The root display worker owns VirtIO queues and scanout. A child compositor recei
 
 The application holds two XRGB buffers. A present grants a separate reference to the receiving process. The application writes again only when it is the sole holder. The parent-facing compositor also rotates snapshots so that the parent never reads a buffer while the child redraws it. The child does not resolve device-global fence numbers. Its parent backing is fixed size in this experiment; there is no claim of a zero-copy or dynamically scaled hierarchy.
 
-A separate render lane authorizes one bounded VirGL operation. The driver constructs the command stream, owns resource IDs, creates a private context, binds a texture and a vertex buffer, submits shaders and a draw, waits for the matching fence, then transfers back into driver-owned DMA storage. Only completed bytes are copied to the granted output. The app presents that output through the child, not directly to scanout. The CPU depth reference draws two intersecting triangles in opposite orders; the VirGL workload draws a **different**, single triangle. The CPU reference is not evidence of GPU depth testing.
+A separate render lane carries bounded Render/1 frames with serialized RGIR shaders to a ring-3 render worker. The client encodes the frame. The worker validates it, compiles the shaders and builds the VirGL commands in a session private to that lane; the display driver does not generate the draw. There is no raw path: a client cannot submit VirGL commands or name a device resource. A frame completes as an explicit pixel readback or an opaque GPU image. The app presents that output through the child, not directly to scanout. The CPU depth reference draws two intersecting triangles in opposite orders; the VirGL workload draws a **different**, single triangle. The CPU reference is not evidence of GPU depth testing.
 
 For general 3D, extend this seam with per-connection resource slots and generations, typed create/upload/draw and present operations, explicit byte ranges and formats, and completion and release events. Keep GPU virtual addresses, page tables and native commands inside the driver. Delegate a read-only completed image plus an acquire fence to a compositor; return a release fence before reuse. A nested compositor can pass that grant onward or compose into a new texture. Avoid CPU readback when producer and consumer share a device; keep an explicit copy path for other devices. Bound in-flight buffers and retire outstanding DMA before recycling pages after client death.

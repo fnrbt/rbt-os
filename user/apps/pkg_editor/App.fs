@@ -21,6 +21,10 @@ let private opFace = 5 // ShellWire.Face's page and replies, before Init only
 [<Literal>]
 let private opInput = 6 // i32 RawSurface scalar, pointer x, y, modifiers
 
+// Payload: 0 asks whether the app can resize, else width | height <<< 16. No page.
+[<Literal>]
+let private opResize = 10
+
 // Two frames of this size, the faces and a document fit a 16 MiB semispace.
 let private maxWidth = 1280
 let private maxHeight = 960
@@ -38,6 +42,7 @@ type private State =
       mutable Fonts: Fonts option
       mutable W: int
       mutable H: int
+      mutable Resized: bool // by opResize: Paint no longer changes the layout
       mutable Blocks: int
       mutable Scratch: KPtr
       mutable Pending: ManagedBlocks.Event<Reply> option
@@ -97,6 +102,7 @@ let private handleInit (st: State) (page: KPtr) =
     else
         st.W <- w
         st.H <- h
+        st.Resized <- false
         st.Blocks <- kRd32 page 12<bytes>
         st.Scratch <- kRdPtr page 88<bytes>
         // Once per heap: a retried Init keeps the faces that were adopted.
@@ -106,14 +112,35 @@ let private handleInit (st: State) (page: KPtr) =
         st.Pending <- None
         if kIsNull st.Scratch then 0L else beginEvent st ManagedDocument.Load
 
+let private resize (session: EditorSession.Session) w h =
+    if w <> session.Board.Width || h <> session.Board.Height then EditorSession.resize session w h
+
+// Without a document this only checks the size.
+let private handleResize (st: State) (size: int64) =
+    let w = int size &&& 0xFFFF
+    let h = int (size >>> 16) &&& 0xFFFF
+    if size = 0L then 1L
+    elif size >>> 32 <> 0L || not (validSize w h) then 0L
+    else
+        match st.Session with
+        | Some session ->
+            st.Resized <- true
+            resize session w h
+            // Painting lays out the lines that input is hit-tested against.
+            EditorSession.paint session |> ignore
+        | None -> ()
+        1L
+
 let private handlePaint (st: State)(page: KPtr) =
     let target = kRd64 page 0<bytes>
     let stride = kRd32 page 8<bytes>
     let w = kRd32 page 12<bytes>
     let h = kRd32 page 16<bytes>
     match st.Session with
-    | Some session when target <> 0L && validSize w h && stride >= w * 4 ->
-        if w <> session.Board.Width || h <> session.Board.Height then EditorSession.resize session w h
+    // Once resized, refuse a frame of any other size.
+    | Some session when target <> 0L && validSize w h && stride >= w * 4 && stride <= 0x7fffffff / h &&
+                        (not st.Resized || (w = session.Board.Width && h = session.Board.Height)) ->
+        resize session w h
         let frame = EditorSession.paint session
         // The target may be another buffer than last time, so copy it all.
         for y = 0 to h - 1 do
@@ -143,13 +170,14 @@ let private handleInput (st: State)(page: KPtr) =
 let main (slot: int64) =
     let st =
         { Faces = GuestFaces.create (); Fonts = None
-          W = 0; H = 0; Blocks = 0; Scratch = kptrNull
+          W = 0; H = 0; Resized = false; Blocks = 0; Scratch = kptrNull
           Pending = None; Session = None }
     let run (word: int64) =
         let op = int (uint64 word >>> 56)
         if word = CompositWire.request CompositWire.Collect 0 0 then collect ()
         elif op = opFace && st.Fonts.IsNone then int64 (GuestFaces.receive st.Faces (kptrOf (payload word)))
         elif op = opInit then handleInit st (kptrOf (payload word))
+        elif op = opResize then handleResize st (payload word)
         elif op = opPaint then handlePaint st (kptrOf (payload word))
         elif op = opInput then handleInput st (kptrOf (payload word))
         elif op = opStoreResult then

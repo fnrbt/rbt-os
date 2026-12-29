@@ -71,6 +71,13 @@ let private readAppearance page =
         strCopyBytes spec (kAdd page 4<bytes>) n |> ignore
         1L
 
+/// The first source, before Start, decides whether the panel offers a choice at all.
+let private setSource session (id: int64) =
+    if not (validSource id) || (session.Desktop.IsSome && not (Panel.offersSources ())) then 0L
+    else
+        Panel.setInputSource (int id)
+        1L
+
 /// Theme.onChanged: runs for the host's changes and the settings popup's, often
 /// inside a pointer handler. Only the latter are reported to the host.
 let private appearanceChanged session =
@@ -134,6 +141,7 @@ let private start session page =
         Panel.setSession None None None None (Some (fun () -> enqueue session Exit 0)) None
         Panel.onFocusWindow <- enqueue session Focus
         Panel.onSwitchWorkspace <- enqueue session Switch
+        Panel.onSelectSource <- fun id -> if session.Activated then enqueue session SelectSource id
         let shell = Render.createDesktop width height (fun () -> session.Repaint <- true)
         session.Desktop <- Some { Shell = shell; Pixels = blank width height }
         1L
@@ -184,7 +192,10 @@ let private dispatch session desktop op word =
     | Key -> (Render.overlayKey (uint32 arg) (extra <> 0) || Render.panelKey (uint32 arg) (extra <> 0)) |> result
     | Launcher -> Render.launcher shell; 1L
     | Help -> Render.toggleHelp shell; 1L
-    | Dismiss -> Render.dismiss shell; 1L
+    | Dismiss ->
+        Render.dismiss shell
+        Panel.forgetSourceKeys ()
+        1L
     | SetReducedMotion -> Panel.setReducedMotion (arg <> 0); 1L
     | IsAnimating -> Panel.isAnimating () |> result
     | ReadAppearance -> readAppearance (kptrOf (payload word))
@@ -193,6 +204,8 @@ let private dispatch session desktop op word =
         Render.disposeDesktop shell
         session.Desktop <- None
         Panel.setWallClock true
+        Panel.setInputSource -1
+        Panel.forgetSourceKeys ()
         1L
     | _ -> 0L
 
@@ -218,6 +231,7 @@ let create () =
             let value =
                 if op = Start then start session (kptrOf (payload word))
                 elif op = SetAppearance then setAppearance (kptrOf (payload word))
+                elif op = SetSource then setSource session (payload word)
                 elif op = Face && session.Desktop.IsNone then
                     int64 (GuestFaces.receive session.Faces (kptrOf (payload word)))
                 elif op = NoWallClock && session.Desktop.IsNone then

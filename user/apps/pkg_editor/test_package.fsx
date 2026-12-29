@@ -59,7 +59,9 @@ let w, h = 960, 620
 type App(package: Package, disk: Disk) =
     let image = package.Image
     let heap = new NativeHeap(semispace, permBytes = package.Plan.Layout.LiteralSize)
-    let page = Marshal.AllocHGlobal(8192 + w * h * 4)
+    let page = Marshal.AllocHGlobal(8192 + 1280 * 960 * 4)
+    let mutable width = w
+    let mutable height = h
     let scratch, pixels = page + 4096n, page + 8192n
     do image.Initialize heap
     let put offset (value: int) = Marshal.WriteInt32(page, offset, value)
@@ -105,11 +107,22 @@ type App(package: Package, disk: Disk) =
         [ 0, w; 4, h; 8, 1; 12, disk.Blocks.Length ] |> List.iter (fun (offset, value) -> put offset value)
         Marshal.WriteInt64(page, 88, int64 scratch)
         event 1
-    member _.Frame () =
+    /// The payload of Resize as is. The reply is never a block request.
+    member _.ResizeWord (payload: int64) : int64 = send (ShellWire.pack 10 payload)
+    member app.Resize (newWidth: int, newHeight: int) =
+        expect "resize" 1L (app.ResizeWord (int64 newWidth ||| (int64 newHeight <<< 16)))
+        width <- newWidth
+        height <- newHeight
+    /// The reply to a Paint of any size, and whether it wrote the first pixel.
+    member _.TryPaint (paintWidth: int, paintHeight: int) : int64 * bool =
         Marshal.WriteInt64(page, 0, int64 pixels)
-        [ 8, w * 4; 12, w; 16, h ] |> List.iter (fun (offset, value) -> put offset value)
-        expect "paint" 1L (event 2)
-        let frame = Array.zeroCreate<int> (w * h)
+        Marshal.WriteInt32(pixels, 0x12345678)
+        [ 8, paintWidth * 4; 12, paintWidth; 16, paintHeight ] |> List.iter (fun (offset, value) -> put offset value)
+        let reply = send (ShellWire.pack 2 (int64 page))
+        reply, Marshal.ReadInt32 pixels <> 0x12345678
+    member app.Frame () =
+        expect "paint" (1L, true) (app.TryPaint (width, height))
+        let frame = Array.zeroCreate<int> (width * height)
         Marshal.Copy(pixels, frame, 0, frame.Length)
         frame |> Array.map (fun p -> p &&& 0xFFFFFF)
     member _.Key code mods =
@@ -218,6 +231,73 @@ let test (package: Package) output =
     expect "Ctrl+S without a document" 0L (app.Key keyS 1)
     check "damaged store is not overwritten" (damaged.Writes = 0 && damaged.Blocks = before)
 
+let resizing (package: Package) =
+    let keyZ, keyHome, keyRight = 44, 102, 106
+    let mine = blank ()
+    let pack width height = int64 width ||| (int64 height <<< 16)
+    let badSizes =
+        [ pack 0 620; pack 960 0; pack 1281 620; pack 960 961; pack 1920 1080; pack 65535 65535
+          (1L <<< 32) ||| pack 960 620; -1L ]
+    let below (frame: int[]) = Array.skip (600 * 40) frame // the toolbar, at a width of 600
+    let saved =
+        use app = new App(package, mine)
+        expect "can resize" 1L (app.ResizeWord 0L)
+        expect "size accepted before Init" 1L (app.ResizeWord (pack 600 710))
+        expect "size refused before Init" 0L (app.ResizeWord (pack 1281 710))
+        expect "faces adopted" (struct (true, true)) (app.OfferFaces (Some package.Code))
+        expect "init" 1L (app.Init ())
+        // An older host changes the size with Paint alone.
+        expect "resize by painting" (1L, true) (app.TryPaint (600, 710))
+        expect "Ctrl+A" 1L (app.Key keyA 1)
+        for key in [ keyA; keyS; keyD ] do expect "typing" 1L (app.Key key 0)
+        for _ in 1 .. 2 do expect "Left" 1L (app.Key keyLeft 0)
+        let unselected = app.Frame ()
+        expect "Shift+Right" 1L (app.Key keyRight 2)
+        let before = app.Frame ()
+        check "selection is drawn" (before <> unselected)
+        let mutable oldW = w
+        let mutable oldH = h
+        for _ in 1 .. 3 do
+            let mutable spine: int[] = [||] // the 550x720 frame from before 24x24
+            for newW, newH in [ 600, 710; 320, 240; 1280, 960; 240, 180; 550, 720; 24, 24; 550, 720; 600, 710; w, h ] do
+                let what = sprintf "%dx%d: " newW newH
+                app.Resize (newW, newH)
+                expect (what + "late frame") (0L, false) (app.TryPaint (oldW, oldH))
+                for bad in badSizes do expect (what + "bad size") 0L (app.ResizeWord bad)
+                expect (what + "still resizable") 1L (app.ResizeWord 0L)
+                let frame = app.Frame ()
+                if newW >= 240 then
+                    let edge y = frame.[y * newW] = 0x0D1520 && frame.[y * newW + newW - 1] = 0x0D1520
+                    check (what + "toolbar reaches both sides") (Array.forall edge [| 0 .. 38 |])
+                if newW = 550 then
+                    // EditorApp's aqua caret is a solid bar, 2px wide; its selection is 0x24506A.
+                    let caretAt at =
+                        Array.forall (fun i -> frame.[at + i * newW] = 0x74D3D4 && frame.[at + i * newW + 1] = 0x74D3D4) [| 0 .. 11 |]
+                    check (what + "visible caret") (Array.exists caretAt [| 40 * newW .. (newH - 12) * newW |])
+                    check (what + "visible selection") (Array.contains 0x24506A frame)
+                    if spine.Length = 0 then spine <- frame
+                    else check (what + "same frame after 24x24") (frame = spine)
+                oldW <- newW
+                oldH <- newH
+            app.Collect () |> ignore
+            check "restored text, caret and selection" (app.Frame () = before)
+        app.Resize (600, 710)
+        let selected = below (app.Frame ())
+        expect "typing over the selection" 1L (app.Key keyA 0)
+        check "typing changes the text" (below (app.Frame ()) <> selected)
+        expect "Ctrl+Z" 1L (app.Key keyZ 1)
+        check "undo restores text and selection" (below (app.Frame ()) = selected)
+        check "resizing stores nothing" (mine.Writes = 0 && mine.Flushes = 0)
+        expect "Home" 1L (app.Key keyHome 0)
+        expect "Ctrl+S" 1L (app.Key keyS 1)
+        check "blocks are written and flushed" (mine.Writes > 0 && mine.Flushes > 0 && mine.Unflushed = 0)
+        below (app.Frame ())
+    let writes = mine.Writes
+    use reopened = startWith package mine (Some package.Code) true
+    reopened.Resize (600, 710)
+    check "reopened at the new size" (below (reopened.Frame ()) = saved)
+    expect "reopening writes nothing" writes mine.Writes
+
 [<EntryPoint>]
 let main args =
     let file, fonts, output =
@@ -227,7 +307,8 @@ let main args =
         | _ -> failwith "Usage: EditorChecks APP.rbo FONTDIR [output.ppm]"
     let package = load file fonts
     test package output
+    resizing package
     package.Image.Release ()
     expect "image released" 0 package.Image.References
-    printfn "PASS: linked editor package: faces, fallback, typing, save, failure, reopen and isolation (%d bytes linked)" package.Plan.Layout.Size
+    printfn "PASS: linked editor package: faces, fallback, typing, save, failure, reopen, isolation and resizing (%d bytes linked)" package.Plan.Layout.Size
     0

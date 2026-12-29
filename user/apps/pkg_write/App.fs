@@ -30,6 +30,9 @@ let private opText = 8
 let private opGlyphs = 9
 [<Literal>]
 let private GlyphBatch = 511
+// Payload: 0 asks whether the app can resize, else width | height <<< 16. No page.
+[<Literal>]
+let private opResize = 10
 
 // The widget insets its text by 3px, so the first line starts at (32, 76).
 [<Literal>]
@@ -70,9 +73,9 @@ type private State =
       mutable DoneChars: int
       mutable Typing: bool // the next typed character may extend the last edit
       mutable Frame: Framebuffer
+      mutable Resized: bool // by opResize: Paint no longer changes the layout
       Glyphs: Window.HostText.T // of the last painted frame
       Entry: TextEntry.T
-      mutable Source: int // the system's input source while focused, else -1
       mutable Blocks: int
       mutable Scratch: KPtr
       mutable Pending: ManagedBlocks.Event<bool * string> option
@@ -93,6 +96,7 @@ type private Host = { Faces: GuestFaces.Receiver; mutable State: State option }
 
 let private element st = st.Editor.Control.Element
 let private document st : Wisp.TextInput.Document = (element st).Composition.Document
+let private composing st = (element st).Composition.Display.Underline.IsSome
 let private space c = Rbt.Stdlib.Text.isWhiteSpace c
 
 // ---- document --------------------------------------------------------------
@@ -248,8 +252,10 @@ let private resize st w h =
     if e.Width <> width || e.Height <> height then
         e.Width <- width
         e.Height <- height
-        let d = document st
-        st.Editor.Select d.Anchor d.Cursor // keep the caret in view
+        // Keep the caret in view, but do not disturb a composition.
+        if not (composing st) then
+            let d = document st
+            st.Editor.Select d.Anchor d.Cursor
 
 let private buttonWidth id = if id = Save then 64 else 54
 let private buttonX w id =
@@ -323,15 +329,6 @@ let private title st (canvas: Window.Canvas.T option) left (text: string) =
             i <- Wisp.TextInput.next text i
     x
 
-/// The names in the system's own input source menu.
-let private sourceName id =
-    match id with
-    | 1 -> "Chinese (Simplified)"
-    | 2 -> "Chinese (Traditional)"
-    | 3 -> "Japanese"
-    | 4 -> "Russian"
-    | _ -> "English (US)"
-
 let private draw st =
     let fb = st.Frame
     let w, h = fb.W, fb.H
@@ -369,19 +366,9 @@ let private draw st =
     let baseline = float h - 12.5
     let words = if st.Words = 1 then "1 word" else string st.Words + " words"
     let left = float (w - Margin) - measure st.Regular 12.0 status
-    let mutable taken = float Margin
-    let wordsEnd = taken + measure st.Regular 12.0 words
-    if wordsEnd + 16.0 <= left then
+    if float Margin + measure st.Regular 12.0 words + 16.0 <= left then
         label fb st.Regular 12.0 (float Margin) baseline muted words
-        taken <- wordsEnd
     label fb st.Regular 12.0 left baseline ink status
-    // Centered in the window, so that neither neighbor moves it.
-    if st.Source >= 0 then
-        let name = sourceName st.Source
-        let width = measure st.Regular 12.0 name
-        let x = floor ((float w - width) / 2.0)
-        if taken + 16.0 <= x && x + width + 16.0 <= left then
-            label fb st.Regular 12.0 x baseline muted name
 
 // ---- input -----------------------------------------------------------------
 
@@ -423,8 +410,6 @@ let private textOf scalar =
 let private press st sym shift ctrl =
     if sym = 0u then 0L else change st false (fun () -> (element st).KeyDown sym shift ctrl false)
 
-let private composing st = (element st).Composition.Display.Underline.IsSome
-
 /// Run an action that ends any composition first. The host has normally done so.
 let private uncomposed st (action: unit -> int64) =
     let had = composing st
@@ -439,7 +424,6 @@ let private setFocus st inside =
         e.Focused <- false
         e.Composition.Cancel()
         TextEntry.clear st.Entry
-        st.Source <- -1
         st.Selecting <- false
         st.Pressed <- 0
         st.Hover <- 0
@@ -481,13 +465,15 @@ let private textTarget st =
         let struct (left, top, width, height) = e.Composition.Geometry.Area
         let struct (x, w) = span left width e.Width
         let struct (y, h) = span top height e.Height
-        WindowWire.rect WindowWire.caretTag (EditorX + x) (EditorY + y) w h
+        // The smallest layout is larger than the smallest window.
+        let struct (x, w) = span (EditorX + x) w st.Frame.W
+        let struct (y, h) = span (EditorY + y) h st.Frame.H
+        WindowWire.rect WindowWire.caretTag x y w h
 
 let private receive st (update: TextEntry.Snapshot) =
-    let switched = st.Source <> update.Source
-    st.Source <- update.Source
     let composed = composing st
-    if update.Commit = "" && update.Preedit = "" && not composed then (if switched then 1L else 0L)
+    // An empty snapshot cancels a composition, and otherwise changes nothing.
+    if update.Commit = "" && update.Preedit = "" && not composed then WindowWire.idle
     else
         // Direct text joins the word before it. Each commit of a composition, whole or
         // of its first clauses, is a step of its own.
@@ -616,8 +602,8 @@ let private createState host w h =
     let note, editor = Write.document ()
     { Note = note; Editor = editor; Regular = [ regular; bold ]; Bold = [ bold; regular ]
       Undone = ResizeArray<Edit>(); Done = ResizeArray<Edit>(); DoneChars = 0; Typing = false
-      Frame = Framebuffer.create w h Color.white
-      Glyphs = Window.HostText.create (); Entry = TextEntry.create (); Source = -1
+      Frame = Framebuffer.create w h Color.white; Resized = false
+      Glyphs = Window.HostText.create (); Entry = TextEntry.create ()
       Blocks = 0; Scratch = kptrOf 0L; Pending = None
       Ready = false; Stored = false; Saved = ""; SaveFailed = false; Full = false
       Modified = false; Words = 0; Title = "Untitled"
@@ -639,15 +625,31 @@ let private handleInit host (page: KPtr) =
         st.Blocks <- kRd32 page 12<bytes>
         st.Scratch <- kRdPtr page 88<bytes>
         st.Ready <- false
+        st.Resized <- false
         resize st w h
         if st.Scratch = kptrOf 0L then 0L else beginEvent st ManagedDocument.Load
+
+/// Until the document has loaded, this only checks the size.
+let private handleResize host (size: int64) =
+    let w, h = int size &&& 0xffff, int (size >>> 16) &&& 0xffff
+    if size = 0L then 1L
+    elif size >>> 32 <> 0L || not (validSize w h) then 0L
+    else
+        match host.State with
+        | Some st when st.Ready ->
+            st.Resized <- true
+            st.Hover <- 0 // the buttons move
+            resize st w h
+        | _ -> ()
+        1L
 
 let private handlePaint st (page: KPtr) =
     let target = kRd64 page 0<bytes>
     let stride = kRd32 page 8<bytes>
     let w = kRd32 page 12<bytes>
     let h = kRd32 page 16<bytes>
-    if target = 0L || not (validSize w h) || stride < w * 4 then 0L
+    if target = 0L || not (validSize w h) || stride < w * 4 || stride > 0x7fffffff / h then 0L
+    elif st.Resized && (w <> st.Frame.W || h <> st.Frame.H) then 0L // a frame of an old size
     else
         resize st w h
         draw st
@@ -661,6 +663,7 @@ let main (slot: int64) =
         let op = int (uint64 word >>> 56)
         if word = CompositWire.request CompositWire.Collect 0 0 then collect ()
         elif op = opInit then handleInit host (kptrOf (payload word))
+        elif op = opResize then handleResize host (payload word)
         else
             match host.State with
             | None -> if op = opFace then int64 (GuestFaces.receive host.Faces (kptrOf (payload word))) else 0L
