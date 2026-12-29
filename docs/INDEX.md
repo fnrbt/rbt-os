@@ -2,7 +2,7 @@
 
 Central outline for `rbt-os` documentation. Design chapters come first; usage and developer guides will be filled in as interfaces stabilize.
 
-**Architecture paths:** [Recursive environments](#recursive-environments) · [Immutable releases](#immutable-releases) · [Block libraries](#block-libraries) · [Text input and IME](native-apps-and-graphics.md#text-input-and-ime) · [Rendering](#rendering) · [NT execution](#nt-execution). Each distinguishes working interfaces from planned extensions.
+**Architecture paths:** [Syscall broker](#syscall-broker) · [Recursive environments](#recursive-environments) · [Immutable releases](#immutable-releases) · [Block libraries](#block-libraries) · [Text input and IME](native-apps-and-graphics.md#text-input-and-ime) · [Rendering](#rendering) · [NT execution](#nt-execution). Each distinguishes working interfaces from planned extensions.
 
 ---
 
@@ -17,7 +17,12 @@ Central outline for `rbt-os` documentation. Design chapters come first; usage an
   - **`AdoptCap` reparenting** (`mintAdopt`, `reparentProcess`, `reparentDomain`): cycle-checked, budgeted transfer into another live `Domain` that explicitly consents.
   - **`handover` self-replacement:** atomically promotes a direct child into the caller's seat while retiring the caller and reaping siblings (gated by `CanHandover`).
 - **App vs. instance lifetime:** the kernel enforces process/session teardown; [Home](../user/home/DesktopHome.fs) composes durable profiles and ephemeral instance grants ([Home protocol](home-protocol.md), [app manager](../user/home/app_manager.fs)).
-- **Optional syscall supervision:** a parent can bind a ring-3 child to a broker at creation. Delegated rights govern who may choose another broker; a trap goes directly to the selected endpoint, not through every ancestor. Replies are single-use. A dead broker does not restore native dispatch. See [supervision probes](../harness/probes/user_process_probe.fs).
+
+### Syscall broker
+
+A parent can bind a ring-3 child to a broker at creation. Delegated rights determine who may choose another broker. [UserProcess](../os/user_process.fs) stops the calling thread and delivers its trap directly to the selected endpoint, not through every ancestor. Only a live endpoint can answer the outstanding ticket, and only once. Losing the broker never restores native dispatch.
+
+The [supervision probes](../harness/probes/user_process_probe.fs) use a broker mailbox (`ToMailbox`). [NT execution](#nt-execution) uses a different delivery path (`ToHolder`): the pager delegates application address spaces to a [host with a supervision lease](../os/usermode.fs).
 
 ### Recursive environments
 
@@ -144,9 +149,11 @@ A window grants presentation to a surface, not control of the display. [Render](
 
 Keep ReactOS's loader, RTL, object manager and handle semantics in a [ring-3 executive](../harness/nt-host/engine/). RBT controls address spaces and the grants behind external resources. A DLL adapter alone is not an isolation boundary.
 
-- **Isolated native PE profile:** `RBT_NT_SPLIT=1` separates each test client from the executive. NTDLL veneers use a request ring; direct syscalls trap to the same executive and handle table. The cooperative profile still uses a synchronous notification to switch peers. See the [engine test](../scripts/test_engine.sh) and [dispatcher](../os/usermode.fs).
-- **Asynchronous calls (opt-in, limited):** `RBT_NT_ASYNC=1` requires the desktop split and currently lets `NtQuerySystemTime` use its ring without a doorbell. Other services are unchanged. See the [async probe](../harness/nt-host/engine/async_probe.sh).
-- **Desktop profile:** the [desktop test](../scripts/test_engine_windows.sh) can opt into `NT_CAPDLLS=1` for [F# `rbtcap.dll`](../user/nt/dlls/) and selected common-dialog exports. The picker enumerates existing grants, not arbitrary filesystem access. This test is separate from the native PE split. General desktop isolation requires authenticated process roots and owner-checked surface grants.
+- **Split desktop:** the [Crysis launcher](../scripts/crysis.py) selects `--desktop` with `RBT_NT_SPLIT=1` and no trusted fallback. Calls within the application's DLLs stay local. NT and GUI service calls trap to the [syscall broker](#syscall-broker). The host gives the [executive](../harness/nt-host/engine/split_desktop.inc) the stopped thread's registers and ticket. The executive checks the request and returns the result by resuming the thread with that ticket.
+- **Private GPU calls:** the [desktop D3D adapter](../user/win/d3d9/rbt_submit_desktop.c) submits command batches, not a syscall per draw. Submission and readback still trap. The [executive forwards](../harness/nt-host/engine/rbtcap.c) the ticket so RBT can check the original caller's buffers and window before returning the result.
+- **Desktop request ring:** only `NtQuerySystemTime` can use the [ring entry](../harness/nt-host/engine/probe_fast.S). By default even that path uses a synchronous doorbell syscall. [Opt-in async](../harness/nt-host/engine/async_probe.sh) (`RBT_NT_ASYNC=1`) can avoid the doorbell, but the caller may still park or fall back to a direct trap. The Crysis launcher leaves async off.
+- **Native PE test profile:** the separate [engine test](../scripts/test_engine.sh) can route more NTDLL services through a ring with a synchronous notification. Direct syscalls reach the same executive and handle table.
+- **Desktop capability DLLs:** the [desktop test](../scripts/test_engine_windows.sh) can opt into `NT_CAPDLLS=1` for [F# `rbtcap.dll`](../user/nt/dlls/) and selected common-dialog exports. The picker enumerates existing grants, not arbitrary filesystem access.
 - **NT capability services** ([sessions](../user/nt/nt_session.fs), [services](../user/nt/nt_services.fs), [VFS bridge](../user/nt/nt_vfs_bridge.fs)):
   - Scoped `VfsScope` directory bridge with strict NT path normalization (`\??\`, drive/UNC/ADS/traversal rejection).
   - 4 KiB `BlockLease` → 512-byte sector `DesktopDisk` adapter and deterministic teardown on `NtSession.retire`.
