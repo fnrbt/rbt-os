@@ -1188,6 +1188,115 @@ let private preemptTestSpinner (state: KPtr) =
         n <- n + 1L
         kWr64 state 0<bytes> n
 
+// Force the preemption handler inside syncUntil's wait transition, where a
+// compiler poll could land. Everything runs on one CPU, so its preemption count
+// cannot change unless this process yields. State page (private to this test):
+//   +0 spinner progress, +8 stop spinner, +16 armed injections,
+//   +24 preemption count and +32 spinner progress at the last injection,
+//   +40 deferred preemption delivered, +48 waiter's wait word at the send.
+let private preemptSyncProbe (state: KPtr) (ready: bool) : bool =
+    let cpu = cpuIndex ()
+    let cell = rtWaitCell (selfPid ())
+    let count = rtPreemptCount cpu
+    if kRd64 cell 0<bytes> = 3L then
+        // Only the guard may defer this one: no lock held, interrupts on.
+        let enabled = irqSaveDisable ()
+        irqRestore enabled
+        if not enabled || kRd64 (perCpuBlock cpu) rtPreemptSpinDepthOff <> 0L then
+            kernelPanic "[PREEMPT-SYNC] probe is not preemptible"
+        rtPreemptSafePoint ()
+        if kRd64 cell 0<bytes> <> 3L || rtPreemptCount cpu <> count then
+            kernelPanic "[PREEMPT-SYNC] yielded inside the wait transition"
+        if Raw.ctxRead64 (int rtPreemptPendingOff) <> 1L then
+            kernelPanic "[PREEMPT-SYNC] deferred preemption was dropped"
+        kWr64 state 24<bytes> count
+        kWr64 state 32<bytes> (kRd64 state 0<bytes>)
+        kWr64 state 16<bytes> (kRd64 state 16<bytes> + 1L)
+        ready
+    else
+        // trySync. After an injection that did not sleep, nothing has yielded
+        // voluntarily: a higher count is the deferred preemption.
+        let again = ready && kRd64 state 16<bytes> <> 0L
+        if again && count > kRd64 state 24<bytes> then kWr64 state 40<bytes> 1L
+        again
+
+/// This process is off its CPU's timer queue, awake, and preemptible again.
+let private preemptSyncIdle () : bool =
+    let pid = getMyPid ()
+    let cell = procWait pid
+    let enabled = irqSaveDisable () // hold the queue still while walking it
+    let mutable next = kRd32 (procTimerHead (cpuIndex ())) 0<bytes>
+    let mutable left = maxProcs
+    while next <> 0 && next <> pid && left > 0 do
+        next <- kRd32 (procTimerLink next) 0<bytes>
+        left <- left - 1
+    let idle = next = 0 && kRd64 cell 0<bytes> = 2L && kRd64 cell rtSyncGuardOff = 0L
+    irqRestore enabled
+    idle
+
+// The flag is set inside the guarded transition, so on the same CPU the waiter
+// has reached its deliberate yield before this process can see it.
+let private preemptSyncSender (state: KPtr, waiter: int, tx: SendEndpoint) =
+    let limit = deadlineInMs 2000L<ms>
+    while kRd64 state 16<bytes> = 0L && not (deadlinePassed limit) do yield_ ()
+    if kRd64 state 16<bytes> <> 0L then
+        kWr64 state 48<bytes> (kRd64 (procWait waiter) 0<bytes>)
+        if endpointTrySend tx 77 <> 1 then kernelPanic "[PREEMPT-SYNC] send"
+
+let private preemptSyncTest () =
+    let cpu = cpuIndex ()
+    let state = pageAllocK ()
+    if state = kptrNull then kernelPanic "[PREEMPT-SYNC] alloc"
+    kZero state pageBytes
+    let hs = heapSize 1048576L<bytes>
+    let spinner = Rt.spawnWithIdentity "preempt-sync-spin" cpu hs 0L<bytes> state preemptTestSpinner
+    if int64 spinner = 0L then kernelPanic "[PREEMPT-SYNC] spinner spawn"
+
+    // Ready on the recheck: no sleep, so the preemption is due after disarm.
+    let ready = Signaled (fun () -> preemptSyncProbe state true)
+    if syncUntil ready (deadlineInMs 5000L<ms>) <> 1 || kRd64 state 16<bytes> <> 1L || not (preemptSyncIdle ()) then
+        kernelPanic "[PREEMPT-SYNC] ready recheck"
+    if kRd64 state 40<bytes> <> 1L then kernelPanic "[PREEMPT-SYNC] deferred preemption not delivered"
+
+    // Asleep on an endpoint. The deadline only bounds a failure.
+    let pending = Signaled (fun () -> preemptSyncProbe state false)
+    kWr64 state 16<bytes> 0L
+    let struct (ctl, tx, rx) = endpointCreate 4
+    if int64 ctl = 0L then kernelPanic "[PREEMPT-SYNC] endpoint"
+    let me = getMyPid ()
+    let sender =
+        spawnWithEndpointWiring "preempt-sync-send" cpu hs 0L<bytes> (fun child ->
+            let moved = endpointMoveSend tx child false
+            if int64 moved = 0L then None else Some (state, me, moved)) preemptSyncSender
+    if int64 sender = 0L then kernelPanic "[PREEMPT-SYNC] sender spawn"
+    let received = syncUntil (Choose(pending, EndpointRecv rx)) (deadlineInMs 5000L<ms>)
+    if received <> 77 || kRd64 state 16<bytes> = 0L || kRd64 state 48<bytes> <> 3L || not (preemptSyncIdle ()) then
+        kernelPanic "[PREEMPT-SYNC] endpoint wake"
+
+    // Asleep until a deadline. The spinner never yields, so its progress plus
+    // our return proves it was preempted. Repeat only if a stalled host used up
+    // the whole interval before we could sleep.
+    let mutable slept = false
+    let mutable tries = 0
+    while not slept && tries < 8 do
+        kWr64 state 16<bytes> 0L
+        let deadline = deadlineInMs 50L<ms>
+        let result = syncUntil pending deadline
+        if result <> NOT_READY || not (deadlinePassed deadline) || not (preemptSyncIdle ()) then
+            kernelPanic "[PREEMPT-SYNC] timer wake"
+        slept <- kRd64 state 16<bytes> <> 0L && kRd64 state 0<bytes> <> kRd64 state 32<bytes> &&
+                 rtPreemptCount cpu > kRd64 state 24<bytes>
+        tries <- tries + 1
+    if not slept then kernelPanic "[PREEMPT-SYNC] spinner was not preempted"
+
+    // Both peers must be gone before the page they read is freed.
+    kWr64 state 8<bytes> 1L
+    if not (waitRetired sender (deadlineInMs 5000L<ms>)) || not (waitRetired spinner (deadlineInMs 5000L<ms>)) then
+        kernelPanic "[PREEMPT-SYNC] peers did not exit"
+    endpointRevoke ctl |> ignore
+    pageFreeK state
+    putS "[PREEMPT-SYNC] PASS deferred=1 endpoint=1 timer=1 spinner_preempted=1\n"
+
 let private preemptTestWaiter (state: KPtr) =
     let cpu = cpuIndex ()
     syncUntil Never (deadlineInMs 50L<ms>) |> ignore
@@ -1197,6 +1306,7 @@ let private preemptTestWaiter (state: KPtr) =
     if spinner > 0L && count > 0L then
         putS "[PREEMPT-TEST] PASS preempted=1 spinner="; putd (int spinner)
         putS " count="; putd (int count); putS " waiter_ok=1\n"
+        preemptSyncTest ()
     else
         putS "[PREEMPT-TEST] FAIL spinner="; putd (int spinner)
         putS " count="; putd (int count); nl ()

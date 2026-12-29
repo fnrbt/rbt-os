@@ -387,19 +387,27 @@ let syncUntil (evt: Event) (deadline: Deadline) : int =
         let mutable waiting = true
         while waiting do
             rtGcSafePoint ()
-            rtWaitSetDeadline cell deadline
-            kWr64 cell 0<bytes> 3L
-            procArm evt pid cell
-            dmaRmb ()
-            if not (evtReady evt) && not (deadlinePassed deadline) then
-                if deadlineIsNever deadline then yieldProc ()
-                else
-                    let cpu = cpuIndex ()
-                    procTimerInsert cpu pid deadline
-                    yieldProc ()
-                    procTimerRemove cpu pid
-            procArm evt 0 kptrNull
-            kWr64 cell 0<bytes> 2L
+            // Compiler polls must not yield between publishing SLEEPING and
+            // disarming, nor inside the timer queue. The deliberate yields
+            // below still switch; a deferred preemption lands after the guard.
+            // A Signaled callback may raise, so the finally undoes all of it.
+            kWr64 cell rtSyncGuardOff 1L
+            try
+                rtWaitSetDeadline cell deadline
+                kWr64 cell 0<bytes> 3L
+                procArm evt pid cell
+                dmaRmb ()
+                if not (evtReady evt) && not (deadlinePassed deadline) then
+                    if deadlineIsNever deadline then yieldProc ()
+                    else
+                        let cpu = cpuIndex ()
+                        procTimerInsert cpu pid deadline
+                        yieldProc ()
+                        procTimerRemove cpu pid
+            finally
+                procArm evt 0 kptrNull
+                kWr64 cell 0<bytes> 2L
+                kWr64 cell rtSyncGuardOff 0L // before trySync: Wrap callbacks may block
             result <- trySync evt
             waiting <- result = NOT_READY && not (deadlinePassed deadline)
             if waiting then syncCheckpoint ()

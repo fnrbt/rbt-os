@@ -175,7 +175,7 @@ let private rtProcBlockReset (pid: Pid) =
 
 let ringSerialMagic = (0x5E41 <<< 16) ||| 0x1A15
 
-// ipc.fs's part of the rt proc block (bytes 0..63 of procBlockOf pid): the
+// ipc.fs's part of the rt proc block (bytes 0..47 of procBlockOf pid): the
 // proc's spawn serial (its identity for rings and bufs: serials never repeat,
 // pids do) and its capability counters. Spawn sets it (ipcSetProcSerial)
 // before the proc first runs; SerialOk = ringSerialMagic marks it set, so
@@ -650,11 +650,19 @@ let rtProcCpu (pid: Pid) : int = int (Raw.rd64 (rtProcRec (int pid) + 72L))
 /// Published only by the assigned scheduler during the switch sequence.
 let rtProcMarkRunning (pid: Pid) = Raw.wr64 (rtProcRec (int pid)) rtProcRunning
 
-// OS proc block: IPC occupies 0..63, the wait cell starts at 64, and
-// scheduler accounting occupies 128..191, and IPC budgets start at 192.
-// Spawn clears all of it on slot reuse.
+// OS proc block: IPC occupies 0..47, the sync guard is at 48 (56 is free), the
+// wait cell starts at 64, and scheduler accounting occupies 128..191, and IPC
+// budgets start at 192. Spawn clears all of it on slot reuse.
+// The wait cell is full: +0 wait word, +8 deadline, +16 timer link, +24 doorbell,
+// +32 source mask, +40 source batch, +48 log-viewer link, +56 log position.
 let private waitCellOf (block: KPtr) = kAdd block 64<bytes>
 let rtWaitCell (pid: Pid) = waitCellOf (procBlockOf pid)
+/// Sync guard, relative to the wait cell. Nonzero while syncUntil publishes,
+/// arms, queues or withdraws a wait: a preemption there would park the process
+/// as SLEEPING before anything can wake it, or leave a stale timer-queue
+/// cursor. Only the owning process writes it. It defers preemption polls of
+/// this process alone; deliberate yields and interrupts are unaffected.
+let rtSyncGuardOff = -16<bytes>
 let rtWaitDeadline (cell: KPtr) = kRdDeadline cell 8<bytes>
 let rtWaitSetDeadline (cell: KPtr) (expires: Deadline) =
     let offset = 8<bytes>
@@ -1164,14 +1172,18 @@ let exitProc () : 'a =
 /// Pid 0 when no pid slot, window, copy room or stack.
 /// Safe-point preemption handler invoked from rbt-compiler's __rbt_preempt_poll
 /// slow path via rt_closure_entry on the running managed process's own heap.
-/// Defers if a spinlock is held or local interrupts are disabled.
+/// Defers if a spinlock is held, the process is inside syncUntil's wait
+/// transition (rtSyncGuardOff), or local interrupts are disabled.
 [<NoPreempt>]
 let rtPreemptSafePoint () : unit =
     let cpu = cpuIndex ()
     let blk = perCpuBlock cpu
-    if kRd64 blk rtPreemptSpinDepthOff <> 0L then
+    // Address the wait cell directly: rtWaitCell's helpers can poll themselves.
+    let pid = int (Raw.rd64 (rtCurPidAddr cpu))
+    let cell = kAdd rtArea (procBlocksOffset + pid * procBlockBytes + 64<bytes>)
+    if kRd64 blk rtPreemptSpinDepthOff <> 0L || kRd64 cell rtSyncGuardOff <> 0L then
         // PreemptPending was cleared by the stub prefix before entering rt_closure_entry;
-        // restore it so the next safe point after the spinlock is released yields.
+        // restore it so the next safe point after the lock or guard is released yields.
         Raw.ctxWrite64 (int rtPreemptPendingOff) 1L
     else
         let enabled = irqSaveDisable ()
