@@ -97,6 +97,16 @@ let PFvfElements = 1264L
 let PConstantsVF = 1376L
 [<Literal>]
 let PConstantsPF = 5472L
+/// i32[16][4] each
+[<Literal>]
+let PConstantsVI = 9056L
+[<Literal>]
+let PConstantsPI = 9312L
+/// BOOL[16] each
+[<Literal>]
+let PConstantsVB = 9568L
+[<Literal>]
+let PConstantsPB = 9632L
 [<Literal>]
 let PStateBytes = 9696L
 
@@ -119,7 +129,7 @@ let SourceType = 24L
 // --- struct Object -------------------------------------------------------------
 
 [<Literal>]
-let ObjectStride = 160L
+let ObjectStride = 176L
 [<Literal>]
 let ORefs = 8L
 /// Device bindings. They keep the object alive but hold no device reference.
@@ -128,7 +138,8 @@ let OBound = 16L
 /// 0 is a free entry.
 [<Literal>]
 let OKind = 24L
-/// Arena block of the shader code, or of the declaration with its end marker
+/// Arena block of the shader code, or of the declaration with its end marker. In a shader's,
+/// ODefinitions bytes for `specialize` to fill come between the version and the other tokens.
 [<Literal>]
 let OOffset = 32L
 [<Literal>]
@@ -153,6 +164,22 @@ let OColors = 88L
 /// u32[16]: usage | usage index << 8 of each v register of a vertex shader
 [<Literal>]
 let OSemantics = 96L
+/// Shader: bit set of the i and b registers that it reads but does not define. Bit n is i#n,
+/// ExternalBools + n is b#n, and ExternalLoops + n is also set if a LOOP reads i#n.
+[<Literal>]
+let OExternals = 160L
+[<Literal>]
+let ODefinitions = 168L
+
+[<Literal>]
+let ExternalBools = 16L
+[<Literal>]
+let ExternalLoops = 32L
+/// Bytes of a DEFI and of a DEFB instruction
+[<Literal>]
+let IntegerDefinitionBytes = 24L
+[<Literal>]
+let BooleanDefinitionBytes = 12L
 
 [<Literal>]
 let KindVertexShader = 1L
@@ -367,9 +394,31 @@ let checkFloatConstant (p: int64) (o: int64) (pixel: bool) (n: int64) (rows: int
             i <- i + 1L
         Ok
 
-/// ProgramPacket carries no integer or boolean constants, so the shader must define these.
-let checkDefined (set: int64) (n: int64) : int =
-    if n >= 16L then InvalidCall elif hasBit set n then Ok else NotAvailable
+/// D3DSPSM of a source: 0 is none, 13 is NOT.
+let sourceModifier (token: int64) : int64 = (token >>> 24) &&& 15L
+let hasReserved (token: int64) : bool = (token &&& 0xC000L) <> 0L
+
+/// The count, start and step of a REP or LOOP. Neither takes a swizzle or a modifier. All
+/// definitions precede it, so what is not defined yet is the application's to set.
+let checkInteger (p: int64) (o: int64) (op: int64) (token: int64) : int =
+    let n = registerNumber token
+    if registerType token <> 7L || isRelative token || hasReserved token || n >= 16L ||
+       (token &&& 0xFFF0000L) <> 0xE40000L then InvalidCall
+    else
+        if not (hasBit (p + PDefinedInts) n) then
+            setBit (o + OExternals) n
+            if op = 27L then setBit (o + OExternals) (ExternalLoops + n)
+        Ok
+
+/// The condition of an IF, which only NOT can modify
+let checkBoolean (p: int64) (o: int64) (token: int64) : int =
+    let n = registerNumber token
+    let modifier = sourceModifier token
+    if registerType token <> 14L || isRelative token || hasReserved token || n >= 16L ||
+       (modifier <> 0L && modifier <> 13L) then InvalidCall
+    else
+        if not (hasBit (p + PDefinedBools) n) then setBit (o + OExternals) (ExternalBools + n)
+        Ok
 
 let checkSource (p: int64) (o: int64) (pixel: bool) (op: int64) (index: int64) (token: int64) : int =
     let kind = registerType token
@@ -378,12 +427,11 @@ let checkSource (p: int64) (o: int64) (pixel: bool) (op: int64) (index: int64) (
     let rows = sourceRows op index
     if index = 1L && (op = 66L || op = 93L || op = 95L) then
         accept (kind = 10L && not relative && n < 16L && hasBit (o + OSamplers) n)
-    elif op = 38L || (op = 27L && index = 1L) then
-        if kind = 7L && not relative then checkDefined (p + PDefinedInts) n else InvalidCall
-    elif op = 27L then accept (kind = 15L && n = 0L && not relative)
+    elif op = 38L || (op = 27L && index = 1L) then checkInteger p o op token
+    elif op = 27L then
+        accept (kind = 15L && n = 0L && not relative && not (hasReserved token) && sourceModifier token = 0L)
     elif op = 96L || (op = 40L && kind = 19L) then accept (kind = 19L && n = 0L && not relative)
-    elif op = 40L then
-        if kind = 14L && not relative then checkDefined (p + PDefinedBools) n else InvalidCall
+    elif op = 40L then checkBoolean p o token
     elif kind = 0L then accept (not relative && n + rows <= 32L)
     elif kind = 1L then
         let wanted = (1L <<< int rows) - 1L
@@ -583,6 +631,51 @@ let checkShader (p: int64) (o: int64) (kind: int64) (code: int64) : int =
         elif result = Ok && get o OColors = 2L then NotAvailable
         else result
 
+/// Room for a definition of each register in OExternals
+let definitionBytes (o: int64) : int64 =
+    let registers = if get o OExternals = 0L then 0L else 16L
+    let mutable bytes = 0L
+    let mutable n = 0L
+    while n < registers do
+        if hasBit (o + OExternals) n then bytes <- bytes + IntegerDefinitionBytes
+        if hasBit (o + OExternals) (ExternalBools + n) then bytes <- bytes + BooleanDefinitionBytes
+        n <- n + 1L
+    bytes
+
+/// Define the registers in OExternals with their current values, which makes the shader's arena
+/// block a complete shader for the next draw. The renderer runs loops only within the limits
+/// checked here. A REP reads nothing but the count, so the rest of its register may be anything.
+let specialize (p: int64) (o: int64) (integers: int64) (booleans: int64) : int =
+    let mutable at = get p PArena + get o OOffset + 4L
+    // The room is exact, so it is full after the last register in OExternals.
+    let finish = at + get o ODefinitions
+    let mutable result = Ok
+    let mutable n = 0L
+    while result = Ok && at < finish do
+        if hasBit (o + OExternals) n then
+            let source = integers + n * 16L
+            let loops = hasBit (o + OExternals) (ExternalLoops + n)
+            // Unsigned, so that a negative count or start is too large
+            let count = read32 source
+            let first = if loops then read32 (source + 4L) else 0L
+            let step = if loops then signed32 (read32 (source + 8L)) else 0L
+            if count > 255L || first > 255L || step < -128L || step > 127L then result <- InvalidCall
+            else
+                write32 at 0x05000030L // DEFI
+                write32 (at + 4L) (0xF00F0000L ||| n)
+                write32 (at + 8L) count
+                write32 (at + 12L) first
+                write32 (at + 16L) step
+                write32 (at + 20L) 0L
+                at <- at + IntegerDefinitionBytes
+        if hasBit (o + OExternals) (ExternalBools + n) then
+            write32 at 0x0200002FL // DEFB
+            write32 (at + 4L) (0xE00F0800L ||| n)
+            write32 (at + 8L) (flag (read32 (booleans + n * 4L) <> 0L))
+            at <- at + BooleanDefinitionBytes
+        n <- n + 1L
+    result
+
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramCreateShader")>]
 let programCreateShader (p: int64) (kind: int64) (code: int64) (out: int64) : int =
     if out = 0L then InvalidCall
@@ -597,22 +690,32 @@ let programCreateShader (p: int64) (kind: int64) (code: int64) (out: int64) : in
                 if result <> Ok then result
                 else
                     let size = get o OLength
-                    let offset = placeObject p size
+                    let definitions = definitionBytes o
+                    let offset = placeObject p (size + definitions)
                     if offset < 0L then OutOfVideoMemory
                     else
+                        let block = get p PArena + offset
                         put o OOffset offset
-                        move (get p PArena + offset) code size
+                        put o OLength (size + definitions)
+                        put o ODefinitions definitions
+                        write32 block (read32 code)
+                        move (block + 4L + definitions) (code + 4L) (size - 4L)
                         publish p o kind out
                         Ok
 
+/// The shader as the application supplied it, without the room for definitions.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramGetFunction")>]
 let programGetFunction (p: int64) (o: int64) (data: int64) (size: int64) : int =
     if size = 0L then InvalidCall
     else
-        let length = get o OLength
+        let definitions = get o ODefinitions
+        let length = get o OLength - definitions
         if data <> 0L && read32 size < length then InvalidCall
         else
-            if data <> 0L then move data (get p PArena + get o OOffset) length
+            if data <> 0L then
+                let block = get p PArena + get o OOffset
+                write32 data (read32 block)
+                move (data + 4L) (block + 4L + definitions) (length - 4L)
             write32 size length
             Ok
 
@@ -1049,7 +1152,12 @@ let programDraw (p: int64) (s: int64) : int =
         elif data <> 0L && not (addressable data readable) then InvalidCall
         else
             let inputs = resolveInputs p s vertexShader readable
-            let packed = if inputs <> Ok then inputs else packTriangles p
+            let vertexReady =
+                if inputs <> Ok then inputs else specialize p vertexShader (p + PConstantsVI) (p + PConstantsVB)
+            let pixelReady =
+                if vertexReady <> Ok then vertexReady
+                else specialize p pixelShader (p + PConstantsPI) (p + PConstantsPB)
+            let packed = if pixelReady <> Ok then pixelReady else packTriangles p
             if packed <> Ok then packed
             else
                 writePacket p out vertexShader pixelShader

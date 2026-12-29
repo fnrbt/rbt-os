@@ -26,6 +26,7 @@ static struct Object {
     const void *vtable;
     int64_t refs, bound, kind, offset, length, inputs, outputs, samplers, constants, count, colors;
     uint32_t semantics[16];
+    int64_t externals, definitions;
 } objects[MaxObjects];
 static _Alignas(16) BYTE arena[ArenaBytes]; // Shader code and declarations
 static _Alignas(16) BYTE vertices[VertexCapacity]; // The last draw
@@ -67,7 +68,9 @@ AT(struct Object, inputs, 48);
 AT(struct Object, count, 80);
 AT(struct Object, colors, 88);
 AT(struct Object, semantics, 96);
-_Static_assert(sizeof(struct Object) == 160, "objects");
+AT(struct Object, externals, 160);
+AT(struct Object, definitions, 168);
+_Static_assert(sizeof(struct Object) == 176, "objects");
 AT(struct State, iids, 32);
 AT(struct State, objects, 40);
 AT(struct State, vertices, 56);
@@ -88,6 +91,9 @@ AT(struct State, fvfElements, 1264);
 AT(struct State, vertexF, 1376);
 AT(struct State, pixelF, 5472);
 AT(struct State, vertexI, 9056);
+AT(struct State, pixelI, 9312);
+AT(struct State, vertexB, 9568);
+AT(struct State, pixelB, 9632);
 _Static_assert(sizeof(struct State) == 9696, "state");
 AT(D3DVERTEXELEMENT9, Offset, 2);
 AT(D3DVERTEXELEMENT9, Type, 4);
