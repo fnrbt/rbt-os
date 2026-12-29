@@ -14,11 +14,14 @@
 // Model 2 with a fixed-function stage is legal, and genuinely missing from ours. Whoever adds it
 // must change wantedDraw.
 //
+// After these cases, one scene switches between model 2 and fixed function draw by draw, with a
+// texture, constants, transforms, scissor, alpha test and blending. wantedDraw decides there too.
+//
 // ValidateDevice must report one pass with the builtin DLL. Ours does not support it, so there
 // its result is only reported.
 //
 // Standard output belongs to the protocol of blit-submit.c, so reports go to standard error: a
-// line with all details for each case that fails, and a summary. The status is 1 if any failed.
+// line with all details for each case that fails, and summaries. The status is 1 if any failed.
 #define COBJMACROS
 #include <windows.h>
 #include <d3d9.h>
@@ -275,6 +278,247 @@ static void runCases(void)
     IDirect3DVertexDeclaration9_Release(declaration);
 }
 
+// --- one scene of model 2 and fixed function --------------------------------------------------
+
+// c0 scales and c1 moves, in separate instructions: vs_2_0 can read one constant register in each.
+static const DWORD panelVertexCode[] = {
+    0xfffe0200,                                     // vs_2_0
+    0x0200001f, 0x80000000, 0x900f0000,             // dcl_position v0
+    0x0200001f, 0x8000000a, 0x900f0001,             // dcl_color v1
+    0x0200001f, 0x80000005, 0x900f0002,             // dcl_texcoord v2
+    0x03000005, 0x800f0000, 0x90e40000, 0xa0e40000, // mul r0, v0, c0
+    0x03000002, 0xc00f0000, 0x80e40000, 0xa0e40001, // add oPos, r0, c1
+    0x02000001, 0xe0030000, 0x90e40002,             // mov oT0.xy, v2
+    0x02000001, 0xd00f0000, 0x90e40001,             // mov oD0, v1
+    0x0000ffff                                      // end
+};
+static const DWORD panelPixelCode[] = {
+    0xffff0200,                                     // ps_2_0
+    0x0200001f, 0x80000000, 0xb0030000,             // dcl t0.xy
+    0x0200001f, 0x80000000, 0x900f0000,             // dcl v0
+    0x0200001f, 0x90000000, 0xa00f0800,             // dcl_2d s0
+    0x03000042, 0x800f0000, 0xb0e40000, 0xa0e40800, // texld r0, t0, s0
+    0x03000005, 0x800f0001, 0x80e40000, 0x90e40000, // mul r1, r0, v0
+    0x03000005, 0x800f0000, 0x80e40001, 0xa0e40000, // mul r0, r1, c0
+    0x02000001, 0x800f0800, 0x80e40000,             // mov oC0, r0
+    0x0000ffff                                      // end
+};
+
+// Panels are in rows of three. Their edges are at halves, so no pixel center is on an edge or
+// between two texels. With this aspect ratio none is on the diagonal either.
+enum {
+    PanelWidth = 16, PanelHeight = 12, Columns = 3,
+    CutLeft = 3, CutTop = 2, CutRight = 13, CutBottom = 9 // The scissor within a panel leaves some of each texel.
+};
+typedef struct { float position[3]; D3DCOLOR color; float texcoord[2]; } PanelVertex;
+typedef struct { float position[4]; D3DCOLOR color; float texcoord[2]; } PanelScreenVertex;
+
+enum { ByShader, ByWorld, OnScreen };
+static VertexStage panelVertexStages[] = {
+    {"VS2", 2, 0, NULL, sizeof(PanelVertex), panelVertexCode, NULL},
+    {"FF(XYZ)", 0, D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1, NULL, sizeof(PanelVertex), NULL, NULL},
+    {"FF(XYZRHW)", 0, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1, NULL, sizeof(PanelScreenVertex), NULL, NULL}
+};
+enum { Fixed, Shaded };
+static PixelStage panelPixelStages[] = {{"FF", 0, NULL, NULL}, {"PS2", 2, panelPixelCode, NULL}};
+
+// All factors are 0 or 1, so products are bitwise ANDs. Added to the background, no channel overflows.
+static const D3DCOLOR panelTexels[4] = {0xff604020, 0x00208060, 0x00c0a040, 0xffa0c080};
+static const float panelMask[4] = {1.f, 0.f, 1.f, 1.f}; // The pixel shader's c0, and as a color:
+#define PANEL_MASK 0xffff00fful
+
+static const struct Panel {
+    int vertex, pixel;
+    BOOL modulate; // Stage 0 is TEXTURE * DIFFUSE, not TEXTURE. A pixel shader must ignore it.
+    BOOL tested, blended, cut;
+    D3DCOLOR color;
+} panels[] = {
+    // vertex   pixel   modulate tested blended cut
+    {ByWorld,  Fixed,  TRUE,  FALSE, FALSE, FALSE, 0xffffff00}, // control
+    {ByShader, Fixed,  FALSE, TRUE,  FALSE, FALSE, 0x00ff0000}, // The alpha tested is the texture's.
+    {ByShader, Fixed,  TRUE,  FALSE, FALSE, FALSE, 0xff00ffff},
+    {ByWorld,  Shaded, FALSE, FALSE, FALSE, FALSE, 0xffffff00},
+    {ByShader, Shaded, FALSE, FALSE, FALSE, FALSE, 0xff00ffff}, // control
+    {OnScreen, Shaded, FALSE, FALSE, FALSE, FALSE, 0xffffffff},
+    {ByShader, Fixed,  TRUE,  TRUE,  TRUE,  FALSE, 0xffff00ff},
+    {ByWorld,  Shaded, FALSE, TRUE,  TRUE,  TRUE,  0xff00ffff},
+    {OnScreen, Fixed,  TRUE,  FALSE, FALSE, TRUE,  0xff00ff00}, // control
+    {ByShader, Fixed,  FALSE, FALSE, TRUE,  TRUE,  0xff0000ff},
+    {OnScreen, Shaded, FALSE, TRUE,  FALSE, TRUE,  0xffff00ff},
+    {ByShader, Shaded, FALSE, TRUE,  TRUE,  TRUE,  0xffffffff}  // control
+};
+
+static int panelLeft(size_t i) { return 2 + 20 * (int)(i % Columns); }
+static int panelTop(size_t i) { return 2 + 15 * (int)(i / Columns); }
+
+// What a successful draw of the panel does to the image
+static void expectPanel(DWORD want[Size][Size], size_t i)
+{
+    const struct Panel *panel = &panels[i];
+    for (int y = 0; y < PanelHeight; ++y)
+        for (int x = 0; x < PanelWidth; ++x) {
+            DWORD *pixel = &want[panelTop(i) + y][panelLeft(i) + x];
+            DWORD color = panelTexels[(y >= PanelHeight / 2) * 2 + (x >= PanelWidth / 2)];
+            if (panel->pixel == Shaded) color &= panel->color & PANEL_MASK;
+            else if (panel->modulate) color &= panel->color;
+            if (panel->cut && (x < CutLeft || x >= CutRight || y < CutTop || y >= CutBottom)) continue;
+            if (panel->tested && color >> 24 < 128) continue;
+            *pixel = (panel->blended ? *pixel : 0) + (color & 0xffffff);
+        }
+}
+
+// The world matrix and c1 change only for the stage that uses them. For the others they are stale,
+// and would misplace the panel.
+static HRESULT drawPanel(size_t i, IDirect3DVertexDeclaration9 *declaration)
+{
+    static const float scale[4] = {2.f * PanelWidth / Size, -2.f * PanelHeight / Size, 1.f, 1.f};
+    const struct Panel *panel = &panels[i];
+    const VertexStage *v = &panelVertexStages[panel->vertex];
+    const float left = (float)panelLeft(i) - .5f, top = (float)panelTop(i) - .5f;
+    const float offset[4] = {CLIP(left), -CLIP(top), 0.f, 0.f};
+    const RECT cut = {panelLeft(i) + CutLeft, panelTop(i) + CutTop, panelLeft(i) + CutRight, panelTop(i) + CutBottom};
+    const DWORD operation = panel->modulate ? D3DTOP_MODULATE : D3DTOP_SELECTARG1;
+    PanelVertex unit[4];
+    PanelScreenVertex screen[4];
+    for (int corner = 0; corner < 4; ++corner) {
+        const float x = (float)(corner & 1), y = (float)(corner >> 1);
+        unit[corner] = (PanelVertex){{x, y, .5f}, panel->color, {x, y}};
+        screen[corner] = (PanelScreenVertex){
+            {left + x * PanelWidth, top + y * PanelHeight, .5f, 1.f}, panel->color, {x, y}
+        };
+    }
+
+    if (panel->vertex == ByShader) {
+        OK(IDirect3DDevice9_SetVertexShaderConstantF(device, 0, scale, 1));
+        OK(IDirect3DDevice9_SetVertexShaderConstantF(device, 1, offset, 1));
+    } else if (panel->vertex == ByWorld) {
+        D3DMATRIX world = {0};
+        for (int k = 0; k < 4; ++k) world.m[k][k] = scale[k];
+        world.m[3][0] = offset[0];
+        world.m[3][1] = offset[1];
+        OK(IDirect3DDevice9_SetTransform(device, D3DTS_WORLD, &world));
+    }
+    if (v->fvf) OK(IDirect3DDevice9_SetFVF(device, v->fvf));
+    else OK(IDirect3DDevice9_SetVertexDeclaration(device, declaration));
+    OK(IDirect3DDevice9_SetVertexShader(device, v->shader));
+    OK(IDirect3DDevice9_SetPixelShader(device, panelPixelStages[panel->pixel].shader));
+    OK(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, operation));
+    OK(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_ALPHAOP, operation));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, panel->tested));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHABLENDENABLE, panel->blended));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, panel->cut));
+    if (panel->cut) OK(IDirect3DDevice9_SetScissorRect(device, &cut));
+    return IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2,
+                                            panel->vertex == OnScreen ? (const void *)screen : unit, v->stride);
+}
+
+static void setPanelState(IDirect3DTexture9 *texture)
+{
+    OK(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)texture));
+    OK(IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT));
+    OK(IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT));
+    OK(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE));
+    OK(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE));
+    OK(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE));
+    OK(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE));
+    OK(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, 0));
+    OK(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE));
+    OK(IDirect3DDevice9_SetTextureStageState(device, 1, D3DTSS_COLOROP, D3DTOP_DISABLE));
+    OK(IDirect3DDevice9_SetTextureStageState(device, 1, D3DTSS_ALPHAOP, D3DTOP_DISABLE));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 128));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_SRCBLEND, D3DBLEND_ONE));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_DESTBLEND, D3DBLEND_ONE));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_BLENDOP, D3DBLENDOP_ADD));
+    // Set once: it must survive the draws without a pixel shader.
+    OK(IDirect3DDevice9_SetPixelShaderConstantF(device, 0, panelMask, 1));
+}
+
+// Draws all panels in one scene, with no flush or readback before its end, and compares the whole
+// image. The image follows from wantedDraw, never from what the draws returned.
+static BOOL runScene(void)
+{
+    static const D3DVERTEXELEMENT9 elements[] = {
+        {0, offsetof(PanelVertex, position), D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0},
+        {0, offsetof(PanelVertex, color), D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 0},
+        {0, offsetof(PanelVertex, texcoord), D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0},
+        D3DDECL_END()
+    };
+    static DWORD want[Size][Size];
+    IDirect3DVertexShader9 **vertex = &panelVertexStages[ByShader].shader;
+    IDirect3DPixelShader9 **pixel = &panelPixelStages[Shaded].shader;
+    IDirect3DVertexDeclaration9 *declaration = NULL;
+    IDirect3DTexture9 *texture = NULL;
+    IDirect3DSurface9 *back = NULL, *memory = NULL;
+    D3DLOCKED_RECT locked = {0};
+    HRESULT results[COUNT(panels)];
+    int drawn = 0, wrongResults = 0, wrongPixels = 0;
+
+    OK(IDirect3DDevice9_CreateVertexDeclaration(device, elements, &declaration));
+    OK(IDirect3DDevice9_CreateVertexShader(device, panelVertexCode, vertex));
+    OK(IDirect3DDevice9_CreatePixelShader(device, panelPixelCode, pixel));
+    OK(IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back));
+    OK(IDirect3DDevice9_CreateOffscreenPlainSurface(device, Size, Size, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &memory,
+                                                    NULL));
+    OK(IDirect3DDevice9_CreateTexture(device, 2, 2, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &texture,
+                                      NULL));
+    OK(IDirect3DTexture9_LockRect(texture, 0, &locked, NULL, D3DLOCK_DISCARD));
+    for (int y = 0; y < 2; ++y) memcpy((BYTE *)locked.pBits + y * locked.Pitch, panelTexels + y * 2, 8);
+    OK(IDirect3DTexture9_UnlockRect(texture, 0));
+    setPanelState(texture);
+
+    OK(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, background, 1.f, 0));
+    OK(IDirect3DDevice9_BeginScene(device));
+    for (size_t i = 0; i < COUNT(panels); ++i) results[i] = drawPanel(i, declaration);
+    OK(IDirect3DDevice9_EndScene(device));
+
+    for (int y = 0; y < Size; ++y)
+        for (int x = 0; x < Size; ++x) want[y][x] = background & 0xffffff;
+    for (size_t i = 0; i < COUNT(panels); ++i) {
+        const VertexStage *v = &panelVertexStages[panels[i].vertex];
+        const PixelStage *p = &panelPixelStages[panels[i].pixel];
+        const HRESULT wanted = wantedDraw(v, p);
+        if (SUCCEEDED(wanted)) {
+            expectPanel(want, i);
+            ++drawn;
+        }
+        if (results[i] == wanted) continue;
+        ++wrongResults;
+        fprintf(stderr, "FAIL %s scene, panel %d, %s+%s: draw %08lx, want %08lx\n", dll(), (int)i, v->name, p->name,
+                (DWORD)results[i], (DWORD)wanted);
+    }
+
+    // Read back over contents that are wrong everywhere.
+    OK(IDirect3DSurface9_LockRect(memory, &locked, NULL, 0));
+    for (int y = 0; y < Size; ++y)
+        for (int x = 0; x < Size; ++x) ((DWORD *)((BYTE *)locked.pBits + y * locked.Pitch))[x] = ~want[y][x];
+    OK(IDirect3DSurface9_UnlockRect(memory));
+    OK(IDirect3DDevice9_GetRenderTargetData(device, back, memory));
+    OK(IDirect3DSurface9_LockRect(memory, &locked, NULL, D3DLOCK_READONLY));
+    for (int y = 0; y < Size; ++y)
+        for (int x = 0; x < Size; ++x) {
+            const DWORD got = ((const DWORD *)((const BYTE *)locked.pBits + y * locked.Pitch))[x] & 0xffffff;
+            if (got != want[y][x] && !wrongPixels++)
+                fprintf(stderr, "FAIL %s scene: first wrong pixel %d,%d: got %06lx, want %06lx\n", dll(), x, y, got,
+                        want[y][x]);
+        }
+    OK(IDirect3DSurface9_UnlockRect(memory));
+    OK(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL));
+    fprintf(stderr, "stage-pairs.c: %s: scene: %d draws wanted, %d rejections; %d wrong results, %d wrong pixels\n",
+            dll(), drawn, (int)COUNT(panels) - drawn, wrongResults, wrongPixels);
+
+    OK(IDirect3DDevice9_SetVertexShader(device, NULL));
+    OK(IDirect3DDevice9_SetPixelShader(device, NULL));
+    OK(IDirect3DDevice9_SetTexture(device, 0, NULL));
+    IDirect3DVertexShader9_Release(*vertex);
+    IDirect3DPixelShader9_Release(*pixel);
+    IDirect3DTexture9_Release(texture);
+    IDirect3DSurface9_Release(memory);
+    IDirect3DSurface9_Release(back);
+    IDirect3DVertexDeclaration9_Release(declaration);
+    return !wrongResults && !wrongPixels;
+}
+
 int main(void)
 {
     const char *overrides = getenv("WINEDLLOVERRIDES");
@@ -293,6 +537,7 @@ int main(void)
     OK(IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, D3DCREATE_HARDWARE_VERTEXPROCESSING,
                                &pp, &device));
     runCases();
+    const BOOL scene = runScene();
     IDirect3DDevice9_Release(device);
     IDirect3D9_Release(d3d);
     DestroyWindow(window);
@@ -305,5 +550,5 @@ int main(void)
             cases);
     if (tally.validated < cases) fprintf(stderr, "; last other result %08lx", (DWORD)tally.notValidated);
     fprintf(stderr, "\n");
-    return tally.failed != 0;
+    return tally.failed || !scene;
 }
