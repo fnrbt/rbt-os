@@ -66,10 +66,15 @@ enum { TRAP_LOAD = 5, TRAP_ENTER_DESKTOP = 7 };
 #define DESKTOP_RENDER   0x71000002u
 #define DESKTOP_TCP      0x71000003u
 #define DESKTOP_RESOURCES 0x71000004u
+/* 0x71000005 waits on the ring link and never comes here. */
+#define DESKTOP_READBACK 0x71000006u
 
 #define DEBUG_BYTES  512u
 #define RENDER_LEAST 28u
 #define RENDER_MOST  4194304u
+#define READBACK_COMMANDS 1024u
+#define READBACK_LEAST    4u
+#define READBACK_MOST     262144u
 
 /* The assembly in return.sh uses these offsets. */
 C_ASSERT(FIELD_OFFSET(SPLIT_FRAME, Rbx) == 8);
@@ -284,16 +289,37 @@ static ULONG64 NTAPI desktop_debug(ULONG64 service, ULONG64 bytes, ULONG64 count
     return (ULONG)RbtDebugService(1, text, length, NULL, NULL);
 }
 
-static ULONG64 NTAPI desktop_render(ULONG64 hwnd, ULONG64 commands, ULONG64 bytes)
+static ULONG64 render_submit(GUEST *guest, ULONG64 hwnd, ULONG64 commands, ULONG64 bytes)
 {
-    GUEST *guest = desktop_guest();
-    if (bytes < RENDER_LEAST || bytes > RENDER_MOST) return (ULONG)STATUS_INVALID_PARAMETER;
-    if (!admit(guest, commands, bytes, FALSE)) return (ULONG)STATUS_ACCESS_VIOLATION;
     NTSTATUS status = RbtDesktopRender(hwnd, (const VOID *)commands, (ULONG)bytes, guest->Ticket);
     /* This service never waits, so a client that only renders would starve the
      * desktop pump. No lock is held and the client's commands are consumed. */
     if (NT_SUCCESS(status)) RbtDesktopSafePoint();
     return (ULONG)status;
+}
+
+static ULONG64 NTAPI desktop_render(ULONG64 hwnd, ULONG64 commands, ULONG64 bytes)
+{
+    GUEST *guest = desktop_guest();
+    if (bytes < RENDER_LEAST || bytes > RENDER_MOST) return (ULONG)STATUS_INVALID_PARAMETER;
+    if (!admit(guest, commands, bytes, FALSE)) return (ULONG)STATUS_ACCESS_VIOLATION;
+    return render_submit(guest, hwnd, commands, bytes);
+}
+
+/* Render without presenting, and return what the batch read back. lengths holds
+ * the command bytes in its low half and the exact output bytes in its high half.
+ * The output is only checked and made resident here. The host takes its address
+ * and length from the stopped caller's registers, checks it again, and writes
+ * all of it or nothing. */
+static ULONG64 NTAPI desktop_readback(ULONG64 hwnd, ULONG64 commands, ULONG64 lengths, ULONG64 output)
+{
+    GUEST *guest = desktop_guest();
+    ULONG bytes = (ULONG)lengths, room = (ULONG)(lengths >> 32);
+    if (bytes < RENDER_LEAST || bytes > READBACK_COMMANDS || (bytes & 3) ||
+        room < READBACK_LEAST || room > READBACK_MOST || (room & 3)) return (ULONG)STATUS_INVALID_PARAMETER;
+    if (!admit(guest, commands, bytes, FALSE) || !admit(guest, output, room, TRUE))
+        return (ULONG)STATUS_ACCESS_VIOLATION;
+    return render_submit(guest, hwnd, commands, bytes);
 }
 
 /* The reply is a signed 64-bit value, not an NTSTATUS. */
@@ -807,6 +833,7 @@ PVOID NTAPI RbtSplitBegin(PKTRAP_FRAME trap)
     case DESKTOP_RENDER: return desktop_render;
     case DESKTOP_TCP: return desktop_socket;
     case DESKTOP_RESOURCES: return desktop_resources;
+    case DESKTOP_READBACK: return desktop_readback;
     case SERVICE_QuerySystemTime: return desktop_time;
     }
 

@@ -680,6 +680,10 @@ let private engineChildLimit = 8
 let private appRenderCall = 0x71000002L
 let private appTcpCall = 0x71000003L
 let private appResourceCall = 0x71000004L
+// Render one small batch without presenting, and return exactly what it read back.
+let private appReadbackCall = 0x71000006L
+let private readbackMaxCommands = 1024L
+let private readbackMaxOutput = 262144L
 // A desktop application sees the code at RVA 0x17fe000 in place of the page
 // at RVA 0x17ff000. Both leaves are in this page table.
 let private appServiceIndex = 0x17ff000 >>> 21
@@ -1609,18 +1613,27 @@ let private signalLatencyObserver () =
 // the surface; the window and the commands come from the application's own
 // saved registers. The pager resolves the command pointer, never this host.
 let private renderCall port (apps: EngineApps) root (staging: KPtr) (state: KPtr) =
-    let app = appServiceStop apps root (kRd64 state 40<bytes>) appRenderCall
+    // The syscall which the application is stopped in, never the executive,
+    // decides whether there is an output.
+    let plain = appServiceStop apps root (kRd64 state 40<bytes>) appRenderCall
+    let readsBack = plain = kptrNull
+    let app = if readsBack then appServiceStop apps root (kRd64 state 40<bytes>) appReadbackCall else plain
     if app = kptrNull then -1L
     else
         let surface = kRd64 state 32<bytes>
         let width = kRd64 state 24<bytes>
         let height = kRd64 state 64<bytes>
         let hwnd = kRd64 app 80<bytes>
-        let length = kRd64 app 64<bytes>
+        // A readback packs both lengths into R8: commands low, output high.
+        let lengths = kRd64 app 64<bytes>
+        let length = if readsBack then lengths &&& 0xffffffffL else lengths
+        let outputBytes = if readsBack then lengths >>> 32 else 0L
         // All zero: a submission with no output.
         let noOutput = surface = 0L && width = 0L && height = 0L
         // R9 is the window whose generation the executive just checked.
         if hwnd = 0L || hwnd <> kRd64 state 72<bytes> || length < 28L || length > 4194304L || length &&& 3L <> 0L ||
+           readsBack && (length > readbackMaxCommands || outputBytes < 4L || outputBytes > readbackMaxOutput ||
+                         outputBytes &&& 3L <> 0L) ||
            not noOutput &&
            (surface < 1L || surface > 0xffffffffL ||
             width < 1L || width > 1600L || height < 1L || height > 900L) then -22L
@@ -1631,6 +1644,10 @@ let private renderCall port (apps: EngineApps) root (staging: KPtr) (state: KPtr
             kWr64 staging 24<bytes> surface
             kWr64 staging 32<bytes> width
             kWr64 staging 40<bytes> height
+            // Always written: a plain submission has no output, whatever its R9
+            // holds or an earlier readback staged.
+            kWr64 staging 48<bytes> (if readsBack then kRd64 app 72<bytes> else 0L)
+            kWr64 staging 64<bytes> outputBytes
             // Syscall 0x66 refuses bit 30, so no component can send this word.
             if umCall port 0x60000000L = 0L then 0L else -5L
 
@@ -3529,9 +3546,35 @@ let private transferServices (movePort: GpuPort -> GpuPort) (moveLane: Render.Po
         if not wired || Array.exists (fun port -> not (gpuPortAvailable port)) ports || Array.exists Option.isNone moved then None
         else Some { Clients = ports; Lanes = Array.map Option.get moved; Wave = pipe; Files = None; ImageExec = false; Entries = [||]; Groups = [||]; Stop = None; NextLane = 0 }
 
+// Kernel address of the child page holding one buffer byte, or null. The
+// service page is refused: there the child's leaf is not what its application
+// sees, but a page of the executive's.
+let private childPage (tables: KPtr) at write =
+    let page = at &&& ~~~4095L
+    let need = if write then 7L else 5L
+    let pte =
+        if appAddress at && page <> int64 umUserWindowBase + 0x17ff000L then componentLeaf tables (page * 1L<userva>)
+        else 0L
+    if pte &&& need = need then kvaOfPaddr (paddrOf (pte &&& umPageAddressMask)) else kptrNull
+
+// At most one page of bytes, so the first and last bytes name every page. The
+// first check bounds va below the canonical limit, so the sum cannot wrap.
+let private childBufferValid tables va (length: int) write =
+    childPage tables va write <> kptrNull && childPage tables (va + int64 length - 1L) write <> kptrNull
+
+// The same for a writable range of any positive length.
+let private childRangeWritable tables va (length: int) =
+    let last = va + int64 length - 1L
+    let mutable ok = childPage tables va true <> kptrNull
+    let mutable page = (va &&& ~~~4095L) + 4096L
+    while ok && page <= last do
+        ok <- childPage tables page true <> kptrNull
+        page <- page + 4096L
+    ok
+
 // Snapshot commands through the child root's own user leaves. The application
 // and its executive are both stopped, and no alias of a guest page survives.
-let private renderSnapshot (tables: KPtr) va length requireNoOutput =
+let private renderSnapshot (tables: KPtr) va length requireNoOutput readsBack =
     let handle = bufAllocTry length
     let mutable offset = 0
     let mutable ok = handle <> 0
@@ -3551,15 +3594,24 @@ let private renderSnapshot (tables: KPtr) va length requireNoOutput =
         // Render/1 magic, export bit clear, nothing to present.
         let header = bufAtK (bufH handle) 0 16
         ok <- header <> kptrNull && kRd32 header 0<bytes> = 0x31444e52 &&
-              kRd32 header 8<bytes> >= 0 && kRd32 header 12<bytes> = 0
+              kRd32 header 8<bytes> >= 0 && kRd32 header 12<bytes> = 0 &&
+              // A readback has no grants: just its padded commands.
+              (not readsBack ||
+               kRd32 header 8<bytes> = 0 && (kRd32 header 4<bytes> + 3) &&& ~~~3 = length - 16)
+        if ok && readsBack then
+            // The worker ends the session, and so the lane, over nonzero padding.
+            // The 0 to 3 padding bytes are the high bytes of the last word.
+            let padding = length - 16 - kRd32 header 4<bytes>
+            let last = bufAtK (bufH handle) (length - 4) 4
+            ok <- last <> kptrNull && kRd32 last 0<bytes> &&& (-256 <<< (24 - 8 * padding)) = 0
     let commands = if ok then bufFreeze handle else noFrozenBuf
     if handle <> 0 && commands = noFrozenBuf then bufRelease handle
     commands
 
-// Submit one frame and present what it produced. The wait and the compositor's
-// acknowledgement must both end within umCall's reply deadline.
-let private renderPresent (display: DesktopScreen) (lane: Render.Port) tables root va length sid width height =
-    let commands = renderSnapshot tables va length (sid = 0)
+// Submit one batch, and release the commands. Returns its kind and a buffer
+// that the caller owns, or 0. This wait and whatever the caller does with the
+// result must both end within umCall's reply deadline.
+let private renderRun (lane: Render.Port) commands : struct (int * int) =
     // An empty grant, like any invalid submission, has serial 0 and fails.
     let serial = Render.submit lane commands
     bufFrozenRelease commands
@@ -3572,11 +3624,15 @@ let private renderPresent (display: DesktopScreen) (lane: Render.Port) tables ro
         let struct (nextKind, nextResult) = Render.tryWait lane serial
         kind <- nextKind
         result <- nextResult
-    if kind = Render.pending then
-        // Nobody will collect a late result. Closing the lane releases it, and
-        // the binding stays spent until the child retires.
-        Render.close lane
-        false
+    // Nobody will collect a late result. Closing the lane releases it, and
+    // the binding stays spent until the child retires.
+    if kind = Render.pending then Render.close lane
+    struct (kind, result)
+
+// Submit one frame and present what it produced.
+let private renderPresent (display: DesktopScreen) (lane: Render.Port) tables root va length sid width height =
+    let struct (kind, result) = renderRun lane (renderSnapshot tables va length (sid = 0) false)
+    if kind = Render.pending then false
     elif kind = Render.completed then true // accepted, with no frame to present
     else
         let fits =
@@ -3591,23 +3647,48 @@ let private renderPresent (display: DesktopScreen) (lane: Render.Port) tables ro
             putS " w="; putd width; putS " h="; putd height; nl ()
         presented
 
+// Copy a whole result to the stopped child, or nothing. The first pass finds
+// every source span and destination page, the second repeats it and copies;
+// neither can wait, so nothing changes in between.
+let private readbackPublish tables va (length: int) result =
+    let pass write =
+        let mutable offset = 0
+        let mutable ok = true
+        while ok && offset < length do
+            // The first page bounds va, so this cannot wrap.
+            let at = va + int64 offset
+            let within = int (at &&& 4095L)
+            let count = min (min (length - offset) (4096 - within)) (bufSpan result offset)
+            let page = childPage tables at true
+            let src = if count > 0 then bufAtK (bufH result) offset count else kptrNull
+            ok <- page <> kptrNull && src <> kptrNull
+            if ok then
+                if write then kCopy (kAdd page (within * 1<bytes>)) src (count * 1<bytes>)
+                offset <- offset + count
+        ok
+    pass false && pass true
+
+// Run one batch that presents nothing and give the child what it read back. Both
+// ranges are checked before the worker sees anything. Only a generic readback
+// of exactly the requested length is accepted: presented pixels carry their
+// extent in the metadata. live tells whether the child is still the same one.
+let private renderReadback (lane: Render.Port) (live: unit -> bool) tables va length output outputBytes =
+    // At most a page of commands, so childBufferValid names every page.
+    let commands =
+        if childBufferValid tables va length false && childRangeWritable tables output outputBytes then
+            renderSnapshot tables va length true true
+        else noFrozenBuf
+    if commands = noFrozenBuf then false
+    else
+        let struct (kind, result) = renderRun lane commands
+        let published =
+            kind = Render.readback && result > 0 && bufLen result = outputBytes &&
+            bufMetaGet result 0 = 0 && bufMetaGet result 1 = 0 &&
+            live () && readbackPublish tables output outputBytes result
+        if result > 0 then bufRelease result
+        published
+
 let private tcpLimit = 1460
-
-// Kernel address of the child page holding one buffer byte, or null. The
-// service page is refused: there the child's leaf is not what its application
-// sees, but a page of the executive's.
-let private childPage (tables: KPtr) at write =
-    let page = at &&& ~~~4095L
-    let need = if write then 7L else 5L
-    let pte =
-        if appAddress at && page <> int64 umUserWindowBase + 0x17ff000L then componentLeaf tables (page * 1L<userva>)
-        else 0L
-    if pte &&& need = need then kvaOfPaddr (paddrOf (pte &&& umPageAddressMask)) else kptrNull
-
-// At most one page of bytes, so the first and last bytes name every page. The
-// first check bounds va below the canonical limit, so the sum cannot wrap.
-let private childBufferValid tables va (length: int) write =
-    childPage tables va write <> kptrNull && childPage tables (va + int64 length - 1L) write <> kptrNull
 
 // Copy between a stopped child's buffer and scratch; write means to the child.
 let private tcpCopy tables va (scratch: byte[]) (length: int) write =
@@ -3856,10 +3937,18 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
                 let sid = kRd32 renderPage 24<bytes>
                 let width = kRd32 renderPage 32<bytes>
                 let height = kRd32 renderPage 40<bytes>
+                let va = kRd64 renderPage 8<bytes>
+                let length = kRd32 renderPage 16<bytes>
+                let outputBytes = kRd32 renderPage 64<bytes>
                 (if sid = 0 then width = 0 && height = 0
                  else RawSurface.childReady display.Client active sid width height) &&
-                renderPresent display lane space.Tables active (kRd64 renderPage 8<bytes>)
-                              (kRd32 renderPage 16<bytes>) sid width height
+                (if outputBytes = 0 then renderPresent display lane space.Tables active va length sid width height
+                 else
+                     let live () =
+                         match liveSpace () with
+                         | Some now -> now.Token = space.Token && now.Delegation = space.Delegation
+                         | None -> false
+                     renderReadback lane live space.Tables va length (kRd64 renderPage 48<bytes>) outputBytes)
             | _ -> false
         | _ -> false
     // Relative motion for the active render child; every denial is 0.

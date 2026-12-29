@@ -6,6 +6,10 @@
 
 UINT64 D3d9NextHandle(void);
 HRESULT D3d9Send(const UINT *data, UINT byteCount);
+#ifdef D3D9_ENGINE
+// Submit an envelope that reads back outputBytes bytes, and wait for them.
+HRESULT D3d9Read(const UINT *data, UINT byteCount, void *output, UINT outputBytes);
+#endif
 // Called when a resource gains its first external reference (TRUE) or loses its
 // last (FALSE). Dropping the last device reference may call TexShutdown.
 ULONG D3d9DeviceRef(BOOL add);
@@ -82,6 +86,14 @@ HRESULT WINAPI TexDeviceGetDepthStencilSurface(IDirect3DDevice9 *, IDirect3DSurf
 HRESULT WINAPI TexDeviceUpdateTexture(IDirect3DDevice9 *, IDirect3DBaseTexture9 *src, IDirect3DBaseTexture9 *dst);
 HRESULT WINAPI TexDeviceUpdateSurface(IDirect3DDevice9 *, IDirect3DSurface9 *src, const RECT *rect,
                                       IDirect3DSurface9 *dst, const POINT *point);
+#ifdef D3D9_ENGINE
+// A8R8G8B8 and X8R8G8B8 only; other formats that the API allows are D3DERR_NOTAVAILABLE.
+// Filtering clamps to the source rectangle.
+HRESULT WINAPI TexDeviceGetRenderTargetData(IDirect3DDevice9 *, IDirect3DSurface9 *src, IDirect3DSurface9 *dst);
+HRESULT WINAPI TexDeviceStretchRect(IDirect3DDevice9 *, IDirect3DSurface9 *src, const RECT *srcRect,
+                                    IDirect3DSurface9 *dst, const RECT *dstRect, D3DTEXTUREFILTERTYPE filter);
+HRESULT WINAPI TexDeviceColorFill(IDirect3DDevice9 *, IDirect3DSurface9 *surface, const RECT *rect, D3DCOLOR color);
+#endif
 HRESULT WINAPI TexDeviceSetTexture(IDirect3DDevice9 *, DWORD stage, IDirect3DBaseTexture9 *texture);
 HRESULT WINAPI TexDeviceGetTexture(IDirect3DDevice9 *, DWORD stage, IDirect3DBaseTexture9 **out);
 HRESULT WINAPI TexDeviceSetSamplerState(IDirect3DDevice9 *, DWORD stage, D3DSAMPLERSTATETYPE type, DWORD value);

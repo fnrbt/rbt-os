@@ -14,6 +14,9 @@
     X(CreateDepthStencilSurface, UINT, UINT, D3DFORMAT, D3DMULTISAMPLE_TYPE, DWORD, BOOL, IDirect3DSurface9 **, HANDLE *) \
     X(UpdateSurface, IDirect3DSurface9 *, const RECT *, IDirect3DSurface9 *, const POINT *) \
     X(UpdateTexture, IDirect3DBaseTexture9 *, IDirect3DBaseTexture9 *) \
+    X(GetRenderTargetData, IDirect3DSurface9 *, IDirect3DSurface9 *) \
+    X(StretchRect, IDirect3DSurface9 *, const RECT *, IDirect3DSurface9 *, const RECT *, D3DTEXTUREFILTERTYPE) \
+    X(ColorFill, IDirect3DSurface9 *, const RECT *, D3DCOLOR) \
     X(CreateOffscreenPlainSurface, UINT, UINT, D3DFORMAT, D3DPOOL, IDirect3DSurface9 **, HANDLE *) \
     X(SetRenderTarget, DWORD, IDirect3DSurface9 *) \
     X(GetRenderTarget, DWORD, IDirect3DSurface9 **) \
@@ -74,10 +77,7 @@
     X(GetRasterStatus, UINT, D3DRASTER_STATUS *) \
     X(SetDialogBoxMode, BOOL) \
     X(CreateVolumeTexture, UINT, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DVolumeTexture9 **, HANDLE *) \
-    X(GetRenderTargetData, IDirect3DSurface9 *, IDirect3DSurface9 *) \
     X(GetFrontBufferData, UINT, IDirect3DSurface9 *) \
-    X(StretchRect, IDirect3DSurface9 *, const RECT *, IDirect3DSurface9 *, const RECT *, D3DTEXTUREFILTERTYPE) \
-    X(ColorFill, IDirect3DSurface9 *, const RECT *, D3DCOLOR) \
     X(CreateStateBlock, D3DSTATEBLOCKTYPE, IDirect3DStateBlock9 **) \
     X(SetClipStatus, const D3DCLIPSTATUS9 *) \
     X(ValidateDevice, DWORD *) \

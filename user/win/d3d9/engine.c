@@ -216,6 +216,7 @@ HRESULT EngineReset(UINT width, UINT height, D3DFORMAT depthFormat)
 }
 void EngineShutdown(void) { EngineCoreShutdown(E); }
 HRESULT EnginePresent(void) { return EngineCorePresent(E); }
+UINT64 EngineBackTexture(void) { return (UINT64)engine.color; }
 
 HRESULT EngineClear(DWORD flags, D3DCOLOR fill, float z, DWORD stencil)
 {

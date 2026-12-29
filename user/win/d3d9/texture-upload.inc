@@ -73,7 +73,8 @@ static void txConvert(D3DFORMAT format, const void *data, UINT pitch, UINT width
                (int64_t)(uintptr_t)((BYTE *)txEnvelope + txEnd));
 }
 
-static HRESULT txSend(UINT grantBytes)
+// Complete the envelope and return its size.
+static UINT txFinish(UINT grantBytes)
 {
     const UINT64 count = txCommands;
     txPatch(txStart, TxHeaderPatches, TX_COUNT(TxHeaderPatches), &count);
@@ -84,7 +85,22 @@ static HRESULT txSend(UINT grantBytes)
     if (grantBytes) txEnvelope[4] = grantBytes;
     UINT size = txEnd + grantBytes;
     while (size & 3) ((BYTE *)txEnvelope)[size++] = 0;
+    return size;
+}
+
+static HRESULT txSend(UINT grantBytes)
+{
+    const UINT size = txFinish(grantBytes);
     return D3d9Send(txEnvelope, size);
+}
+
+// Destroy a staging buffer after copies that ended with hr, and return the first failure.
+static HRESULT txDestroyStaging(UINT64 staging, HRESULT hr)
+{
+    txBegin(FALSE);
+    TX_EMIT(TxDestroyStaging, staging);
+    const HRESULT destroyed = txSend(0);
+    return FAILED(hr) ? hr : destroyed;
 }
 
 // Upload through the staging buffer, then destroy it. The renderer finishes each copy
@@ -98,14 +114,11 @@ static HRESULT txCopyImage(UINT64 staging, UINT chunk, UINT64 texture, UINT widt
         const UINT rows = height - y < chunk ? height - y : chunk;
         const UINT64 commandBuffer = D3d9NextHandle();
         txBegin(TRUE);
-        TX_EMIT(TxCopyRows, staging, rowBytes, texture, y, width, rows, commandBuffer);
+        TX_EMIT(TxCopyRows, staging, rowBytes, texture, 0, y, width, rows, commandBuffer);
         txConvert(format, data, pitch, width, y, rows);
         hr = txSend(rows * rowBytes);
     }
-    txBegin(FALSE);
-    TX_EMIT(TxDestroyStaging, staging);
-    const HRESULT destroyed = txSend(0);
-    return FAILED(hr) ? hr : destroyed;
+    return txDestroyStaging(staging, hr);
 }
 
 HRESULT TxUpload(UINT64 *texture, UINT64 *view, UINT width, UINT height, D3DFORMAT format,
@@ -205,6 +218,73 @@ void TxDestroy(UINT64 texture, UINT64 view, UINT64 srgbView, UINT64 sampler)
     if (sampler) TX_EMIT(TxDestroySampler, sampler);
     (void)txSend(0);
 }
+
+#ifdef D3D9_ENGINE
+_Static_assert(sizeof TxHeaderBytes + sizeof TxReadRowsBytes <= TxCommandBytes &&
+               sizeof TxHeaderBytes + sizeof TxCopyTextureBytes <= TxCommandBytes,
+               "pixel batches fit their command space");
+
+// Create a staging buffer for as many rows as fit a chunk, at most height.
+static HRESULT txCreateStaging(UINT rowBytes, UINT height, UINT64 *staging, UINT *chunk)
+{
+    const UINT most = TxPayloadBytes / rowBytes;
+    *chunk = height < most ? height : most;
+    *staging = D3d9NextHandle();
+    txBegin(FALSE);
+    TX_EMIT(TxCreateStaging, *staging, (UINT64)*chunk * rowBytes);
+    return txSend(0);
+}
+
+HRESULT TxReadPixels(UINT64 texture, UINT x, UINT y, UINT width, UINT height, void *data, UINT pitch)
+{
+    // A batch without a grant leaves the payload space of the envelope to the answer.
+    BYTE *const answer = (BYTE *)txEnvelope + TxGrantStart + TxCommandBytes;
+    const UINT rowBytes = width * 4;
+    UINT64 staging;
+    UINT chunk;
+    HRESULT hr = txCreateStaging(rowBytes, height, &staging, &chunk);
+    if (FAILED(hr)) return hr;
+    for (UINT row = 0; row < height && SUCCEEDED(hr); row += chunk) {
+        const UINT rows = height - row < chunk ? height - row : chunk;
+        const UINT bytes = rows * rowBytes;
+        const UINT64 commandBuffer = D3d9NextHandle();
+        txBegin(FALSE);
+        TX_EMIT(TxReadRows, staging, rowBytes, texture, x, y + row, width, rows, commandBuffer, bytes);
+        const UINT size = txFinish(0);
+        hr = D3d9Read(txEnvelope, size, answer, bytes);
+        if (SUCCEEDED(hr))
+            TexCopyRows(TEX_PTR((BYTE *)data + (size_t)row * pitch), pitch, TEX_PTR(answer), rowBytes, rowBytes, rows);
+    }
+    return txDestroyStaging(staging, hr);
+}
+
+HRESULT TxWritePixels(UINT64 texture, UINT x, UINT y, UINT width, UINT height, const void *data, UINT pitch)
+{
+    const UINT rowBytes = width * 4;
+    UINT64 staging;
+    UINT chunk;
+    HRESULT hr = txCreateStaging(rowBytes, height, &staging, &chunk);
+    if (FAILED(hr)) return hr;
+    for (UINT row = 0; row < height && SUCCEEDED(hr); row += chunk) {
+        const UINT rows = height - row < chunk ? height - row : chunk;
+        const UINT64 commandBuffer = D3d9NextHandle();
+        txBegin(TRUE);
+        TX_EMIT(TxCopyRows, staging, rowBytes, texture, x, y + row, width, rows, commandBuffer);
+        TexCopyRows(TEX_PTR((BYTE *)txEnvelope + txEnd), rowBytes,
+                    TEX_PTR((const BYTE *)data + (size_t)row * pitch), pitch, rowBytes, rows);
+        hr = txSend(rows * rowBytes);
+    }
+    return txDestroyStaging(staging, hr);
+}
+
+HRESULT TxCopyTarget(UINT64 src, UINT64 dst, UINT width, UINT height)
+{
+    const UINT64 commandBuffer = D3d9NextHandle();
+    txBegin(FALSE);
+    TX_EMIT(TxCopyTexture, src, dst, width, height, commandBuffer);
+    return txSend(0);
+}
+#endif
 
 #undef TX_EMIT
 #undef TX_COUNT

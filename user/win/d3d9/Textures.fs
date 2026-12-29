@@ -1,4 +1,5 @@
-/// Direct3D 9 texture formats: storage layout, lock regions and conversion to RGBA8.
+/// Direct3D 9 texture formats: storage layout, lock regions and conversion to RGBA8; copies,
+/// scaling and fills of 32-bit surfaces.
 ///
 /// Nothing here allocates or keeps state. Every C argument arrives as int64, as in D3d9.fs.
 /// Converted texels are R, G, B, A bytes in memory. Channels that a format lacks read as one,
@@ -260,3 +261,79 @@ let texCopyRows (dst: int64) (dstPitch: int64) (src: int64) (srcPitch: int64) (r
             ptrWrite8 (target + i) (ptrRead8 (source + i))
             i <- i + 1L
         row <- row + 1L
+
+// --- 32-bit surfaces ----------------------------------------------------------
+
+/// Position of the center of target pixel `i` on a source axis, in units of 1 / (2 * target)
+/// of a source pixel.
+let stretchCenter (i: int64) (source: int64) : int64 = (2L * i + 1L) * source
+
+/// a / b rounded down, for a >= 0 and b > 0, without an integer division that could throw. Exact
+/// because surface coordinates stay far below 2^50, so rounding cannot reach the next integer.
+let floorDivide (a: int64) (b: int64) : int64 = int64 (float a / float b)
+
+/// remainder / unit in 256ths, rounded to nearest; `unit` is even.
+let stretchWeight (remainder: int64) (unit: int64) : int64 =
+    floorDivide (remainder * 256L + (unit >>> 1)) unit
+
+/// Interpolate one byte of four pixels. The weights are of the right and lower ones, of 256.
+let bilinearByte (shift: int) (a: int64) (b: int64) (c: int64) (d: int64) (right: int64) (lower: int64) : int64 =
+    let upperRow = ((a >>> shift) &&& 255L) * (256L - right) + ((b >>> shift) &&& 255L) * right
+    let lowerRow = ((c >>> shift) &&& 255L) * (256L - right) + ((d >>> shift) &&& 255L) * right
+    ((upperRow * (256L - lower) + lowerRow * lower + 32768L) >>> 16) <<< shift
+
+/// Scale 32-bit pixels, sampling at pixel centers and clamping to the source rectangle. `linear`
+/// selects bilinear filtering over the nearest pixel. `fill` is a mask of bits to set. The
+/// buffers may only overlap if they are the same, with equal sizes and pitches.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="TexStretch")>]
+let texStretch (dst: int64) (dstPitch: int64) (dstWidth: int64) (dstHeight: int64)
+               (src: int64) (srcPitch: int64) (srcWidth: int64) (srcHeight: int64)
+               (linear: int64) (fill: int64) : unit =
+    let unitX = 2L * dstWidth
+    let unitY = 2L * dstHeight
+    let same = dstWidth = srcWidth && dstHeight = srcHeight
+    let mutable y = 0L
+    while y < dstHeight do
+        let target = dst + y * dstPitch
+        let centerY = stretchCenter y srcHeight
+        if same || linear = 0L then
+            let row = src + floorDivide centerY unitY * srcPitch
+            let mutable x = 0L
+            while x < dstWidth do
+                let column = if same then x else floorDivide (stretchCenter x srcWidth) unitX
+                ptrWrite32 (target + x * 4L) (int (read32 (row + column * 4L) ||| fill))
+                x <- x + 1L
+        else
+            // Interpolation is between centers, which lie half a pixel in.
+            let fromY = if centerY > dstHeight then centerY - dstHeight else 0L
+            let top = floorDivide fromY unitY
+            let lower = stretchWeight (fromY - top * unitY) unitY
+            let upperRow = src + top * srcPitch
+            let lowerRow = if top + 1L < srcHeight then upperRow + srcPitch else upperRow
+            let mutable x = 0L
+            while x < dstWidth do
+                let centerX = stretchCenter x srcWidth
+                let fromX = if centerX > dstWidth then centerX - dstWidth else 0L
+                let left = floorDivide fromX unitX
+                let weight = stretchWeight (fromX - left * unitX) unitX
+                let next = if left + 1L < srcWidth then left + 1L else left
+                let a = read32 (upperRow + left * 4L)
+                let b = read32 (upperRow + next * 4L)
+                let c = read32 (lowerRow + left * 4L)
+                let d = read32 (lowerRow + next * 4L)
+                let value =
+                    bilinearByte 0 a b c d weight lower ||| bilinearByte 8 a b c d weight lower |||
+                    bilinearByte 16 a b c d weight lower ||| bilinearByte 24 a b c d weight lower
+                ptrWrite32 (target + x * 4L) (int (value ||| fill))
+                x <- x + 1L
+        y <- y + 1L
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="TexFill")>]
+let texFill (dst: int64) (pitch: int64) (width: int64) (height: int64) (value: int64) : unit =
+    let mutable y = 0L
+    while y < height do
+        let mutable x = 0L
+        while x < width do
+            ptrWrite32 (dst + y * pitch + x * 4L) (int value)
+            x <- x + 1L
+        y <- y + 1L

@@ -10,12 +10,18 @@
 #include <stdint.h>
 #include "textures.h"
 #include "texture-upload.h"
+#ifdef D3D9_ENGINE
+#include "engine.h"
+#endif
 
 // F# exports.
 int64_t TexUnit(int64_t format);
 int64_t TexLayout(int64_t format, int64_t width, int64_t height, int64_t desc);
 int64_t TexRegion(int64_t format, int64_t width, int64_t height, int64_t pitch, int64_t rect);
 void TexCopyRows(int64_t dst, int64_t dstPitch, int64_t src, int64_t srcPitch, int64_t rowBytes, int64_t rows);
+void TexStretch(int64_t dst, int64_t dstPitch, int64_t dstWidth, int64_t dstHeight,
+                int64_t src, int64_t srcPitch, int64_t srcWidth, int64_t srcHeight, int64_t linear, int64_t fill);
+void TexFill(int64_t dst, int64_t pitch, int64_t width, int64_t height, int64_t value);
 
 #define TEX_PTR(pointer) ((int64_t)(uintptr_t)(pointer))
 
@@ -978,6 +984,154 @@ HRESULT WINAPI TexDeviceUpdateTexture(IDirect3DDevice9 *, IDirect3DBaseTexture9 
     return S_OK;
 }
 
+#ifdef D3D9_ENGINE
+// --- readback, stretching and fills -------------------------------------------------------------
+
+// Rendering is synchronous, so the renderer's copy of a target is always current. It is the
+// only one: pixels pass through temporary memory.
+
+static BOOL texIsTarget(const struct TexSurface *s) { return (s->parent->usage & D3DUSAGE_RENDERTARGET) != 0; }
+
+// Bits to set in a copy that involves this format: X8 reads and stores as opaque.
+static DWORD texOpaque(D3DFORMAT format) { return format == D3DFMT_X8R8G8B8 ? 0xff000000 : 0; }
+
+static HRESULT texTargetHandle(struct TexSurface *s, UINT64 *texture)
+{
+    if (s->parent->implicit) {
+        *texture = EngineBackTexture();
+    } else {
+        const HRESULT hr = texRefresh(s);
+        if (FAILED(hr)) return hr;
+        *texture = s->texture;
+    }
+    return *texture ? S_OK : D3DERR_DEVICELOST;
+}
+
+static HRESULT texCheckBlit(const struct TexSurface *s, const RECT *rect)
+{
+    if (!s || s->parent->pool != D3DPOOL_DEFAULT || s->locked) return D3DERR_INVALIDCALL;
+    if (!texIsBackBuffer(s->parent->format)) return D3DERR_NOTAVAILABLE;
+    return texRegion(s, rect) < 0 ? D3DERR_INVALIDCALL : S_OK;
+}
+
+static RECT texWhole(const struct TexSurface *s, const RECT *rect)
+{
+    return rect ? *rect : (RECT){0, 0, (LONG)s->width, (LONG)s->height};
+}
+
+HRESULT WINAPI TexDeviceGetRenderTargetData(IDirect3DDevice9 *, IDirect3DSurface9 *source,
+                                            IDirect3DSurface9 *destination)
+{
+    struct TexSurface *src = texCheckSurface(source, D3DUSAGE_RENDERTARGET), *dst = texCheckSurface(destination, 0);
+    if (!src || !dst || dst->parent->pool != D3DPOOL_SYSTEMMEM || dst->locked ||
+        src->parent->format != dst->parent->format || src->width != dst->width || src->height != dst->height)
+        return D3DERR_INVALIDCALL;
+    if (!texIsBackBuffer(src->parent->format)) return D3DERR_NOTAVAILABLE;
+    UINT64 texture = 0;
+    HRESULT hr = texTargetHandle(src, &texture);
+    if (FAILED(hr)) return hr;
+    if (!texAllocate(dst)) return E_OUTOFMEMORY;
+    // Even a failed read may have changed some rows.
+    struct TexResource *r = dst->parent;
+    const UINT index = (UINT)(dst - r->surfaces);
+    texMark(r, index / r->levels, index % r->levels, NULL);
+    dst->stale = TRUE;
+    hr = TxReadPixels(texture, 0, 0, src->width, src->height, dst->data, (UINT)dst->pitch);
+    const DWORD fill = texOpaque(r->format);
+    if (SUCCEEDED(hr) && fill)
+        TexStretch(TEX_PTR(dst->data), dst->pitch, dst->width, dst->height,
+                   TEX_PTR(dst->data), dst->pitch, dst->width, dst->height, FALSE, fill);
+    return hr;
+}
+
+HRESULT WINAPI TexDeviceStretchRect(IDirect3DDevice9 *, IDirect3DSurface9 *source, const RECT *sourceRect,
+                                    IDirect3DSurface9 *destination, const RECT *destinationRect,
+                                    D3DTEXTUREFILTERTYPE filter)
+{
+    struct TexSurface *src = texCheckSurface(source, 0), *dst = texCheckSurface(destination, 0);
+    if (filter != D3DTEXF_NONE && filter != D3DTEXF_POINT && filter != D3DTEXF_LINEAR) return D3DERR_INVALIDCALL;
+    HRESULT hr = texCheckBlit(src, sourceRect);
+    if (SUCCEEDED(hr)) hr = texCheckBlit(dst, destinationRect);
+    if (FAILED(hr)) return hr;
+    const BOOL read = texIsTarget(src), write = texIsTarget(dst);
+    // Direct3D only writes to targets, and from one offscreen plain surface to another.
+    if (!write && (read || src->parent->type != D3DRTYPE_SURFACE || dst->parent->type != D3DRTYPE_SURFACE))
+        return D3DERR_INVALIDCALL;
+    const RECT from = texWhole(src, sourceRect), to = texWhole(dst, destinationRect);
+    const UINT srcWidth = (UINT)(from.right - from.left), srcHeight = (UINT)(from.bottom - from.top);
+    const UINT width = (UINT)(to.right - to.left), height = (UINT)(to.bottom - to.top);
+    const BOOL same = width == srcWidth && height == srcHeight;
+    if (src == dst && !same) return D3DERR_INVALIDCALL;
+
+    UINT64 srcTexture = 0, dstTexture = 0;
+    if (read) hr = texTargetHandle(src, &srcTexture);
+    if (SUCCEEDED(hr) && write) hr = texTargetHandle(dst, &dstTexture);
+    if (FAILED(hr)) return hr;
+    if (read && write && src != dst && same && src->parent->format == dst->parent->format &&
+        width == src->width && height == src->height && width == dst->width && height == dst->height)
+        return TxCopyTarget(srcTexture, dstTexture, width, height);
+
+    if ((!read && !texAllocate(src)) || (!write && !texAllocate(dst))) return E_OUTOFMEMORY;
+    // Rectangles of one surface may overlap, so that copy needs a temporary result too.
+    const BOOL indirect = write || src == dst;
+    const SIZE_T inputBytes = read ? (SIZE_T)srcWidth * srcHeight * 4 : 0;
+    const SIZE_T outputBytes = indirect ? (SIZE_T)width * height * 4 : 0;
+    BYTE *scratch = NULL;
+    if (inputBytes + outputBytes) {
+        scratch = VirtualAlloc(NULL, inputBytes + outputBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!scratch) return E_OUTOFMEMORY;
+    }
+    const BYTE *input = read ? scratch : src->data + texRegion(src, sourceRect);
+    const int64_t inputPitch = read ? (int64_t)srcWidth * 4 : src->pitch;
+    BYTE *output = indirect ? scratch + inputBytes : dst->data + texRegion(dst, destinationRect);
+    const int64_t outputPitch = indirect ? (int64_t)width * 4 : dst->pitch;
+
+    if (read) hr = TxReadPixels(srcTexture, (UINT)from.left, (UINT)from.top, srcWidth, srcHeight, scratch,
+                                (UINT)inputPitch);
+    if (SUCCEEDED(hr)) {
+        TexStretch(TEX_PTR(output), outputPitch, width, height, TEX_PTR(input), inputPitch, srcWidth, srcHeight,
+                   filter == D3DTEXF_LINEAR, texOpaque(src->parent->format) | texOpaque(dst->parent->format));
+        if (write) {
+            hr = TxWritePixels(dstTexture, (UINT)to.left, (UINT)to.top, width, height, output, (UINT)outputPitch);
+        } else {
+            if (indirect) TexCopyRows(TEX_PTR(dst->data + texRegion(dst, destinationRect)), dst->pitch,
+                                      TEX_PTR(output), outputPitch, outputPitch, height);
+            dst->stale = TRUE;
+        }
+    }
+    if (scratch) VirtualFree(scratch, 0, MEM_RELEASE);
+    return hr;
+}
+
+HRESULT WINAPI TexDeviceColorFill(IDirect3DDevice9 *, IDirect3DSurface9 *surface, const RECT *rect, D3DCOLOR color)
+{
+    struct TexSurface *s = texCheckSurface(surface, 0);
+    HRESULT hr = texCheckBlit(s, rect);
+    if (FAILED(hr)) return hr;
+    // Of textures, only targets can be filled.
+    if (!texIsTarget(s) && s->parent->type != D3DRTYPE_SURFACE) return D3DERR_INVALIDCALL;
+    const RECT area = texWhole(s, rect);
+    const UINT width = (UINT)(area.right - area.left), height = (UINT)(area.bottom - area.top);
+    const DWORD value = color | texOpaque(s->parent->format);
+    if (!texIsTarget(s)) {
+        if (!texAllocate(s)) return E_OUTOFMEMORY;
+        TexFill(TEX_PTR(s->data + texRegion(s, rect)), s->pitch, width, height, value);
+        s->stale = TRUE;
+        return S_OK;
+    }
+    UINT64 texture = 0;
+    hr = texTargetHandle(s, &texture);
+    if (FAILED(hr)) return hr;
+    const UINT pitch = width * 4;
+    BYTE *pixels = VirtualAlloc(NULL, (SIZE_T)pitch * height, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!pixels) return E_OUTOFMEMORY;
+    TexFill(TEX_PTR(pixels), pitch, width, height, value);
+    hr = TxWritePixels(texture, (UINT)area.left, (UINT)area.top, width, height, pixels, pitch);
+    VirtualFree(pixels, 0, MEM_RELEASE);
+    return hr;
+}
+#endif
+
 // --- textures and samplers of the device --------------------------------------------------------
 
 // Displacement and vertex samplers exist in the API, but not here.
@@ -1201,6 +1355,7 @@ void TexShutdown(void)
 #undef TEX_BASE
 #undef TEX_BASE_SLOTS
 #undef TEX_TARGET
-#undef TEX_PTR
 
 #include "texture-upload.inc"
+
+#undef TEX_PTR

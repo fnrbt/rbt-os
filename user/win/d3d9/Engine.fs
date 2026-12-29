@@ -1466,7 +1466,7 @@ let engineReset (e: int64) (width: int64) (height: int64) (depthFormat: int64) :
         start e
         put e EPassSecond 0L
         destroyTargets e
-        createTexture e EColor EColorView width height 2L 17L // BGRA8Unorm; CopySrc ||| RenderAttachment
+        createTexture e EColor EColorView width height 2L 19L // BGRA8Unorm; CopySrc ||| CopyDst ||| RenderAttachment
         write32 (e + EDepthFormat) depthFormat
         if depthFormat <> 0L then
             // Depth24PlusStencil8 or Depth32Float; RenderAttachment

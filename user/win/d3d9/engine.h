@@ -42,6 +42,9 @@ HRESULT EngineDrawFixed(BOOL clearing);
 // Show the default color target.
 HRESULT EnginePresent(void);
 
+// Texture of the default color target, or 0 if there is none. EngineReset replaces it.
+UINT64 EngineBackTexture(void);
+
 // Provided by d3d9.c.
 
 // Submit one Render/1 envelope and wait for it. A failure may lose the objects it creates.

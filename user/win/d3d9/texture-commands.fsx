@@ -49,11 +49,12 @@ let write name (bytes: byte[]) (patches: struct (int * int * int) list) commands
     line $"enum {{ {name}Commands = {commands} }};"
 
 let template name (fields: Field[]) (build: uint64[] -> Command list) =
-    // Every byte of a sample is nonzero and differs from its probe.
-    let sample seed field =
+    // Every byte of a sample is nonzero and differs from its probe. Baseline seeds are below 32 and
+    // probe seeds above, so the top byte of Bits32 is 1 or 2, within the codec's 64 MiB read limit.
+    let sample (seed: int) field =
         match field with
-        | Bits64 -> 0x0101010101010101UL * uint64 (seed: int)
-        | Bits32 -> 0x01010101UL * uint64 seed
+        | Bits64 -> 0x0101010101010101UL * uint64 seed
+        | Bits32 -> 0x010101UL * uint64 seed + 0x01000000UL * uint64 (1 + seed / 32)
         | Choice _ -> 0UL
     let baseline = fields |> Array.mapi (fun i field -> sample (i + 1) field)
     let code = body (build baseline)
@@ -117,7 +118,8 @@ let createTexture name format usage =
         [ Command.CreateTexture(texture a.[0], image)
           Command.CreateTextureView(view a.[1], texture a.[0], whole) ])
 createTexture "TxCreateSampled" TextureFormat.RGBA8Unorm (TextureUsage.CopyDst ||| TextureUsage.TextureBinding)
-createTexture "TxCreateTarget" TextureFormat.BGRA8Unorm (TextureUsage.RenderAttachment ||| TextureUsage.TextureBinding)
+createTexture "TxCreateTarget" TextureFormat.BGRA8Unorm
+    (TextureUsage.CopySrc ||| TextureUsage.CopyDst ||| TextureUsage.RenderAttachment ||| TextureUsage.TextureBinding)
 createTexture "TxCreateHdrTarget" TextureFormat.RGBA16Float (TextureUsage.RenderAttachment ||| TextureUsage.TextureBinding)
 createTexture "TxCreateDepth"TextureFormat.Depth32Float TextureUsage.RenderAttachment
 createTexture "TxCreateDepthStencil" TextureFormat.Depth24PlusStencil8 TextureUsage.RenderAttachment
@@ -139,14 +141,33 @@ template "TxCreateStaging" [| Bits64; Bits64 |] (fun a ->
         { Size = a.[1]; Usage = BufferUsage.CopySrc ||| BufferUsage.CopyDst; Label = "" }
     [ Command.CreateBuffer(buffer a.[0], staging) ])
 
-// staging buffer, bytes per row, texture, y, width, rows, command buffer. The data is grant 0.
-template "TxCopyRows" [| Bits64; Bits32; Bits64; Bits32; Bits32; Bits32; Bits64 |] (fun a ->
+// staging buffer, bytes per row, texture, x, y, width, rows, command buffer. The data is grant 0.
+template "TxCopyRows" [| Bits64; Bits32; Bits64; Bits32; Bits32; Bits32; Bits32; Bits64 |] (fun a ->
     [ Command.WriteBuffer(buffer a.[0], 0UL, 0)
       Command.BeginEncoder
       Command.CopyBufferToTexture(buffer a.[0], 0UL, uint32 a.[1], texture a.[2],
-                                  0u, uint32 a.[3], uint32 a.[4], uint32 a.[5])
-      Command.Finish(commandBuffer a.[6])
-      Command.Submit [| commandBuffer a.[6] |] ])
+                                  uint32 a.[3], uint32 a.[4], uint32 a.[5], uint32 a.[6])
+      Command.Finish(commandBuffer a.[7])
+      Command.Submit [| commandBuffer a.[7] |] ])
+
+line "#ifdef D3D9_ENGINE"
+// staging buffer, bytes per row, texture, x, y, width, rows, command buffer, byte count.
+// ReadBuffer answers the batch, so it is the last command.
+template "TxReadRows" [| Bits64; Bits32; Bits64; Bits32; Bits32; Bits32; Bits32; Bits64; Bits32 |] (fun a ->
+    [ Command.BeginEncoder
+      Command.CopyTextureToBuffer(texture a.[2], uint32 a.[3], uint32 a.[4], uint32 a.[5], uint32 a.[6],
+                                  buffer a.[0], 0UL, uint32 a.[1])
+      Command.Finish(commandBuffer a.[7])
+      Command.Submit [| commandBuffer a.[7] |]
+      Command.ReadBuffer(buffer a.[0], 0UL, int a.[8]) ])
+
+// source, destination, width, height, command buffer
+template "TxCopyTexture" [| Bits64; Bits64; Bits32; Bits32; Bits64 |] (fun a ->
+    [ Command.BeginEncoder
+      Command.CopyTextureToTexture(texture a.[0], texture a.[1], uint32 a.[2], uint32 a.[3])
+      Command.Finish(commandBuffer a.[4])
+      Command.Submit [| commandBuffer a.[4] |] ])
+line "#endif"
 
 // sampler, D3DTADDRESS - 1 for u, v, w, then D3DTEXF - 1 for mag, min, mip
 let addresses = [| AddressMode.Repeat; AddressMode.MirrorRepeat; AddressMode.ClampToEdge |]

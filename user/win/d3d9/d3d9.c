@@ -21,6 +21,7 @@ int _fltused;
 #include "engine.h"
 // Linked into this DLL: rbt_submit_desktop.c.
 BOOL WINAPI RbtSubmitGpu(HWND, const uint32_t *, UINT);
+BOOL WINAPI RbtReadGpu(HWND, const uint32_t *, UINT, void *, UINT);
 #else
 __declspec(dllimport) BOOL WINAPI RbtSubmitGpu(HWND, const uint32_t *, UINT);
 #endif
@@ -147,7 +148,10 @@ static const D3DCAPS9 caps = {
                  D3DDTCAPS_USHORT2N | D3DDTCAPS_USHORT4N | D3DDTCAPS_UDEC3 | D3DDTCAPS_DEC3N |
                  D3DDTCAPS_FLOAT16_2 | D3DDTCAPS_FLOAT16_4,
     .MaxPrimitiveCount = 0xfffff, .MaxStreams = 16, .NumSimultaneousRTs = 2,
-    .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_VERTEXELEMENTSCANSHARESTREAMOFFSET,
+    .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_VERTEXELEMENTSCANSHARESTREAMOFFSET |
+                D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES,
+    .StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
+                             D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR,
 #else
     .DevCaps = D3DDEVCAPS_EXECUTESYSTEMMEMORY | D3DDEVCAPS_TLVERTEXSYSTEMMEMORY | D3DDEVCAPS_DRAWPRIMTLVERTEX,
     .MaxPrimitiveCount = GpuVertexBytes / 96, .MaxStreams = 1, .NumSimultaneousRTs = 1,
@@ -461,6 +465,12 @@ static void discardRecording(void)
 HRESULT D3d9Send(const UINT *data, UINT byteCount)
 {
     return submitWindow && RbtSubmitGpu(submitWindow, data, byteCount) ? D3D_OK : D3DERR_DEVICELOST;
+}
+
+HRESULT D3d9Read(const UINT *data, UINT byteCount, void *output, UINT outputBytes)
+{
+    return submitWindow && RbtReadGpu(submitWindow, data, byteCount, output, outputBytes) ? D3D_OK
+                                                                                        : D3DERR_DEVICELOST;
 }
 
 // Call after anything that may have dropped the last device reference. That can
@@ -1185,6 +1195,8 @@ static const IDirect3DDevice9Vtbl deviceMethods = {
     .SetDepthStencilSurface = TexDeviceSetDepthStencilSurface,
     .GetDepthStencilSurface = TexDeviceGetDepthStencilSurface,
     .UpdateTexture = TexDeviceUpdateTexture, .UpdateSurface = TexDeviceUpdateSurface,
+    .GetRenderTargetData = TexDeviceGetRenderTargetData, .StretchRect = TexDeviceStretchRect,
+    .ColorFill = TexDeviceColorFill,
     .EvictManagedResources = TexDeviceEvictManagedResources,
     // These two setters go through d3d9.c for the sake of state blocks.
     .SetTexture = setTexture, .GetTexture = TexDeviceGetTexture,
