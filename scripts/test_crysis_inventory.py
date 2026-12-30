@@ -341,6 +341,27 @@ class LaunchGateTest(LaunchCase):
         self.dlls.append(local)
         self.assertEqual(self.gate()['findings'], [])
 
+    def test_spooler_must_be_an_unambiguous_user_dll(self):
+        spooler = self.grants / 'winspool.drv'
+        self.dlls.append(spooler)
+        make_pe(spooler, exports=['OpenPrinterW'], flags=0x22)
+        self.blocked('not-a-dll', spooler.name)
+        make_pe(spooler, exports=['OpenPrinterW'], own_name='other.dll')
+        self.blocked('unapproved-substitution', spooler.name)
+        make_pe(spooler, exports=['OpenPrinterW'])
+        with spooler.open('r+b') as file:
+            file.seek(0x98 + 68)  # Optional header Subsystem.
+            file.write(struct.pack('<H', 1))  # IMAGE_SUBSYSTEM_NATIVE
+        self.blocked('unsupported-subsystem', spooler.name)
+        make_pe(spooler, exports=['OpenPrinterW'])
+        local = make_pe(self.bin64 / 'WinSpool.DRV', exports=['OpenPrinterW'])
+        with self.assertRaisesRegex(ValueError, 'ambiguous DLL winspool.drv'):
+            self.gate()
+        spooler.unlink()
+        spooler.symlink_to(local)
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            self.gate()
+
     def test_client_images_must_be_selected(self):
         self.client('crysoundsystem.dll', {'fmod_event64.dll': ['Create']})
         finding = self.blocked('missing-client-image', 'fmod_event_net64.dll')
@@ -587,6 +608,36 @@ class PreflightCommandTest(PreflightCase):
         self.assertLessEqual(files['needed'], files['available'])
         self.assertLess(files['available'], files['media_file_max'])
         self.assertIn('unverified', files['note'])
+
+    def test_explicit_spooler_resolves_private_setupapi_delay(self):
+        name, symbol = 'winspool.drv', 'GetPrintProcessorDirectoryW'
+        spooler = make_pe(self.bin64 / 'WinSpool.DRV', exports=[symbol])
+        make_pe(self.projected['kernel32.dll'], exports={'CreateActCtxW': None, 'Sleep': 'ntdll.RtlSleep'},
+                delay={name: ['OpenPrinterW']})
+        optional = self.preflight(0)
+        self.assertIn(name, optional['system_optional_gaps'])
+        self.assertNotIn(str(spooler), optional['private_dlls'])
+
+        self.dlls.append(make_pe(self.grants / 'setupapi.dll', exports=['SetupCloseFileQueue'],
+                                 delay={name: [symbol]}))
+        missing = self.preflight(1)
+        self.assertEqual(missing['findings'], [{
+            'kind': 'ungranted-module', 'module': name,
+            'required_by': [f'setupapi.dll needs {name}!{symbol}']}])
+        self.assertNotIn(str(spooler), missing['private_dlls'])
+        self.dlls.append(spooler)
+        self.assertIn(str(spooler), self.preflight(0)['private_dlls'])
+
+        make_pe(spooler, exports=['OpenPrinterW'])
+        self.assertEqual([(row['kind'], row['module'], row['symbol']) for row in self.preflight(1)['findings']],
+                         [('missing-export', name, symbol)])
+
+    def test_unsupported_driver_grants_are_invalid(self):
+        for name in ('other.drv', 'winspool.sys', 'otherwinspool.drv'):
+            with self.subTest(name=name):
+                self.dlls.append(make_pe(self.grants / name, exports=['OpenPrinterW']))
+                self.assertIn('--dll is not a DLL file', self.preflight(2))
+                self.dlls.pop()
 
     def test_system_import_does_not_grant_a_local_file(self):
         helper = make_pe(self.bin64 / 'helper.dll', None, ['Help'])

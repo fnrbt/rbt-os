@@ -673,6 +673,8 @@ def _missing_activation_exports(plan, system, private):
 
 def private_grants(bin64, explicit):
     """Return the DLLs beside the EXE and the explicitly granted ones, each as {name: path}."""
+    _engine_path()
+    import app
     local, extra = {}, {}
     for path in _flat(bin64, {'.dll'}):
         if other := local.get(path.name.lower()):
@@ -683,10 +685,13 @@ def private_grants(bin64, explicit):
             raise ValueError(f'--dll must be absolute: {path}')
         path = _real(path)
         name = path.name.lower()
-        if not path.is_file() or path.suffix.lower() != '.dll':
+        if not path.is_file() or not app._image_name(name, '.dll'):
             raise ValueError(f'--dll is not a DLL file: {path}')
-        if name in extra or local.get(name, path) != path:
-            raise ValueError(f'ambiguous DLL {name}: {extra.get(name) or local[name]}, {path}')
+        # The engine's spooler exception is for explicit grants only. Do not
+        # discover drivers in Bin64, or let a grant shadow a local namesake.
+        beside = _child(bin64, name) if name == app.SPOOLER_DLL else local.get(name)
+        if name in extra or beside not in (None, path):
+            raise ValueError(f'ambiguous DLL {name}: {extra.get(name) or beside}, {path}')
         extra[name] = path
     if 'd3d9.dll' not in extra:
         raise ValueError('a first-party d3d9.dll must be granted with --dll')
