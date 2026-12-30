@@ -8,6 +8,14 @@
 #   MUSL_TARBALL  Path to musl_1.2.5.orig.tar.gz
 #                 (default: /home/dave/Dev/rbt-os/.cache/media-guest/archives/musl_1.2.5.orig.tar.gz)
 #   JOBS          Parallel make jobs (default: nproc)
+#   RBT_POSIX_ENV_DIR
+#                 Opt-in absolute path to a prebuilt user/environments/build.sh posix
+#                 directory; packages its GPU libraries, matching libc facade, headers
+#                 and demo apps under OUT_DIR/rbt-posix-env, and builds no C GPU
+#                 libraries. OUT_DIR/lib keeps only the patched musl, for unported
+#                 apps: never combine the two lib directories, as both provide
+#                 libc.musl-x86_64.so.1. Requires an explicit absolute OUT_DIR that does
+#                 not exist yet; OUT_DIR is removed again on failure. Honors TMPDIR.
 #
 # Outputs under OUT_DIR (default: /tmp/rbt-musl-sysroot):
 #   include/           musl 1.2.5 headers + rbt_*.h
@@ -24,6 +32,8 @@
 #   lib/crt0.o         freestanding musl ring-3 entry stub (rbt_musl_crt0.c)
 #   smoke_musl.elf     strict-W^X ET_EXEC smoke binary (stdio, regex, dirent,
 #                      mallocng, math, signal, poll)
+#   rbt-posix-env/{include,bin,lib}
+#                      only with RBT_POSIX_ENV_DIR: the isolated GPU package
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -33,6 +43,27 @@ MUSL_TARBALL="${MUSL_TARBALL:-/home/dave/Dev/rbt-os/.cache/media-guest/archives/
 OUT_DIR="${1:-${RBT_MUSL_SYSROOT:-/tmp/rbt-musl-sysroot}}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 LDSCRIPT="$repo_root/tools/rbt-posix-sdk/rbt-posix.ld"
+
+tmp_root=/tmp
+if [ -n "${RBT_POSIX_ENV_DIR+set}" ]; then
+    tmp_root=${TMPDIR:-/tmp}
+    if [[ "$tmp_root" != /* ]]; then
+        echo "error: TMPDIR must be an absolute path" >&2
+        exit 1
+    fi
+    if [[ "$RBT_POSIX_ENV_DIR" != /* || ! -d "$RBT_POSIX_ENV_DIR" ]]; then
+        echo "error: RBT_POSIX_ENV_DIR must be an absolute path to a directory" >&2
+        exit 1
+    fi
+    if [[ $# -ne 1 || "$1" != /* || -e "$1" || -L "$1" ]]; then
+        echo "error: RBT_POSIX_ENV_DIR requires one absolute OUT_DIR argument that does not exist" >&2
+        exit 1
+    fi
+    if [ ! -f "$here/../gpu-c/build.sh" ]; then
+        echo "error: RBT_POSIX_ENV_DIR requires $here/../gpu-c/build.sh" >&2
+        exit 1
+    fi
+fi
 
 for tool in gcc ld ar objdump readelf make tar python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then
@@ -52,8 +83,15 @@ if [ ! -f "$LDSCRIPT" ]; then
     exit 1
 fi
 
-tmp=$(mktemp -d /tmp/rbt-musl-build.XXXXXX)
+tmp=$(mktemp -d "$tmp_root/rbt-musl-build.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+if [ -n "${RBT_POSIX_ENV_DIR+set}" ]; then
+    mkdir -- "$OUT_DIR" # fails if it appeared meanwhile, so cleanup only removes our own
+    env_done=0
+    trap '[ "$env_done" = 1 ] || rm -rf -- "$OUT_DIR"; rm -rf "$tmp"' EXIT
+    echo "==> Packaging GPU libraries, libc facade and apps from $RBT_POSIX_ENV_DIR"
+    sh "$here/../gpu-c/build.sh" "$OUT_DIR/rbt-posix-env"
+fi
 
 src="$tmp/musl-src"
 build="$tmp/musl-build"
@@ -782,7 +820,9 @@ if [ "$dyn_sc" -ne 0 ]; then
 fi
 echo "PASS: smoke_dyn_app.so is strict W^X, zero DT_TEXTREL, DT_NEEDED libc.musl-x86_64.so.1, zero raw syscalls"
 
-if [ -x "$here/../gpu-c/build.sh" ]; then
+if [ -n "${RBT_POSIX_ENV_DIR+set}" ]; then
+    env_done=1 # packaged above, isolated from this musl sysroot
+elif [ -x "$here/../gpu-c/build.sh" ]; then
     echo "==> Building & staging C-env GPU shared libraries (libEGL.so.1, libGLESv2.so.2, libvulkan.so.1)"
     gpu_tmp="$tmp/gpu-c"
     sh "$here/../gpu-c/build.sh" "$gpu_tmp"

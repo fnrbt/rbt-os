@@ -6,6 +6,20 @@
 # Linux build tooling (gcc/clang/lld/make/cmake/pkgconf) stays inside this
 # container and emits freestanding strict-W^X ring-3 ET_EXEC ELF64 binaries
 # targeting rbt-posix-libc and the rbt-os UserProcess capability PAL.
+#
+# Opt in to a prebuilt user/environments/build.sh posix directory for the GPU
+# libraries and demo apps (path relative to, and inside, the build context):
+#   podman build -f tools/rbt-posix-sdk/Containerfile \
+#       --build-arg RBT_POSIX_ENV_DIR=path/to/posix -t rbt-posix-sdk:posix-env .
+# Only omitting the argument selects the C GPU libraries. Any value given, even an empty
+# one, must be a valid environment or the build fails.
+ARG RBT_POSIX_ENV_DIR
+
+# Holds the selected directory outside the SDK image's layers. Without a value, COPY takes
+# a small directory that is never used; the RUN below tells omitted from empty.
+FROM scratch AS gpu-env
+ARG RBT_POSIX_ENV_DIR
+COPY ${RBT_POSIX_ENV_DIR:-user/gpu-c/include}/ /tmp/prebuilt/
 
 FROM alpine:3.21
 
@@ -30,12 +44,24 @@ RUN apk add --no-cache \
 
 WORKDIR /src
 
-COPY user/dotnet-pal/rbt_pal.h user/dotnet-pal/rbt_pal.c /src/user/dotnet-pal/
+COPY user/dotnet-pal/rbt_pal.h user/dotnet-pal/rbt_pal.c user/dotnet-pal/rbt_ring.h /src/user/dotnet-pal/
 COPY user/libc/ /src/user/libc/
 COPY user/gpu-c/ /src/user/gpu-c/
 COPY tools/rbt-posix-sdk/rbt-posix.ld tools/rbt-posix-sdk/rbt-cc /src/tools/rbt-posix-sdk/
 
-RUN set -eu; \
+# ARGs reach RUN as environment variables, and build.sh treats a set
+# RBT_POSIX_ENV_DIR as opt-in, so it is unset here and passed only when selected.
+ARG RBT_POSIX_ENV_DIR
+RUN --mount=type=bind,from=gpu-env,source=/tmp/prebuilt,target=/tmp/prebuilt set -eu; \
+    env_set=${RBT_POSIX_ENV_DIR+x}; \
+    env_dir=${RBT_POSIX_ENV_DIR-}; \
+    unset RBT_POSIX_ENV_DIR; \
+    if [ -n "$env_set" ]; then \
+        case "$env_dir" in \
+            ''|/*|..|../*|*/..|*/../*) echo "RBT_POSIX_ENV_DIR must be a path inside the build context" >&2; exit 1 ;; \
+        esac; \
+        [ -f /tmp/prebuilt/rbt-posix.sha256 ] || { echo "RBT_POSIX_ENV_DIR is not a prebuilt posix environment: $env_dir" >&2; exit 1; }; \
+    fi; \
     SDK=/opt/rbt-posix-sdk; \
     mkdir -p "$SDK/bin" "$SDK/lib" "$SDK/include" "$SDK/include/posix" "$SDK/dotnet-pal"; \
     cp /src/user/libc/*.h "$SDK/include/"; \
@@ -72,9 +98,15 @@ RUN set -eu; \
         "$BUILD/rbt_posix_sig.o" \
         "$BUILD/rbt_posix_global.o" \
         "$BUILD/rbt_musl_bridge.o"; \
-    sh /src/user/gpu-c/build.sh "$BUILD/gpu-c"; \
+    if [ -z "$env_set" ]; then \
+        sh /src/user/gpu-c/build.sh "$BUILD/gpu-c"; \
+        cp -a "$BUILD/gpu-c/lib/libEGL.so"* "$BUILD/gpu-c/lib/libGLESv2.so"* "$BUILD/gpu-c/lib/libvulkan.so"* "$SDK/lib/"; \
+    else \
+        RBT_POSIX_ENV_DIR=/tmp/prebuilt sh /src/user/gpu-c/build.sh "$BUILD/gpu-c"; \
+        cp -a "$BUILD/gpu-c/lib/." "$SDK/lib/"; \
+        cp -a "$BUILD/gpu-c/bin/." "$SDK/bin/"; \
+    fi; \
     cp -r "$BUILD/gpu-c/include/." "$SDK/include/"; \
-    cp -a "$BUILD/gpu-c/lib/libEGL.so"* "$BUILD/gpu-c/lib/libGLESv2.so"* "$BUILD/gpu-c/lib/libvulkan.so"* "$SDK/lib/"; \
     rm -rf "$BUILD" /src
 
 # Optional musl 1.2.5 sysroot:
