@@ -17,7 +17,7 @@
 // texture, constants, transforms, scissor, alpha test and blending. wantedDraw decides there too.
 //
 // ValidateDevice, called immediately before each draw, must predict it: with both DLLs it returns
-// what wantedDraw says. On success it reports one pass, on failure it leaves the count untouched.
+// what the draw should, with two exceptions below. On success it reports one pass, on failure it leaves the count untouched.
 // It is checked separately from the draw's own result.
 //
 // Then ps_2_0 reads the specular color and t0 to t7 from fixed-function vertices of many formats.
@@ -28,16 +28,22 @@
 // stage results, and once with fog.
 //
 // Two grids of 64 cells then test fog, with the fixed pixel stage and with ps_2_0. Ours has only the
-// fog without a mode, whose factor comes with the vertices, and with ps_2_0 only for one target:
+// fog without a mode, whose factor comes with the vertices:
 //                                          builtin   ours
 //   FOGENABLE while a fog mode is set      D3D_OK    D3DERR_INVALIDCALL, and stays off
 //   a fog mode while FOGENABLE is on       D3D_OK    D3DERR_INVALIDCALL, and stays NONE
-//   ps_2_0 with fog and two targets        D3D_OK    D3DERR_NOTAVAILABLE
 // Depth varies across the quad in the cells with a mode. A small third grid varies the oFog of
 // vs_2_0 beyond 0 and 1: it must be clamped at the vertices, before interpolation. A fourth changes
-// the fog color and c31 of ps_2_0 between draws with fog, and has the cases with two targets.
+// the fog color and c31 of ps_2_0 between draws with fog, and has the cases with two targets. Fog
+// applies only to the first, whose alpha decides the alpha test for both. While ps_2_0 writes oC1:
+//                                          builtin   ours
+//   no second target                       D3D_OK    D3DERR_NOTAVAILABLE
+//   its write mask unlike the first's      D3D_OK    D3DERR_NOTAVAILABLE
+// Only for these two does ValidateDevice differ from the draw: ours returns
+// D3DERR_CONFLICTINGRENDERSTATE.
 //
-// Last, a sum above 1 must reach a floating-point target unclamped.
+// Last, a sum above 1 must reach a floating-point target unclamped, and so must the outputs of
+// ps_2_0 for two of them, again with fog in the first only.
 //
 // Standard output belongs to the protocol of blit-submit.c, so reports go to standard error: a
 // line with all details for each case that fails, and summaries. The status is 1 if any failed.
@@ -807,7 +813,7 @@ static void setSwitch(D3DRENDERSTATETYPE key, DWORD value, BOOL supported)
 static void setSpecular(BOOL enable) { setSwitch(D3DRS_SPECULARENABLE, enable, TRUE); }
 static void setFog(BOOL enable) { setSwitch(D3DRS_FOGENABLE, enable, TRUE); }
 
-// One scene of draws, each in its own cell. All must succeed, unless the cell's wanted is changed.
+// One scene of draws, each in its own cell. All must succeed, unless what the cell wants is changed.
 static struct {
     IDirect3DSurface9 *back, *targets[2], *memory;
     int targetCount;
@@ -815,7 +821,7 @@ static struct {
     struct {
         const char *vertex, *state; // For reports
         struct Varying row;
-        HRESULT wanted, draw, validate;
+        HRESULT wantedDraw, wantedValidate, draw, validate;
         DWORD passes;
     } cells[Cells];
     int count;
@@ -857,7 +863,7 @@ static void drawCell(const char *vertex, const char *state, struct Varying row, 
     grid.cells[cell].vertex = vertex;
     grid.cells[cell].state = state;
     grid.cells[cell].row = row;
-    grid.cells[cell].wanted = D3D_OK;
+    grid.cells[cell].wantedDraw = grid.cells[cell].wantedValidate = D3D_OK;
     grid.cells[cell].draw = drawVarying(&row, onScreen, ramp, cell, &grid.cells[cell].validate,
                                         &grid.cells[cell].passes);
     for (int y = CellLow; y < CellHigh; ++y)
@@ -895,18 +901,18 @@ static int compareTarget(const char *name, int target)
             wrongPixel = got;
         }
         const BOOL drawn = cell < grid.count;
-        const HRESULT wanted = grid.cells[cell].wanted;
+        const HRESULT wantDraw = grid.cells[cell].wantedDraw, wantValidate = grid.cells[cell].wantedValidate;
         const HRESULT draw = grid.cells[cell].draw, validate = grid.cells[cell].validate;
         const DWORD passes = grid.cells[cell].passes;
-        if (!wrong && (target || !drawn || (draw == wanted && validatedAs(wanted, validate, passes)))) continue;
+        if (!wrong && (target || !drawn || (draw == wantDraw && validatedAs(wantValidate, validate, passes)))) continue;
         ++failed;
         if (drawn) {
             const struct Varying *row = &grid.cells[cell].row;
             fprintf(stderr, "FAIL %s %s, %s, %s, sizes \"%s\", specular color %d, %s: "
-                    "draw %08lx validate %08lx passes %08lx, want %08lx passes %08lx; ",
+                    "draw %08lx validate %08lx passes %08lx, want draw %08lx validate %08lx passes %08lx; ",
                     dll(), name, grid.cells[cell].vertex, grid.cells[cell].state, row->sizes, row->specular,
-                    varyingStages[row->stage].name, (DWORD)draw, (DWORD)validate, passes, (DWORD)wanted,
-                    wantedPasses(wanted));
+                    varyingStages[row->stage].name, (DWORD)draw, (DWORD)validate, passes, (DWORD)wantDraw,
+                    (DWORD)wantValidate, wantedPasses(wantValidate));
         } else
             fprintf(stderr, "FAIL %s %s, unused cell %d: ", dll(), name, cell);
         fprintf(stderr, "%d wrong pixels in target %d", wrong, target);
@@ -1286,32 +1292,41 @@ static const struct { float constant[4]; D3DCOLOR plain; } tints[] = {
     {{1.f, 1.f, 1.f, 1.f}, 0xc0f06030}, {{1.f, 0.f, 1.f, 1.f}, 0xc0f00030}
 };
 
+// All but One use the shader that also writes oC1. Unbound has no second target for it, and RedOnly
+// lets it write only red there: ours refuses both. The second target must never have fog.
+enum Targets { One, Two, Unbound, RedOnly };
+
 // Each row follows the state of the last, and sets the fog color and c31 only if they differ.
 static const struct TintRow {
     const char *name;
-    BOOL fog, twice; // twice: with a second target, which must never have fog
+    BOOL fog;
+    enum Targets targets;
     enum AlphaTest alpha;
     D3DCOLOR fogColor;
     int tint;
     D3DCOLOR want; // In the first target, if the draw succeeds and passes the alpha test
 } tintRows[] = {
-    // name                             fog    twice  alpha      fogColor  tint     want
-    {"fog off",                         FALSE, FALSE, AlphaOff,  BLUE_FOG, White,   0xc0f06030},
-    {"fog on",                          TRUE,  FALSE, AlphaOff,  BLUE_FOG, White,   0xc0904090},
-    {"new fog color",                   TRUE,  FALSE, AlphaOff,  GOLD_FOG, White,   0xc0d08010},
-    {"new c31",                         TRUE,  FALSE, AlphaOff,  GOLD_FOG, Magenta, 0xc0d06010},
-    {"first fog color again",           TRUE,  FALSE, AlphaOff,  BLUE_FOG, Magenta, 0xc0902090},
-    {"first c31 again",                 TRUE,  FALSE, AlphaOff,  BLUE_FOG, White,   0xc0904090},
-    {"fog, alpha test passes",          TRUE,  FALSE, AlphaPass, GOLD_FOG, White,   0xc0d08010},
-    {"fog, alpha test fails",           TRUE,  FALSE, AlphaFail, GOLD_FOG, White,   0xc0d08010},
-    {"two targets, fog off",            FALSE, TRUE,  AlphaOff,  GOLD_FOG, White,   0xc0f06030},
-    {"two targets, fog",                TRUE,  TRUE,  AlphaOff,  BLUE_FOG, White,   0xc0904090},
-    {"two targets, fog, new c31",       TRUE,  TRUE,  AlphaOff,  BLUE_FOG, Magenta, 0xc0902090},
-    {"two targets, fog, alpha fails",   TRUE,  TRUE,  AlphaFail, BLUE_FOG, Magenta, 0xc0902090},
-    {"two targets, fog off again",      FALSE, TRUE,  AlphaOff,  BLUE_FOG, Magenta, 0xc0f00030},
-    {"one target again, fog",           TRUE,  FALSE, AlphaOff,  BLUE_FOG, Magenta, 0xc0902090},
-    {"one target again, new fog color", TRUE,  FALSE, AlphaOff,  GOLD_FOG, Magenta, 0xc0d06010},
-    {"one target again, fog off",       FALSE, FALSE, AlphaOff,  GOLD_FOG, White,   0xc0f06030}
+    // name                             fog    targets  alpha      fogColor  tint     want
+    {"fog off",                         FALSE, One,     AlphaOff,  BLUE_FOG, White,   0xc0f06030},
+    {"fog on",                          TRUE,  One,     AlphaOff,  BLUE_FOG, White,   0xc0904090},
+    {"new fog color",                   TRUE,  One,     AlphaOff,  GOLD_FOG, White,   0xc0d08010},
+    {"new c31",                         TRUE,  One,     AlphaOff,  GOLD_FOG, Magenta, 0xc0d06010},
+    {"first fog color again",           TRUE,  One,     AlphaOff,  BLUE_FOG, Magenta, 0xc0902090},
+    {"first c31 again",                 TRUE,  One,     AlphaOff,  BLUE_FOG, White,   0xc0904090},
+    {"fog, alpha test passes",          TRUE,  One,     AlphaPass, GOLD_FOG, White,   0xc0d08010},
+    {"fog, alpha test fails",           TRUE,  One,     AlphaFail, GOLD_FOG, White,   0xc0d08010},
+    {"two targets, fog off",            FALSE, Two,     AlphaOff,  GOLD_FOG, White,   0xc0f06030},
+    {"two targets, fog",                TRUE,  Two,     AlphaOff,  BLUE_FOG, White,   0xc0904090},
+    {"two targets, fog, new c31",       TRUE,  Two,     AlphaOff,  BLUE_FOG, Magenta, 0xc0902090},
+    {"two targets, fog, alpha passes",  TRUE,  Two,     AlphaPass, BLUE_FOG, Magenta, 0xc0902090},
+    {"two targets, fog, alpha fails",   TRUE,  Two,     AlphaFail, BLUE_FOG, Magenta, 0xc0902090},
+    {"oC1 without a target, fog",       TRUE,  Unbound, AlphaOff,  BLUE_FOG, White,   0xc0904090},
+    {"oC1 with a red mask, fog",        TRUE,  RedOnly, AlphaOff,  GOLD_FOG, Magenta, 0xc0d06010},
+    {"two targets again, fog",          TRUE,  Two,     AlphaOff,  GOLD_FOG, Magenta, 0xc0d06010},
+    {"two targets, fog off again",      FALSE, Two,     AlphaOff,  BLUE_FOG, Magenta, 0xc0f00030},
+    {"one target again, fog",           TRUE,  One,     AlphaOff,  BLUE_FOG, Magenta, 0xc0902090},
+    {"one target again, new fog color", TRUE,  One,     AlphaOff,  GOLD_FOG, Magenta, 0xc0d06010},
+    {"one target again, fog off",       FALSE, One,     AlphaOff,  GOLD_FOG, White,   0xc0f06030}
 };
 
 static BOOL runTints(void)
@@ -1331,9 +1346,10 @@ static BOOL runTints(void)
 
     for (size_t i = 0; i < COUNT(tintRows); ++i) {
         const struct TintRow *row = &tintRows[i], *last = i ? row - 1 : NULL;
-        const BOOL refused = !builtin && row->fog && row->twice;
+        const BOOL refused = !builtin && (row->targets == Unbound || row->targets == RedOnly);
         const BOOL drawn = !refused && row->alpha != AlphaFail;
-        const D3DCOLOR second = drawn && row->twice ? tints[row->tint].plain : background;
+        const DWORD written = !drawn ? 0 : row->targets == Two ? 0xffffffff : row->targets == RedOnly ? 0xff0000 : 0;
+        const D3DCOLOR second = (tints[row->tint].plain & written) | (background & ~written);
         float constants[2][4] = {{0}};
 
         if (!last || last->fogColor != row->fogColor)
@@ -1342,13 +1358,20 @@ static BOOL runTints(void)
             OK(IDirect3DDevice9_SetPixelShaderConstantF(device, 31, tints[row->tint].constant, 1));
         OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, row->alpha != AlphaOff));
         OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, row->alpha == AlphaFail ? 224 : 128));
-        OK(IDirect3DDevice9_SetRenderTarget(device, 1, row->twice ? grid.targets[1] : NULL));
+        OK(IDirect3DDevice9_SetRenderTarget(device, 1, row->targets == Two || row->targets == RedOnly
+                                                           ? grid.targets[1] : NULL));
+        checkState(D3DRS_COLORWRITEENABLE, 15);
+        setSwitch(D3DRS_COLORWRITEENABLE1, row->targets == RedOnly ? D3DCOLORWRITEENABLE_RED : 15, TRUE);
         setFog(row->fog);
         drawCell("XYZRHW, specular only", row->name,
-                 (struct Varying){row->twice ? TintedTwice : Tinted, "2", SpecularOnly, drawn ? row->want : background},
+                 (struct Varying){row->targets == One ? Tinted : TintedTwice, "2", SpecularOnly,
+                                  drawn ? row->want : background},
                  TRUE, NoRamp);
         expectCell(1, (const D3DCOLOR[])SAME(second));
-        if (refused) grid.cells[grid.count - 1].wanted = D3DERR_NOTAVAILABLE;
+        if (refused) {
+            grid.cells[grid.count - 1].wantedDraw = D3DERR_NOTAVAILABLE;
+            grid.cells[grid.count - 1].wantedValidate = D3DERR_CONFLICTINGRENDERSTATE;
+        }
 
         OK(IDirect3DDevice9_GetPixelShaderConstantF(device, 31, constants[0], 2));
         CHECK(!memcmp(constants[0], tints[row->tint].constant, sizeof constants[0]));
@@ -1365,16 +1388,19 @@ static BOOL runTints(void)
     return exact;
 }
 
+#define HDR_FVF (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1)
+typedef struct { float position[4]; D3DCOLOR color, specular; float texcoord[2]; } HdrVertex;
+static const HdrVertex hdrQuad[4] = {
+    {{-.5f, -.5f, .5f, 1.f}, 0xffffffff, 0xffff0000, {0.f, 0.f}},
+    {{Size - .5f, -.5f, .5f, 1.f}, 0xffffffff, 0xffff0000, {1.f, 0.f}},
+    {{-.5f, Size - .5f, .5f, 1.f}, 0xffffffff, 0xffff0000, {0.f, 1.f}},
+    {{Size - .5f, Size - .5f, .5f, 1.f}, 0xffffffff, 0xffff0000, {1.f, 1.f}}
+};
+
 // The first draw adds white and red without a pixel shader: 2, 1, 1 in a floating-point target. The
 // second shows a quarter of that in the back buffer, where a sum clamped to 1 would be 404040.
 static BOOL runHdr(void)
 {
-    static const struct { float position[4]; D3DCOLOR color, specular; float texcoord[2]; } quad[4] = {
-        {{-.5f, -.5f, .5f, 1.f}, 0xffffffff, 0xffff0000, {0.f, 0.f}},
-        {{Size - .5f, -.5f, .5f, 1.f}, 0xffffffff, 0xffff0000, {1.f, 0.f}},
-        {{-.5f, Size - .5f, .5f, 1.f}, 0xffffffff, 0xffff0000, {0.f, 1.f}},
-        {{Size - .5f, Size - .5f, .5f, 1.f}, 0xffffffff, 0xffff0000, {1.f, 1.f}}
-    };
     static const float quarter[4] = {.25f, .25f, .25f, .25f};
     static const DWORD wanted = 0x804040;
     static DWORD want[Size][Size];
@@ -1393,7 +1419,7 @@ static BOOL runHdr(void)
     OK(IDirect3DDevice9_CreatePixelShader(device, panelPixelCode, &shader));
     setFixedState();
     OK(IDirect3DDevice9_SetPixelShaderConstantF(device, 0, quarter, 1));
-    OK(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1));
+    OK(IDirect3DDevice9_SetFVF(device, HDR_FVF));
     setSpecular(TRUE);
 
     OK(IDirect3DDevice9_BeginScene(device));
@@ -1404,7 +1430,8 @@ static BOOL runHdr(void)
         OK(IDirect3DDevice9_SetPixelShader(device, i ? shader : NULL));
         OK(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, background, 1.f, 0));
         const HRESULT validate = IDirect3DDevice9_ValidateDevice(device, &passes);
-        const HRESULT draw = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, quad, sizeof *quad);
+        const HRESULT draw = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, hdrQuad,
+                                                              sizeof *hdrQuad);
         if (draw == D3D_OK && validatedAs(D3D_OK, validate, passes)) continue;
         ++wrongResults;
         fprintf(stderr, "FAIL %s HDR, draw %d: draw %08lx validate %08lx passes %08lx\n", dll(), i, (DWORD)draw,
@@ -1437,6 +1464,121 @@ static BOOL runHdr(void)
     return !wrongResults && !wrongPixels;
 }
 
+static const DWORD twoConstants[] = {
+    0xffff0200,                         // ps_2_0
+    0x02000001, 0x800f0000, 0xa0e40000, // mov r0, c0
+    0x02000001, 0x800f0001, 0xa0e40001, // mov r1, c1
+    0x02000001, 0x800f0800, 0x80e40000, // mov oC0, r0
+    0x02000001, 0x800f0801, 0x80e40001, // mov oC1, r1
+    0x0000ffff                          // end
+};
+
+// Two draws with fog write 3 to two floating-point targets: the left half passes the alpha test, with
+// an alpha in the second target that would not, and the right half fails it. Two more show a quarter
+// of the first target in the upper half of an image, and of the second in the lower one.
+static BOOL runHdrFog(void)
+{
+    // Left, top, right and bottom. The last two keep clear of ties between two rows of texels.
+    static const float edges[4][4] = {
+        {-.5f, -.5f, 31.5f, 63.5f}, {31.5f, -.5f, 63.5f, 63.5f}, {-.5f, -.75f, 63.5f, 31.25f}, {-.5f, 31.25f, 63.5f, 63.25f}
+    };
+    static const float outputs[2][4] = {{3.f, 0.f, 0.f, .75f}, {0.f, 0.f, 3.f, .125f}};
+    static const float quarter[4] = {.25f, .25f, .25f, 1.f};
+    static const D3DCOLOR quadrants[2][2] = {{0xbf402200, 0xff000000}, {0x200000bf, 0xff000000}};
+    static DWORD want[Size][Size];
+    IDirect3DTexture9 *scenes[2] = {NULL, NULL};
+    IDirect3DSurface9 *targets[3] = {NULL, NULL, NULL}, *back = NULL, *memory = NULL; // The scenes, then the image
+    IDirect3DPixelShader9 *shaders[2] = {NULL, NULL}; // For the scenes, then for the image
+    D3DLOCKED_RECT locked = {0};
+    int wrongResults = 0, wrongPixels = 0;
+
+    OK(IDirect3DDevice9_GetRenderTarget(device, 0, &back));
+    for (int i = 0; i < 2; ++i) {
+        OK(IDirect3DDevice9_CreateTexture(device, Size, Size, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F,
+                                          D3DPOOL_DEFAULT, &scenes[i], NULL));
+        OK(IDirect3DTexture9_GetSurfaceLevel(scenes[i], 0, &targets[i]));
+    }
+    OK(IDirect3DDevice9_CreateRenderTarget(device, Size, Size, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE,
+                                           &targets[2], NULL));
+    OK(IDirect3DDevice9_CreateOffscreenPlainSurface(device, Size, Size, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &memory,
+                                                    NULL));
+    OK(IDirect3DDevice9_CreatePixelShader(device, twoConstants, &shaders[0]));
+    OK(IDirect3DDevice9_CreatePixelShader(device, panelPixelCode, &shaders[1]));
+    for (int i = 2; i >= 0; --i) { // Leaves the first scene bound
+        OK(IDirect3DDevice9_SetRenderTarget(device, 0, targets[i]));
+        OK(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, i == 2 ? background : 0xff000000, 1.f, 0));
+    }
+    OK(IDirect3DDevice9_SetRenderTarget(device, 1, targets[1]));
+
+    setFixedState();
+    OK(IDirect3DDevice9_SetVertexShader(device, NULL));
+    OK(IDirect3DDevice9_SetPixelShader(device, shaders[0]));
+    OK(IDirect3DDevice9_SetPixelShaderConstantF(device, 0, outputs[0], 2));
+    OK(IDirect3DDevice9_SetFVF(device, HDR_FVF));
+    OK(IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT));
+    OK(IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, TRUE));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGCOLOR, 0x0000cc00));
+    setSwitch(D3DRS_FOGTABLEMODE, D3DFOG_NONE, TRUE);
+    setSwitch(D3DRS_FOGVERTEXMODE, D3DFOG_NONE, TRUE);
+    setFog(TRUE);
+
+    OK(IDirect3DDevice9_BeginScene(device));
+    for (int i = 0; i < 4; ++i) {
+        HdrVertex quad[4];
+        DWORD passes = PASS_POISON;
+        memcpy(quad, hdrQuad, sizeof quad);
+        for (int corner = 0; corner < 4; ++corner) {
+            quad[corner].position[0] = edges[i][corner & 1 ? 2 : 0];
+            quad[corner].position[1] = edges[i][corner & 2 ? 3 : 1];
+            quad[corner].specular = specularOnly; // The fog factor is 1/3.
+        }
+        if (i < 2) OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, i ? 224 : 128));
+        else OK(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)scenes[i - 2]));
+        if (i == 2) {
+            setFog(FALSE);
+            OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, FALSE));
+            OK(IDirect3DDevice9_SetRenderTarget(device, 1, NULL));
+            OK(IDirect3DDevice9_SetRenderTarget(device, 0, targets[2]));
+            OK(IDirect3DDevice9_SetPixelShader(device, shaders[1]));
+            OK(IDirect3DDevice9_SetPixelShaderConstantF(device, 0, quarter, 1));
+        }
+        const HRESULT validate = IDirect3DDevice9_ValidateDevice(device, &passes);
+        const HRESULT draw = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, quad, sizeof *quad);
+        if (draw == D3D_OK && validatedAs(D3D_OK, validate, passes)) continue;
+        ++wrongResults;
+        fprintf(stderr, "FAIL %s HDR fog, draw %d: draw %08lx validate %08lx passes %08lx\n", dll(), i, (DWORD)draw,
+                (DWORD)validate, passes);
+    }
+    OK(IDirect3DDevice9_EndScene(device));
+
+    for (int y = 0; y < Size; ++y)
+        for (int x = 0; x < Size; ++x) want[y][x] = quadrants[y >= Size / 2][x >= Size / 2];
+    readBack(targets[2], memory, want);
+    OK(IDirect3DSurface9_LockRect(memory, &locked, NULL, D3DLOCK_READONLY));
+    for (int y = 0; y < Size; ++y)
+        for (int x = 0; x < Size; ++x) {
+            const DWORD got = ((const DWORD *)((const BYTE *)locked.pBits + y * locked.Pitch))[x];
+            if (got != want[y][x] && !wrongPixels++)
+                fprintf(stderr, "FAIL %s HDR fog: first wrong pixel %d,%d: got %08lx, want %08lx\n", dll(), x, y, got,
+                        want[y][x]);
+        }
+    OK(IDirect3DSurface9_UnlockRect(memory));
+    fprintf(stderr, "stage-pairs.c: %s: HDR fog: 4 draws tried, %d wrong results, %d wrong pixels\n", dll(),
+            wrongResults, wrongPixels);
+
+    OK(IDirect3DDevice9_SetPixelShader(device, NULL));
+    OK(IDirect3DDevice9_SetTexture(device, 0, NULL));
+    OK(IDirect3DDevice9_SetRenderTarget(device, 0, back));
+    for (int i = 0; i < 2; ++i) IDirect3DPixelShader9_Release(shaders[i]);
+    IDirect3DSurface9_Release(memory);
+    for (int i = 0; i < 3; ++i) IDirect3DSurface9_Release(targets[i]);
+    for (int i = 0; i < 2; ++i) IDirect3DTexture9_Release(scenes[i]);
+    IDirect3DSurface9_Release(back);
+    return !wrongResults && !wrongPixels;
+}
+
 int main(void)
 {
     const char *overrides = getenv("WINEDLLOVERRIDES");
@@ -1461,6 +1603,7 @@ int main(void)
     const BOOL fog = runFog();
     const BOOL tintsExact = runTints();
     const BOOL hdr = runHdr();
+    const BOOL hdrFog = runHdrFog();
     IDirect3DDevice9_Release(device);
     IDirect3D9_Release(d3d);
     DestroyWindow(window);
@@ -1470,5 +1613,6 @@ int main(void)
             dll(), tally.drawn, tally.invalid, tally.unavailable, tally.failed);
     const int cases = tally.drawn + tally.invalid + tally.unavailable + tally.failed;
     fprintf(stderr, "stage-pairs.c: %s: ValidateDevice as wanted in %d of %d cases\n", dll(), tally.validated, cases);
-    return tally.failed || !scene || !varyingsExact || !additionsExact || !fog || !tintsExact || !hdr;
+    return tally.failed || !scene || !varyingsExact || !additionsExact || !fog || !tintsExact || !hdr ||
+           !hdrFog;
 }

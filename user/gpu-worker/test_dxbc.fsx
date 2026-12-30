@@ -254,12 +254,15 @@ let testAlphaTest () =
     // all values are dyadic, so the expected colors are exact.
     let fogged tag func reference shader = alphaTested func reference (Array.append (tokens [ tag ]) shader)
     let fog = Vector3(1f, 0.25f, 0.5f)
-    let constants = Array.create 132 0.125f
-    [| fog.X; fog.Y; fog.Z; 99f |].CopyTo(constants, 128) // Byte offset 512; w is unused.
-    let bindings = Bindings()
-    bindings[struct (0, 153)] <-
-        Storage { Bytes = constants |> Array.collect (fun (x: float32) -> BitConverter.GetBytes x); Start = 0; Size = 528 }
-    let runFog shader (color: Vector4) (specular: Vector4) (vertexFog: Vector4) =
+    let bind (c31: Vector4) (fog: Vector3) =
+        let constants = Array.create 132 0.125f
+        c31.CopyTo(constants, 124)
+        [| fog.X; fog.Y; fog.Z; 99f |].CopyTo(constants, 128) // Byte offset 512; w is unused.
+        let bindings = Bindings()
+        bindings[struct (0, 153)] <-
+            Storage { Bytes = constants |> Array.collect (fun (x: float32) -> BitConverter.GetBytes x); Start = 0; Size = 528 }
+        bindings
+    let runTargets bindings shader (color: Vector4) (specular: Vector4) (vertexFog: Vector4) =
         let lane = Lane shader
         for d in shader.Kernel.Inputs do // Lane has no slots past the highest declared input.
             lane.Inputs[d.Index] <-
@@ -269,7 +272,11 @@ let testAlphaTest () =
                 | 10 -> vertexFog
                 | other -> failwithf "fog: unexpected input slot %d" other
         run shader bindings Unchecked.defaultof<Slice> [| lane |]
-        lane.Helper, lane.Outputs[0]
+        lane.Helper, List.ofArray lane.Outputs
+    let bindings = bind (Vector4(0.125f)) fog
+    let runFog shader color specular vertexFog =
+        let discarded, outputs = runTargets bindings shader color specular vertexFog
+        discarded, outputs[0]
     let blend (color: Vector3) (factor: float32) (alpha: float32) = Vector4(color * factor + fog * (1f - factor), alpha)
     let decoy = Vector4(0.5f)
     for mode, tag, slots in [ "FOG0", 0x30474F46u, [ 8 ]; "FOG1", 0x31474F46u, [ 8; 9 ]; "FOG2", 0x32474F46u, [ 8; 10 ] ] do
@@ -298,6 +305,50 @@ let testAlphaTest () =
     let shader = fogged 0x31474F46u 5u 128u specularPlusConstant |> load "FOG1 shared inputs" |> Shader.compile
     equal "FOG1 shared inputs" (false, blend (Vector3(0.625f)) 0.75f 0.875f) (runFog shader decoy (Vector4(0.5f, 0.5f, 0.5f, 0.75f)) decoy)
 
+    // Two outputs: fog and the alpha test read only oC0, and a failed test suppresses both.
+    let twoTargets color0 =
+        tokens [ 0xFFFF0200u
+                 0x0200001Fu; 0x80000000u; 0x900F0000u               // dcl v0
+                 0x02000001u; 0x800F0001u; 0x90E40000u               // mov r1, v0
+                 0x03000005u; 0x800F0000u; 0x90E40000u; 0xA0E4001Fu  // mul r0, v0, c31
+                 0x02000001u; 0x800F0800u; color0                    // mov oC0, r0 or r1
+                 0x02000001u; 0x800F0801u; 0x80E40000u               // mov oC1, r0
+                 0x0000FFFFu ]
+    let r0, r1 = 0x80E40000u, 0x80E40001u
+    let suppressed = [ Vector4.Zero; Vector4.Zero ] // run clears the outputs first.
+
+    // Measured with Wine 9: diffuse 0xc0f06030, c31 = (1, 0, 1, 1), fog 0x6030c0, specular alpha 85/255.
+    let argb (x: uint32) =
+        let channel shift = float32 ((x >>> shift) &&& 255u) / 255f
+        Vector4(channel 16, channel 8, channel 0, channel 24)
+    let quantized (x: Vector4) =
+        let channel (value: float32) shift = uint32 (MathF.Round(255f * Math.Clamp(value, 0f, 1f))) <<< shift
+        sprintf "%08x" (channel x.W 24 ||| channel x.X 16 ||| channel x.Y 8 ||| channel x.Z 0)
+    let wineFog = argb 0x006030C0u
+    let wine = bind (Vector4(1f, 0f, 1f, 1f)) (Vector3(wineFog.X, wineFog.Y, wineFog.Z))
+    for reference, passes in [ 128u, true; 224u, false ] do
+        let name = sprintf "Wine 9 fog, two outputs, GREATEREQUAL %d" reference
+        let shader = fogged 0x31474F46u 7u reference (twoTargets r0) |> load name |> Shader.compile
+        let discarded, outputs = runTargets wine shader (argb 0xC0F06030u) (Vector4(0.5f, 0.5f, 0.5f, 85f / 255f)) decoy
+        equal (name + " discarded") (not passes) discarded
+        if passes then equal name [ "c0902090"; "c0f00030" ] (List.map quantized outputs)
+        else equal name suppressed outputs
+
+    // oC1's alpha is on the other side of the reference, and neither output is clamped.
+    for mode, tag, factor in [ "FOG0", 0x30474F46u, 0f; "FOG1", 0x31474F46u, 0.75f; "FOG2", 0x32474F46u, 0.25f ] do
+        let name = mode + " two outputs"
+        let kernel = fogged tag 7u 128u (twoTargets r1) |> load name
+        equal (name + " slots") [ 0; 1 ] (kernel.Outputs |> List.map (fun output -> output.Index) |> List.sort)
+        let shader = Shader.compile kernel
+        for alpha, scale, passes in [ 1f, 0.25f, true; 0.25f, 4f, false ] do
+            let color = Vector4(2f, -0.5f, 0.75f, alpha)
+            let c31 = Vector4(4f, 2f, -2f, scale)
+            let expected =
+                if passes then [ blend (Vector3(2f, -0.5f, 0.75f)) factor alpha; Vector4(8f, -1f, -1.5f, alpha * scale) ]
+                else suppressed
+            equal (sprintf "%s alpha %g" name alpha) (not passes, expected)
+                (runTargets (bind c31 fog) shader color (Vector4(0.5f, 0.5f, 0.5f, 0.75f)) (Vector4(0.25f, 0.5f, 0.5f, 0.5f)))
+
     // ALWAYS adds nothing, and an unprefixed shader is not affected.
     let plain = Gpu.D3D9Reader.decodeBytes passColor3 |> ok |> Gpu.IrBinary.encode
     equal "ALWAYS" plain (worker (alphaTested 8u 0u passColor3) |> Gpu.IrBinary.encode)
@@ -315,7 +366,6 @@ let testAlphaTest () =
         tokens ([ 0xFFFF0200u; 0x0200001Fu; 0x80000000u; 0x900F0000u ]
                 @ List.collect (fun n -> [ 0x02000001u; 0x800F0800u + n; 0x90E40000u ]) targets
                 @ [ 0x0000FFFFu ])
-    // Two outputs are only a problem with fog.
     alphaTested 5u 128u (writes [ 0u; 1u ]) |> load "two outputs without fog" |> ignore
     let validFog = fogged 0x31474F46u 5u 128u passColor2
     for name, blob in [ "magic only", Array.take 4 valid
@@ -351,7 +401,8 @@ let testAlphaTest () =
                         "fog, function 9", fogged 0x31474F46u 9u 128u passColor2
                         "fog, reference 256", fogged 0x31474F46u 8u 256u passColor2
                         "fog, no color 0", fogged 0x30474F46u 8u 0u (writes [ 1u ])
-                        "fog, two outputs", fogged 0x30474F46u 8u 0u (writes [ 0u; 1u ]) ] do
+                        "fog, sparse outputs", fogged 0x30474F46u 8u 0u (writes [ 0u; 2u ])
+                        "fog, three outputs", fogged 0x30474F46u 8u 0u (writes [ 0u; 1u; 2u ]) ] do
         match decodeRaw blob with
         | Error _ -> ()
         | Ok _ -> failwithf "malformed RD9A shader was accepted (%s)" name
