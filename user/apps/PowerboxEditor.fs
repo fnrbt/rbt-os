@@ -24,6 +24,10 @@ let private statusX = 100
 // two longer shortcuts, Ctrl+Shift+S and Ctrl+Shift+O.
 let private commands = [| "Open"; "Edit"; "Save"; "Save as"; "Open with" |]
 let private commandKeys = [| "Ctrl+O"; "Ctrl+E"; "Ctrl+S"; ""; "" |]
+// With a clipboard there are six. The short hints fit them in 480 pixels.
+let private pasteCommands = [| "Open"; "Edit"; "Save"; "Save as"; "Open with"; "Paste" |]
+let private pasteKeys = [| "Ctrl+O"; "Ctrl+E"; "Ctrl+S"; ""; ""; "Ctrl+V" |]
+let private pasteShortKeys = [| "^O"; "^E"; "^S"; ""; ""; "^V" |]
 let private choices = [| "Discard edits"; "Keep editing" |]
 let private choiceKeys = [| "Ctrl+Enter"; "Esc" |]
 
@@ -36,6 +40,8 @@ type private Candidate =
 type State =
     private
         { Client: Powerbox.Client
+          // The host has a clipboard to ask. The editor never sees it.
+          CanPaste: bool
           mutable View: EditorApp.View
           mutable Snapshot: unit -> byte[]
           mutable Document: VfsScope.Document option
@@ -52,28 +58,41 @@ type State =
           mutable Asked: bool
           // Open with was requested and the host has not taken it yet.
           mutable Handoff: bool
+          // Paste was clicked and the host has not taken it yet.
+          mutable PasteClicked: bool
           mutable Message: string
           mutable Tone: int
+          // The revision Message is about. After any edit it no longer applies.
+          mutable Noted: int
+          // Of the last painted canvas, 0 until painted.
+          mutable Width: int
           mutable Down: bool
           // The current press began in the workspace.
           mutable Held: bool
           mutable Ended: bool }
 
-let create (client: Powerbox.Client) : State =
+/// `canPaste` only shows the Paste command. The host carries it out: see takePaste.
+let create (client: Powerbox.Client) (canPaste: bool) : State =
     let struct (view, snapshot) = EditorApp.workspace EditorApp.console "Untitled" ""
-    { Client = client; View = view; Snapshot = snapshot
+    { Client = client; CanPaste = canPaste; View = view; Snapshot = snapshot
       Document = None; Writable = false; Clean = view.Revision (); Blocked = ""
       Ticket = None; Want = Powerbox.OpenDocument; Offer = None
-      Asked = false; Handoff = false
-      Message = ""; Tone = muted; Down = false; Held = false; Ended = false }
+      Asked = false; Handoff = false; PasteClicked = false
+      Message = ""; Tone = muted; Noted = view.Revision (); Width = 0
+      Down = false; Held = false; Ended = false }
 
 let currentView (state: State) : EditorApp.View = state.View
 
 let pending (state: State) : bool = state.Ticket.IsSome
 
+/// Whether to discard edits is still unanswered. Until then nothing else, the
+/// clipboard included, may reach the text.
+let asking (state: State) : bool = state.Offer.IsSome
+
 let private dirty (state: State) = state.View.Revision () <> state.Clean
 
 let private say (state: State) tone message =
+    state.Noted <- state.View.Revision ()
     state.Tone <- tone
     state.Message <- message
 
@@ -345,16 +364,33 @@ let takeOpenWith (state: State) : VfsScope.Document option =
 
 let openWithFailed (state: State) (e: VfsScope.ScopeError) : unit = say state coral (openWithError e)
 
+/// For the trusted host: whether Paste was clicked, once per click. Take it right
+/// after passing the press on, so that no click can take effect later.
+let takePaste (state: State) : bool =
+    let clicked = state.PasteClicked
+    state.PasteClicked <- false
+    clicked
+
+// Give up the edits only for a file which still is what was read. The empty read
+// checks access and the revision.
+let private discard (state: State) (candidate: Candidate) =
+    match VfsScope.readDocument candidate.Source 0L 0 with
+    | VfsScope.Ok _ ->
+        state.Offer <- None
+        accept state candidate
+    | VfsScope.Err e ->
+        dropOffer state
+        say state coral (openError e)
+
 // Indices into commands, or into choices while an offer waits.
 let private run (state: State) command =
     state.Handoff <- false
+    state.PasteClicked <- false
     match state.Offer with
     | Some candidate ->
         if command = 0 then
             // Input sent before the question was visible cannot answer it.
-            if state.Asked then
-                state.Offer <- None
-                accept state candidate
+            if state.Asked then discard state candidate
         else
             dropOffer state
             say state muted "Kept your text. The other file was not opened"
@@ -364,7 +400,10 @@ let private run (state: State) command =
         | 1 -> request state Powerbox.EditDocument
         | 2 -> save state
         | 3 -> request state Powerbox.SaveAs
-        | _ -> requestOpenWith state
+        | 4 -> requestOpenWith state
+        | _ ->
+            endDrag state
+            state.PasteClicked <- true
 
 let private finish (state: State) (selection: Powerbox.Selection) =
     let saving =
@@ -452,26 +491,30 @@ let key (state: State) (code: int) (value: int) (mods: int) : bool =
             if value = 1 then run state command
             value = 1
         elif state.Offer.IsSome then false
-        else
-            let before = state.View.Revision ()
-            let redraw = state.View.Key code mods
-            if state.View.Revision () <> before then
-                // The last result no longer describes the text.
-                say state muted ""
-                true
-            else redraw
+        else state.View.Key code mods
 
 // Painting and hit testing share this layout.
 let private buttonWidth (label: string) (shortcut: string) = (label.Length + shortcut.Length + 1) * 8 + 8
 
+let private rowWidth (labels: string[]) (keys: string[]) =
+    let mutable width = 4
+    for i = 0 to labels.Length - 1 do width <- width + buttonWidth labels.[i] keys.[i] + 4
+    width
+
+// The labels and shortcut hints for the painted width.
+let private buttons (state: State) : struct (string[] * string[]) =
+    if state.Offer.IsSome then struct (choices, choiceKeys)
+    elif not state.CanPaste then struct (commands, commandKeys)
+    elif rowWidth pasteCommands pasteKeys <= state.Width then struct (pasteCommands, pasteKeys)
+    else struct (pasteCommands, pasteShortKeys)
+
 let private buttonAt (state: State) x y =
-    let labels = if state.Offer.IsSome then choices else commands
-    let keys = if state.Offer.IsSome then choiceKeys else commandKeys
+    let struct (labels, keys) = buttons state
     let mutable hit = -1
     let mutable left = 4
     for i = 0 to labels.Length - 1 do
         let width = buttonWidth labels.[i] keys.[i]
-        if y >= 2 && y < 20 && x >= left && x < left + width then hit <- i
+        if y >= 2 && y < 20 && x >= left && x < min state.Width (left + width) then hit <- i
         left <- left + width + 4
     hit
 
@@ -517,8 +560,8 @@ let private paintHeader (state: State) (canvas: AppCanvas.Canvas) =
     canvas.Fill 0 (header - 1) canvas.Width 1 border
     let asking = state.Offer.IsSome
     state.Asked <- asking
-    let labels = if asking then choices else commands
-    let keys = if asking then choiceKeys else commandKeys
+    state.Width <- canvas.Width
+    let struct (labels, keys) = buttons state
     let mutable left = 4
     for i = 0 to labels.Length - 1 do
         let width = buttonWidth labels.[i] keys.[i]
@@ -526,6 +569,8 @@ let private paintHeader (state: State) (canvas: AppCanvas.Canvas) =
             if state.Ticket.IsSome then muted
             elif asking && i = 0 then coral
             elif i = 4 && (handoffProblem state).Length > 0 then muted
+            // For example while the find bar is open.
+            elif i = 5 && (state.View.PasteTarget ()).IsNone then muted
             else bright
         canvas.Fill left 2 width 18 raised
         canvas.Text (left + 4) 3 color labels.[i]
@@ -537,7 +582,8 @@ let private paintHeader (state: State) (canvas: AppCanvas.Canvas) =
         else aqua
     canvas.Text 8 22 modeColor (mode state)
     if asking then canvas.Text statusX 22 amber "Opening another file discards your edits"
-    elif state.Message.Length > 0 then canvas.Text statusX 22 state.Tone state.Message
+    elif state.Message.Length > 0 && state.Noted = state.View.Revision () then
+        canvas.Text statusX 22 state.Tone state.Message
     elif state.Blocked.Length > 0 then canvas.Text statusX 22 coral state.Blocked
     else canvas.Text statusX 22 muted (hint state)
 

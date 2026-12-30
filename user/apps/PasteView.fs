@@ -75,17 +75,20 @@ let private offer (host: Host) (view: EditorApp.View) (sensitive: bool) : unit =
     | Some bytes -> Paste.offer host.Client sensitive bytes |> ignore
     | None -> ()
 
-let private ask (host: Host) : unit =
-    let epoch = host.Epoch
-    // Fix the target before the chooser can appear.
-    match (host.View ()).PasteTarget () with
-    | None -> ()
-    | Some apply ->
-        match Paste.request host.Client with
+/// Ask the compositor for a paste, as Ctrl+V does. Nothing happens without focus,
+/// during another request, or while the editor has no settled place for the text.
+let request (host: Host) : unit =
+    if host.Focused && not (active host) then
+        let epoch = host.Epoch
+        // Fix the target before the chooser can appear.
+        match (host.View ()).PasteTarget () with
         | None -> ()
-        | Some ticket ->
-            if host.Focused && host.Epoch = epoch then host.Request <- Some (ticket, apply)
-            else Paste.cancel ticket
+        | Some apply ->
+            match Paste.request host.Client with
+            | None -> ()
+            | Some ticket ->
+                if host.Focused && host.Epoch = epoch then host.Request <- Some (ticket, apply)
+                else Paste.cancel ticket
 
 let private release (host: Host) (code: int) : unit =
     host.Taken <- List.filter (fun k -> k <> code) host.Taken
@@ -113,7 +116,7 @@ let key (host: Host) (code: int) (value: int) (mods: int) : bool =
         let ours = code = keyC || (not shift && (code = keyX || code = keyV))
         if ours && value = 1 then
             take host code
-            if code = keyV then ask host
+            if code = keyV then request host
             else
                 let view = host.View ()
                 offer host view shift

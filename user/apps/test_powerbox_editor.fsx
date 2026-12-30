@@ -3,6 +3,8 @@
 // Files live in memory providers. Run from the repository root:
 //   dotnet fsi --exec user/apps/test_powerbox_editor.fsx [existing-private-output-directory]
 #load "../../../rbt-compiler/stdlib/Text.fs"
+#load "../../../rbt-renderer/PixelRaster.fs"
+#load "../../../rbt-renderer/Types.fs"
 #load "../../../rbt-wisp/editor/Rope.fs"
 #load "../../../rbt-wisp/editor/Editing.fs"
 #load "../../../rbt-wisp/editor/KeyMap.fs"
@@ -14,6 +16,9 @@
 #load "../../lib/protocols/Powerbox.fs"
 #load "../../services/storage/PowerboxService.fs"
 #load "../../lib/protocols/Paste.fs"
+#load "../../services/storage/PasteService.fs"
+#load "PastePanel.fs"
+#load "../../services/input/PasteDesktop.fs"
 #load "../packages/OpenWith.fs"
 #load "PowerboxChooser.fs"
 #load "PowerboxEditor.fs"
@@ -49,6 +54,7 @@ let keyO = 24
 let keyEnter = 28
 let keyS = 31
 let keyDown = 108
+let keyA, keyC, keyV, keyX, keyY, keyZ = 30, 46, 47, 45, 21, 44
 let ctrl = 1
 let ctrlShift = 3
 
@@ -56,12 +62,39 @@ let selectedRow = 0x24506A
 
 type Ink = { X: int; Y: int; Color: int; Words: string }
 
-/// One native window, its last painted frame and the text legible in it.
-type Window(name: string, session: NativeSession.State, width: int, height: int) =
+/// A window's place on a desktop with the trusted clipboard. Windows which share
+/// the desktop share its focus, so at most one of them is focused.
+type Seat =
+    { Desk: PasteDesktop.State
+      Binding: PasteService.Binding
+      Slot: int }
+
+/// One native window, its last painted frame and the text legible in it. With a
+/// seat, the window fills the screen while focused: the clipboard chooser gets all
+/// input first, and is drawn over it.
+type Window(name: string, session: NativeSession.State, width: int, height: int, ?seat: Seat) =
     let mutable w = width
     let mutable h = height
     let mutable pixels: int[] = [||]
     let mutable inks: Ink[] = [||]
+    let mutable front = false
+    let mutable tile: struct (int * int * int * int) option = None
+
+    let desk () =
+        match seat with
+        | Some s when front -> Some s.Desk
+        | _ -> None
+
+    // The host does this after every event and callback. Only this opens a chooser.
+    let refresh () =
+        match seat with
+        | Some s -> PasteDesktop.refresh s.Desk |> ignore
+        | None -> ()
+
+    let choosing () =
+        match desk () with
+        | Some d -> PasteDesktop.active d
+        | None -> false
 
     let lit (c: char) row col = (Font.fontGlyphs.[(int c &&& 127) * 16 + row] &&& (0x80 >>> col)) <> 0
 
@@ -86,6 +119,41 @@ type Window(name: string, session: NativeSession.State, width: int, height: int)
                         if same then filled <- filled + 1
         strokes > 0 && kept * 10 >= strokes * 6 && filled * 2 < gaps
 
+    // Exactly this glyph: one color for its ink and another for the rest.
+    let glyphAt x y (c: char) =
+        let mutable ink = -1
+        let mutable paper = -1
+        let mutable same = true
+        let mutable i = 0
+        while same && i < 128 do
+            let pixel = pixels.[(y + i / 8) * w + x + i % 8]
+            if lit c (i / 8) (i % 8) then
+                if ink < 0 then ink <- pixel
+                elif ink <> pixel then same <- false
+            else
+                if paper < 0 then paper <- pixel
+                elif paper <> pixel then same <- false
+            if ink >= 0 && ink = paper then same <- false
+            i <- i + 1
+        same
+
+    // The chooser draws its own tile, so its text is read back from the screen.
+    let onTile (words: string) : Ink option =
+        match tile with
+        | None -> None
+        | Some (struct (left, top, tileW, tileH)) ->
+            let mutable found: Ink option = None
+            let mutable y = top
+            while found.IsNone && y + 16 <= top + tileH do
+                let mutable x = left
+                while found.IsNone && x + words.Length * 8 <= left + tileW do
+                    let mutable i = 0
+                    while i < words.Length && glyphAt (x + i * 8) y words.[i] do i <- i + 1
+                    if i = words.Length then found <- Some { X = x; Y = y; Color = 0; Words = words }
+                    x <- x + 1
+                y <- y + 1
+            found
+
     member _.Width = w
     member _.Height = h
     member _.Pixels = pixels
@@ -109,23 +177,43 @@ type Window(name: string, session: NativeSession.State, width: int, height: int)
         let canvas: AppCanvas.Canvas = { Width = w; Height = h; Fill = fill; Text = text }
         NativeSession.paint session canvas
         if Array.contains -1 frame then failwithf "%s: part of the frame was not painted" name
+        tile <- None
+        match desk () |> Option.bind (fun d -> PasteDesktop.image d w h) with
+        | Some (struct (left, top, chooser)) ->
+            for row = 0 to chooser.H - 1 do
+                for col = 0 to chooser.W - 1 do
+                    let pixel: uint32 = chooser.Pixels.[row * chooser.W + col]
+                    frame.[(top + row) * w + left + col] <- int (pixel &&& 0xFFFFFFu)
+            tile <- Some (struct (left, top, chooser.W, chooser.H))
+        | None -> ()
         pixels <- frame
         inks <- drawn.ToArray () |> Array.filter legible
 
     member this.Show () =
         this.Paint ()
+        desk () |> Option.iter PasteDesktop.submitted
         NativeSession.presented session
+        desk () |> Option.iter (fun d -> PasteDesktop.replied d true)
+        refresh ()
 
-    /// The host polls between frames. Waiting for a user may poll forever.
+    /// The host polls between frames. Waiting for a user may poll forever, so there
+    /// is no polling while the clipboard chooser holds the answer.
     member _.Pump () =
         for _ in 1 .. 4 do
-            if NativeSession.polling session then NativeSession.tick session |> ignore
+            if NativeSession.polling session && not (choosing ()) then NativeSession.tick session |> ignore
+        refresh ()
 
     member this.Settle () =
         this.Pump ()
         this.Show ()
 
-    member _.Send code value mods = NativeSession.key session code value mods |> ignore
+    member _.Send code value mods =
+        let taken =
+            match desk () with
+            | Some d -> PasteDesktop.key d code value mods
+            | None -> false
+        if not taken then NativeSession.key session code value mods |> ignore
+        refresh ()
 
     /// Press and release with no frame in between or after.
     member this.Strike code mods =
@@ -136,19 +224,35 @@ type Window(name: string, session: NativeSession.State, width: int, height: int)
         this.Strike code mods
         this.Settle ()
 
-    member _.Point x y down = NativeSession.pointer session x y down |> ignore
+    member _.Point x y down =
+        let taken =
+            match desk () with
+            | Some d -> PasteDesktop.pointer d x y down
+            | None -> false
+        if not taken then NativeSession.pointer session x y down |> ignore
+        refresh ()
 
-    member _.Focus on = NativeSession.focus session on |> ignore
+    member _.Focus on =
+        match seat with
+        | Some s when on -> PasteDesktop.focus s.Desk s.Binding s.Slot
+        | Some s when front -> PasteDesktop.blur s.Desk
+        | _ -> ()
+        front <- on
+        NativeSession.focus session on |> ignore
+        refresh ()
 
     member _.Resize width height =
         w <- width
         h <- height
+        desk () |> Option.iter PasteDesktop.resize
         NativeSession.resize session
+        refresh ()
 
     member _.Close () = NativeSession.close session
 
-    member _.Has words = inks |> Array.exists (fun ink -> ink.Words = words)
-    member _.Mentions (part: string) = inks |> Array.exists (fun ink -> ink.Words.Contains part)
+    member _.Has words = inks |> Array.exists (fun ink -> ink.Words = words) || (onTile words).IsSome
+    member _.Mentions (part: string) =
+        inks |> Array.exists (fun ink -> ink.Words.Contains part) || (onTile part).IsSome
 
     member _.Fail (reason: string) : unit =
         let seen = inks |> Array.map (fun ink -> sprintf "  %4d,%-4d %s" ink.X ink.Y ink.Words)
@@ -161,7 +265,9 @@ type Window(name: string, session: NativeSession.State, width: int, height: int)
     /// The topmost text with exactly these words.
     member this.Find words =
         this.Expect words
-        inks |> Array.findBack (fun ink -> ink.Words = words)
+        match onTile words with
+        | Some ink -> ink
+        | None -> inks |> Array.findBack (fun ink -> ink.Words = words)
 
     member this.Click words =
         let ink = this.Find words
@@ -537,4 +643,239 @@ for (code, mods) in [ (keyO, ctrl); (keyE, ctrl); (keyS, ctrl); (keyS, ctrlShift
     plain.Refuse "Text viewer"
 plain.Close ()
 
-printfn "PASS: powerbox editor consent, isolation, save, conflict, replacement, revocation and Open With"
+// ---- With the clipboard ---------------------------------------------------------
+
+let harbor = createSource "Harbor archive" "memo.txt" "base text"
+write harbor "other.txt" "other words"
+
+// Without a clipboard of its own, a delegated editor offers no Paste.
+let bare = openEditor "no clipboard" harbor
+bare.Expect "Open with"
+bare.Refuse "Paste"
+bare.Tap keyV ctrl
+bare.Refuse "Paste from clipboard"
+bare.Expect "No file"
+bare.Close ()
+
+let desktop = PasteDesktop.create (fun () -> 1000L)
+
+let openSeated name label slot host width =
+    let seat = { Desk = desktop; Binding = PasteDesktop.connect desktop label; Slot = slot }
+    let session = NativeSession.create host (Some (PasteService.client seat.Binding))
+    start (Window (name, session, width, 400, seat = seat))
+
+let transfer (source: Window) (target: Window) =
+    source.Focus false
+    target.Focus true
+    source.Settle ()
+    target.Settle ()
+
+// The clipboard is filled by a real copy in another window of the same desktop.
+let donor = openSeated "donor" "Scratch pad" 0 None 640
+donor.Tap keyA ctrl
+donor.Type "borrowed"
+donor.Tap keyA ctrl
+donor.Tap keyC ctrl
+donor.Expect "borrowed"
+let donated = checksum donor.Pixels
+donor.Focus false
+
+let editor =
+    openSeated "paste" "F# editor" 1 (Some (PowerboxService.localHost harbor.Desktop "F# editor")) 480
+
+let expectPrompt item =
+    for words in [ "Paste from clipboard"; "System prompt"; "Window 2"; "\"" + item + "\""; "Enter Paste"; "Esc Cancel" ] do
+        editor.Expect words
+
+let expectText text mode =
+    editor.Refuse "Paste from clipboard"
+    editor.Expect text
+    editor.Expect mode
+
+let expectDonorUntouched () =
+    donor.Refuse "Paste from clipboard"
+    donor.Check "another window received the paste" (checksum donor.Pixels = donated)
+
+// The file chooser does not paste.
+editor.Tap keyE ctrl
+editor.Tap keyV ctrl
+editor.ExpectChooser "Edit document"
+editor.Refuse "Paste from clipboard"
+editor.Grant "memo.txt"
+editor.Type "a"
+editor.Tap keyS ctrl
+expectText "abase text" "Editing"
+editor.Expect "Saved"
+expectBytes harbor "memo.txt" "abase text"
+
+// Narrow, every command still fits. Clicking Paste only asks.
+for words in [ "Open"; "Edit"; "Save"; "Save as"; "Open with"; "Paste"; "^V" ] do
+    let ink = editor.Find words
+    editor.Check (words + " is cut off") (ink.X + words.Length * 8 <= editor.Width)
+editor.Click "Paste"
+expectPrompt "borrowed"
+editor.Expect "Saved"
+editor.Expect "Editing"
+expectBytes harbor "memo.txt" "abase text"
+picture "paste-prompt" editor
+editor.Tap keyEsc 0
+expectText "abase text" "Editing"
+editor.Expect "Saved"
+expectBytes harbor "memo.txt" "abase text"
+
+// Enter counts only once the chooser has been on screen.
+editor.Resize 640 400
+editor.Settle ()
+editor.Strike keyV ctrl
+editor.Strike keyEnter 0
+editor.Settle ()
+expectPrompt "borrowed"
+editor.Click "Enter Paste"
+let pasted = "aborrowedbase text"
+expectText pasted "Editing*"
+editor.Refuse "Saved"
+picture "pasted" editor
+editor.Tap keyZ ctrl
+expectText "abase text" "Editing*"
+editor.Tap keyY ctrl
+expectText pasted "Editing*"
+expectBytes harbor "memo.txt" "abase text"
+editor.Tap keyS ctrl
+expectText pasted "Editing"
+editor.Expect "Saved"
+expectBytes harbor "memo.txt" pasted
+
+// Losing focus cancels a request, even one approved but not yet delivered.
+for approved in [ false; true ] do
+    editor.Tap keyV ctrl
+    expectPrompt "borrowed"
+    if approved then
+        editor.Send keyEnter 1 0
+        editor.Paint ()
+        editor.Refuse "Paste from clipboard"
+    transfer editor donor
+    if approved then
+        donor.Send keyEnter 0 0
+        donor.Settle ()
+    expectDonorUntouched ()
+    transfer donor editor
+    expectText pasted "Editing"
+    expectBytes harbor "memo.txt" pasted
+
+// While the editor asks about unsaved text, the clipboard cannot reach it.
+let question = "Opening another file discards your edits"
+let edited = "aborrowedzbase text"
+editor.Type "z"
+editor.Tap keyA ctrl
+editor.Tap keyE ctrl
+editor.Grant "other.txt"
+editor.Expect question
+for code in [ keyC; keyX; keyV ] do
+    editor.Tap code ctrl
+    expectText edited "Editing*"
+    editor.Expect question
+picture "discard" editor
+editor.Click "Keep editing"
+editor.Refuse question
+expectText edited "Editing*"
+
+// The old text and its selection are the target again, and nothing was copied.
+editor.Tap keyV ctrl
+expectPrompt "borrowed"
+editor.Tap keyEnter 0
+expectText "borrowed" "Editing*"
+editor.Tap keyZ ctrl
+expectText edited "Editing*"
+
+// Edits are not given up for a file which changed after it was chosen.
+editor.Tap keyE ctrl
+editor.Grant "other.txt"
+editor.Expect question
+write harbor "other.txt" "OTHER words"
+editor.Tap keyEnter ctrl
+editor.Refuse question
+editor.Check "the changed file is not reported" (editor.Mentions "Not opened:")
+expectText edited "Editing*"
+expectBytes harbor "memo.txt" pasted
+
+// Cutting is an edit like any other. Ctrl+Shift+V pastes privately, unasked.
+editor.Tap keyS ctrl
+editor.Tap keyA ctrl
+expectText edited "Editing"
+editor.Expect "Saved"
+editor.Tap keyX ctrl
+editor.Refuse edited
+editor.Refuse "Saved"
+editor.Expect "Editing*"
+expectBytes harbor "memo.txt" edited
+editor.Tap keyV ctrlShift
+expectText edited "Editing*"
+editor.Tap keyS ctrl
+editor.Expect "Saved"
+expectBytes harbor "memo.txt" edited
+
+// Neither the application chooser nor the receiver can be pasted into.
+editor.Tap keyO ctrlShift
+editor.Expect "Text viewer"
+editor.Tap keyV ctrl
+editor.Refuse "Paste from clipboard"
+editor.Click "Text viewer"
+editor.Tap keyEnter 0
+editor.Expect "Esc Back"
+editor.Expect edited
+editor.Refuse "Paste"
+let received = checksum editor.Pixels
+editor.Tap keyV ctrl
+editor.Check "the receiver was changed" (checksum editor.Pixels = received)
+picture "paste-viewer" editor
+editor.Tap keyEsc 0
+editor.Refuse "Esc Back"
+expectText edited "Editing"
+expectBytes harbor "memo.txt" edited
+
+// The shared clipboard now holds the cut text. A same-size write elsewhere
+// blocks saving the result, which Save as recovers.
+let doubled = edited + edited
+let elsewhere = edited.ToUpperInvariant ()
+editor.Tap keyV ctrl
+expectPrompt edited
+editor.Tap keyEnter 0
+expectText doubled "Editing*"
+write harbor "memo.txt" elsewhere
+editor.Tap keyS ctrl
+editor.Check "the conflict is not reported" (editor.Mentions "Not saved:")
+expectText doubled "Blocked*"
+expectBytes harbor "memo.txt" elsewhere
+editor.SaveAs "copy.txt"
+expectText doubled "No file"
+expectBytes harbor "copy.txt" doubled
+expectBytes harbor "memo.txt" elsewhere
+
+// Revoked while the question waits: neither file can be used, and the text stays.
+editor.Tap keyE ctrl
+editor.Grant "copy.txt"
+editor.Type "q"
+editor.Tap keyE ctrl
+editor.Grant "other.txt"
+editor.Expect question
+VfsScope.revoke harbor.Grant
+editor.Tap keyEnter ctrl
+editor.Refuse question
+editor.Check "the lost file is not reported" (editor.Mentions "Not opened:")
+expectText ("q" + doubled) "Editing*"
+editor.Tap keyS ctrl
+editor.Check "the revocation is not reported" (editor.Mentions "Not saved:")
+expectText ("q" + doubled) "Blocked*"
+picture "paste-revoke" editor
+expectBytes harbor "copy.txt" doubled
+expectBytes harbor "memo.txt" elsewhere
+expectBytes harbor "other.txt" "OTHER words"
+expectFiles harbor [ "copy.txt"; "memo.txt"; "other.txt" ]
+
+transfer editor donor
+expectDonorUntouched ()
+donor.Close ()
+finish editor harbor
+PasteDesktop.shutdown desktop
+
+printfn "PASS: powerbox editor consent, isolation, save, conflict, replacement, revocation, Open With and clipboard"

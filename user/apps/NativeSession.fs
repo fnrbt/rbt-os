@@ -9,6 +9,7 @@ type private Body =
 
 type private Modal =
     | Off
+    | Asking // the editor asks whether to discard edits; no clipboard until answered
     | Waiting // requested, but no prompt yet
     | Choosing of PowerboxChooser.State
     | Sending of OpenWithView.State
@@ -39,7 +40,7 @@ let create (host: PowerboxService.Host option) (paste: Paste.Client option) : St
     let (body, view) =
         match host with
         | Some host ->
-            let editor = PowerboxEditor.create host.Client
+            let editor = PowerboxEditor.create host.Client (Option.isSome paste)
             (Delegated (host, editor), (fun () -> PowerboxEditor.currentView editor))
         | None ->
             let struct (app, view) = EditorApp.createWithView ()
@@ -103,7 +104,7 @@ let private settle (s: State) (editor: PowerboxEditor.State) =
         match s.Modal with
         | Choosing chooser -> PowerboxChooser.dismiss chooser
         | _ -> ()
-        enter s editor Off
+        enter s editor (if PowerboxEditor.asking editor then Asking else Off)
         true
     else false
 
@@ -122,6 +123,12 @@ let rec private advance (s: State) (host: PowerboxService.Host) (editor: Powerbo
                 advance s host editor |> ignore
                 true
             | None -> false
+    | Asking ->
+        if PowerboxEditor.asking editor then false
+        else
+            // Kept or replaced, the text is a new target for the clipboard.
+            enter s editor Off
+            true
     | Sending view ->
         if OpenWithView.active view then false
         else
@@ -158,6 +165,8 @@ let resize (s: State) : unit =
     s.Current <- false
     match s.Modal with
     | Sending view -> OpenWithView.resize view
+    // The editor's buttons may move, so a press waits until they are shown.
+    | Off | Asking -> s.Seen <- false
     | _ -> ()
 
 /// The last painted frame is on screen, and nothing has changed since.
@@ -180,6 +189,14 @@ let private pastePointer (s: State) x y down =
     | Some paste -> PasteView.pointer paste x y down
     | None -> false
 
+// A click on Paste makes the same request as Ctrl+V, but only from the newest
+// frame. Otherwise it is forgotten.
+let private pasteClick (s: State) (editor: PowerboxEditor.State) =
+    if PowerboxEditor.takePaste editor && s.Focused && s.Current then
+        match s.Paste with
+        | Some paste -> PasteView.request paste
+        | None -> ()
+
 // Typing may run ahead of the screen, but only within a page the user has seen.
 // Enter can consent, so it needs the newest frame, and may open another page.
 let private chooserKey (s: State) (chooser: PowerboxChooser.State) code value mods =
@@ -190,13 +207,14 @@ let private chooserKey (s: State) (chooser: PowerboxChooser.State) code value mo
         if redraw && consent then s.Seen <- false
         redraw
 
-// A finished request may leave the editor asking whether to discard its text.
-// Only the editor knows, so whatever could answer yes waits for its first frame.
+// A finished request may leave the editor asking whether to discard its text, so
+// whatever could answer yes waits for the first frame.
 let private editorReady (s: State) = s.Focused && s.Seen
 
 let private editorKey (s: State) (editor: PowerboxEditor.State) code value mods =
     let consent = value = 1 && (code = 28 || code = 96) && (mods &&& 0x11) <> 0
-    if consent && not (editorReady s) then false
+    // Without focus, Ctrl+V would fall through to the editor's private paste.
+    if not s.Focused || (consent && not (editorReady s)) then false
     else PowerboxEditor.key editor code value mods
 
 // Only fresh presses reach the chooser, and never releases, so report the button
@@ -220,6 +238,7 @@ let key (s: State) (code: int) (value: int) (mods: int) : bool =
             let redraw =
                 match s.Modal with
                 | Off -> pasteKey s code value mods || editorKey s editor code value mods
+                | Asking -> editorKey s editor code value mods
                 | Choosing chooser -> chooserKey s chooser code value mods
                 | Sending view -> s.Focused && OpenWithView.key view code value mods
                 | Waiting -> false
@@ -235,17 +254,20 @@ let pointer (s: State) (x: int) (y: int) (down: bool) : bool =
     | Plain app -> pastePointer s x y down || app.Pointer x y down
     | Delegated (host, editor) ->
         match s.Modal with
-        | Off when fresh && not (editorReady s) -> s.Stale <- true
+        | Off | Asking when fresh && not (editorReady s) -> s.Stale <- true
         | _ -> ()
         let held = down && not s.Stale
         let redraw =
             match s.Modal with
-            | Off ->
+            | Off | Asking ->
+                // Blurred while asking, so the clipboard takes no press then.
                 if pastePointer s x y held then true
                 else
                     // The editor may still think the button is down after a modal.
                     if fresh then PowerboxEditor.pointer editor x y false |> ignore
-                    PowerboxEditor.pointer editor x y held
+                    let redraw = PowerboxEditor.pointer editor x y held
+                    pasteClick s editor
+                    redraw
             | Choosing chooser -> fresh && chooserPress s chooser x y
             | Sending view ->
                 if s.Focused then
@@ -271,7 +293,7 @@ let private lose (s: State) =
         s.Stale <- false
         let redraw =
             match s.Modal with
-            | Off -> PowerboxEditor.pointer editor s.X s.Y false
+            | Off | Asking -> PowerboxEditor.pointer editor s.X s.Y false
             | Choosing chooser ->
                 PowerboxChooser.dismiss chooser
                 true
