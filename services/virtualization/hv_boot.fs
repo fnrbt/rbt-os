@@ -44,6 +44,11 @@ type HvBootInput = {
     LinuxX11: bool
     // One isolated component VM for the root Home (opt/fsc/home-appliance).
     HomeAppliance: bool
+    // That appliance alone may opt in to accelerated rendering (opt/fsc/hv/virgl).
+    // The one-use worker port is added by the boot composer, never read from
+    // options. Either one without the other is refused (hvVirglAdmits).
+    Virgl: bool
+    VirglWorker: VirglWorkerHost.Port option
     // The host asserts that ComponentId is an isolated single-application image
     // (opt/fsc/hv/component-exchange). Never inferred from guest metadata.
     ComponentExchange: bool
@@ -97,6 +102,7 @@ let hvLinuxSessionArgs (boot: HvBootInput) =
 let hvLinuxSibling (boot: HvBootInput) kind =
     { boot with LinuxKind = kind; GpuMode = 0; FbMode = 0; Agent = false
                 ComponentExchange = false; ConsoleSync = false
+                Virgl = false; VirglWorker = None
                 Media = { boot.Media with InputSize = 0<bytes> } }
 
 let hvShareBootMedia (media: HvBootMedia) identity = bufFrozenShare media.Bytes identity
@@ -106,6 +112,36 @@ let hvReclaimBootMedia (media: HvBootMedia) identity = bufFrozenReclaim media.By
 
 let hvHasTestPayload (media: HvBootMedia) = media.PayloadSize > 0<bytes>
 let hvBootInputSize (media: HvBootMedia) = media.InputSize
+
+/// Does the acceleration opt-in match the worker, on the one kind of boot that may
+/// have either? True of a boot with neither. Admission and the VMM both ask.
+let hvVirglAdmits (boot: HvBootInput) : bool =
+    if not boot.Virgl then Option.isNone boot.VirglWorker
+    else
+        Option.isSome boot.VirglWorker && boot.HomeAppliance && not boot.ComponentExchange &&
+        boot.LinuxKind = ComponentLinux && boot.ComponentId.Length <> 0 && boot.LinuxSession &&
+        hvLinuxTransport boot && boot.MaxBoots = 1 && boot.Repeats = 1 &&
+        boot.Managed = 0 && not boot.ManagedLifecycle && not boot.LinuxX11 && not boot.Agent &&
+        not boot.BridgeXhci && not boot.XhciTest && not boot.RingProbe && not boot.ConsoleSync &&
+        boot.GpuMode = 0 && boot.FbMode = 0 && boot.Sound = 0 &&
+        hvBootInputSize boot.Media = 0<bytes> && not (hvHasTestPayload boot.Media)
+
+/// Move the worker port, if any, to the next process of its one launch. Use only
+/// the returned boot from then on. False means that the launch must fail. A boot
+/// without a worker comes back as it is.
+let hvMoveVirgl (boot: HvBootInput) (child: ProcIdentity) : struct (bool * HvBootInput) =
+    match boot.VirglWorker with
+    | None -> struct (not boot.Virgl, boot)
+    | Some port ->
+        match VirglWorkerHost.move child true port with
+        | Some moved -> struct (true, { boot with VirglWorker = Some moved })
+        | None -> struct (false, boot)
+
+/// Close a worker port still held here. Does nothing once it has moved on.
+let hvCloseVirgl (boot: HvBootInput) : unit =
+    match boot.VirglWorker with
+    | Some port -> VirglWorkerHost.close port
+    | None -> ()
 
 /// Open the boot media snapshot as a zero-copy read-only Blob/1 view.
 let hvBootMediaBlob (media: HvBootMedia) : Blob.BlobResult<Blob.Blob> =
@@ -414,7 +450,7 @@ let private fwApplianceFilesOnly () =
         [| "opt/fsc/home"; "opt/fsc/home-linux"; "opt/fsc/home-appliance"
            "opt/fsc/hv/linux-kind"; "opt/fsc/hv/component-id"; "opt/fsc/hv/boots"
            "opt/fsc/hv/smp"; "opt/fsc/hv/ram-mib"; "opt/fsc/hv/kernel"
-           "opt/fsc/hv/initrd"; "opt/fsc/hv/cmdline"; "opt/fsc/hv/disk" |]
+           "opt/fsc/hv/initrd"; "opt/fsc/hv/cmdline"; "opt/fsc/hv/disk"; "opt/fsc/hv/virgl" |]
     fwcfgSel 0x19
     let count = fwcfgBE 4
     let name = Array.zeroCreate<int> 56
@@ -440,14 +476,17 @@ let private fwApplianceFault linux =
     let absent name = hvFwcfgFile name = 0L
     let disk = size "opt/fsc/hv/disk"
     let cpus = fwSwitch "opt/fsc/hv/smp"
+    let virgl = fwSwitch "opt/fsc/hv/virgl" = 1
     if fwSwitch "opt/fsc/home-appliance" <> 1 then "home-appliance must be 1"
+    elif not (absent "opt/fsc/hv/virgl") && not virgl then "virgl must be 1 if present"
     elif not linux then "hv=linux is required"
     elif absent "opt/fsc/home" || absent "opt/fsc/home-linux" then "home and home-linux are required"
     elif fwSwitch "opt/fsc/hv/linux-kind" <> 2 then "linux-kind=2 is required"
     elif absent "opt/fsc/hv/component-id" then "component-id is required"
     elif fwSwitch "opt/fsc/hv/boots" <> 1 then "boots=1 is required"
     elif size "opt/fsc/hv/kernel" < 0x264L || size "opt/fsc/hv/initrd" = 0L then "kernel and initrd are required"
-    elif disk < 1L || disk > 37L then "one disk label is required"
+    // Only an accelerated appliance may omit the disk. An empty label is a mistake.
+    elif not (virgl && absent "opt/fsc/hv/disk") && (disk < 1L || disk > 37L) then "one disk label is required"
     elif not (absent "opt/fsc/hv/smp") && (cpus < 1 || cpus > 8) then "smp must be 1..8"
     // fwMedia drops an oversized command line. Do not boot without it.
     elif size "opt/fsc/hv/cmdline" >= 3000L then "cmdline is too long"
@@ -543,11 +582,16 @@ let hvBoot () =
         let iommu = pci && fwSwitch "opt/fsc/hv/iommu" = 1
         let appliance = hvFwcfgFile "opt/fsc/home-appliance" <> 0L
         let applianceFault = if appliance then fwApplianceFault linux else ""
+        let virglRequested = hvFwcfgFile "opt/fsc/hv/virgl" <> 0L
+        let virgl = virglRequested && appliance && applianceFault = ""
         let componentExchange = hvFwcfgFile "opt/fsc/hv/component-exchange" <> 0L
         let exchangeFault = if componentExchange then fwExchangeFault linux gpu else ""
         if applianceFault <> "" then
             // Nothing runs instead: a refused appliance is not another role.
             putS "[HV] home appliance refused: "; putS applianceFault; nl ()
+            None
+        elif virglRequested && not virgl then
+            putS "[HV] virgl refused: a home appliance is required\n"
             None
         elif exchangeFault <> "" then
             // Likewise, never fall back to a component without the exchange.
@@ -559,7 +603,7 @@ let hvBoot () =
         elif linux && componentId.Length = 0 then
             putS "[HV] invalid component-id\n"
             None
-        elif kind = 2 && managed = 0 && hvFwcfgFile "opt/fsc/hv/disk" = 0L then
+        elif kind = 2 && managed = 0 && not virgl && hvFwcfgFile "opt/fsc/hv/disk" = 0L then
             putS "[HV] component Linux requires a persistent disk\n"
             None
         elif kind = 3 && (hvFwcfgFile "opt/fsc/hv/disk" <> 0L || hvFwcfgFile "opt/fsc/hv/disk2" <> 0L ||
@@ -596,7 +640,8 @@ let hvBoot () =
                 Some { Mode = mode; RamMiB = mib
                        LinuxKind = if kind = 1 then SystemLinux elif kind = 2 then ComponentLinux else EphemeralLinux
                        LinuxSession = explicitKind || x11; LinuxX11 = x11
-                       HomeAppliance = appliance; ComponentExchange = componentExchange
+                       HomeAppliance = appliance; Virgl = virgl; VirglWorker = None
+                       ComponentExchange = componentExchange
                        ComponentId = componentId; PresentationId = ""
                        CpuCount = if sn >= 1 && sn <= 8 then sn else 1
                        MaxBoots = if bn >= 1 then bn else 4
@@ -642,7 +687,8 @@ let hvConsoleBoot () : HvBootInput option =
             | None -> None
             | Some media ->
                 Some { Mode = 2; LinuxKind = ComponentLinux; LinuxSession = false; LinuxX11 = false
-                       HomeAppliance = false; ComponentExchange = false; ComponentId = "machine-console"; PresentationId = ""
+                       HomeAppliance = false; Virgl = false; VirglWorker = None
+                       ComponentExchange = false; ComponentId = "machine-console"; PresentationId = ""
                        RamMiB = mib; CpuCount = cpus
                        MaxBoots = 4; Repeats = 1
                        PciProfile = true; BridgeXhci = false; Viommu = false
@@ -666,7 +712,8 @@ let hvNativeBoot (image: FrozenBuf) (length: int<bytes>) (ramMiB: int) : HvBootI
     if not (hvNativeLimits (int length) ramMiB) || image = noFrozenBuf || bufFrozenLength image < int length then None
     else
         Some { Mode = 3; LinuxKind = EphemeralLinux; LinuxSession = false; LinuxX11 = false
-               HomeAppliance = false; ComponentExchange = false; ComponentId = ""; PresentationId = ""; RamMiB = ramMiB; CpuCount = 1
+               HomeAppliance = false; Virgl = false; VirglWorker = None
+               ComponentExchange = false; ComponentId = ""; PresentationId = ""; RamMiB = ramMiB; CpuCount = 1
                MaxBoots = 1; Repeats = 1
                PciProfile = false; BridgeXhci = false; Viommu = false
                Managed = 0; ManagedLifecycle = false; ManagerMiB = 0; ManagerCpus = 0

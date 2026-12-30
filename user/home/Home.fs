@@ -80,13 +80,11 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
     let wire child =
         // A failed policy load delegates this lane once to the recovery app.
         let display = gpuMovePort port child
-        let session env =
+        let share env =
             let bound =
-                match resources with
-                | None -> None
-                | Some r ->
-                    let web = Option.map (fun w -> WebHost.move w child) r.Web
-                    Some { r with Linux = HvCompose.bindLinux r.Linux child; Web = web }
+                Option.map (fun (r: Resources) ->
+                    { r with Linux = HvCompose.bindLinux r.Linux child
+                             Web = Option.map (fun w -> WebHost.move w child) r.Web }) resources
             let media = match resources with Some r -> r.Media | _ -> [||]
             let browser = match resources with Some r -> r.Browser | _ -> noFrozenBuf
             let shared =
@@ -104,8 +102,8 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
         if not (gpuPortAvailable display) then None
         else
             match vault with
-            | None -> session None
-            | Some route -> Option.bind (fun bound -> session (Some bound)) (bindRoot route child)
+            | None -> share None
+            | Some route -> Option.bind (fun env -> share (Some env)) (bindRoot route child)
     let abort child =
         match compositor with
         | FromProvider -> ()
@@ -195,10 +193,11 @@ let rec private run (session: Session) =
             putS "[BOOT] compositor rejected\n"
             Option.iter (fun (target, _) -> release target |> ignore) installation
         putS "[BOOT] desktop unavailable; opening isolated editor\n"
+        // The editor may run for long; do not keep an unused appliance alive behind it.
+        Option.iter (fun r -> HvCompose.closeLinux r.Linux) session.Resources
         direct (session.Display, None)
         Option.iter (fun route -> release route |> ignore) session.Vault
         Option.iter boxRelease code
-        Option.iter (fun r -> HvCompose.closeLinux r.Linux) session.Resources
     Option.iter (fun r ->
         RunnerMenu.release r.Media
         bufFrozenRelease r.Browser
@@ -216,18 +215,22 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
     let linux = match session.Resources with Some r -> r.Linux | None -> None
     // Takes the place of Component Linux. Only a root Home has resources, and an
     // appliance installation offers no other Linux role.
-    let appliance : ComponentApp.App<ProcIdentity> option =
+    let appliance : ComponentApp.App<GpuPort, ProcIdentity> option =
         match HvCompose.homeAppliance linux with
         | None -> None
         | Some grant ->
-            let startOnce (presentation: string) =
-                let id = grant.StartOnce presentation
+            let installed : ComponentApp.Installation =
+                { ComponentId = grant.ApplianceId; Accelerated = grant.Accelerated; HasDisk = grant.HasDisk }
+            let startOnce (presentation: string) (client: GpuPort) =
+                let id = grant.StartOnce presentation client
                 if int64 id = 0L then None else Some id
-            match ComponentApp.create grant.ApplianceId startOnce (fun () -> HvCompose.stopLinux linux ComponentLinux) with
+            match ComponentApp.create installed startOnce (fun () -> HvCompose.stopLinux linux ComponentLinux) with
             | AppRunner.Ok app -> Some app
             | AppRunner.Err e ->
                 putS "[HOME] appliance refused: "; putS e; nl ()
                 None
+    // An appliance not offered here never starts, so its worker must not wait for teardown.
+    if appliance.IsNone then HvCompose.refuseAppliance linux
     let applianceSlot = 12
     Option.iter (fun app -> builtin.[applianceSlot] <- ComponentApp.label app) appliance
     // Boot configuration alone names the one component which may use the scoped
@@ -271,10 +274,18 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
     let mutable chooser : Worker option = None
     // The chooser's window, until the compositor attaches it.
     let mutable pendingPicker : GpuServerPort option = None
+    // An appliance with its own window, or with none, opens nothing through the bridge.
+    let unbridged =
+        match appliance with
+        | Some app ->
+            match ComponentApp.display app with
+            | ComponentApp.Bridge -> false
+            | _ -> true
+        | None -> false
     // A nested Home has no VM grants and must not replace the root watcher.
     let bridge =
         match session.Resources with
-        | Some r when r.Linux.IsSome -> ringCreate 8
+        | Some r when r.Linux.IsSome && not unbridged -> ringCreate 8
         | _ -> 0
     let mutable pickCopy = false
     let mutable monitor = false
@@ -405,14 +416,42 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
             | AppRunner.Err e ->
                 putS "[HOME] runner: "; putS e; nl ()
                 0L<procidentity>
-    // No window is wired: the VM's own windows arrive through the Wayland bridge.
-    let launchAppliance app =
-        match ComponentApp.launch app with
+    // On false the caller still owns the port.
+    let startAppliance app (client: GpuPort) =
+        match ComponentApp.launch app client with
         | AppRunner.Ok id ->
             children.[applianceSlot] <- id
             putS "[HOME] launch "; putS (ComponentApp.label app); nl ()
+            true
         | AppRunner.Err e ->
             putS "[HOME] unavailable "; putS (ComponentApp.label app); putS ": "; putS e; nl ()
+            false
+    let launchAppliance app : GpuServerPort option =
+        match ComponentApp.display app with
+        | ComponentApp.Dedicated (width, _, top) ->
+            // Graphics and input only: never a clipboard lane, documents or Render.
+            let title = ComponentApp.label app
+            let x = max 0 ((session.Width - width) / 2)
+            let struct (client, server) = wireWindow title x top true
+            if not (gpuPortAvailable client) then
+                // Neither port exists, and the one start is not used up.
+                putS "[HOME] unavailable "; putS title; putS ": no window"; nl ()
+                None
+            elif startAppliance app client then
+                // Where the window was granted, not a sign that it has drawn anything.
+                putcLineAcquire ()
+                putS "[HOME] dedicated window origin="; putd x; putS ","; putd top; nl ()
+                putcLineRelease ()
+                let marking = HvCompose.linuxMarking linux ComponentLinux
+                Some (gpuMarkLinuxPort server marking.Label marking.AccentRgb)
+            else
+                gpuClosePort client
+                gpuCloseServerPort server
+                None
+        // No window is wired: a bridged VM's own windows arrive through the Wayland bridge.
+        | ComponentApp.Bridge | ComponentApp.Console ->
+            startAppliance app gpuNoPort |> ignore
+            None
     let reapAppliance () =
         match appliance with
         | Some app when ComponentApp.retire app rtProcRetired ->
@@ -492,9 +531,7 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
             | _ -> unavailable ()
     let launch slot x y =
         match appliance with
-        | Some app when slot = applianceSlot ->
-            launchAppliance app
-            None
+        | Some app when slot = applianceSlot -> launchAppliance app
         | None when slot = applianceSlot && exchangeId.IsSome -> launchExchange x y
         | _ -> launchWindow slot x y
     let showMonitor () =

@@ -9,7 +9,8 @@ let private vgResourceBytes = 48<bytes>
 let private vgHostLimit = 96 * 1048576<bytes>
 let private vgMaxEntries = vgMaxDim * vgMaxDim * 4 / 4096
 let private vgMaxRequest = 32<bytes> + vgMaxEntries * 16<bytes>
-let private vgMaxResponse = 1056<bytes>
+let private vgEdidResponse = 1056<bytes>
+let private vgMaxResponse = max vgEdidResponse ((HvGpuVirgl.VIRTIO_GPU_CAPSET_VIRGL2_SIZE + 24) * 1<bytes>)
 let private vgQueueMax = 256
 let private vgCursorDim = 64
 let private vgCursorPages = 4
@@ -21,6 +22,16 @@ let private vgOom = 0x1201
 let private vgInvalidScanout = 0x1202
 let private vgInvalidResource = 0x1203
 let private vgInvalidParam = 0x1205
+
+let private vgExportRequest = 24<bytes>
+let private vgExportReply = 16<bytes>
+let private vgRejectLimit = 8
+let private vgExportReportLimit = 16
+let private vgContextReportLimit = 16
+
+/// Everything a headless 3D device owns: one private worker, and optionally one
+/// record lane each way to the Wayland broker. The lanes are both present or both 0.
+type WorkerPort = { Worker: VirglWorkerHost.Port; Exports: RecvEndpoint; Images: SendEndpoint }
 
 [<Struct; RawOverlay>]
 type private VgResource = {
@@ -48,6 +59,7 @@ type private VgState = {
     Response: KPtr
     WriteDesc: KPtr
     mutable Writes: int
+    mutable Capacity: int<bytes> // writable bytes of the current chain, up to vgMaxResponse
     mutable HostBytes: int<bytes>
     mutable ScanId: int
     mutable Scan: VgBox
@@ -77,9 +89,20 @@ type private VgState = {
     mutable Damage: VgBox
     mutable Front: int
     Buffers: VgBuffer[]
-    mutable Features: uint64
     mutable VirglEnabled: bool
     mutable Virgl: HvGpuVirgl.VirglState option
+    Binding: WorkerPort option    // Some = headless: no 2D, display, cursor or input
+    mutable WorkerDecided: bool   // the first live control queue has claimed or refused it
+    mutable WorkerRevoked: bool
+    mutable ExportsOpen: bool
+    mutable ExportPeer: int       // broker's spawn serial, fixed by its first request
+    mutable ExportTransaction: int
+    mutable Rejects: int
+    mutable CreateReported: bool
+    mutable SubmitReported: bool
+    mutable DownloadReported: bool
+    mutable ExportReports: int
+    mutable ContextReports: int
 }
 
 let private vgEmpty = { X0 = 0; Y0 = 0; X1 = 0; Y1 = 0 }
@@ -130,16 +153,75 @@ let private vgFormatOk f = f = 1 || f = 2 || f = 3 || f = 4 || f = 67 || f = 68 
 
 let hvGpuVirglFeature = HvGpuVirgl.VIRTIO_GPU_F_VIRGL
 
-let private vgNegotiateFeatures (s: VgState) (guestFeatures: uint64) =
-    let negotiated = guestFeatures &&& HvGpuVirgl.VIRTIO_GPU_F_VIRGL
-    s.Features <- negotiated
-    if (negotiated &&& HvGpuVirgl.VIRTIO_GPU_F_VIRGL) <> 0UL then
-        s.VirglEnabled <- true
-        s.Virgl <- Some (HvGpuVirgl.createState ())
+let private vgHeadless (s: VgState) = s.Binding.IsSome
+
+// The only call of revoke once the state exists. The engine and every cleanup
+// path come through here, in any order.
+let private vgRevokeWorker (s: VgState) =
+    match s.Binding with
+    | Some binding when not s.WorkerRevoked ->
+        s.WorkerRevoked <- true
+        VirglWorkerHost.revoke binding.Worker
+        if s.VirglEnabled then
+            putS "[HV-VIRGL] retired"
+            nl ()
+    | _ -> ()
+
+// The worker still runs, behind the same port and with the profile it was admitted
+// with. Anything else revokes it for good. The profile is read first, so that a peer
+// lost during that read is still noticed.
+let private vgWorkerHolds (s: VgState) (binding: WorkerPort) (profile: int) : bool =
+    if s.WorkerRevoked then false
+    elif VirglWorkerHost.acceleratedProfile binding.Worker = profile && VirglWorkerHost.ready binding.Worker then true
     else
-        s.VirglEnabled <- false
-        s.Virgl <- None
-    negotiated
+        vgRevokeWorker s
+        false
+
+// The delegate's transport. A reply counts only if the worker still holds after it.
+let private vgExchange (s: VgState) (binding: WorkerPort) (profile: int) (packet: byte[]) : byte[] option =
+    if not (vgWorkerHolds s binding profile) then None
+    else
+        let reply = VirglWorkerHost.exchange binding.Worker packet
+        if vgWorkerHolds s binding profile then reply else None
+
+// Retires the engine of a worker which no longer holds. The revocation comes first,
+// so the retirement sends it nothing. False also without a delegated engine.
+let private vgCheckWorker (s: VgState) : bool =
+    match s.Binding with
+    | None -> false
+    | Some binding ->
+        match s.Virgl with
+        | None -> false
+        | Some vs ->
+            match vs.Delegate with
+            | None -> false
+            | Some d ->
+                if vgWorkerHolds s binding d.Profile then true
+                else
+                    HvGpuVirgl.retireDelegated vs
+                    false
+
+// Setup message m has just been applied to the control queue. The first queue to
+// go live decides the worker's fate for good, so no later driver can revive it.
+let private vgAdmitWorker (s: VgState) (m: int) =
+    match s.Binding with
+    | Some binding when not s.WorkerDecided && bqReady s.Ctrl = 1 ->
+        s.WorkerDecided <- true
+        // A setup message without the snapshot negotiates nothing.
+        let features = if msgSize m >= 56 then uint64 (msgReadI64 m 48) else 0UL
+        if HvGpuVirgl.admitWorker (not s.WorkerRevoked) features && VirglWorkerHost.ready binding.Worker then
+            let profile = VirglWorkerHost.acceleratedProfile binding.Worker
+            if HvGpuVirgl.isValidWorkerProfile profile && vgWorkerHolds s binding profile then
+                s.VirglEnabled <- true
+                s.Virgl <-
+                    Some (HvGpuVirgl.createDelegatedState profile 1u
+                            (fun packet -> vgExchange s binding profile packet)
+                            (fun () -> vgRevokeWorker s))
+                putS "[HV-VIRGL] negotiated"
+                nl ()
+            else vgRevokeWorker s
+        else vgRevokeWorker s
+    | _ -> ()
 
 // The 2D and 3D engines share one resource id space, one resource count and
 // one host memory quota, whichever engine holds the allocation.
@@ -204,14 +286,15 @@ let private vgSubmitVirgl (s: VgState) (q: KPtr) (len: int<bytes>) =
                   SharedResources = vgCount2D s
                   SharedBytes = int64 s.HostBytes }
             let resp = HvGpuVirgl.processControl vs req (Some dma)
-            let copyLen = min resp.Length (int vgMaxResponse)
-            let mutable j = 0
-            while j < copyLen do
-                kWr8 s.Response (j * 1<bytes>) (int resp.[j] &&& 0xFF)
-                j <- j + 1
-            let rc = if copyLen >= 4 then kRd32 s.Response 0<bytes> else vgErr
-            let outLen = max 24 copyLen * 1<bytes>
-            rc, outLen
+            // Refuse a reply that does not fit, rather than cut it short.
+            if resp.Length < HvGpuVirgl.VIRTIO_GPU_HDR_SIZE || resp.Length > int vgMaxResponse then
+                vgErr, 24<bytes>
+            else
+                let mutable j = 0
+                while j < resp.Length do
+                    kWr8 s.Response (j * 1<bytes>) (int resp.[j] &&& 0xFF)
+                    j <- j + 1
+                kRd32 s.Response 0<bytes>, resp.Length * 1<bytes>
 
 let private vgCreate (s: VgState) (q: KPtr) =
     let id = kRd32 q 24<bytes>
@@ -583,7 +666,7 @@ let private vgDisplayInfo (s: VgState) =
 
 let private vgEdid (s: VgState) =
     let r = s.Response
-    kZero (kAdd r 24<bytes>) (vgMaxResponse - 24<bytes>)
+    kZero (kAdd r 24<bytes>) (vgEdidResponse - 24<bytes>)
     kWr32 r 24<bytes> 128
     let e = kAdd r 32<bytes>
     kWr64 e 0<bytes> 0x00FFFFFFFFFFFF00L
@@ -622,12 +705,77 @@ let private vgEdid (s: VgState) =
     for i = 0 to 126 do sum <- sum + kRd8 e (i * 1<bytes>)
     kWr8 e 127<bytes> ((-sum) &&& 255)
 
+let private vgPutField (label: string) (value: int) =
+    putS label
+    putd value
+
+// Ids, epochs and leases are unsigned on the wire.
+let private vgPutWord (label: string) (value: uint32) =
+    putS label
+    putdU (int64 value)
+
+// Bounded diagnostics of a headless device: sizes, ids and codes, never addresses
+// or contents. q is the host's copy of the request.
+let private vgReport (s: VgState) (q: KPtr) (len: int<bytes>) typ rc =
+    if rc >= vgErr then
+        if s.Rejects < vgRejectLimit then
+            s.Rejects <- s.Rejects + 1
+            vgPutField "[HV-VIRGL] rejected cmd=" typ
+            vgPutField " rc=" rc
+            nl ()
+            if typ = HvGpuVirgl.VIRTIO_GPU_CMD_RESOURCE_CREATE_3D && len >= 72<bytes> && not s.CreateReported then
+                s.CreateReported <- true
+                vgPutField "[HV-VIRGL] create3d id=" (kRd32 q 24<bytes>)
+                vgPutField " target=" (kRd32 q 28<bytes>)
+                vgPutField " format=" (kRd32 q 32<bytes>)
+                vgPutField " bind=" (kRd32 q 36<bytes>)
+                vgPutField " width=" (kRd32 q 40<bytes>)
+                vgPutField " height=" (kRd32 q 44<bytes>)
+                vgPutField " depth=" (kRd32 q 48<bytes>)
+                vgPutField " array=" (kRd32 q 52<bytes>)
+                vgPutField " level=" (kRd32 q 56<bytes>)
+                vgPutField " samples=" (kRd32 q 60<bytes>)
+                vgPutField " flags=" (kRd32 q 64<bytes>)
+                nl ()
+    elif typ = HvGpuVirgl.VIRTIO_GPU_CMD_SUBMIT_3D && not s.SubmitReported then
+        s.SubmitReported <- true
+        vgPutField "[HV-VIRGL] submit bytes=" (kRd32 q 24<bytes>)
+        vgPutField " ctx=" (kRd32 q 16<bytes>)
+        nl ()
+    elif typ = HvGpuVirgl.VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D && not s.DownloadReported then
+        s.DownloadReported <- true
+        vgPutField "[HV-VIRGL] download id=" (kRd32 q 56<bytes>)
+        vgPutField " width=" (kRd32 q 36<bytes>)
+        vgPutField " height=" (kRd32 q 40<bytes>)
+        nl ()
+    elif typ = HvGpuVirgl.VIRTIO_GPU_CMD_CTX_CREATE && s.ContextReports < vgContextReportLimit then
+        match vgVirgl s with
+        | Some vs ->
+            let guest = uint32 (kRd32 q 16<bytes>)
+            let epoch, worker = HvGpuVirgl.workerIdentity vs guest
+            // Zero names no live worker context.
+            if epoch <> 0u && worker <> 0u then
+                s.ContextReports <- s.ContextReports + 1
+                vgPutWord "[HV-VIRGL] context id=" guest
+                vgPutWord " epoch=" epoch
+                vgPutWord " worker=" worker
+                nl ()
+        | None -> ()
+
+// Commands that name a display or belong to the 2D engine alone.
+let private vgIsDesktopCmd typ =
+    typ = 0x0100 || typ = 0x0101 || typ = 0x0103 || typ = 0x0104 || typ = 0x0105 || typ = 0x010A
+
 let private vgControl (s: VgState) (q: KPtr) (len: int<bytes>) =
     let r = s.Response
     let typ = kRd32 q 0<bytes>
+    let headless = vgHeadless s
+    // Before routing and capability queries too: a retired engine refuses them all.
+    if headless then vgCheckWorker s |> ignore
     let mutable responseLen = 24<bytes>
-    let rc =
-        if typ = 0x0100 then
+    let result =
+        if headless && vgIsDesktopCmd typ then vgErr
+        elif typ = 0x0100 then
             vgDisplayInfo s
             responseLen <- 408<bytes>
             0x1101
@@ -675,14 +823,20 @@ let private vgControl (s: VgState) (q: KPtr) (len: int<bytes>) =
             if kRd32 q 24<bytes> <> 0 then vgInvalidScanout
             else
                 vgEdid s
-                responseLen <- vgMaxResponse
+                responseLen <- vgEdidResponse
                 0x1104
         else vgErr
+    // Only capability queries answer with more than a header, and they change nothing.
+    let truncated = headless && responseLen > s.Capacity
+    if truncated then responseLen <- 24<bytes>
+    let rc = if truncated && result < vgErr then vgInvalidParam else result
     kWr32 r 0<bytes> rc
     let flags = kRd32 q 4<bytes> &&& 1
     kWr32 r 4<bytes> flags
     kWr64 r 8<bytes> (if flags = 1 then kRd64 q 8<bytes> else 0L)
-    kWr64 r 16<bytes> 0L
+    // Context id, then the ring index, which stays 0: CONTEXT_INIT is never offered.
+    kWr64 r 16<bytes> (if headless && flags = 1 then int64 (kRd32 q 16<bytes>) &&& 0xFFFFFFFFL else 0L)
+    if headless then vgReport s q len typ rc
     responseLen
 
 // Read each descriptor once and snapshot the writable spans before running
@@ -715,6 +869,7 @@ let private vgGather (s: VgState) (bq: KPtr) head (cursor: bool) =
         d <- next
         count <- count + 1
     s.Writes <- writes
+    s.Capacity <- capacity
     if ok && doneChain && (cursor || capacity >= 24<bytes>) then readLen else 0<bytes>
 
 let private vgScatter (s: VgState) (bq: KPtr) (len: int<bytes>) =
@@ -739,11 +894,16 @@ let private vgDrain (s: VgState) (bq: KPtr) (cursor: bool) =
         let len = vgGather s bq head cursor
         let used =
             if cursor then
-                if len >= 56<bytes> then vgCursorCommand s s.Request
+                if len >= 56<bytes> && not (vgHeadless s) then vgCursorCommand s s.Request
                 0
             elif len >= 24<bytes> then
                 let response = vgControl s s.Request len
-                vgScatter s bq response
+                let wrote = vgScatter s bq response
+                if vgHeadless s && wrote < int response then
+                    // The guest unmapped part of its reply: do not leave a success there.
+                    kWr32 s.Response 0<bytes> vgErr
+                    vgScatter s bq 24<bytes>
+                else wrote
             else 0
         if bqPush bq head used then count <- count + 1
         walked <- walked + 1
@@ -947,22 +1107,129 @@ let private vgReset (s: VgState) =
     vgFreePages s.Cursor vgCursorPages
     s.Cursor <- kptrNull
     s.Damage <- vgEmpty
-    // A retired delegated engine stays in place and refuses every command.
-    let delegated =
-        match s.Virgl with
-        | Some vs -> HvGpuVirgl.isDelegated vs
-        | None -> false
-    if s.VirglEnabled && not delegated then s.Virgl <- Some (HvGpuVirgl.createState ())
+    // A retired delegated engine stays in place and refuses every command. A
+    // worker which no queue has claimed yet survives the driver's initial reset.
 
-let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoint) (tabEv: SendEndpoint) (width: int) (height: int) (acpiPower: bool) =
+let private vgCloseLanes (binding: WorkerPort) =
+    if int64 binding.Exports <> 0L then endpointCloseRecv binding.Exports |> ignore
+    if int64 binding.Images <> 0L then endpointCloseSend binding.Images |> ignore
+
+let private vgCloseExports (s: VgState) =
+    match s.Binding with
+    | Some binding when s.ExportsOpen ->
+        s.ExportsOpen <- false
+        vgCloseLanes binding
+    | _ -> ()
+
+// Answer the request in s.Request. The lane holds its own reference to an image it
+// has accepted, so ours is dropped whatever happens. False = the reply was not sent.
+let private vgAnswerExport (s: VgState) (binding: WorkerPort) =
+    let q = s.Request
+    let id = kRd32 q 4<bytes>
+    let width = kRd32 q 8<bytes>
+    let height = kRd32 q 12<bytes>
+    let fourcc = uint32 (kRd32 q 16<bytes>)
+    let wanted = uint32 (kRd32 q 20<bytes>)
+    let mutable generation = 0u
+    let mutable status = 0
+    let mutable image = 0
+    let mutable epoch = 0u
+    let mutable leased = 0u
+    match vgVirgl s with
+    // A generation or a cached lease is found without asking the worker.
+    | Some vs when vgCheckWorker s ->
+        if wanted = 0u then
+            match HvGpuVirgl.exportGeneration vs (uint32 id) width height fourcc with
+            | Some current when current <> 0u ->
+                generation <- current
+                status <- 1
+            | _ -> ()
+        else
+            match HvGpuVirgl.exportLease vs (uint32 id) width height fourcc wanted with
+            | Some lease when lease <> 0u && vgCheckWorker s ->
+                image <- VirglWorkerHost.image binding.Worker lease
+                // The wait for the image may have lost the worker.
+                if vgCheckWorker s && image > 0 && vgpuImageFits image width height then
+                    generation <- wanted
+                    status <- 2
+                    leased <- lease
+                    match vs.Delegate with
+                    | Some d -> epoch <- d.Epoch
+                    | None -> ()
+            | _ -> ()
+    | _ -> ()
+    let r = s.Response
+    kWr32 r 0<bytes> s.ExportTransaction
+    kWr32 r 4<bytes> id
+    kWr32 r 8<bytes> (int generation)
+    kWr32 r 12<bytes> status
+    let grant = if status = 2 then image else 0
+    let sent = endpointTrySendRecordBufTo binding.Images s.ExportPeer r vgExportReply grant = 1
+    if image > 0 then bufRelease image
+    if sent && status = 2 && s.ExportReports < vgExportReportLimit then
+        s.ExportReports <- s.ExportReports + 1
+        vgPutWord "[HV-VIRGL] export id=" (uint32 id)
+        vgPutWord " generation=" generation
+        vgPutField " tx=" s.ExportTransaction
+        vgPutWord " epoch=" epoch
+        vgPutWord " lease=" leased
+        nl ()
+    sent
+
+// length comes from the lane's event, which has consumed the record's header.
+// Any violation closes both lanes and leaves the GPU running. Closing also drops
+// the body, and the grant, of a record that was not read.
+let private vgExportEvent (s: VgState) (length: int) =
+    match s.Binding with
+    | Some binding when s.ExportsOpen ->
+        let peer = endpointSenderForRecv binding.Exports
+        let trusted =
+            length = int vgExportRequest && peer > 0 && endpointReceiverForSend binding.Images = peer &&
+            (s.ExportPeer = 0 || s.ExportPeer = peer)
+        let answered =
+            if not trusted then false
+            else
+                s.ExportPeer <- peer
+                let struct (status, grant) = endpointReadRecordBuf binding.Exports s.Request vgExportRequest
+                if grant <> 0 then bufRelease grant
+                if status <> 1 || grant <> 0 then false
+                else
+                    let transaction = kRd32 s.Request 0<bytes>
+                    if transaction <= s.ExportTransaction then false
+                    else
+                        s.ExportTransaction <- transaction
+                        vgAnswerExport s binding
+        if not answered then vgCloseExports s
+    | _ -> ()
+
+// A worker comes with no window, mode or input rights, and with both lanes or none.
+let private vgWorkerGrantOk (binding: WorkerPort) (port: GpuPort) (kbdEv: SendEndpoint) (tabEv: SendEndpoint) width height =
+    let struct (send, reply, events) = gpuPortTokens port
+    send = 0L && reply = 0L && events = 0L && int64 kbdEv = 0L && int64 tabEv = 0L &&
+    width = 0 && height = 0 && (int64 binding.Exports = 0L) = (int64 binding.Images = 0L)
+
+let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoint) (tabEv: SendEndpoint) (width: int) (height: int) (acpiPower: bool) (worker: WorkerPort option) =
     bufCapStrict ()
+    let granted =
+        match worker with
+        | Some binding -> vgWorkerGrantOk binding port kbdEv tabEv width height
+        | None -> true
     let page = pageAllocK ()
     let stage = pageAllocContiguousK vgStagePages
     let writes = pageAllocK ()
-    if kIsNull page || kIsNull stage || kIsNull writes then
+    if not granted || kIsNull page || kIsNull stage || kIsNull writes then
         vgFreePages page 1
         vgFreePages stage vgStagePages
         vgFreePages writes 1
+        match worker with
+        | Some binding ->
+            vgCloseLanes binding
+            VirglWorkerHost.revoke binding.Worker
+            // Rights that a headless device must not have been given.
+            gpuClosePort port
+            if int64 kbdEv <> 0L then endpointCloseSend kbdEv |> ignore
+            if int64 tabEv <> 0L then endpointCloseSend tabEv |> ignore
+        | None -> ()
         vioBackendSend up slot VIO_CODE_FAILED
     else
         kZero page 4096<bytes>
@@ -970,7 +1237,7 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
         let bootH = vgModeAxis height
         let s =
             { Resources = kAdd page (2 * BQ_SIZE * 1<bytes>); Ctrl = page; Cursorq = kAdd page (BQ_SIZE * 1<bytes>)
-              Request = stage; Response = kAdd stage vgMaxRequest; WriteDesc = writes; Writes = 0
+              Request = stage; Response = kAdd stage vgMaxRequest; WriteDesc = writes; Writes = 0; Capacity = 0<bytes>
               HostBytes = 0<bytes>; ScanId = 0; Scan = vgEmpty; Cursor = kptrNull; CursorId = 0
               CursorW = 0; CursorH = 0; CursorX = 0; CursorY = 0; HotX = 0; HotY = 0
               DisplayW = bootW; DisplayH = bootH
@@ -980,14 +1247,30 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
               Buffers = [| { Handle = bufH 0; Dirty = vgEmpty; Cursor = vgEmpty }
                            { Handle = bufH 0; Dirty = vgEmpty; Cursor = vgEmpty }
                            { Handle = bufH 0; Dirty = vgEmpty; Cursor = vgEmpty } |]
-              Features = 0UL; VirglEnabled = false; Virgl = None }
-        vgNegotiateFeatures s 0UL |> ignore
-        let connected = gpuClientAvailable s.Compositor
+              VirglEnabled = false; Virgl = None; Binding = worker; WorkerDecided = false; WorkerRevoked = false
+              ExportsOpen = (match worker with
+                             | Some binding -> int64 binding.Exports <> 0L
+                             | None -> false)
+              ExportPeer = 0; ExportTransaction = 0; Rejects = 0; CreateReported = false
+              SubmitReported = false; DownloadReported = false; ExportReports = 0; ContextReports = 0 }
+        let connected =
+            match worker with
+            | Some binding -> VirglWorkerHost.ready binding.Worker
+            | None -> gpuClientAvailable s.Compositor
         if connected then vioBackendSend up slot VIO_CODE_READY
+        elif worker.IsSome then putS "[HV] guest virgl worker unavailable\n"
         else putS "[HV] guest compositor connection failed\n"
         let down = Recv r
         let mutable compositor = false
-        let source = Choose (down, Wrap(gpuFrameEvents s.Compositor, fun x -> compositor <- true; x))
+        let source =
+            if worker.IsSome then down
+            else Choose (down, Wrap(gpuFrameEvents s.Compositor, fun x -> compositor <- true; x))
+        let mutable exported = false
+        let exports =
+            match worker with
+            | Some binding when s.ExportsOpen ->
+                Wrap(endpointRecvEvent binding.Exports, fun x -> exported <- true; x)
+            | _ -> Never
         let mutable ctrl = false
         let mutable cursor = false
         let mutable paused = 0
@@ -995,8 +1278,10 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
         let mutable resources = Never
         while running do
             compositor <- false
+            exported <- false
             let online = gpuClientAvailable s.Compositor
             let mutable events = if online && s.InputMsg = 0 then source else down
+            if paused = 0 && s.ExportsOpen then events <- Choose(events, exports)
             if paused = 0 && s.InputMsg > 0 then
                 let words = 1 + msgSize s.InputMsg / 4
                 let ready tx = Wrap(EndpointWritable(tx, words), fun _ -> 0)
@@ -1012,6 +1297,7 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
                     let m = gpuClientReadEvent s.Compositor x
                     if m > 0 then vgEvent s up slot acpiPower m
                 elif x <> GPU_FRAME_RELEASED then vgDisconnect s
+            elif exported then vgExportEvent s x
             else
                 let m = hvRingUnpack x
                 if m <> 0 then
@@ -1025,6 +1311,7 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
                                 // first setup must not retire a delegated engine.
                                 if bqNum s.Ctrl <> 0 then vgDropVirglBacking s
                                 bqSetup s.Ctrl m
+                                vgAdmitWorker s m
                             elif q = 1L then bqSetup s.Cursorq m
                     msgRelease m
                 elif vioIsPauseControl x then paused <- vioBackendPause up slot paused x
@@ -1069,8 +1356,11 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
                     vgPresent s
                     if vgPresentDue s then resources <- Choose(BuffersChanged buffers, MessagesChanged messages)
                 if ctrl || cursor then yield_ ()
+        vgCloseExports s
         vgDisconnect s
         vgReset s
+        // Not yet revoked if no driver ever claimed it.
+        vgRevokeWorker s
         vgFreePages writes 1
         vgFreePages stage vgStagePages
         vgFreePages page 1

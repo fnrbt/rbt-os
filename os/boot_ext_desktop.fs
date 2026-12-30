@@ -223,10 +223,13 @@ let sshServer = Some Sshd.start
 let bootForeignApp (gate: Ring3Gate) (withSurface: bool) (client: GpuPort) : unit =
     ForeignApp.boot gate withSurface client
 
-let private readGpuWorker () : FrozenBuf =
-    let struct (pages, size) = fwBootPages "opt/fsc/gpu-worker" 16384<pages>
-    if size = -1<bytes> then fwBootObject "opt/fsc/gpu-worker" (16384 * 4096)
+/// A worker image of at most 16384 pages, owned by the caller, or noFrozenBuf.
+let private readWorkerImage (name: string) : FrozenBuf =
+    let struct (pages, size) = fwBootPages name 16384<pages>
+    if size = -1<bytes> then fwBootObject name (16384 * 4096)
     else pages
+
+let private readGpuWorker () : FrozenBuf = readWorkerImage "opt/fsc/gpu-worker"
 
 /// Start the render worker with `count` lanes. Returns no ports without a worker
 /// image. The engine and Win32 profiles start their own worker instead.
@@ -305,6 +308,37 @@ let startWin (gate: Ring3Gate) (left: GpuPort) (right: GpuPort) (client: FrozenB
 let startWinApp (gate: Ring3Gate) (port: GpuPort) (media: FrozenBuf) (size: int<bytes>) (epoch: int64<ms>) (identity: int) : unit =
     umWinAppStart gate port media size epoch identity
 
+/// Start one appliance's private render worker and the VirGL worker that holds its
+/// only lane. Each start consumes its grants, even on failure, so this releases an
+/// image only if it was never handed over.
+let private startVirglWorker (gate: Ring3Gate) : VirglWorkerHost.Port option =
+    let virglImage = readWorkerImage "opt/fsc/virgl-worker"
+    let gpuImage = if virglImage = noFrozenBuf then noFrozenBuf else readGpuWorker ()
+    if gpuImage = noFrozenBuf then
+        bufFrozenRelease virglImage
+        None
+    else
+        match GpuWorkerHost.startAccelerated gate gpuImage with
+        | Some lane -> VirglWorkerServer.start gate virglImage lane
+        | None ->
+            bufFrozenRelease virglImage
+            None
+
+/// Give an opted-in Home appliance its own worker. A denied request keeps its opt-in
+/// with no port, so HvCompose.linux refuses it instead of booting without VirGL.
+/// HvCompose.linux owns the port from then on, even if it refuses the installation.
+let private wireVirglWorker (home: bool) (gate: Ring3Gate) (netGuests: NdPort[]) (hvInput: HvBootInput option)
+    : HvBootInput option =
+    match hvInput with
+    | Some boot when boot.HomeAppliance && boot.Virgl ->
+        let port =
+            if not home || netGuests.Length > 0 || renderEnrolled () then None
+            else startVirglWorker gate
+        // The launch is asynchronous: a port does not mean that the worker is ready.
+        putS (if port.IsSome then "[VGW1] worker wired\n" else "[VGW1] worker denied\n")
+        Some { boot with VirglWorker = port }
+    | _ -> hvInput
+
 let startHomeOrRootEnv
     (home: bool) (directEditor: bool) (nativeApps: bool) (rootEnv: bool) (rootPair: bool)
     (widget: bool) (web: bool) (liveWeb: bool) (homeLinux: bool) (storageStarted: int)
@@ -318,7 +352,9 @@ let startHomeOrRootEnv
     if home || directEditor then
         if (home && directEditor) || nativeApps || (rootEnv && (widget || web)) then kernelPanic "choose one initial app"
         let struct (client, _) = initialLane
-        let linux = if homeLinux then HvCompose.linux hvInput hvDiskLabels hvReceive netGuests else None
+        let linux =
+            if homeLinux then HvCompose.linux (wireVirglWorker home gate netGuests hvInput) hvDiskLabels hvReceive netGuests
+            else None
         // Only Home launches the component which the document chooser serves.
         let exchangeId = if home && not directEditor then HvCompose.componentExchange linux else None
         let installs =

@@ -217,7 +217,17 @@ let vioControl (s: KPtr) (slot: int) (command: int) (expected: int) =
     elif failed then VIO_CODE_FAILED
     else 0
 
-let VIO_SETUP_SIZE = 48
+let private VIO_DRIVER_OK = 4
+let private VIO_FEATURES_OK = 8
+let private VIO_F_VIRGL = 1L
+let private VIO_F_VERSION_1 = 1L <<< 32
+
+let private vioFeaturesOk (s: KPtr) : bool =
+    int (kRd64 s (VIO_STATUS * 1<bytes>)) &&& VIO_FEATURES_OK <> 0
+
+// Queue index, size, descriptor, available and used addresses, DMA ticket, then
+// the accepted feature bits: zero unless negotiation finished.
+let VIO_SETUP_SIZE = 56
 
 let vioQueueSetup (vm: KPtr) (slot: int) (s: KPtr) (q: int) (ring: int) =
     let view = hvGuestDmaForSlot vm slot
@@ -232,6 +242,10 @@ let vioQueueSetup (vm: KPtr) (slot: int) (s: KPtr) (q: int) (ring: int) =
         kWr64 p 24<bytes> (kRd64 qq 24<bytes>)
         kWr64 p 32<bytes> (kRd64 qq 32<bytes>)
         hvGuestDmaWriteView p 40<bytes> view
+        let accepted =
+            if vioFeaturesOk s then kRd64 s (VIO_DRVFEAT * 1<bytes>) &&& kRd64 s (VIO_DEVFEAT * 1<bytes>)
+            else 0L
+        kWr64 p 48<bytes> accepted
         if ringTryWriteWake ring (hvRingPack m) = 1 then true
         else
             msgRelease m
@@ -467,12 +481,32 @@ let vioQueueDisable (vm: KPtr) (slot: int) (q: int) onEvent =
     if done_ then kWr64 (vioQ s q) 8<bytes> 0L
     done_
 
+// An accelerated GPU acts on its negotiated features, so its MMIO negotiation is as
+// strict as the PCI transport's. Every other MMIO device keeps the lenient one.
+let private vioStrictFeatures (s: KPtr) : bool =
+    kRd64 s (VIO_DEVID * 1<bytes>) = 16L && kRd64 s (VIO_DEVFEAT * 1<bytes>) &&& VIO_F_VIRGL <> 0L
+
+// Only a reset clears status bits. FEATURES_OK needs a subset of the offer that
+// includes VERSION_1 and VIRGL, and DRIVER_OK needs FEATURES_OK.
+let private vioStrictStatus (s: KPtr) (value: int) =
+    let old = int (kRd64 s (VIO_STATUS * 1<bytes>))
+    let offered = kRd64 s (VIO_DEVFEAT * 1<bytes>)
+    let accepted = kRd64 s (VIO_DRVFEAT * 1<bytes>)
+    let required = VIO_F_VERSION_1 ||| VIO_F_VIRGL
+    let mutable next = old ||| (value &&& 0x8F)
+    if old &&& VIO_FEATURES_OK = 0 &&
+       (next &&& 3 <> 3 || accepted &&& ~~~offered <> 0L || accepted &&& required <> required) then
+        next <- next &&& ~~~VIO_FEATURES_OK
+    if next &&& VIO_FEATURES_OK = 0 then next <- next &&& ~~~VIO_DRIVER_OK
+    kWr64 s (VIO_STATUS * 1<bytes>) (int64 next)
+
 let vioMmioWrite (vm: KPtr) (slot: int) (off: int) (x: int64) =
     let s = vioSlot vm slot
     let xi = int (x &&& hvM32)
     if (int (kRd64 s (VIO_DEVID * 1<bytes>))) = 0 then ()
     elif off = 0x014 then kWr64 s (VIO_DEVFSEL * 1<bytes>) (int64 xi)
-    elif off = 0x020 then vioWriteFeatureWord s x
+    elif off = 0x020 then
+        if not (vioStrictFeatures s && vioFeaturesOk s) then vioWriteFeatureWord s x
     elif off = 0x024 then kWr64 s (VIO_DRVFSEL * 1<bytes>) (int64 xi)
     elif off = 0x030 then kWr64 s (VIO_QSEL * 1<bytes>) (int64 xi)
     elif off = 0x038 then
@@ -488,13 +522,14 @@ let vioMmioWrite (vm: KPtr) (slot: int) (off: int) (x: int64) =
             let ready = xi &&& 1
             if old <> ready then
                 if ready = 0 then vioQueueDisable vm slot q vioMmioBackendEvent |> ignore
-                else vioQueueEnable s q
+                elif not (vioStrictFeatures s) || vioFeaturesOk s then vioQueueEnable s q
     elif off = 0x050 then vioQueueNotify s xi
     elif off = 0x064 then kWr64 s (VIO_ISR * 1<bytes>) (int64 ((int (kRd64 s (VIO_ISR * 1<bytes>))) &&& ~~~xi))
     elif off = 0x070 then
         if xi = 0 then
             let _ = vioReset vm slot
             ()
+        elif vioStrictFeatures s then vioStrictStatus s xi
         else kWr64 s (VIO_STATUS * 1<bytes>) (int64 xi)
     elif off = 0x080 then vioSetQField s 16 1 x
     elif off = 0x084 then vioSetQField s 16 0 x

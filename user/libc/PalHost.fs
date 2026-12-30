@@ -516,14 +516,15 @@ let private failCode (msg: string) (code: int64) : unit =
 /// Reusable ring-3 ELF worker session backed by unified OsChan (CHN1).
 type ChanWorkerSession = {
     Channel: OsChan.ChanEnd
-    // Host end of the direct ring, only from openRingWorker. The session owns
-    // it: never close it directly, and never use it after Close.
+    // Host end of the direct ring, only from openRingWorker and openVirglWorker. The
+    // session owns it: never close it directly, and never use it after Close.
     Ring: RingLink.End option
     // Runs the guest until the ring (or Channel, without a ring) is readable. A
     // closed or malformed ring also counts as readable.
     PumpUntilPending: int -> Result<unit, string>
     // Redeem a Gpu/1 image-export ticket from this session. A positive buf
     // handle is owned by the caller; tickets mean nothing to other sessions.
+    // Always 0 for a session without Gpu/1.
     TakeImage: int -> int
     Close: unit -> unit
 }
@@ -975,7 +976,9 @@ let private closeOwnedRing (ring: OwnedRing) : unit =
 
 type private RingMode =
     | NoRing
-    | HostRing             // the session creates the link; the host drives the other end
+    // The session creates the link; the host drives the other end. Without grantGpu
+    // the guest is translation-only: no Gpu/1, and no package or VFS services.
+    | HostRing of grantGpu: bool
     // Another guest has the other end. The launcher decides whether this one gets
     // the render-only Gpu/1; without it the session has no Gpu/1 at all.
     | PeerRing of ring: OwnedRing * grantGpu: bool
@@ -1052,9 +1055,18 @@ let private runWithPkgCore
     (customMaxStepsOpt: int option)
     (ringMode: RingMode)
     : Result<WorkerResult option, string> =
-            let useRingLink = match ringMode with NoRing -> false | HostRing | PeerRing _ -> true
-            let isRingPeer = match ringMode with PeerRing _ -> true | NoRing | HostRing -> false
-            let gpuGranted = match ringMode with PeerRing (_, grantGpu) -> grantGpu | NoRing | HostRing -> true
+            let useRingLink = match ringMode with NoRing -> false | HostRing _ | PeerRing _ -> true
+            // The untrusted translation-only guest: its pumps have a wall-clock limit.
+            let isVirglWorker = match ringMode with HostRing false -> true | _ -> false
+            let isRingPeer = match ringMode with PeerRing _ -> true | NoRing | HostRing _ -> false
+            let gpuGranted =
+                match ringMode with
+                | PeerRing (_, grantGpu) -> grantGpu
+                | HostRing grantGpu -> grantGpu
+                | NoRing -> true
+            // Packages/1 and Vfs/1, by name and by fixed handle. Ring peers keep them
+            // even without Gpu/1.
+            let storesGranted = not isVirglWorker
             let runtimeMode = mode <> SyscallProbe
             let isWorker = vfsChannel.IsSome || chanRingBytes > 0 || surfaceCfg.IsSome
             let surfW, surfH, surfStride, surfBytes, surfPages =
@@ -1376,7 +1388,7 @@ let private runWithPkgCore
                                             match ringMode with
                                             | NoRing -> None, None
                                             | PeerRing (ring, _) -> None, Some ring.RingEnd
-                                            | HostRing ->
+                                            | HostRing _ ->
                                                 match RingLink.create () with
                                                 | Some (hEnd, gEnd) -> Some hEnd, Some gEnd
                                                 | None -> None, None
@@ -1734,9 +1746,9 @@ let private runWithPkgCore
 
                                         // One table per worker launch: image tickets outlive each call, not the session.
                                         let gpuSeam = renderTableCreate 1
-                                        // Persistent attachments are for ring workers only. Without the
-                                        // grant the driver rejects every descriptor that names one.
-                                        if useRingLink then renderGrantCache gpuSeam 0 |> ignore
+                                        // Persistent attachments are for ring workers with Gpu/1 only. Without
+                                        // the grant the driver rejects every descriptor that names one.
+                                        if useRingLink && gpuGranted then renderGrantCache gpuSeam 0 |> ignore
                                         // Slot 0 is the table above; 1..8 belong to open_session objects.
                                         // A slot is internal bookkeeping and never reaches a guest.
                                         let gpuSessionMax = 8
@@ -1869,12 +1881,12 @@ let private runWithPkgCore
                                                     | Shm.Ok () -> pos <- pos + n
                                                     | Shm.Err _ -> ok <- false
                                             ok
-                                        let gpuCapsMethod =
+                                        let gpuCapsMethodFor (maxResources: int) =
                                                 CapRpc.methodOf 2 "caps" CapRpc.emptyKind CapRpc.recordKind (fun _ ->
                                                     let ready = vgpuIsVirglReady ()
                                                     CapRpc.Record [|
                                                         ("ready", CapRpc.Word (if ready then 1L else 0L))
-                                                        ("max_resources", CapRpc.Word (int64 RENDER_MAX_USER3D_RESOURCES))
+                                                        ("max_resources", CapRpc.Word (int64 maxResources))
                                                         ("max_submit_bytes", CapRpc.Word (int64 RENDER_MAX_SUBMIT_BYTES))
                                                         ("width", CapRpc.Word (int64 gpuFbWidth))
                                                         ("height", CapRpc.Word (int64 gpuFbHeight))
@@ -1882,9 +1894,13 @@ let private runWithPkgCore
                                                         // These flags advertise raw BO, batch and present methods.
                                                         ("hw_caps", CapRpc.Word (if gpuRenderOnly then 0L else int64 hwCapFlags))
                                                     |])
+                                        // Every object but those of open_session.
+                                        let gpuCapsMethod = gpuCapsMethodFor RENDER_MAX_USER3D_RESOURCES
                                         // The object called selects the scope; no argument names one. A dropped
-                                        // session clears scopeLive.[0], which its methods check first.
+                                        // session clears scopeLive.[0], which its methods check first. The scope
+                                        // must have its grants already: they set its descriptor limit.
                                         let gpuSubmitMethodFor (scopeSlot: int) (scopeSeam: RenderTable) (scopeLive: bool[]) =
+                                                let scopeMax = renderUser3dLimit scopeSeam 0
                                                 CapRpc.methodOf 3 "submit3d" CapRpc.tupleKind CapRpc.wordKind (fun arg ->
                                                     match arg with
                                                     | CapRpc.Tuple items when items.Length = 7 ->
@@ -1893,14 +1909,14 @@ let private runWithPkgCore
                                                             if not scopeLive.[0] || not (vgpuIsVirglReady ()) then
                                                                 CapRpc.Word (int64 RENDER_ERR_RETIRED)
                                                             // Bound both before copying either into this heap.
-                                                            elif bufFrozenLength resFb > RENDER_MAX_USER3D_RESOURCES * 36 then
+                                                            elif bufFrozenLength resFb > scopeMax * 36 then
                                                                 CapRpc.Word (int64 RENDER_ERR_BAD_ARG)
                                                             elif bufFrozenLength streamFb > RENDER_MAX_SUBMIT_BYTES then
                                                                 CapRpc.Word (int64 RENDER_ERR_BAD_BOUNDS)
                                                             else
                                                                 match frozenToBytes resFb, frozenToBytes streamFb with
                                                                 | Some resBytes, Some streamBytes ->
-                                                                    if resBytes.Length < 36 || (resBytes.Length % 36) <> 0 || resBytes.Length / 36 > RENDER_MAX_USER3D_RESOURCES then
+                                                                    if resBytes.Length < 36 || (resBytes.Length % 36) <> 0 || resBytes.Length / 36 > scopeMax then
                                                                         CapRpc.Word (int64 RENDER_ERR_BAD_ARG)
                                                                     elif streamBytes.Length < 4 || (streamBytes.Length &&& 3) <> 0 || streamBytes.Length > RENDER_MAX_SUBMIT_BYTES then
                                                                         CapRpc.Word (int64 RENDER_ERR_BAD_BOUNDS)
@@ -2026,7 +2042,7 @@ let private runWithPkgCore
                                                                     // Reusable only once the driver has let go of the scope.
                                                                     gpuScopes.[sessionSlot] <- None
                                                             CapRpc.serviceWithDrop "Gpu/1" dropSession [|
-                                                                gpuCapsMethod
+                                                                gpuCapsMethodFor (renderUser3dLimit sessionSeam 0)
                                                                 gpuSubmitMethodFor sessionSlot sessionSeam sessionLive
                                                                 gpuReleaseTextureMethodFor sessionSeam sessionLive
                                                             |])
@@ -2210,11 +2226,11 @@ let private runWithPkgCore
                                                 CapRpc.methodOf 2 "open" CapRpc.textKind CapRpc.objectKind (fun arg ->
                                                     match arg with
                                                     | CapRpc.Text name ->
-                                                        if name = "pkg" then pkgSvc
+                                                        if name = "pkg" && storesGranted then pkgSvc
                                                         elif name = "log" then logSvc
-                                                        elif name = "vfs" then vfsSvc
-                                                        elif name = "vfs_child" then vfsChildSvc
-                                                        elif name = "vfs_gc" then vfsGcSvc
+                                                        elif name = "vfs" && storesGranted then vfsSvc
+                                                        elif name = "vfs_child" && storesGranted then vfsChildSvc
+                                                        elif name = "vfs_gc" && storesGranted then vfsGcSvc
                                                         elif name = "surface" then
                                                             match surfSvcOpt with Some s -> s | None -> CapRpc.Error CapRpc.unknown
                                                         elif name = "blk" then
@@ -2228,11 +2244,12 @@ let private runWithPkgCore
                                             |]
 
                                         registerPalFixed 0L palEnvSvc
-                                        registerPalFixed pkgCapHandle pkgSvc
+                                        if storesGranted then registerPalFixed pkgCapHandle pkgSvc
                                         registerPalFixed logCapHandle logSvc
-                                        registerPalFixed vfsCapHandle vfsSvc
-                                        registerPalFixed vfsChildCapHandle vfsChildSvc
-                                        registerPalFixed vfsGrandchildCapHandle vfsGcSvc
+                                        if storesGranted then
+                                            registerPalFixed vfsCapHandle vfsSvc
+                                            registerPalFixed vfsChildCapHandle vfsChildSvc
+                                            registerPalFixed vfsGrandchildCapHandle vfsGcSvc
                                         match surfSvcOpt with Some s -> registerPalFixed surfaceCapDefault s | None -> ()
                                         match blkSvcOpt with Some s -> registerPalFixed blkCapDefault s | None -> ()
                                         match netSvcOpt with Some s -> registerPalFixed netCapDefault s | None -> ()
@@ -3775,7 +3792,7 @@ let private runWithPkgCore
                                         let cleanupAll () =
                                             // The guest has run its last step; no new ticket can follow this.
                                             // GPU sessions still open are dropped with their exports below.
-                                            vgpuDropImages gpuSeam
+                                            if gpuGranted then vgpuDropImages gpuSeam
                                             for ei = 0 to palExports.Count - 1 do
                                                 if palTickets.[ei] >= 0L then
                                                     CapRpc.dropLocal palExports.[ei]
@@ -3860,10 +3877,15 @@ let private runWithPkgCore
                                             let mutable closed = false
                                             let pumpUntilPending (stepLimit: int) : Result<unit, string> =
                                                 if closed then Error "chan worker closed"
+                                                // callDue stays set only after a timeout, which is fatal:
+                                                // the translator must never run again.
+                                                elif isVirglWorker && deadlinePassed callDue then Error "worker timed out"
                                                 else
+                                                    // One deadline for the whole pump, not one per slice.
+                                                    if isVirglWorker then callDue <- deadlineInMs 10000L<ms>
                                                     let mutable totalPumped = 0
                                                     let mutable donePump = false
-                                                    while not donePump && not (workerHostReadable ()) && not guestExited && faultInfo.IsNone && not killedInfo && totalPumped < stepLimit do
+                                                    while not donePump && not (isVirglWorker && deadlinePassed callDue) && not (workerHostReadable ()) && not guestExited && faultInfo.IsNone && not killedInfo && totalPumped < stepLimit do
                                                         deadlocked <- false
                                                         // A ring session is long lived: stepLimit bounds each pump, and the
                                                         // lifetime step cap must not end it.
@@ -3872,7 +3894,13 @@ let private runWithPkgCore
                                                         stepLoop true slice
                                                         totalPumped <- totalPumped + slice
                                                         if deadlocked then donePump <- true
-                                                    if workerHostReadable () then Ok ()
+                                                    // Sample once, before looking for a reply: one that raced the
+                                                    // deadline is rejected.
+                                                    let timedOut = isVirglWorker && deadlinePassed callDue
+                                                    // Idle time between pumps must not count against the guest.
+                                                    if isVirglWorker && not timedOut then callDue <- deadlineNever
+                                                    if timedOut then Error "worker timed out"
+                                                    elif workerHostReadable () then Ok ()
                                                     else
                                                         match faultInfo with
                                                         | Some (vec, err, cr2) ->
@@ -3898,7 +3926,9 @@ let private runWithPkgCore
                                                     // The guest sees the disconnect during the drain below. Its own
                                                     // pages stay mapped until cleanupAll.
                                                     closeRingHost ()
-                                                    if not guestExited && faultInfo.IsNone then
+                                                    // The translator gets no drain: the host owns all its exports, and
+                                                    // there is no guest handshake to finish.
+                                                    if not isVirglWorker && not guestExited && faultInfo.IsNone then
                                                         deadlocked <- false
                                                         if useRingLink then steps <- 0
                                                         stepLoop false 4096
@@ -3946,7 +3976,7 @@ let private runWithPkgCore
                                                     Ok (Some (SurfaceWorker { Channel = hostCh; Width = surfW; Height = surfH; Stride = surfStride; PumpSlice = pumpSlice; CopySurfaceRect = copySurfaceRect; Close = closeFn }))
                                             else
                                                 let takeImage ticket =
-                                                    if closed || ticket <= 0 then 0 else gpuTakeImage ticket
+                                                    if closed || not gpuGranted || ticket <= 0 then 0 else gpuTakeImage ticket
                                                 Ok (Some (ChanWorker { Channel = hostCh; Ring = ringHostOpt; PumpUntilPending = pumpUntilPending; TakeImage = takeImage; Close = closeFn }))
                                         | None, Some (reqPath, respPath) ->
                                             ensureParentDirs reqPath
@@ -4096,7 +4126,14 @@ let openChanWorker (gate: Ring3Gate) (elfBytes: byte[]) (ringBytes: int) : Resul
 
 /// Like openChanWorker, plus a direct RingLink in Ring. ringBytes still sizes Channel.
 let openRingWorker (gate: Ring3Gate) (elfBytes: byte[]) (ringBytes: int) : Result<ChanWorkerSession, string> =
-    openChanWorkerWith gate elfBytes ringBytes HostRing
+    openChanWorkerWith gate elfBytes ringBytes (HostRing true)
+
+/// Like openRingWorker, for a guest that only translates: it gets Ring, Channel, its own
+/// memory, threads and channels, the clock, random bytes, PalEnv/1 and Log/1. It has no
+/// Gpu/1, Packages/1, Vfs/1, Surface/1, Block/1 or Net/1, by name or by fixed handle, and
+/// TakeImage always returns 0. The caller must validate its output before any GPU use.
+let openVirglWorker (gate: Ring3Gate) (elfBytes: byte[]) (ringBytes: int) : Result<ChanWorkerSession, string> =
+    openChanWorkerWith gate elfBytes ringBytes (HostRing false)
 
 let private openRingPeer gate elfBytes (ring: OwnedRing) (grantGpu: bool) : Result<RingPeer, string> =
     match runWithPkgCore gate elfBytes None RuntimeGuest None OsChan.DefaultRingBytes None None None None None None (PeerRing (ring, grantGpu)) with

@@ -1687,7 +1687,7 @@ let vmAddDesktop (vm: KPtr) (graphics: GpuPort) (width: int) (height: int) (acpi
                     if gpuPortAvailable port && int64 k <> 0L && int64 p <> 0L then Some (port, k, p, width, height, acpiPower)
                     else None
                 vmStartBackendWired vm 3 16 10 2 2L "hv-gpu" wire
-                    (fun (r, up, (port, k, p, w, h, power)) -> hvGpuProc r up 3 port k p w h power)
+                    (fun (r, up, (port, k, p, w, h, power)) -> hvGpuProc r up 3 port k p w h power None)
         if ok then
             kWr32 (vioSlot vm 3) ((VIO_CFG + 8) * 1<bytes>) 1
             putS "[HV] virtio-gpu + keyboard + tablet\n"
@@ -1696,6 +1696,37 @@ let vmAddDesktop (vm: KPtr) (graphics: GpuPort) (width: int) (height: int) (acpi
             if int64 pointerCtl <> 0L then endpointRevoke pointerCtl |> ignore
             gpuClosePort graphics
         ok
+
+// A render-only GPU: no scanout, input device or compositor port. The grant's
+// endpoints are both present, for a guest whose windows another worker shows, or
+// both zero. They and the worker port move for good. After None the failed spawn
+// destroys whatever had already moved.
+let private vmAddVirglGpu (vm: KPtr) (grant: HvGpu.WorkerPort) : bool =
+    let shared = int64 grant.Exports <> 0L
+    let wire (child: ProcIdentity) : HvGpu.WorkerPort option =
+        match VirglWorkerHost.move child false grant.Worker with
+        | None -> None
+        | Some worker ->
+            let exports = if shared then endpointMoveRecv grant.Exports child false else 0L<recvendpoint>
+            let images = if shared then endpointMoveSend grant.Images child false else 0L<sendendpoint>
+            if shared && (int64 exports = 0L || int64 images = 0L) then None
+            else
+                let moved: HvGpu.WorkerPort = { Worker = worker; Exports = exports; Images = images }
+                Some moved
+    if shared <> (int64 grant.Images <> 0L) then false
+    // Features: VIRGL and EDID. The backend reports ready only once its worker is.
+    // The heap is two semispaces, so 320 MiB leaves 160 MiB usable. That must hold
+    // up to 96 MiB of live persistent data plus request and reply bytes, staging,
+    // IPC and room for the GC; the 128 MiB from a 256 MiB heap is too tight.
+    elif not (vmStartBackendSized vm 3 16 10 2 3L "hv-gpu" 335544320L<bytes> wire
+                (fun (r, up, (port: HvGpu.WorkerPort)) ->
+                    hvGpuProc r up 3 gpuNoPort 0L<sendendpoint> 0L<sendendpoint> 0 0 false (Some port))) then false
+    else
+        let config = kAdd (vioSlot vm 3) (VIO_CFG * 1<bytes>)
+        kWr32 config 8<bytes> 0
+        kWr32 config 12<bytes> (int HvGpuVirgl.VIRTIO_GPU_CAPSET_COUNT)
+        putS "[HV] virtio-gpu delegated headless\n"
+        true
 
 // Without withConsole, slot 0 stays empty and an agent, which needs it, is refused.
 let private vmAddDevices (vm: KPtr) (disk: HvDiskPort option) (network: NdPort) (withConsole: bool) agent =
@@ -1787,7 +1818,10 @@ type HvVsockSpec =
       // identify no process inside it. Each is an idle route that moves to the
       // vsock worker. None means no file or clipboard access.
       Documents: CapRpc.Value option
-      PastePort: Wire.Channel<unit> option }
+      PastePort: Wire.Channel<unit> option
+      // This VM's own route to its accelerated GPU worker: export requests out,
+      // images back. Only hvVmmProcEx fills it in; every caller passes None.
+      VirglImages: (SendEndpoint * RecvEndpoint) option }
 
 // ============================================================================
 // Heap-isolated System Linux Port 5002 RPC Bridge (two kernel rings + KPtr
@@ -2189,6 +2223,9 @@ let private WLB_PIN_GENERATION = 104<bytes>
 // Set by the trusted worker for a dedicated launch that holds its own graphics
 // port. The desktop is never told of its window, and no app_id selects it.
 let private WLB_SCOPED = 112<bytes>
+// Set by the trusted worker of an accelerated appliance, which shows the pinned
+// window itself. The mailboxes then carry its identity and input, never pixels.
+let private WLB_IMAGES = 116<bytes>
 let private wlUnpinned = 0
 let private wlPinned = 1
 let private wlStopped = 2 // final: nothing is shown or accepted again
@@ -2273,6 +2310,13 @@ let hvWaylandBridgePublish ctl =
     wlRoots <- ctl
     spinUnlockK (wlGate ())
 
+let private wlPublished root =
+    spinLockK (wlGate ())
+    let mutable cur = wlRoots
+    while cur <> kptrNull && cur <> root do cur <- kRdPtr cur WLB_NEXT
+    spinUnlockK (wlGate ())
+    cur <> kptrNull
+
 let private wlBind (spec: HvVsockSpec) =
     let root = spec.WaylandBridge
     if root <> kptrNull then
@@ -2280,7 +2324,8 @@ let private wlBind (spec: HvVsockSpec) =
         let n = min 32 label.Length
         spinLockK (wlGate ())
         kWr32 root WLB_SYSTEM (if spec.SystemLinuxBridge <> kptrNull then 1 else 0)
-        kWr32 root WLB_SCOPED (if gpuPortAvailable spec.ScopedWindow then 1 else 0)
+        kWr32 root WLB_SCOPED (if gpuPortAvailable spec.ScopedWindow && spec.VirglImages.IsNone then 1 else 0)
+        kWr32 root WLB_IMAGES (if spec.VirglImages.IsSome then 1 else 0)
         kWr32 root WLB_ACCENT (int spec.Marking.AccentRgb)
         kWr32 root WLB_LABEL_LEN n
         for i = 0 to n - 1 do kWr8 root (WLB_LABEL + i * 1<bytes>) (int label.[i])
@@ -2317,8 +2362,8 @@ let private wlEnd root =
         if kRd64 ctl WLB_ID <> 0L then wlReset root ctl
     wlStop root
 
-// The window that a scoped root has pinned, looked up in that root alone:
-// struct (id, width, height). ID 0 means none yet, -1 that the launch is over.
+// The window that a scoped or accelerated root has pinned, looked up in that root
+// alone: struct (id, width, height). ID 0 means none yet, -1 that the launch is over.
 let private wlPinnedWindow root =
     let mutable id = -1L
     let mutable w = 0
@@ -2326,8 +2371,9 @@ let private wlPinnedWindow root =
     if root <> kptrNull then
         spinLockK (wlGate ())
         let pin = kRd32 root WLB_PIN
-        if kRd32 root WLB_SCOPED <> 0 && pin = wlUnpinned then id <- 0L
-        elif kRd32 root WLB_SCOPED <> 0 && pin = wlPinned then
+        let own = kRd32 root WLB_SCOPED <> 0 || kRd32 root WLB_IMAGES <> 0
+        if own && pin = wlUnpinned then id <- 0L
+        elif own && pin = wlPinned then
             for i = 0 to wlSlots - 1 do
                 let ctl = wlSlot root i
                 if kRd64 ctl WLB_ID <> 0L &&
@@ -2467,14 +2513,38 @@ let private wlSelect root sid surface generation =
         spinUnlockK (wlGate ())
     found
 
+// Pin the one mapping that an accelerated root shows, or find it again. Returns its
+// window ID, or 0 for another mapping, another size, or a launch that has ended.
+// The desktop is not told: only the vsock worker shows this window.
+let private wlPinImage root sid surface generation w h =
+    let ctl = wlSelect root sid surface generation
+    let mutable id = 0L
+    if not (kIsNull ctl) then
+        spinLockK (wlGate ())
+        if kRd32 root WLB_IMAGES <> 0 && wlAdmits root sid surface generation then
+            if kRd32 root WLB_PIN = wlUnpinned then
+                kWr32 ctl WLB_WIDTH w
+                kWr32 ctl WLB_HEIGHT h
+                kWr32 root WLB_PIN_STREAM sid
+                kWr32 root WLB_PIN_SURFACE (int surface)
+                kWr64 root WLB_PIN_GENERATION generation
+                kWr32 root WLB_PIN wlPinned
+                rtWatchChanged wlWindows
+                kWr64 ctl WLB_ID (rtWatchGeneration wlWindows)
+            if kRd32 ctl WLB_WIDTH = w && kRd32 ctl WLB_HEIGHT = h then id <- kRd64 ctl WLB_ID
+        spinUnlockK (wlGate ())
+    id
+
 let private hvWaylandBridgePublishFrame root (presentation: string) sid (fr: Wayland.CommittedFrame) =
     let dedicated = hvWaylandBridgeStopRing root <> 0
     let scoped = dedicated && kRd32 root WLB_SCOPED <> 0
     // Other surfaces of a dedicated guest keep their protocol session. They
     // just get no window, no pixels and no wake. A scoped launch takes the first
     // toplevel, whatever it calls itself; wlRefuseOthers ends it on a second.
+    // An accelerated launch never shows shared-memory pixels.
     let ctl =
-        if dedicated && not scoped && (fr.AppId.Length = 0 || fr.AppId <> presentation) then kptrNull
+        if dedicated && kRd32 root WLB_IMAGES <> 0 then kptrNull
+        elif dedicated && not scoped && (fr.AppId.Length = 0 || fr.AppId <> presentation) then kptrNull
         else wlSelect root sid fr.SurfaceId fr.Generation
     let w = min fr.Width wlBridgeMaxW
     let h = min fr.Height wlBridgeMaxH
@@ -2672,9 +2742,35 @@ type private HvScopedWindow =
     | Shown of int64 * ProcIdentity // the pinned window ID and its worker
     | Ended // no grant, listener or window comes back
 
+// One VM's private route to its own GPU worker: requests out, images back. Both
+// halves belong to the same process, pinned by its spawn serial. One request is
+// outstanding at a time, and any violation closes the route for good.
+type private HvExportLane =
+    { ExportSend: SendEndpoint
+      ExportReceive: RecvEndpoint
+      ExportPeer: int
+      mutable ExportLast: int // last transaction used
+      mutable ExportRefusals: int
+      mutable ExportTurn: int // round trips since the worker last served input and control
+      mutable ExportOpen: bool }
+
+// The one window of an accelerated appliance, which this worker shows itself. It is
+// separate from HvScopedWindow, which leads to the portal. This never does.
+type private HvImageView =
+    { ImageLane: HvExportLane
+      ImageRoot: KPtr
+      ImageApp: string
+      mutable ImagePort: GpuPort // gpuNoPort once spent
+      mutable ImageSurface: RawSurface.Client option
+      mutable ImageId: int64 // the pinned window, or 0 before there is one
+      mutable ImageBacklog: bool // Wayland input was left unread to serve the rest
+      mutable ShmReported: bool
+      mutable ImagesOver: bool } // final
+
 type private HvVsockService =
     { Store: LinuxCompartments.Store
       WlMarking: HvVsock.Rwl1Marking
+      ImageView: HvImageView option // Some only for an accelerated appliance
       mutable Scoped: HvScopedWindow
       mutable ScopedWindow: GpuPort // gpuNoPort once spent
       // A device reset spares the private grants. True at first for a VM that has
@@ -2735,13 +2831,249 @@ let private hvVsockFlushStreamOut (mux: HvVsock.VsockMux) (svc: HvVsockService) 
                 st.Len <- 0
                 sending <- false
 
-// Whether this VM has either private grant profile: a scoped window, or a virtual
-// GPU with the portal.
+// Whether this VM has either private portal profile: a scoped window, or a virtual
+// GPU with the portal. An accelerated appliance's window leads to no portal.
 let private hvVsockHoldsGrants (spec: HvVsockSpec) : bool =
-    gpuPortAvailable spec.ScopedWindow || spec.Documents.IsSome || spec.PastePort.IsSome
+    spec.Documents.IsSome || spec.PastePort.IsSome ||
+    (gpuPortAvailable spec.ScopedWindow && spec.VirglImages.IsNone)
+
+// Request words: transaction, resource, width, height, fourcc, generation (0 asks for
+// the current one). Reply words: transaction, resource, generation, status.
+let private hvExportRequest = 24
+let private hvExportReply = 16
+let private hvExportRefused = 0
+let private hvExportCurrent = 1
+let private hvExportImage = 2 // the only reply with a buffer attached
+let private hvExportWait = 4000L<ms>
+// Well-formed refusals that a guest may cause before its route closes.
+let private hvExportRefusalLimit = 16
+// Wayland bytes taken at a time from an accelerated guest. A commit costs a round
+// trip to the GPU worker, and input and VM control must be served in between. One
+// frame can still hold many commits, so a guest that exceeds this limit in one read
+// loses its route.
+let private hvImageReadBytes = 1024
+let private hvExportTurnLimit = 64
+
+let private hvPutU32 (value: uint32) =
+    if value > 0x7FFFFFFFu then
+        putd (int (value / 10u))
+        putd (int (value % 10u))
+    else putd (int value)
+
+let private hvExportClose (lane: HvExportLane) : unit =
+    if lane.ExportOpen then
+        lane.ExportOpen <- false
+        endpointCloseSend lane.ExportSend |> ignore
+        // Also drops a late reply with its image.
+        endpointCloseRecv lane.ExportReceive |> ignore
+
+let private hvExportFail (lane: HvExportLane) : unit =
+    if lane.ExportOpen then
+        hvExportClose lane
+        putS "[HV-WAYLAND] err=dmabuf\n"
+
+let private hvExportPaired (lane: HvExportLane) : bool =
+    lane.ExportOpen && endpointReceiverForSend lane.ExportSend = lane.ExportPeer &&
+    endpointSenderForRecv lane.ExportReceive = lane.ExportPeer
+
+// Ready while no request is outstanding only if the peer is gone or sent something
+// unasked. Consumes nothing.
+let private hvExportBroken (lane: HvExportLane) : Event =
+    Choose (ReceiverClosed lane.ExportSend, EndpointReadable lane.ExportReceive)
+
+// One round trip, as struct (generation, image). With wanted = 0 it asks for the
+// resource's generation and returns no image. Otherwise the caller owns the image
+// of exactly that generation and size. Zeros mean refused, or failed for good.
+let private hvExportCall (lane: HvExportLane) (resource: uint32) (w: int) (h: int) (fourcc: uint32) (wanted: uint32)
+        : struct (uint32 * int) =
+    let mutable generation = 0u
+    let mutable image = 0
+    if lane.ExportOpen then
+        let mutable sound = false
+        let message =
+            if resource <> 0u && w > 0 && h > 0 && lane.ExportLast < 2147483647 &&
+               lane.ExportTurn < hvExportTurnLimit && hvExportPaired lane then
+                msgAllocScoped hvExportRequest
+            else 0
+        if message <> 0 then
+            let p = msgPayloadK message
+            let transaction = lane.ExportLast + 1
+            lane.ExportLast <- transaction
+            lane.ExportTurn <- lane.ExportTurn + 1
+            kWr32 p 0<bytes> transaction
+            kWr32 p 4<bytes> (int resource)
+            kWr32 p 8<bytes> w
+            kWr32 p 12<bytes> h
+            kWr32 p 16<bytes> (int fourcc)
+            kWr32 p 20<bytes> (int wanted)
+            if endpointTrySendRecordTo lane.ExportSend lane.ExportPeer p (hvExportRequest * 1<bytes>) = 1 then
+                let length = syncUntil (endpointRecvEvent lane.ExportReceive) (deadlineInMs hvExportWait)
+                if length = hvExportReply && hvExportPaired lane then
+                    let struct (status, grant) = endpointReadRecordBuf lane.ExportReceive p (hvExportReply * 1<bytes>)
+                    let current = uint32 (kRd32 p 8<bytes>)
+                    let answer = kRd32 p 12<bytes>
+                    if status = 1 && kRd32 p 0<bytes> = transaction && uint32 (kRd32 p 4<bytes>) = resource then
+                        if answer = hvExportRefused && current = 0u && grant = 0 then
+                            lane.ExportRefusals <- lane.ExportRefusals + 1
+                            sound <- lane.ExportRefusals < hvExportRefusalLimit
+                        elif answer = hvExportCurrent && wanted = 0u && current <> 0u && grant = 0 then
+                            generation <- current
+                            sound <- true
+                        elif answer = hvExportImage && wanted <> 0u && current = wanted && grant > 0 &&
+                             vgpuImageFits grant w h then
+                            generation <- current
+                            image <- grant
+                            sound <- true
+                    if grant <> 0 && image = 0 then bufRelease grant
+            msgRelease message
+        if not sound then hvExportFail lane
+    struct (generation, image)
+
+// None if the spec has no image route, or one whose halves do not belong to one live
+// process. A refused route and its window port are closed here.
+let private hvImageViewOpen (spec: HvVsockSpec) : HvImageView option =
+    match spec.VirglImages with
+    | None -> None
+    | Some (exports, images) ->
+        bufCapStrict ()
+        let peer = endpointReceiverForSend exports
+        let lane =
+            { ExportSend = exports; ExportReceive = images; ExportPeer = peer
+              ExportLast = 0; ExportRefusals = 0; ExportTurn = 0; ExportOpen = true }
+        if peer > 0 && hvExportPaired lane && gpuPortAvailable spec.ScopedWindow then
+            Some
+                { ImageLane = lane; ImageRoot = spec.WaylandBridge; ImageApp = spec.Presentation
+                  ImagePort = spec.ScopedWindow; ImageSurface = None; ImageId = 0L
+                  ImageBacklog = false; ShmReported = false; ImagesOver = false }
+        else
+            hvExportFail lane
+            gpuClosePort spec.ScopedWindow
+            None
+
+// End the launch: ask for the VM to stop, then close the route and the window, or its
+// unspent port. Each goes once.
+let private hvImageViewClose (view: HvImageView) : unit =
+    if not view.ImagesOver then
+        view.ImagesOver <- true
+        view.ImageBacklog <- false
+        spinLockK (wlGate ())
+        wlEnd view.ImageRoot
+        spinUnlockK (wlGate ())
+        hvExportClose view.ImageLane
+        let port = view.ImagePort
+        view.ImagePort <- gpuNoPort
+        gpuClosePort port
+        match view.ImageSurface with
+        | None -> ()
+        | Some surface ->
+            view.ImageSurface <- None
+            RawSurface.retire surface
+            putS "[WAYLAND-WIN] closed\n"
+
+// The surface of the pinned window. The first call spends the port; there is no second.
+let private hvImageSurface (view: HvImageView) (id: int64) w h : RawSurface.Client option =
+    if id = 0L then None
+    elif view.ImageId <> 0L then (if view.ImageId = id then view.ImageSurface else None)
+    else
+        let port = view.ImagePort
+        view.ImagePort <- gpuNoPort
+        view.ImageId <- id
+        view.ImageSurface <- RawSurface.openClient port w h
+        if view.ImageSurface.IsNone then putS "[WAYLAND-WIN] FAIL openClient\n"
+        view.ImageSurface
+
+// Show one committed image. True for a surface that is not the selected one, without
+// using its image: its client keeps its protocol. For the selected one, true only once
+// the compositor has accepted this very image. Anything else ends the launch.
+// This runs inside a protocol request, so hvVsockCheckImages does the teardown later.
+let private hvImagePresent (view: HvImageView) (sid: int) (surface: uint32) (generation: int64) (appId: string)
+                           (buffer: Wayland.DmaBuffer) : bool =
+    let root = view.ImageRoot
+    let struct (pinned, _, _) = wlPinnedWindow root
+    let selected =
+        spinLockK (wlGate ())
+        let admitted = wlAdmits root sid surface generation
+        spinUnlockK (wlGate ())
+        admitted
+    if appId.Length = 0 || appId <> view.ImageApp || (pinned > 0L && not selected) then true
+    elif view.ImagesOver || pinned < 0L || not selected then false
+    else
+        let w = buffer.Width
+        let h = buffer.Height
+        let mutable accepted = false
+        // Generation 0 would turn the request into a query.
+        if w > 0 && w <= wlBridgeMaxW && h > 0 && h <= wlBridgeMaxH && buffer.Generation <> 0u then
+            let struct (_, image) = hvExportCall view.ImageLane buffer.Resource w h buffer.Fourcc buffer.Generation
+            if image > 0 then
+                let transaction = view.ImageLane.ExportLast
+                match hvImageSurface view (wlPinImage root sid surface generation w h) w h with
+                | None -> ()
+                | Some client ->
+                    // Opening the window takes time, and either side may have gone.
+                    let struct (current, _, _) = wlPinnedWindow root
+                    accepted <- current = view.ImageId && hvExportPaired view.ImageLane &&
+                                vgpuImageFits image w h && RawSurface.presentImage client image
+                bufRelease image
+                if accepted then
+                    putcLineAcquire ()
+                    putS "[WAYLAND-WIN] image accepted seq="; putd transaction
+                    putS " resource="; hvPutU32 buffer.Resource
+                    putS " generation="; hvPutU32 buffer.Generation
+                    putS " size="; putd w; putS "x"; putd h
+                    nl ()
+                    putcLineRelease ()
+        if not accepted then
+            putS "[WAYLAND-WIN] FAIL export\n"
+            hvExportClose view.ImageLane
+            spinLockK (wlGate ())
+            wlEnd root
+            spinUnlockK (wlGate ())
+        accepted
+
+let private hvImageBackend (view: HvImageView) (sid: int) : Wayland.DmaBackend =
+    let query resource w h fourcc =
+        let struct (generation, _) = hvExportCall view.ImageLane resource w h fourcc 0u
+        generation
+    { Query = query; Present = hvImagePresent view sid }
+
+// At most one input word per turn of the worker's loop, which also delivers at least
+// one per turn. A closed or lost window ends the launch, whatever input is queued.
+let private hvImagePoll (svc: HvVsockService) : unit =
+    match svc.ImageView with
+    | Some view when not view.ImagesOver ->
+        match view.ImageSurface with
+        | None -> ()
+        | Some surface ->
+            let input = RawSurface.tryPoll surface
+            match input.Scalar with
+            | 0 -> ()
+            | -1 -> hvWaylandBridgePushInput view.ImageId 0x06000000
+            | word -> hvWaylandBridgePushInput view.ImageId word
+    | _ -> ()
+
+let private hvImageBeginTurn (svc: HvVsockService) : unit =
+    match svc.ImageView with
+    | Some view -> view.ImageLane.ExportTurn <- 0
+    | None -> ()
+
+let private hvImageTurnUsed (svc: HvVsockService) : bool =
+    match svc.ImageView with
+    | Some view -> view.ImageLane.ExportTurn > 0
+    | None -> false
+
+let private hvImageSetBacklog (svc: HvVsockService) (left: bool) : unit =
+    match svc.ImageView with
+    | Some view -> view.ImageBacklog <- left && not view.ImagesOver
+    | None -> ()
+
+let private hvImageBacklogged (svc: HvVsockService) : bool =
+    match svc.ImageView with
+    | Some view -> view.ImageBacklog
+    | None -> false
 
 let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
     wlBind spec
+    let images = hvImageViewOpen spec
     let store = LinuxCompartments.createStore ()
     LinuxCompartments.seedDefaultCompartments store
     // Both conversions consume the moved grant. A refused one leaves no route.
@@ -2764,12 +3096,15 @@ let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
     for i = 0 to HvVsock.maxStreams - 1 do
         outBufs.[i] <- { Buf = Array.zeroCreate<byte> 0; Off = 0; Len = 0 }
     let compId = if spec.CompartmentId.Length > 0 then spec.CompartmentId else LinuxCompartments.SystemLinuxId
-    Some
+    if spec.VirglImages.IsSome && images.IsNone then None
+    else
+      Some
         { Store = store
           WlMarking = spec.Marking
-          Scoped = (if gpuPortAvailable spec.ScopedWindow then AwaitingWindow else NotScoped)
-          ScopedWindow = spec.ScopedWindow
-          KeepGrants = hvVsockHoldsGrants spec
+          ImageView = images
+          Scoped = (if gpuPortAvailable spec.ScopedWindow && images.IsNone then AwaitingWindow else NotScoped)
+          ScopedWindow = (if images.IsNone then spec.ScopedWindow else gpuNoPort)
+          KeepGrants = (hvVsockHoldsGrants spec || images.IsSome)
           Presentation = spec.Presentation
           Waylands = waylands
           WaylandBridge = spec.WaylandBridge
@@ -2815,7 +3150,10 @@ let private hvVsockEnsureWaylandStream (svc: HvVsockService) (sid: int) : HvWayl
             putS " commits="; putd ev.SurfaceCommits
             nl ()
             putcLineRelease ()
-        let srv = HvWayland.createServer rwl1
+        let srv =
+            match svc.ImageView with
+            | Some view -> HvWayland.createDmaServer rwl1 (hvImageBackend view sid)
+            | None -> HvWayland.createServer rwl1
         // No host resize has been requested yet. Let the client choose its
         // initial geometry instead of resizing every X11 window on map.
         srv.Protocol.DefaultWidth <- 0
@@ -2963,7 +3301,13 @@ let private hvVsockFeedWayland (mux: HvVsock.VsockMux) (svc: HvVsockService) (si
         for ci = 0 to commits.Length - 1 do
             let cf = commits.[ci]
             // A commit from before a remap in this same read is already stale.
-            if hvVsockIsWlToplevel session.Protocol cf.SurfaceId cf.Generation then
+            match svc.ImageView with
+            | Some view ->
+                // Only shared memory is queued here. It is never shown instead of an image.
+                if cf.AppId.Length > 0 && cf.AppId = view.ImageApp && not view.ShmReported then
+                    view.ShmReported <- true
+                    putS "[HV-WAYLAND] err=shm refused\n"
+            | None when hvVsockIsWlToplevel session.Protocol cf.SurfaceId cf.Generation ->
                 putcLineAcquire ()
                 putS "[HV-WAYLAND] commit surf="; putd (int cf.SurfaceId)
                 putS " sid="; putd sid
@@ -2972,6 +3316,7 @@ let private hvVsockFeedWayland (mux: HvVsock.VsockMux) (svc: HvVsockService) (si
                 nl ()
                 putcLineRelease ()
                 hvWaylandBridgePublishFrame svc.WaylandBridge svc.Presentation sid cf
+            | None -> ()
         wlRefuseOthers svc.WaylandBridge sid session.Protocol
         hvVsockFlushWaylandOut mux svc session sid
         true
@@ -3099,6 +3444,45 @@ let private hvVsockEndScoped (mux: HvVsock.VsockMux) (svc: HvVsockService) : uni
         hvVsockResetService svc
         HvVsock.resetAll mux
 
+// The same for an accelerated appliance. Does nothing for any other launch.
+let private hvVsockEndImages (mux: HvVsock.VsockMux) (svc: HvVsockService) : unit =
+    match svc.ImageView with
+    | Some view when not view.ImagesOver ->
+        hvImageViewClose view
+        hvVsockResetService svc
+        HvVsock.resetAll mux
+    | _ -> ()
+
+// False once an accelerated launch is over; always true for any other. The loss of its
+// pinned mapping, its window or its GPU worker ends it, also while it is idle.
+let private hvVsockCheckImages (mux: HvVsock.VsockMux) (svc: HvVsockService) : bool =
+    match svc.ImageView with
+    | None -> true
+    | Some view when view.ImagesOver -> false
+    | Some view ->
+        let struct (current, _, _) = wlPinnedWindow view.ImageRoot
+        if current = view.ImageId && hvExportPaired view.ImageLane &&
+           trySync (hvExportBroken view.ImageLane) = NOT_READY then true
+        else
+            hvVsockEndImages mux svc
+            false
+
+// Wakes the vsock worker, with the word for a work batch, for input or a loss. The
+// epoch is read before the check, so a change after the check still wakes.
+let private hvVsockImageWatch (mux: HvVsock.VsockMux) (svc: HvVsockService) : Event =
+    let windows = rtWatchGeneration wlWindows
+    if not (hvVsockCheckImages mux svc) then Never
+    else
+        match svc.ImageView with
+        | None -> Never
+        | Some view ->
+            let input =
+                match view.ImageSurface with
+                | Some surface -> RawSurface.inputReady surface
+                | None -> Never
+            let lost = Choose (hvExportBroken view.ImageLane, WatchChanged (rtWatchSet wlWindows, windows))
+            Wrap (Choose (lost, input), fun _ -> 0)
+
 // Bring a scoped launch up to date with its window. The first one spends the
 // graphics port, and only then can the guest reach the portal. False once the
 // launch is over; always true for any other launch.
@@ -3178,20 +3562,22 @@ let private hvVsockApplyListenPorts (mux: HvVsock.VsockMux) (ports: uint32[]) =
         HvVsock.listenPort mux ports.[i] |> ignore
 
 // A scoped guest finds only the Wayland port at first; hvVsockCheckScoped opens
-// the portal behind its window.
+// the portal behind its window. A launch that is over finds nothing.
 let private hvVsockListen (mux: HvVsock.VsockMux) (svc: HvVsockService) (ports: uint32[]) =
+    let over = match svc.ImageView with Some view -> view.ImagesOver | None -> false
     match svc.Scoped with
-    | NotScoped -> hvVsockApplyListenPorts mux ports
+    | NotScoped -> if not over then hvVsockApplyListenPorts mux ports
     | AwaitingWindow -> hvVsockApplyListenPorts mux [| HvVsock.VSOCK_PORT_WAYLAND |]
     | Shown _ | Ended -> ()
 
 // The guest reset its device. Linux does so several times while probing, before it
 // sets up a queue, and that must not cost a VM its private grants. Any later reset
-// drops them all: a scoped launch ends, and any other guest gets its listeners back
-// without them.
+// drops them all: a scoped or accelerated launch ends, and any other guest gets its
+// listeners back without them.
 let private hvVsockResetDevice (mux: HvVsock.VsockMux) (svc: HvVsockService) (ports: uint32[]) =
     if not svc.KeepGrants then
         match svc.Scoped with
+        | NotScoped when svc.ImageView.IsSome -> hvVsockEndImages mux svc
         | NotScoped -> hvVsockResetService svc
         | _ -> hvVsockEndScoped mux svc
     HvVsock.resetAll mux
@@ -3208,17 +3594,19 @@ let private hvVsockSetupQueue (svc: HvVsockService) (page: KPtr) (m: int) : int 
     msgRelease m
     q
 
-// End a scoped launch whose window's stream closed, even halfway. Other Wayland
-// streams of the guest may come and go.
+// End a scoped or accelerated launch whose window's stream closed, even halfway.
+// Other Wayland streams of the guest may come and go.
 let private hvVsockCheckWayland (mux: HvVsock.VsockMux) (svc: HvVsockService) (sid: int) : unit =
     match svc.Scoped with
-    | NotScoped | Ended -> ()
+    | NotScoped when svc.ImageView.IsNone -> ()
+    | Ended -> ()
     | _ ->
         if svc.Waylands.[sid].IsSome &&
            (HvVsock.streamState mux sid <> HvVsock.Connected ||
             HvVsock.streamHostPort mux sid <> HvVsock.VSOCK_PORT_WAYLAND) then
             hvVsockResetWaylandStream svc sid
             hvVsockCheckScoped mux svc |> ignore
+            hvVsockCheckImages mux svc |> ignore
 
 // Take one guest packet. A later packet of its batch may reconnect in the same mux
 // slot, so end a lost stream now. A rejected packet does not say which stream it
@@ -3305,7 +3693,8 @@ let private hvVsockPumpBridge (mux: HvVsock.VsockMux) (svc: HvVsockService) : un
                     putcLineRelease ()
 
 let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (rxBuf: byte[]) : unit =
-    let scoped = match svc.Scoped with NotScoped -> false | _ -> true
+    let scoped = match svc.Scoped with NotScoped -> svc.ImageView.IsSome | _ -> true
+    hvImageSetBacklog svc false
     for sid = 0 to HvVsock.maxStreams - 1 do
         hvVsockCheckPortal mux svc sid
         match HvVsock.streamState mux sid with
@@ -3329,16 +3718,22 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
                     svc.SystemLinuxStream <- sid
             hvVsockFlushStreamOut mux svc sid
             let mutable draining = true
+            let most = if svc.ImageView.IsSome then min hvImageReadBytes rxBuf.Length else rxBuf.Length
             while draining do
-                let got = HvVsock.hostRecv mux sid rxBuf 0 rxBuf.Length
+                let got = HvVsock.hostRecv mux sid rxBuf 0 most
                 if got <= 0 then
                     draining <- false
                 elif port = HvVsock.VSOCK_PORT_WAYLAND then
                     // What a half-closed stream left behind may not open a scoped
                     // window. Ending the launch closes sid, so draining stops.
                     if not scoped || HvVsock.streamState mux sid = HvVsock.Connected then
+                        hvImageBeginTurn svc
                         draining <- hvVsockFeedWayland mux svc sid rxBuf got
                         hvVsockCheckScoped mux svc |> ignore
+                        if hvVsockCheckImages mux svc && hvImageTurnUsed svc then
+                            // Serve input and VM control before the rest of this stream.
+                            hvImageSetBacklog svc true
+                            draining <- false
                 elif port = HvVsock.VSOCK_PORT_PORTAL then
                     // Bytes left by a half-closed stream are discarded: feeding
                     // them would open its slot again.
@@ -3406,6 +3801,7 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
 let private hvVsockFlushRx (rxq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (svc: HvVsockService) (scratch: byte[]) =
     // The window may have closed since a portal reply was queued.
     hvVsockCheckScoped mux svc |> ignore
+    hvVsockCheckImages mux svc |> ignore
     let full = HvVsock.txQueueCount mux = HvVsock.maxTxQueue
     let mutable used = false
     let mutable go = true
@@ -3432,16 +3828,28 @@ let private hvVsockFlushRx (rxq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (s
         for sid = 0 to HvVsock.maxStreams - 1 do hvVsockFlushStreamOut mux svc sid
     used
 
-// A dedicated bridge serves either a scoped window or an appliance's filter, never
-// both. Either one without that bridge, or the reverse, is a composition error.
+// A dedicated bridge serves either a scoped window or an appliance's filter. Only an
+// accelerated appliance has both. Either one without that bridge, or the reverse, is
+// a composition error.
 let private hvVsockBridgeMatches (spec: HvVsockSpec) : bool =
     let dedicated = hvWaylandBridgeStopRing spec.WaylandBridge <> 0
     let scoped = gpuPortAvailable spec.ScopedWindow
     let appliance = spec.Presentation.Length <> 0
-    not (scoped && appliance) && dedicated = (scoped || appliance)
+    if spec.VirglImages.IsSome then
+        // An accelerated appliance has both, and nothing that leads to a portal.
+        scoped && appliance && dedicated && wlPublished spec.WaylandBridge &&
+        spec.SystemLinuxBridge = kptrNull && spec.Documents.IsNone && spec.PastePort.IsNone &&
+        spec.ListenPorts.Length = 1 && spec.ListenPorts.[0] = HvVsock.VSOCK_PORT_WAYLAND
+    else not (scoped && appliance) && dedicated = (scoped || appliance)
 
 let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpec) =
     if spec.GuestCid <= HvVsock.VSOCK_CID_HOST || not (hvVsockBridgeMatches spec) then
+        match spec.VirglImages with
+        | None -> ()
+        | Some (exports, images) ->
+            endpointCloseSend exports |> ignore
+            endpointCloseRecv images |> ignore
+            gpuClosePort spec.ScopedWindow
         vioBackendSend vmmRing slot VIO_CODE_FAILED
     else
         match hvVsockCreateService spec with
@@ -3451,6 +3859,7 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
             let page = pageAllocK ()
             if kIsNull page then
                 LinuxPortal.reset svc.Portals
+                Option.iter hvImageViewClose svc.ImageView
                 vioBackendSend vmmRing slot VIO_CODE_FAILED
             else
                 kZero page 4096<bytes>
@@ -3475,10 +3884,18 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                 vioBackendSend vmmRing slot VIO_CODE_READY
                 while running do
                     // Also while paused: a lost window ends the launch at once.
-                    let watch = hvVsockScopedWatch mux svc
-                    let busy = paused = 0 && (txPending || (rxPending && HvVsock.txQueueCount mux > 0))
+                    // The window's input is polled on every turn, however busy.
+                    hvImagePoll svc
+                    let images = svc.ImageView.IsSome
+                    let watch = if images then hvVsockImageWatch mux svc else hvVsockScopedWatch mux svc
+                    let busy =
+                        paused = 0 &&
+                        (txPending || hvImageBacklogged svc || (rxPending && HvVsock.txQueueCount mux > 0))
                     let ready = if paused <> 0 then cmdOnly elif busy then work else command
-                    let waitEvt = match svc.Scoped with NotScoped -> ready | _ -> Choose (ready, watch)
+                    let waitEvt =
+                        match svc.Scoped with
+                        | NotScoped when not images -> ready
+                        | _ -> Choose (ready, watch)
                     let x = syncUntil waitEvt deadlineNever
                     let m = hvRingUnpack x
                     if m <> 0 then
@@ -3548,6 +3965,7 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                         vioBackendQueuesUsed vmmRing slot used
                         yield_ ()
                 hvVsockEndScoped mux svc
+                hvVsockEndImages mux svc
                 hvVsockResetService svc
                 HvVsock.resetAll mux
                 pageFreeK page
@@ -3673,8 +4091,12 @@ let private hvVsockMoveGrants (worker: ProcIdentity) (spec: HvVsockSpec) : HvVso
     let window =
         if not (gpuPortAvailable spec.ScopedWindow) then gpuNoPort
         else
-            // Still transferable: the worker binds it to the window it opens.
-            let moved = gpuMovePort spec.ScopedWindow worker
+            // An accelerated Android window ends here: the vsock worker drives it
+            // directly with RawSurface. The exchange case stays transferable, since
+            // the worker passes the window onward.
+            let moved =
+                if spec.VirglImages.IsSome then gpuBindPort spec.ScopedWindow worker
+                else gpuMovePort spec.ScopedWindow worker
             if not (gpuPortAvailable moved) then ok <- false
             moved
     let documents =
@@ -3696,15 +4118,31 @@ let private hvVsockMoveGrants (worker: ProcIdentity) (spec: HvVsockSpec) : HvVso
                 None
             else Some (WireIpc.pair<unit> movedTx movedRx)
         | _ -> None
-    if ok then Some { spec with ScopedWindow = window; Documents = documents; PastePort = paste } else None
+    let virgl =
+        match spec.VirglImages with
+        | Some (exports, images) when ok ->
+            let movedTx = endpointMoveSend exports worker false
+            let movedRx = endpointMoveRecv images worker false
+            if movedTx = 0L<sendendpoint> || movedRx = 0L<recvendpoint> then
+                ok <- false
+                None
+            else Some (movedTx, movedRx)
+        | _ -> None
+    if ok then Some { spec with ScopedWindow = window; Documents = documents; PastePort = paste; VirglImages = virgl }
+    else None
 
-// Grants never reach System Linux or an Android appliance, and come only in two
-// exact shapes. hvVsockBootAllowed checks the launch that carries them.
+// Grants never reach System Linux, and come only in three exact shapes. An Android
+// appliance may have just the accelerated one: its window and image route, with no
+// portal. hvVsockBootAllowed checks the launch that carries them.
 let private hvVsockGrantsAllowed (spec: HvVsockSpec) : bool =
     let ports = spec.ListenPorts
     let scoped = gpuPortAvailable spec.ScopedWindow
     let dedicated = hvWaylandBridgeStopRing spec.WaylandBridge <> 0
-    if not (hvVsockHoldsGrants spec) then true
+    if spec.VirglImages.IsSome then
+        scoped && dedicated && spec.SystemLinuxBridge = kptrNull && spec.Presentation.Length <> 0 &&
+        spec.Documents.IsNone && spec.PastePort.IsNone &&
+        ports.Length = 1 && ports.[0] = HvVsock.VSOCK_PORT_WAYLAND
+    elif not (hvVsockHoldsGrants spec) then true
     elif spec.SystemLinuxBridge <> kptrNull || spec.Presentation.Length <> 0 ||
          kIsNull spec.WaylandBridge || spec.Documents.IsNone then false
     elif scoped then
@@ -3719,15 +4157,25 @@ let private hvVsockGrantsAllowed (spec: HvVsockSpec) : bool =
 // supervisor can stop it. Keep this in line with LinuxExchange.route: the display is
 // either the scoped window or a virtual GPU, and only a guest with a GPU may run the
 // clipboard agent, along with X11 and instead of the portal's paste lane.
+// An accelerated appliance is separate: it and its image route require each other.
 let private hvVsockBootAllowed (boot: HvBootInput) controlled (spec: HvVsockSpec) : bool =
     let scoped = gpuPortAvailable spec.ScopedWindow
-    not (hvVsockHoldsGrants spec) ||
-    (controlled && boot.ComponentExchange && boot.LinuxKind = ComponentLinux &&
-     boot.ComponentId.Length <> 0 && spec.CompartmentId = boot.ComponentId &&
-     not boot.HomeAppliance && boot.PresentationId.Length = 0 && boot.Managed = 0 &&
-     boot.LinuxSession && hvLinuxTransport boot && boot.MaxBoots = 1 && boot.Repeats = 1 &&
-     boot.LinuxX11 = boot.Agent && boot.Agent = spec.PastePort.IsNone &&
-     (if scoped then boot.GpuMode = 0 && not boot.Agent else boot.GpuMode > 0))
+    if boot.Virgl || spec.VirglImages.IsSome then
+        controlled && boot.Virgl && boot.VirglWorker.IsSome && spec.VirglImages.IsSome && scoped &&
+        boot.HomeAppliance && not boot.ComponentExchange && boot.LinuxKind = ComponentLinux &&
+        boot.ComponentId.Length <> 0 && spec.CompartmentId = boot.ComponentId &&
+        boot.PresentationId.Length <> 0 && spec.Presentation = boot.PresentationId &&
+        spec.Documents.IsNone && spec.PastePort.IsNone && boot.Managed = 0 &&
+        boot.LinuxSession && hvLinuxTransport boot && boot.MaxBoots = 1 && boot.Repeats = 1 &&
+        not boot.LinuxX11 && not boot.Agent && boot.GpuMode = 0 && boot.FbMode = 0 && boot.Sound = 0
+    else
+        not (hvVsockHoldsGrants spec) ||
+        (controlled && boot.ComponentExchange && boot.LinuxKind = ComponentLinux &&
+         boot.ComponentId.Length <> 0 && spec.CompartmentId = boot.ComponentId &&
+         not boot.HomeAppliance && boot.PresentationId.Length = 0 && boot.Managed = 0 &&
+         boot.LinuxSession && hvLinuxTransport boot && boot.MaxBoots = 1 && boot.Repeats = 1 &&
+         boot.LinuxX11 = boot.Agent && boot.Agent = spec.PastePort.IsNone &&
+         (if scoped then boot.GpuMode = 0 && not boot.Agent else boot.GpuMode > 0))
 
 let private vmAddVsock (vm: KPtr) (spec: HvVsockSpec) =
     let wire (worker: ProcIdentity) : HvVsockSpec option =
@@ -4774,6 +5222,7 @@ let private vmProbeDma (down: RecvEndpoint, up: SendEndpoint, kind: int) =
                 kWr64 m 24<bytes> 0x3FFFFCL
                 kWr64 m 32<bytes> 0x5FFFFCL
                 hvGuestDmaWriteView m 40<bytes> peer
+                kWr64 m 48<bytes> 0L // no negotiated features
                 bqSetup page setup
                 let foreignSetup = bqReady page <> 0
                 hvGuestDmaWriteView m 40<bytes> view
@@ -5651,11 +6100,12 @@ let private vmServiceControl (control: VmControl) lifeInput (vm: KPtr) =
     if control.Abandoned then kWr64 vm (VM_STATE * 1<bytes>) 1L
     deadlineNever
 
-// mode: 1 = test guest, 2 = Linux
-let hvVmmProcEx (boot: HvBootInput) (placement: int array) (disk: HvDiskPort option) (record: int)
+// mode: 1 = test guest, 2 = Linux. virgl is the GPU grant of an accelerated
+// launch, which hvVmmProcEx has already admitted.
+let private vmRunGuest (boot: HvBootInput) (placement: int array) (disk: HvDiskPort option) (record: int)
                 (network: NdPort) (graphics: GpuPort) (display: HvFbDisplay option) (edu: EduGrant option)
                 (sound: HvSoundPort option) (control: VmControl option) (agent: (HvAgentGrant * VmServer option) option)
-                (vsock: HvVsockSpec option) (fs: HvFsSpec option) =
+                (vsock: HvVsockSpec option) (fs: HvFsSpec option) (virgl: HvGpu.WorkerPort option) : bool =
     let mode = boot.Mode
     let ncpu = boot.CpuCount
     let maxBoots = boot.MaxBoots
@@ -5726,7 +6176,11 @@ let hvVmmProcEx (boot: HvBootInput) (placement: int array) (disk: HvDiskPort opt
             let testDevices = mode = 1 && hvHasTestPayload boot.Media
             if not ready then putS "[HV] vCPU procs failed to start\n"
             elif (mode = 1 && (not testDevices || vmAddDevices vm disk network true None)) ||
-                 (mode = 2 && vmAddDevices vm disk network (not boot.HomeAppliance) agent &&
+                 (mode = 2 &&
+                  (match virgl with
+                   // The render test has no disk, and then no other device either.
+                   | Some grant -> vmAddVirglGpu vm grant && (Option.isNone disk || vmAddDevices vm disk network false None)
+                   | None -> vmAddDevices vm disk network (not boot.HomeAppliance) agent) &&
                   (not desktop || vmAddDesktop vm graphics width height boot.PciProfile) &&
                   (not boot.Viommu || vmAddViommu vm) &&
                   (match sound with Some port -> vmAddSound vm port | None -> true) &&
@@ -5841,5 +6295,66 @@ let hvVmmProcEx (boot: HvBootInput) (placement: int array) (disk: HvDiskPort opt
                 putS (if reclaimed then " OK\n" else " LEAK\n")
                 ready && reclaimed
     else false
+
+// The grants that may accompany an accelerated boot. hvVirglAdmits checks the boot
+// itself. Without a disk it is a render test, which shows nothing. With one it is an
+// appliance, whose one window arrives as a graphics-only port.
+let private vmVirglGrantsAllowed (boot: HvBootInput) (disk: HvDiskPort option) (network: NdPort) (graphics: GpuPort)
+                (display: HvFbDisplay option) (edu: EduGrant option) (sound: HvSoundPort option)
+                (control: VmControl option) (agent: (HvAgentGrant * VmServer option) option)
+                (vsock: HvVsockSpec option) (fs: HvFsSpec option) : bool =
+    Option.isSome control && not (ndPortValid network) && not (gpuPortAvailable graphics) &&
+    Option.isNone display && Option.isNone edu && Option.isNone sound && Option.isNone agent && Option.isNone fs &&
+    (match vsock with
+     | None -> Option.isNone disk && boot.PresentationId.Length = 0
+     | Some spec ->
+        let struct (_, paste) = gpuSplitPaste spec.ScopedWindow
+        Option.isSome disk && gpuPortAvailable spec.ScopedWindow && Option.isNone paste && spec.VirglImages.IsNone)
+
+let private vmVirglRefused () : bool =
+    putS "[HV] accelerated launch refused\n"
+    false
+
+/// Run one guest until it stops, and tear it down. An accelerated boot consumes its
+/// worker port and its window, whether or not the guest starts.
+let hvVmmProcEx (boot: HvBootInput) (placement: int array) (disk: HvDiskPort option) (record: int)
+                (network: NdPort) (graphics: GpuPort) (display: HvFbDisplay option) (edu: EduGrant option)
+                (sound: HvSoundPort option) (control: VmControl option) (agent: (HvAgentGrant * VmServer option) option)
+                (vsock: HvVsockSpec option) (fs: HvFsSpec option) =
+    let run (bridge: HvVsockSpec option) (virgl: HvGpu.WorkerPort option) : bool =
+        vmRunGuest boot placement disk record network graphics display edu sound control agent bridge fs virgl
+    if not boot.Virgl && Option.isNone boot.VirglWorker then run vsock None
+    else
+        let allowed =
+            hvVirglAdmits boot &&
+            vmVirglGrantsAllowed boot disk network graphics display edu sound control agent vsock fs
+        let ok =
+            match boot.VirglWorker, vsock with
+            | Some worker, None when allowed ->
+                let grant: HvGpu.WorkerPort =
+                    { Worker = worker; Exports = 0L<recvendpoint>; Images = 0L<sendendpoint> }
+                run None (Some grant)
+            | Some worker, Some spec when allowed ->
+                // One private pair per VM, held by nothing but its GPU and vsock workers.
+                let struct (exportCtl, exportTx, exportRx) = endpointCreate 16
+                let struct (imageCtl, imageTx, imageRx) = endpointCreate 16
+                let linked = { spec with VirglImages = Some (exportTx, imageRx) }
+                let result =
+                    if int64 exportCtl = 0L || int64 imageCtl = 0L ||
+                       not (hvVsockGrantsAllowed linked && hvVsockBootAllowed boot true linked) then vmVirglRefused ()
+                    else
+                        let grant: HvGpu.WorkerPort = { Worker = worker; Exports = exportRx; Images = imageTx }
+                        run (Some linked) (Some grant)
+                // Teardown is over. This also ends a pair that only one worker received.
+                if int64 exportCtl <> 0L then endpointRevoke exportCtl |> ignore
+                if int64 imageCtl <> 0L then endpointRevoke imageCtl |> ignore
+                result
+            | _ -> vmVirglRefused ()
+        // Neither does anything to a port that has moved to a device worker.
+        hvCloseVirgl boot
+        match vsock with
+        | Some spec -> gpuClosePort spec.ScopedWindow
+        | None -> ()
+        ok
 
 

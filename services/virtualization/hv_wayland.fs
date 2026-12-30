@@ -33,13 +33,23 @@ let drainOutFrames (session: Session) : byte[][] =
     out.Count <- 0
     frames
 
-let createServer (rwl1: HvVsock.Rwl1Session) : Session =
+let private createSession (rwl1: HvVsock.Rwl1Session) (dma: Wayland.DmaBackend option) : Session =
     let out = { Frames = Array.zeroCreate<byte[] option> maxOutFrames; Count = 0 }
+    let borrowPool = fun (poolId: uint32) -> HvVsock.rwl1BorrowPoolBytes rwl1 poolId
+    let trySendEvent = fun (bytes: byte[]) -> enqueue out bytes
     let protocol =
-        Wayland.createServer
-            (fun poolId -> HvVsock.rwl1BorrowPoolBytes rwl1 poolId)
-            (fun bytes -> enqueue out bytes)
+        match dma with
+        | None -> Wayland.createServer borrowPool trySendEvent
+        | Some backend -> Wayland.createDmaServer backend borrowPool trySendEvent
     { Rwl1 = rwl1; Protocol = protocol; Out = out }
+
+let createServer (rwl1: HvVsock.Rwl1Session) : Session =
+    createSession rwl1 None
+
+// Also offers zwp_linux_dmabuf_v1. The host picks the streams that get this;
+// nothing a guest sends can turn it on. SHM works as in createServer.
+let createDmaServer (rwl1: HvVsock.Rwl1Session) (backend: Wayland.DmaBackend) : Session =
+    createSession rwl1 (Some backend)
 
 let createDefaultServer (marking: HvVsock.Rwl1Marking) : Session =
     let rwl1 =

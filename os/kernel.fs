@@ -1207,8 +1207,12 @@ let graphics =
             | _ -> Presentation.Grant.Window
     // The NT client and the Win32 pair start this worker for their own lanes.
     // Do not run a second one beside it: their desktop is composed on the CPU.
+    // Likewise a VirGL Home appliance, whose private worker uses this image.
+    let applianceWorker =
+        homeLinux && (match hvInput with Some boot -> boot.HomeAppliance && boot.Virgl | None -> false)
     let guestWorker =
-        ntClientEnabled || (winProbe && fwcfgFind "opt/fsc/win-left" = 0 && fwcfgFind "opt/fsc/win-right" = 0)
+        ntClientEnabled || applianceWorker ||
+        (winProbe && fwcfgFind "opt/fsc/win-left" = 0 && fwcfgFind "opt/fsc/win-right" = 0)
     // Called by gpuStart in this process, before it wires the GPU process.
     let startWorker (count: int) : Render.Port[] =
         if guestWorker then [||]

@@ -55,6 +55,9 @@ let kRdPtr p off : KPtr = int (kRd64 p off)
 let kWrPtr p off (value: KPtr) = kWr64 p off (int64 value)
 let kCopy (dst: KPtr) (src: KPtr) (n: int<bytes>) = System.Array.Copy(memory, src, memory, dst, int n)
 let kZero (p: KPtr) (n: int<bytes>) = System.Array.Clear(memory, p, int n)
+type Event =
+    | Never
+    | WatchChanged of KPtr * int64
 type MmioBase = int64
 let mmioOf (a: int64) : MmioBase = a
 let deadlineNever = System.Int64.MaxValue
@@ -176,6 +179,13 @@ let vgpuLock () =
 let vgpuUnlock () =
     check locked "driver lock not held"
     locked <- false
+// Every wake: the watch and the generation that its waiters will find there.
+let wakes = ResizeArray<struct (KPtr * int64)>()
+let mutable onWake : unit -> unit = ignore
+let rtWatchWake (row: KPtr) =
+    check locked "woke observers without the driver lock"
+    wakes.Add(struct (row, kRd64 row 8<bytes>))
+    onWake ()
 FS
     cut_until "$host" '^let vgpuIsVirglReady ' '^let private vgpuPublish '
     cat <<'FS'
@@ -273,8 +283,11 @@ FS
     cut_until "$host" '^let private vgpu3dTransferBox ' '^let vgpuImageFits ' |
         sed '/^let private vgpuExportHeld /,/^$/d; s/^\( *\)let mutable createdCount = 0$/\1createdCount <- 0/'
     cat <<'FS'
+check (vgpuImageRevocations () = Never) "an event without an image table"
 vgpuCmdBuf <- 4096
-check (vgpuCmdBuf + int vgpuCmdBufPages * 4096 <= bufAddrPtr 0) "command buffer outgrew host storage"
+check (vgpuExportWatch () = vgpuExportTable () + 16 && vgpuExportWatch () + int vgpuExportWatchMax = vgpuExportRec 0)
+      "the watch overlaps the counters or the first record"
+check(vgpuCmdBuf + int vgpuCmdBufPages * 4096 <= bufAddrPtr 0) "command buffer outgrew host storage"
 vgpuEntry <- 1L
 vgpuControlLive <- true
 vgpuVirgl <- true
@@ -405,6 +418,80 @@ check (export root > 0) "export after the holder let go"
 check (not (live.Contains rootDevice)) "released image kept its texture"
 vgpuDropImages gpuSeam
 check (live.Count = 0) "images leaked device resources"
+
+// Observers hear of redeemed images that are revoked, once for each drop, and of nothing else.
+let testRevocations () =
+    let row = vgpuExportWatch ()
+    let generation () =
+        match vgpuImageRevocations () with
+        | WatchChanged (watch, seen) when watch = row -> seen
+        | other -> failwithf "unexpected revocation event %A" other
+    let quiet msg action =
+        let count = wakes.Count
+        let before = vgpuImageRevocations ()
+        let result : int = action ()
+        check (wakes.Count = count && vgpuImageRevocations () = before) (msg + ": announced a revocation")
+        result
+    let quietly msg action = quiet msg (fun () -> action (); 0) |> ignore
+    let redeem msg cap =
+        let image = quiet msg (fun () -> gpuTakeImage (export cap))
+        check (image > 0 && imageOf image = drawn) (msg + ": no image")
+        struct (image, drawn)
+    let owner, sibling, ticketOnly = openSession (), openSession (), openSession ()
+    let struct (siblingImage, siblingDevice) = redeem "sibling's image" sibling
+    let struct (oldImage, oldDevice) = redeem "first image" owner
+
+    // A normal replacement: a newer image, then the last reference to the old one goes.
+    let struct (image, _) = redeem "replacement" owner
+    check (imageOf oldImage = oldDevice) "a newer image revoked the old one"
+    quietly "last reference" (fun () ->
+        buffers.Remove oldImage |> ignore
+        check (export owner > 0) "export after a replacement")
+    check (not (live.Contains oldDevice)) "a replaced image kept its texture"
+    let pendingDevice = drawn
+
+    // Tickets end by a newer export, by a drop and by cancellation.
+    quietly "replaced ticket" (fun () -> check (export owner > 0) "second export")
+    check (not (live.Contains pendingDevice)) "a replaced ticket kept its texture"
+    check (quiet "ticket" (fun () -> export ticketOnly) > 0) "export of a ticket"
+    let ticketDevice = drawn
+    quietly "dropped ticket" (fun () -> drop ticketOnly)
+    check (not (live.Contains ticketDevice)) "a dropped ticket kept its texture"
+    let seam = renderTableCreate 1
+    let surface : RenderUser3dResource =
+        { ClientResId = 1; Target = RENDER_TARGET_TEX2D; Format = RENDER_FMT_BGRA8_UNORM; Bind = RENDER_BIND_RENDER_TARGET
+          Width = 4; Height = 4; ByteSize = 64; UploadOffset = 0; UploadBytes = 0 }
+    let ticket = quiet "direct export" (fun () -> vgpuSubmitImageFor seam [| surface |] draw 0 0)
+    let cancelled = drawn
+    check (ticket > 0 && live.Contains cancelled) "direct export"
+    quietly "cancelled ticket" (fun () -> vgpuCancelImageFor seam ticket)
+    check (not (live.Contains cancelled)) "a cancelled ticket kept its texture"
+    quietly "drop without images" (fun () -> vgpuDropImages seam)
+
+    // Two live images and a ticket make one wake, when no image can be used any more.
+    let struct (second, _) = redeem "second image" owner
+    check (export owner > 0) "ticket beside live images"
+    let revokes msg cap images =
+        let before = vgpuImageRevocations ()
+        let expected = generation () + 1L
+        let count = wakes.Count
+        onWake <- fun () -> for buf in images do check (imageOf buf = 0) (msg + ": woke observers of a live image")
+        drop cap
+        onWake <- ignore
+        check (wakes.Count = count + 1) (sprintf "%s: %d wakes, not one" msg (wakes.Count - count))
+        check (wakes.[count] = struct (row, expected)) (msg + ": wrong watch or generation")
+        check (before = WatchChanged (row, expected - 1L) && vgpuImageRevocations () = WatchChanged (row, expected))
+              (msg + ": the event did not change")
+        for buf in images do check (imageOf buf = 0) (msg + ": image survived")
+    revokes "dropped images" owner [image; second]
+    quietly "second drop" (fun () -> drop owner)
+
+    // The other session keeps its image and still works.
+    check (imageOf siblingImage = siblingDevice && live.Contains siblingDevice) "a drop revoked a sibling's image"
+    let struct (siblingNext, _) = redeem "sibling after the drop" sibling
+    revokes "dropped sibling" sibling [siblingImage; siblingNext]
+    check (live.Count = 0 && contexts.Count = 0) "revocation test leaked device resources or contexts"
+testRevocations ()
 
 // One worker's sessions and its launch object share 64 textures.
 let s = [| for _ in 1 .. 4 -> openSession () |]
@@ -631,7 +718,7 @@ let testLeaseQuota () =
     drop p
     check (live.Count = 0 && contexts.Count = 0) "lease quota test leaked device resources"
 testLeaseQuota ()
-printfn "PASS: Gpu/1 session isolation, limits, shared quota, stale capabilities, image tickets and geometry leases"
+printfn "PASS: Gpu/1 session isolation, limits, shared quota, stale capabilities, image tickets, revocation events and geometry leases"
 FS
 } > "$work/scope.fsx"
 defines=()

@@ -60,6 +60,9 @@ let RENDER_MAX_VERTEX_BYTES = 65536
 let RENDER_MAX_BUFFER_BYTES = 262144
 let RENDER_MAX_SUBMIT_BYTES = 65504 // 65536 - 32 byte VirtIO-GPU SUBMIT_3D header (16376 dwords)
 let RENDER_MAX_USER3D_RESOURCES = 16
+// All descriptors of one submission under renderGrantContext. At most
+// RENDER_MAX_USER3D_RESOURCES of them may be anything but persistent textures.
+let RENDER_MAX_SCOPED_USER3D_RESOURCES = 24
 let RENDER_MAX_OBJECTS_PER_SUBMIT = 128
 
 // Gpu/1 submit3d has its own bounds. The desktop path keeps the smaller
@@ -566,6 +569,27 @@ let renderGrantContext (table: RenderTable) (client: int) : int =
             conn.ContextGranted <- true
             RENDER_OK
 
+// Whether a client holds both grants now. Never inferred from a capability's number.
+let renderIsScoped (table: RenderTable) (client: int) : bool =
+    if not (renderClientValid table client) then false
+    else
+        let conn = table.Clients.[client]
+        not conn.Retired && conn.ContextGranted && conn.Cache.Length > 0
+
+// The most descriptors one submission of this client may have.
+let renderUser3dLimit (table: RenderTable) (client: int) : int =
+    if renderIsScoped table client then RENDER_MAX_SCOPED_USER3D_RESOURCES else RENDER_MAX_USER3D_RESOURCES
+
+// Whether a descriptor has the form of a persistent texture: a key and no upload.
+// Only renderPlanUser3d decides whether it is a valid one.
+let renderIsPersistentTexture (r: RenderUser3dResource) : bool =
+    r.Target = RENDER_TARGET_TEX2D && renderCacheKey r <> 0
+
+// Whether a planned descriptor takes one of the client's transient slots. A scoped
+// persistent texture has no backing, upload or fence to track, and its own quotas.
+let renderNeedsHandle (table: RenderTable) (client: int) (r: RenderUser3dResource) : bool =
+    not (renderIsPersistentTexture r && renderIsScoped table client)
+
 // Slot holding a key, or -1. Key 0 finds a free slot.
 let private renderCacheFind (cache: RenderCacheSlot[]) (key: int) =
     let mutable found = -1
@@ -682,7 +706,7 @@ let renderPlanUser3d (table: RenderTable) (client: int) (resources: RenderUser3d
     let nRes = resources.Length
     if not (renderClientValid table client) then struct (RENDER_ERR_BAD_CLIENT, 0L)
     elif table.Clients.[client].Retired then struct (RENDER_ERR_RETIRED, 0L)
-    elif nRes < 1 || nRes > RENDER_MAX_USER3D_RESOURCES || sliceOff.Length < nRes then struct (RENDER_ERR_BAD_ARG, 0L)
+    elif nRes < 1 || nRes > renderUser3dLimit table client || sliceOff.Length < nRes then struct (RENDER_ERR_BAD_ARG, 0L)
     elif readbackIdx < -1 || readbackIdx >= nRes || outputIdx < -1 || outputIdx >= nRes ||
          (readbackIdx >= 0 && outputIdx >= 0) then struct (RENDER_ERR_BAD_ARG, 0L)
     // A retained target must have no backing: its unref would come too late.
@@ -699,6 +723,7 @@ let renderPlanUser3d (table: RenderTable) (client: int) (resources: RenderUser3d
         let mutable highKey = conn.LeaseHighKey
         let mutable uploaded = 0L // by the resources so far
         let mutable packed = true // each of them starts where the last one ended
+        let mutable transient = 0 // descriptors that take a slot
         let mutable i = 0
         while rc = RENDER_OK && i < nRes do
             let r = resources.[i]
@@ -756,6 +781,10 @@ let renderPlanUser3d (table: RenderTable) (client: int) (resources: RenderUser3d
                 rc <- RENDER_ERR_BAD_FORMAT
             if rc = RENDER_OK && i = readbackIdx && (r.Target <> RENDER_TARGET_TEX2D || renderIsDepthFormat r.Format) then
                 rc <- RENDER_ERR_BAD_FORMAT
+            // Any key has been checked by now, so a bad one never escapes this count.
+            if rc = RENDER_OK && renderNeedsHandle table client r then
+                transient <- transient + 1
+                if transient > RENDER_MAX_USER3D_RESOURCES then rc <- RENDER_ERR_BAD_ARG
             if rc = RENDER_OK && (r.UploadBytes > 0 || i = readbackIdx) then
                 let aligned = (int64 r.ByteSize + 4095L) &&& ~~~4095L
                 if backed + aligned > int64 RENDER_GPU1_MAX_BACKED_BYTES then rc <- RENDER_ERR_BAD_BOUNDS

@@ -948,5 +948,433 @@ let hwcBothStream = Array.append hwcBadAttach (Array.create RWL1_HEADER_SIZE 0xF
 checkEq "hwc first error wins" (Error "attach_unknown_buffer") (hwcFeed hwcBoth hwcBothStream hwcBothStream.Length)
 checkEq "hwc lost framing poisons" (Error "bad_magic") (feedRwl1Bytes hwcBoth hwcClose 0 hwcClose.Length)
 
+// ============================================================================
+// 5. Opt-in zwp_linux_dmabuf_v1 as Waydroid's HWC uses it. The backend here only
+//    records the calls it gets and keeps a table of live resource generations.
+// ============================================================================
+
+type DmaCall =
+    | Queried of uint32 * int * int * uint32
+    // surface, mapping generation, app id, buffer, events already queued
+    | Presented of uint32 * int64 * string * DmaBuffer * int
+
+type DmaPeer =
+    { Session: HvWayland.Session
+      Live: System.Collections.Generic.Dictionary<uint32, uint32>
+      Calls: ResizeArray<DmaCall> }
+
+let dmaRwl1 () =
+    createRwl1Session (mkDefaultMarking ()) MAX_POOLS (uint64 MAX_POOL_BYTES) (uint64 MAX_POOL_BYTES * 2UL)
+        true (RWL1_HEADER_SIZE + RWL1_MAX_PAYLOAD)
+
+let dmaPeer () : DmaPeer =
+    let live = System.Collections.Generic.Dictionary<uint32, uint32>()
+    live.[7u] <- 41u
+    live.[8u] <- 42u
+    let calls = ResizeArray<DmaCall>()
+    let session : HvWayland.Session option ref = ref None
+    let generationOf (resource: uint32) = if live.ContainsKey resource then live.[resource] else 0u
+    let query (resource: uint32) (width: int) (height: int) (fourcc: uint32) : uint32 =
+        calls.Add(Queried (resource, width, height, fourcc))
+        generationOf resource
+    let present (surface: uint32) (generation: int64) (appId: string) (buffer: DmaBuffer) : bool =
+        calls.Add(Presented (surface, generation, appId, buffer, session.Value.Value.Out.Count))
+        buffer.Generation = generationOf buffer.Resource
+    let backend : DmaBackend = { Query = query; Present = present }
+    let s = HvWayland.createDmaServer (dmaRwl1 ()) backend
+    session.Value <- Some s
+    { Session = s; Live = live; Calls = calls }
+
+let dmaWire (p: DmaPeer) id op args = sendWire p.Session (mkMsg id op (mkU32Args args))
+let dmaOk name (p: DmaPeer) id op args = expectOk name (dmaWire p id op args)
+let dmaEvents (p: DmaPeer) =
+    decodeAllOutEvents p.Session
+    |> Array.map (fun (o, op, d) -> o, op, (if o = WL_DISPLAY_ID then rdU32 d 8 else 0u))
+// A refusal sends wl_display.error and nothing else, so never a release or done.
+let dmaRefused name reason (p: DmaPeer) id op args =
+    drainOutFrames p.Session |> ignore
+    checkEq name (Error reason) (dmaWire p id op args)
+    checkEq (name + ": only an error event") [| (WL_DISPLAY_ID, WL_DISPLAY_EV_ERROR) |]
+        (decodeAllOutEvents p.Session |> Array.map (fun (o, op, _) -> o, op))
+let dmaPresents (p: DmaPeer) =
+    p.Calls.ToArray() |> Array.choose (fun call ->
+        match call with
+        | Presented (surface, generation, appId, buffer, _) -> Some (surface, generation, appId, buffer)
+        | Queried _ -> None)
+let dmaQueries (p: DmaPeer) = p.Calls.Count - (dmaPresents p).Length
+
+let dmaApp = "waydroid.org.rbt.abi"
+let dmaImage resource generation : DmaBuffer =
+    { Resource = resource; Generation = generation; Width = 4; Height = 4; Fourcc = DRM_FORMAT_ABGR8888 }
+let dmaBind version = mkBindMsg 2u GLOBAL_LINUX_DMABUF "zwp_linux_dmabuf_v1" version 6u
+
+let dmaRegistry (p: DmaPeer) =
+    dmaOk "dma registry" p WL_DISPLAY_ID WL_DISPLAY_OP_GET_REGISTRY [| 2u |]
+    expectOk "dma compositor" (sendWire p.Session (mkBindMsg 2u GLOBAL_COMPOSITOR "wl_compositor" 4u 3u))
+    expectOk "dma shm" (sendWire p.Session (mkBindMsg 2u GLOBAL_SHM "wl_shm" 1u 4u))
+    expectOk "dma xdg" (sendWire p.Session (mkBindMsg 2u GLOBAL_XDG_WM_BASE "xdg_wm_base" 2u 5u))
+
+let dmaAck (p: DmaPeer) =
+    let (_, _, configure) = decodeAllOutEvents p.Session |> Array.last
+    dmaOk "dma ack" p 16u XDG_SURFACE_OP_ACK_CONFIGURE [| rdU32 configure 8 |]
+
+let dmaConnect version : DmaPeer =
+    let p = dmaPeer ()
+    dmaRegistry p
+    expectOk "dma bind" (sendWire p.Session (dmaBind version))
+    dmaOk "dma surface" p 3u WL_COMPOSITOR_OP_CREATE_SURFACE [| 12u |]
+    dmaOk "dma xdg_surface" p 5u XDG_WM_BASE_OP_GET_XDG_SURFACE [| 16u; 12u |]
+    dmaOk "dma toplevel" p 16u XDG_SURFACE_OP_GET_TOPLEVEL [| 17u |]
+    expectOk "dma app_id" (sendWire p.Session (mkMsg 17u XDG_TOPLEVEL_OP_SET_APP_ID (wlStrBytes dmaApp)))
+    dmaOk "dma initial commit" p 12u WL_SURFACE_OP_COMMIT [||]
+    dmaAck p
+    p
+
+let dmaParamsOp = ZWP_LINUX_DMABUF_OP_CREATE_PARAMS
+let dmaAdd = ZWP_LINUX_BUFFER_PARAMS_OP_ADD
+let dmaCreate = ZWP_LINUX_BUFFER_PARAMS_OP_CREATE_IMMED
+// plane offset stride modifier_hi modifier_lo, then the shim's resource id
+let dmaPlane stride resource = [| 0u; 0u; stride; 0u; 0u; resource |]
+let dmaImport (p: DmaPeer) buffer resource =
+    dmaOk "import create_params" p 6u dmaParamsOp [| 20u |]
+    dmaOk "import add" p 20u dmaAdd (dmaPlane 16u resource)
+    dmaOk "import create_immed" p 20u dmaCreate [| buffer; 4u; 4u; DRM_FORMAT_ABGR8888; 0u |]
+    dmaOk "import params.destroy" p 20u ZWP_LINUX_BUFFER_PARAMS_OP_DESTROY [||]
+let dmaAttach (p: DmaPeer) buffer = dmaOk "dma attach" p 12u WL_SURFACE_OP_ATTACH [| buffer; 0u; 0u |]
+let dmaCommitRefused name reason p = dmaRefused name reason p 12u WL_SURFACE_OP_COMMIT [||]
+let dmaSurface (p: DmaPeer) = p.Session.Protocol.Surfaces |> Array.find (fun s -> s.InUse && s.SurfaceId = 12u)
+let dmaMapping (p: DmaPeer) = (dmaSurface p).RawFrame |> Option.map (fun raw -> raw.Generation)
+let dmaReleases (p: DmaPeer) buffer =
+    dmaEvents p |> Array.filter (fun e -> e = (buffer, WL_BUFFER_EV_RELEASE, 0u)) |> Array.length
+
+// 5a. Only the DMA constructor advertises it, and a forged bind cannot enable it.
+for (what, s) in [| ("createServer", HvWayland.createServer (dmaRwl1 ()))
+                    ("createDefaultServer", createDefaultServer (mkDefaultMarking ())) |] do
+    expectOk (what + " registry") (sendWire s (mkMsg WL_DISPLAY_ID WL_DISPLAY_OP_GET_REGISTRY (mkU32Args [| 2u |])))
+    checkEq (what + " advertises no dmabuf") 9 (decodeAllOutEvents s).Length
+    checkEq (what + " forged dmabuf bind") (Error "registry_unknown_global") (sendWire s (dmaBind 3u))
+    checkEq (what + " forged object is absent") (Error "unknown_object")
+        (sendWire s (mkMsg 6u dmaParamsOp (mkU32Args [| 20u |])))
+
+let dmaAdvert = dmaPeer ()
+dmaOk "dma get_registry" dmaAdvert WL_DISPLAY_ID WL_DISPLAY_OP_GET_REGISTRY [| 2u |]
+let dmaGlobals = decodeAllOutEvents dmaAdvert.Session
+checkEq "dma server has one more global" 10 dmaGlobals.Length
+let (_, _, dmaGlobal) = Array.last dmaGlobals
+let dmaIface, dmaVerOff = rdWlStr dmaGlobal 12
+checkEq "dma global" (10u, "zwp_linux_dmabuf_v1", 3u) (rdU32 dmaGlobal 8, dmaIface, rdU32 dmaGlobal dmaVerOff)
+checkEq "dma bind v0" (Error "registry_bad_version") (sendWire dmaAdvert.Session (dmaBind 0u))
+checkEq "dma bind v4" (Error "registry_bad_version") (sendWire dmaAdvert.Session (dmaBind 4u))
+checkEq "dma bind wrong interface" (Error "registry_interface_mismatch")
+    (sendWire dmaAdvert.Session (mkBindMsg 2u GLOBAL_LINUX_DMABUF "wl_shm" 1u 6u))
+
+// 5b. v2 gets format events only, v3 modifier events only.
+drainOutFrames dmaAdvert.Session |> ignore
+expectOk "dma bind v2" (sendWire dmaAdvert.Session (dmaBind 2u))
+checkEq "dma v2 formats" [| (6u, 0us, 12, 0x34324241u); (6u, 0us, 12, 0x34324258u) |]
+    (decodeAllOutEvents dmaAdvert.Session |> Array.map (fun (o, op, d) -> o, op, d.Length, rdU32 d 8))
+dmaOk "dmabuf destroy" dmaAdvert 6u ZWP_LINUX_DMABUF_OP_DESTROY [||]
+drainOutFrames dmaAdvert.Session |> ignore
+expectOk "dma bind v3" (sendWire dmaAdvert.Session (dmaBind 3u))
+checkEq "dma v3 modifiers"
+    [| (6u, 1us, 20, 0x34324241u, 0u, 0u)
+       (6u, 1us, 20, 0x34324241u, 0x00FFFFFFu, 0xFFFFFFFFu)
+       (6u, 1us, 20, 0x34324258u, 0u, 0u)
+       (6u, 1us, 20, 0x34324258u, 0x00FFFFFFu, 0xFFFFFFFFu) |]
+    (decodeAllOutEvents dmaAdvert.Session
+     |> Array.map (fun (o, op, d) -> o, op, d.Length, rdU32 d 8, rdU32 d 12, rdU32 d 16))
+
+// 5c. One whole frame, coalesced and fragmented: capture, release, done.
+let dmaStream =
+    Array.concat [| hwcWire 6u dmaParamsOp [| 20u |]
+                    hwcWire 20u dmaAdd (dmaPlane 16u 7u)
+                    hwcWire 20u dmaCreate [| 21u; 4u; 4u; DRM_FORMAT_ABGR8888; 0u |]
+                    hwcWire 20u ZWP_LINUX_BUFFER_PARAMS_OP_DESTROY [||]
+                    hwcWire 12u WL_SURFACE_OP_ATTACH [| 21u; 0u; 0u |]
+                    hwcWire 12u WL_SURFACE_OP_FRAME [| 30u |]
+                    hwcWire 12u WL_SURFACE_OP_COMMIT [||]
+                    hwcWire 21u WL_BUFFER_OP_DESTROY [||] |]
+for version in [| 2u; 3u |] do
+    for step in [| dmaStream.Length; 1; 7; 13; 100 |] do
+        let name what = sprintf "dma v%d step %d: %s" version step what
+        let p = dmaConnect version
+        expectOk (name "feed") (hwcFeed p.Session dmaStream step)
+        // Only the params delete_id is queued when the host captures the image.
+        checkEq (name "backend calls")
+            [| Queried (7u, 4, 4, DRM_FORMAT_ABGR8888); Presented (12u, 1L, dmaApp, dmaImage 7u 41u, 1) |]
+            (p.Calls.ToArray())
+        checkEq (name "events")
+            [| (WL_DISPLAY_ID, WL_DISPLAY_EV_DELETE_ID, 20u)
+               (21u, WL_BUFFER_EV_RELEASE, 0u)
+               (30u, WL_CALLBACK_EV_DONE, 0u)
+               (WL_DISPLAY_ID, WL_DISPLAY_EV_DELETE_ID, 30u)
+               (WL_DISPLAY_ID, WL_DISPLAY_EV_DELETE_ID, 21u) |] (dmaEvents p)
+        checkEq (name "no software frame") 0 (drainCommittedFrames p.Session.Protocol).Length
+        checkEq (name "mapped without pixels") (Some (1L, 4, 4, 0))
+            ((dmaSurface p).RawFrame |> Option.map (fun raw -> raw.Generation, raw.Width, raw.Height, raw.Pixels.Length))
+        check (name "params and buffers freed")
+            ((p.Session.Protocol.DmaParams |> Array.forall (fun e -> not e.InUse))
+             && (p.Session.Protocol.Buffers |> Array.forall (fun b -> not b.InUse && b.Dma.IsNone)))
+
+// 5d. params.add is checked before the host hears of the resource.
+let dmaBadAdd = dmaConnect 3u
+dmaOk "bad add params" dmaBadAdd 6u dmaParamsOp [| 20u |]
+for (what, args, reason) in
+    [| ("ordinary 28-byte add", [| 0u; 0u; 16u; 0u; 0u |], "dmabuf_add_bad_size")
+       ("oversized add", [| 0u; 0u; 16u; 0u; 0u; 7u; 0u |], "dmabuf_add_bad_size")
+       ("plane 1", [| 1u; 0u; 16u; 0u; 0u; 7u |], "dmabuf_bad_plane")
+       ("plane max", [| 0xFFFFFFFFu; 0u; 16u; 0u; 0u; 7u |], "dmabuf_bad_plane")
+       ("offset 4", [| 0u; 4u; 16u; 0u; 0u; 7u |], "dmabuf_bad_offset")
+       ("offset max", [| 0u; 0xFFFFFFFFu; 16u; 0u; 0u; 7u |], "dmabuf_bad_offset")
+       ("stride 0", dmaPlane 0u 7u, "dmabuf_bad_stride")
+       ("stride unaligned", dmaPlane 17u 7u, "dmabuf_bad_stride")
+       ("stride past max", dmaPlane 5124u 7u, "dmabuf_bad_stride")
+       ("stride wraps", dmaPlane 0xFFFFFFFCu 7u, "dmabuf_bad_stride")
+       ("tiled modifier", [| 0u; 0u; 16u; 0x01000000u; 1u; 7u |], "dmabuf_bad_modifier")
+       ("modifier low word only", [| 0u; 0u; 16u; 0u; 0xFFFFFFFFu; 7u |], "dmabuf_bad_modifier")
+       ("modifier high word only", [| 0u; 0u; 16u; 0x00FFFFFFu; 0u; 7u |], "dmabuf_bad_modifier")
+       ("resource 0", dmaPlane 16u 0u, "dmabuf_bad_resource") |] do
+    dmaRefused ("add " + what) reason dmaBadAdd 20u dmaAdd args
+dmaOk "implicit modifier" dmaBadAdd 20u dmaAdd [| 0u; 0u; 16u; 0x00FFFFFFu; 0xFFFFFFFFu; 7u |]
+dmaRefused "second plane 0" "dmabuf_plane_already_set" dmaBadAdd 20u dmaAdd (dmaPlane 16u 8u)
+checkEq "add never reaches the host" 0 dmaBadAdd.Calls.Count
+
+// 5e. create_immed: checked shape, one query, and params that work once.
+let dmaBadCreate = dmaConnect 3u
+for (what, stride, args, reason) in
+    [| ("width 0", 16u, [| 21u; 0u; 4u; DRM_FORMAT_ABGR8888; 0u |], "dmabuf_bad_dimensions")
+       ("height 0", 16u, [| 21u; 4u; 0u; DRM_FORMAT_ABGR8888; 0u |], "dmabuf_bad_dimensions")
+       ("negative width", 16u, [| 21u; 0xFFFFFFFFu; 4u; DRM_FORMAT_ABGR8888; 0u |], "dmabuf_bad_dimensions")
+       ("width 1281", 5120u, [| 21u; 1281u; 4u; DRM_FORMAT_ABGR8888; 0u |], "dmabuf_bad_dimensions")
+       ("height 801", 16u, [| 21u; 4u; 801u; DRM_FORMAT_ABGR8888; 0u |], "dmabuf_bad_dimensions")
+       ("width wraps stride", 16u, [| 21u; 0x40000004u; 4u; DRM_FORMAT_ABGR8888; 0u |], "dmabuf_bad_dimensions")
+       ("max int", 16u, [| 21u; 0x7FFFFFFFu; 0x7FFFFFFFu; DRM_FORMAT_ABGR8888; 0u |], "dmabuf_bad_dimensions")
+       ("padded stride", 20u, [| 21u; 4u; 4u; DRM_FORMAT_ABGR8888; 0u |], "dmabuf_stride_not_tight")
+       ("short stride", 12u, [| 21u; 4u; 4u; DRM_FORMAT_ABGR8888; 0u |], "dmabuf_stride_not_tight")
+       ("AR24", 16u, [| 21u; 4u; 4u; 0x34325241u; 0u |], "dmabuf_bad_format")
+       ("wl_shm format", 16u, [| 21u; 4u; 4u; 0u; 0u |], "dmabuf_bad_format")
+       ("y_invert flag", 16u, [| 21u; 4u; 4u; DRM_FORMAT_ABGR8888; 1u |], "dmabuf_bad_flags")
+       ("buffer id 0", 16u, [| 0u; 4u; 4u; DRM_FORMAT_ABGR8888; 0u |], "dmabuf_buffer_bad_id")
+       ("buffer id in use", 16u, [| 12u; 4u; 4u; DRM_FORMAT_ABGR8888; 0u |], "dmabuf_buffer_bad_id")
+       ("truncated", 16u, [| 21u; 4u; 4u; DRM_FORMAT_ABGR8888 |], "dmabuf_params_invalid_request") |] do
+    dmaOk "bad create params" dmaBadCreate 6u dmaParamsOp [| 20u |]
+    dmaOk "bad create add" dmaBadCreate 20u dmaAdd (dmaPlane stride 7u)
+    dmaRefused ("create " + what) reason dmaBadCreate 20u dmaCreate args
+    dmaOk "bad create destroy" dmaBadCreate 20u ZWP_LINUX_BUFFER_PARAMS_OP_DESTROY [||]
+dmaOk "planeless params" dmaBadCreate 6u dmaParamsOp [| 20u |]
+dmaRefused "create without plane" "dmabuf_params_incomplete" dmaBadCreate 20u dmaCreate
+    [| 21u; 4u; 4u; DRM_FORMAT_ABGR8888; 0u |]
+dmaRefused "failed create consumes params" "dmabuf_params_already_used" dmaBadCreate 20u dmaAdd (dmaPlane 16u 7u)
+dmaRefused "params id in use" "dmabuf_params_bad_id" dmaBadCreate 6u dmaParamsOp [| 20u |]
+dmaOk "async params" dmaBadCreate 6u dmaParamsOp [| 22u |]
+dmaOk "async add" dmaBadCreate 22u dmaAdd (dmaPlane 16u 7u)
+dmaRefused "async create" "dmabuf_async_create_unsupported" dmaBadCreate 22u
+    ZWP_LINUX_BUFFER_PARAMS_OP_CREATE [| 4u; 4u; DRM_FORMAT_ABGR8888; 0u |]
+dmaRefused "async create consumes params" "dmabuf_params_already_used" dmaBadCreate 22u dmaCreate
+    [| 21u; 4u; 4u; DRM_FORMAT_ABGR8888; 0u |]
+checkEq "malformed creates never reach the host" 0 dmaBadCreate.Calls.Count
+
+let dmaCreates = dmaConnect 3u
+dmaOk "unknown resource params" dmaCreates 6u dmaParamsOp [| 20u |]
+dmaOk "unknown resource add" dmaCreates 20u dmaAdd (dmaPlane 16u 99u)
+dmaRefused "unknown resource" "dmabuf_resource_refused" dmaCreates 20u dmaCreate [| 21u; 4u; 4u; DRM_FORMAT_ABGR8888; 0u |]
+dmaRefused "unknown resource retry" "dmabuf_params_already_used" dmaCreates 20u dmaCreate [| 21u; 4u; 4u; DRM_FORMAT_ABGR8888; 0u |]
+dmaRefused "refused buffer has no object" "attach_unknown_buffer" dmaCreates 12u WL_SURFACE_OP_ATTACH [| 21u; 0u; 0u |]
+dmaRefused "params is not a buffer" "attach_unknown_buffer" dmaCreates 12u WL_SURFACE_OP_ATTACH [| 20u; 0u; 0u |]
+dmaOk "recycle params" dmaCreates 20u ZWP_LINUX_BUFFER_PARAMS_OP_DESTROY [||]
+dmaRefused "destroyed params" "unknown_object" dmaCreates 20u dmaAdd (dmaPlane 16u 7u)
+dmaOk "largest params" dmaCreates 6u dmaParamsOp [| 20u |]
+dmaOk "largest add" dmaCreates 20u dmaAdd (dmaPlane 5120u 7u)
+dmaOk "params outlive dmabuf" dmaCreates 6u ZWP_LINUX_DMABUF_OP_DESTROY [||]
+dmaOk "largest create" dmaCreates 20u dmaCreate [| 21u; 1280u; 800u; DRM_FORMAT_XBGR8888; 0u |]
+checkEq "one query per valid create"
+    [| Queried (99u, 4, 4, DRM_FORMAT_ABGR8888); Queried (7u, 1280, 800, DRM_FORMAT_XBGR8888) |]
+    (dmaCreates.Calls.ToArray())
+
+let dmaV1 = dmaConnect 1u
+dmaOk "v1 params" dmaV1 6u dmaParamsOp [| 20u |]
+dmaOk "v1 add" dmaV1 20u dmaAdd (dmaPlane 16u 7u)
+dmaRefused "v1 create_immed" "dmabuf_create_immed_needs_v2" dmaV1 20u dmaCreate [| 21u; 4u; 4u; DRM_FORMAT_ABGR8888; 0u |]
+
+// 5f. An attach names one import, not whatever later holds its wl_buffer id.
+let dmaDestroyBuffer p = dmaOk "dma buffer destroy" p 21u WL_BUFFER_OP_DESTROY [||]
+let dmaShmBuffer (p: DmaPeer) =
+    expectOk "dma SHM_CREATE" (feedRwl1Frame p.Session (Rwl1ShmCreate (10u, 64u)))
+    dmaOk "dma create_pool" p 4u WL_SHM_OP_CREATE_POOL [| 10u; 64u |]
+    dmaOk "dma shm buffer" p 10u WL_SHM_POOL_OP_CREATE_BUFFER [| 21u; 0u; 4u; 4u; 16u; WL_SHM_FORMAT_ARGB8888 |]
+for (what, before, after, reason) in
+    [| ("destroyed", (fun p -> dmaImport p 21u 7u), ignore, "dmabuf_commit_missing_buffer")
+       ("same resource again", (fun p -> dmaImport p 21u 7u), (fun p -> dmaImport p 21u 7u), "dmabuf_stale_attachment")
+       ("other resource", (fun p -> dmaImport p 21u 7u), (fun p -> dmaImport p 21u 8u), "dmabuf_stale_attachment")
+       ("import to SHM", (fun p -> dmaImport p 21u 7u), dmaShmBuffer, "dmabuf_stale_attachment")
+       ("SHM to import", dmaShmBuffer, (fun p -> dmaImport p 21u 7u), "dmabuf_stale_attachment") |] do
+    let p = dmaConnect 3u
+    before p
+    dmaAttach p 21u
+    dmaDestroyBuffer p
+    after p
+    dmaCommitRefused ("stale attach: " + what) reason p
+    checkEq ("stale attach presents nothing: " + what) 0 (dmaPresents p).Length
+    checkEq ("stale attach maps nothing: " + what) None (dmaMapping p)
+    checkEq ("stale attach commits no pixels: " + what) 0 (drainCommittedFrames p.Session.Protocol).Length
+let dmaReattach = dmaConnect 3u
+dmaImport dmaReattach 21u 7u
+dmaAttach dmaReattach 21u
+dmaDestroyBuffer dmaReattach
+dmaImport dmaReattach 21u 8u
+dmaAttach dmaReattach 21u
+dmaOk "reattached commit" dmaReattach 12u WL_SURFACE_OP_COMMIT [||]
+checkEq "reattach presents the new import" [| (12u, 1L, dmaApp, dmaImage 8u 42u) |] (dmaPresents dmaReattach)
+
+// 5g. The host refuses when the resource changed after import.
+let dmaChanged = dmaConnect 3u
+dmaImport dmaChanged 21u 7u
+dmaChanged.Live.[7u] <- 43u
+dmaAttach dmaChanged 21u
+dmaOk "refused frame callback" dmaChanged 12u WL_SURFACE_OP_FRAME [| 30u |]
+dmaCommitRefused "generation changed" "dmabuf_present_refused" dmaChanged
+checkEq "host saw the imported generation" [| (12u, 1L, dmaApp, dmaImage 7u 41u) |] (dmaPresents dmaChanged)
+checkEq "import is not queried again" 1 (dmaQueries dmaChanged)
+checkEq "refused import is unmapped" None (dmaMapping dmaChanged)
+checkEq "refusal has no software fallback" 0 (drainCommittedFrames dmaChanged.Session.Protocol).Length
+
+// 5h. Only a configured toplevel may present.
+let dmaRole = dmaPeer ()
+dmaRegistry dmaRole
+expectOk "role bind" (sendWire dmaRole.Session (dmaBind 3u))
+dmaOk "role surface" dmaRole 3u WL_COMPOSITOR_OP_CREATE_SURFACE [| 12u |]
+dmaImport dmaRole 21u 7u
+dmaAttach dmaRole 21u
+let dmaNoRole = "dmabuf_requires_configured_toplevel"
+dmaCommitRefused "no role" dmaNoRole dmaRole
+dmaOk "role xdg_surface" dmaRole 5u XDG_WM_BASE_OP_GET_XDG_SURFACE [| 16u; 12u |]
+dmaCommitRefused "xdg_surface without toplevel" dmaNoRole dmaRole
+dmaOk "role toplevel" dmaRole 16u XDG_SURFACE_OP_GET_TOPLEVEL [| 17u |]
+let (_, _, dmaRoleConfigure) = decodeAllOutEvents dmaRole.Session |> Array.last
+dmaCommitRefused "configure not acked" dmaNoRole dmaRole
+for serial in [| 0u; 0xFFFFFFFFu; rdU32 dmaRoleConfigure 8 + 1u |] do
+    dmaOk "forged ack" dmaRole 16u XDG_SURFACE_OP_ACK_CONFIGURE [| serial |]
+    dmaCommitRefused (sprintf "forged ack %u" serial) dmaNoRole dmaRole
+checkEq "no role presents nothing" 0 (dmaPresents dmaRole).Length
+dmaOk "real ack" dmaRole 16u XDG_SURFACE_OP_ACK_CONFIGURE [| rdU32 dmaRoleConfigure 8 |]
+dmaOk "configured commit" dmaRole 12u WL_SURFACE_OP_COMMIT [||]
+checkEq "configured toplevel presents" 1 (dmaPresents dmaRole).Length
+
+// 5i. Imports are shown 1:1 or not at all, both at import and afterwards.
+let dmaViewport (p: DmaPeer) =
+    expectOk "dma viewporter" (sendWire p.Session (mkBindMsg 2u GLOBAL_VIEWPORTER "wp_viewporter" 1u 7u))
+    dmaOk "dma viewport" p 7u WP_VIEWPORTER_OP_GET_VIEWPORT [| 8u; 12u |]
+for (what, id, op, args, reason) in
+    [| ("scale", 12u, WL_SURFACE_OP_SET_BUFFER_SCALE, [| 2u |], "dmabuf_scale_unsupported")
+       ("transform", 12u, WL_SURFACE_OP_SET_BUFFER_TRANSFORM, [| 1u |], "dmabuf_transform_unsupported")
+       ("crop", 8u, WP_VIEWPORT_OP_SET_SOURCE, [| 256u; 0u; 512u; 1024u |], "dmabuf_crop_unsupported")
+       ("source overflow", 8u, WP_VIEWPORT_OP_SET_SOURCE, [| 0x7FFFFFFFu; 0u; 1024u; 1024u |], "dmabuf_crop_unsupported")
+       ("destination", 8u, WP_VIEWPORT_OP_SET_DESTINATION, [| 8u; 8u |], "dmabuf_viewport_unsupported")
+       ("geometry", 16u, XDG_SURFACE_OP_SET_WINDOW_GEOMETRY, [| 1u; 1u; 2u; 2u |], "dmabuf_geometry_unsupported") |] do
+    let before = dmaConnect 3u
+    dmaViewport before
+    dmaImport before 21u 7u
+    dmaOk "nonidentity state" before id op args
+    dmaAttach before 21u
+    dmaCommitRefused ("import with " + what) reason before
+    checkEq ("nothing presented with " + what) 0 (dmaPresents before).Length
+    let after = dmaConnect 3u
+    dmaViewport after
+    dmaImport after 21u 7u
+    dmaAttach after 21u
+    dmaOk "identity import" after 12u WL_SURFACE_OP_COMMIT [||]
+    dmaOk "later nonidentity state" after id op args
+    dmaCommitRefused ("later " + what) reason after
+    checkEq ("released image untouched by later " + what) 1 (dmaPresents after).Length
+    checkEq ("no software frame for later " + what) 0 (drainCommittedFrames after.Session.Protocol).Length
+let dmaIdentity = dmaConnect 3u
+dmaViewport dmaIdentity
+dmaImport dmaIdentity 21u 7u
+dmaOk "identity source" dmaIdentity 8u WP_VIEWPORT_OP_SET_SOURCE [| 0u; 0u; 1024u; 1024u |]
+dmaOk "identity geometry" dmaIdentity 16u XDG_SURFACE_OP_SET_WINDOW_GEOMETRY [| 0u; 0u; 4u; 4u |]
+dmaAttach dmaIdentity 21u
+dmaOk "identity commit" dmaIdentity 12u WL_SURFACE_OP_COMMIT [||]
+checkEq "identity releases once" 1 (dmaReleases dmaIdentity 21u)
+dmaOk "later identity destination" dmaIdentity 8u WP_VIEWPORT_OP_SET_DESTINATION [| 4u; 4u |]
+dmaOk "viewport-only commit" dmaIdentity 12u WL_SURFACE_OP_COMMIT [||]
+checkEq "viewport-only commit sends nothing" 0 (drainOutFrames dmaIdentity.Session).Length
+checkEq "viewport-only commit presents nothing" 1 (dmaPresents dmaIdentity).Length
+
+// 5j. A mapping keeps its generation until it ends, and never gets it back.
+let dmaRemap = dmaConnect 3u
+dmaImport dmaRemap 21u 7u
+let dmaShow () =
+    drainOutFrames dmaRemap.Session |> ignore
+    dmaAttach dmaRemap 21u
+    dmaOk "remap commit" dmaRemap 12u WL_SURFACE_OP_COMMIT [||]
+    checkEq "one release per commit" 1 (dmaReleases dmaRemap 21u)
+dmaShow ()
+dmaShow ()
+dmaOk "empty commit" dmaRemap 12u WL_SURFACE_OP_COMMIT [||]
+checkEq "empty commit releases nothing" 0 (dmaReleases dmaRemap 21u)
+checkEq "recommit keeps the mapping" (Some 1L) (dmaMapping dmaRemap)
+dmaAttach dmaRemap 0u
+dmaOk "detach commit" dmaRemap 12u WL_SURFACE_OP_COMMIT [||]
+checkEq "detach unmaps" None (dmaMapping dmaRemap)
+dmaShow ()
+dmaOk "toplevel destroy" dmaRemap 17u XDG_TOPLEVEL_OP_DESTROY [||]
+checkEq "toplevel destroy unmaps" None (dmaMapping dmaRemap)
+drainOutFrames dmaRemap.Session |> ignore
+dmaOk "new toplevel" dmaRemap 16u XDG_SURFACE_OP_GET_TOPLEVEL [| 18u |]
+let (_, _, dmaNewConfigure) = decodeAllOutEvents dmaRemap.Session |> Array.last
+dmaAttach dmaRemap 21u
+dmaCommitRefused "old ack does not cover a new role" dmaNoRole dmaRemap
+dmaOk "new ack" dmaRemap 16u XDG_SURFACE_OP_ACK_CONFIGURE [| rdU32 dmaNewConfigure 8 |]
+expectOk "new app_id" (sendWire dmaRemap.Session (mkMsg 18u XDG_TOPLEVEL_OP_SET_APP_ID (wlStrBytes "waydroid.other")))
+dmaShow ()
+checkEq "presented mappings"
+    [| (12u, 1L, dmaApp, dmaImage 7u 41u); (12u, 1L, dmaApp, dmaImage 7u 41u)
+       (12u, 2L, dmaApp, dmaImage 7u 41u); (12u, 3L, "waydroid.other", dmaImage 7u 41u) |] (dmaPresents dmaRemap)
+checkEq "remaps commit no pixels" 0 (drainCommittedFrames dmaRemap.Session.Protocol).Length
+
+// 5k. SHM still works here, and a later import supersedes its queued frame.
+let dmaMixed = dmaConnect 3u
+expectOk "SHM on a DMA stream" (hwcFeed dmaMixed.Session (Array.concat (hwcPublish pixels)) 13)
+checkEq "SHM frame on a DMA stream" [| hwcFrame pixels |] (hwcFrames dmaMixed.Session)
+checkEq "SHM never reaches the backend" 0 dmaMixed.Calls.Count
+dmaAttach dmaMixed 11u
+dmaOk "queue an SHM frame" dmaMixed 12u WL_SURFACE_OP_COMMIT [||]
+dmaImport dmaMixed 21u 7u
+dmaAttach dmaMixed 21u
+dmaOk "import over SHM" dmaMixed 12u WL_SURFACE_OP_COMMIT [||]
+checkEq "import supersedes queued SHM" 0 (hwcFrames dmaMixed.Session).Length
+checkEq "import keeps the SHM mapping" [| (12u, 1L, dmaApp, dmaImage 7u 41u) |] (dmaPresents dmaMixed)
+dmaAttach dmaMixed 11u
+dmaOk "SHM over import" dmaMixed 12u WL_SURFACE_OP_COMMIT [||]
+checkEq "SHM after an import" [| hwcFrame pixels |] (hwcFrames dmaMixed.Session)
+
+// 5l. Full tables and a full outbox are refused.
+let dmaFull = dmaConnect 3u
+for i = 0 to MAX_DMA_PARAMS - 1 do
+    dmaOk "fill params" dmaFull 6u dmaParamsOp [| uint32 (100 + i) |]
+dmaRefused "params table full" "dmabuf_params_table_full" dmaFull 6u dmaParamsOp [| 99u |]
+dmaOk "free one params" dmaFull 100u ZWP_LINUX_BUFFER_PARAMS_OP_DESTROY [||]
+dmaOk "reuse freed params" dmaFull 6u dmaParamsOp [| 100u |]
+dmaOk "make room to import" dmaFull 100u ZWP_LINUX_BUFFER_PARAMS_OP_DESTROY [||]
+for i = 0 to MAX_BUFFERS - 1 do
+    dmaImport dmaFull (uint32 (400 + i)) 7u
+dmaOk "one buffer too many: params" dmaFull 6u dmaParamsOp [| 20u |]
+dmaOk "one buffer too many: add" dmaFull 20u dmaAdd (dmaPlane 16u 7u)
+dmaRefused "buffer table full" "dmabuf_buffer_table_full" dmaFull 20u dmaCreate [| 399u; 4u; 4u; DRM_FORMAT_ABGR8888; 0u |]
+checkEq "full table is not queried" MAX_BUFFERS (dmaQueries dmaFull)
+
+let dmaFillOutbox (p: DmaPeer) =
+    while p.Session.Protocol.TrySendEvent (encodeBufferRelease 999u) do ()
+let dmaPressure = dmaConnect 3u
+dmaImport dmaPressure 21u 7u
+dmaAttach dmaPressure 21u
+dmaFillOutbox dmaPressure
+checkEq "undeliverable release" (Error "dmabuf_event_backpressure") (dmaWire dmaPressure 12u WL_SURFACE_OP_COMMIT [||])
+checkEq "undeliverable release is not sent" 0 (dmaReleases dmaPressure 21u)
+let dmaPressureBind = dmaPeer ()
+dmaRegistry dmaPressureBind
+dmaFillOutbox dmaPressureBind
+checkEq "undeliverable formats" (Error "dmabuf_advert_backpressure") (sendWire dmaPressureBind.Session (dmaBind 3u))
+
 printfn "HvWayland tests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

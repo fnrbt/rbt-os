@@ -173,7 +173,29 @@ let tscPerUs = 1
 let cycles () = clockMs * 1000L
 type SendEndpoint = int
 type RecvEndpoint = int
-type Event = Never | Always of int | BuffersChanged of int | EndpointWritable of int
+type Event =
+    | Never
+    | Always of int
+    | BuffersChanged of int
+    | EndpointWritable of int
+    | WatchChanged of KPtr * int64
+    | Wrap of Event * (int -> int)
+let NOT_READY = -1
+// The device's permanent row counts revocations by any context. Each sample is counted.
+let mutable imageRevocations = 0L
+let mutable imageSamples = 0
+let vgpuImageRevocations () =
+    imageSamples <- imageSamples + 1
+    WatchChanged (0, imageRevocations)
+// The kernel's rules: a Wrap function runs only if its event is ready.
+let rec trySync (event: Event) : int =
+    match event with
+    | Always value -> value
+    | WatchChanged (_, epoch) -> if imageRevocations <> epoch then 1 else NOT_READY
+    | Wrap (inner, f) ->
+        let value = trySync inner
+        if value = NOT_READY then NOT_READY else f value
+    | _ -> NOT_READY
 let ENDPOINT_CLOSED = -5
 let endpointReceiverForSend (_: SendEndpoint) = 1
 let syncUntil (_: Event) (deadline: Deadline) =
@@ -250,8 +272,16 @@ let bufMetaGet (_: int) (_: int) = 0
 let bufGeneration () = 0
 let procCheckpoint () = false
 let vgpuIsImage h = h > 0 && (bufOf h).ImageW > 0
+// Runs after the next check of an image, whose answer it cannot change any more.
+let mutable afterCheck : (int -> unit) option = None
 let vgpuImageFits h w height =
-    vgpuIsImage h && (bufOf h).ImageW = w && (bufOf h).ImageH = height && (bufOf h).Refs > 0 && not (bufOf h).Revoked
+    let fits = vgpuIsImage h && (bufOf h).ImageW = w && (bufOf h).ImageH = height && (bufOf h).Refs > 0 && not (bufOf h).Revoked
+    match afterCheck with
+    | Some act ->
+        afterCheck <- None
+        act h
+    | None -> ()
+    fits
 let vgpuReapImages () = ()
 let putS (_: string) = ()
 let putd (_: int) = ()
@@ -360,6 +390,7 @@ cat <<'FS'
 // The production scene actor, its clients and the layout geometry.
 module WM = CompositImage
 module Server = SceneClient
+module Loop = LoopWire
 module Scene = Composit.ScenePolicy
 module PrismLayout = Composit.PrismLayout
 module PrismMotion = Composit.Motion
@@ -422,13 +453,13 @@ type GpuSurfaceState =
       Display: GraphicsCaps.IDisplay option; LookChanged: bool; mutable LookDamage: bool
       mutable Composes: int; mutable MaxSubmitUs: int64; mutable MaxPresentUs: int64
       Width: int; Height: int; Desktop: WM.Instance; Titles: string[]; Chrome: DesktopHost.Chrome option
-      Paste: PasteDesktop.State; ApplicationDesktop: bool; mutable FenceMask: int
+      Paste: PasteDesktop.State; ApplicationDesktop: bool; mutable FenceMask: int; mutable FenceEpoch: int64
       // The slot which has an input method panel, or -1.
       mutable Candidate: int
       Prism: PrismOutput; mutable Relative: RelativePointer.State; mutable WindowsChanged: bool
       mutable DragSid: int; mutable DragEdges: uint32; mutable NextSerial: int
       mutable Hidden: int; mutable SceneUploads: int; mutable SceneReuses: int; mutable Released: int
-      mutable MaxWorkerUs: int64; mutable MaxPaintUs: int64
+      mutable MaxWorkerUs: int64; mutable MaxPaintUs: int64; mutable ImageWatch: Event
       Look: Theme.Appearance; Shell: unit option; Layer: Shell.Layer option; Overlay: HostedOverlay option
       OverlayKeys: bool; KeysTaken: bool[]; InputSeat: SourceSeat.State; Touch: TouchSeat.State
       Cursor: CursorSize; ConsoleOutput: SendEndpoint; mutable MaxInputUs: int64; mutable FocusFollowsMouse: bool
@@ -504,6 +535,8 @@ let gpuExecuteBox (state: GpuSurfaceState) (_: KPtr) collect (_: bool) bx by br 
             if collect then
                 Slices.subtract state.Images l t r b
                 gpuCollectSurface state sid x y l t r b
+            // A direct image is a token without pixels. Only the device samples it.
+            elif gpuSurfGet state sid gpuSurfImage = 1 then fill l t r b 0
             elif sid = gpuSceneSid state || gpuSurfGet state sid gpuSurfLease <> 0 then fill l t r b matte
             else
                 Drawing.scatter state.Drawing (gpuSurfGet state sid 1) (gpuSurfGet state sid 6) x y l t r b
@@ -530,7 +563,11 @@ let gpuPrismReplied (_: GpuSurfaceState) (_: bool) = ()
 // Requests other than frames.
 let gpuOpenWindow (_: GpuSurfaceState) (_: GpuServerPort) (_: int) (_: int) (_: Graphics.OpenWindow) = -1
 let gpuCandidate (_: GpuSurfaceState) (_: int) (_: Graphics.CandidateFrame) = 0
-let gpuTypedPresent (_: GpuSurfaceState) (_: int) (_: Graphics.Frame) = 0
+// The production submission runs, but no frame here has a hardware fence.
+let kWrDeadline p off (value: Deadline) = kWr64 p off value
+let gpuFenceEpoch () = 0L
+let gpuFenceSignaled _ : int = failwith "no frame has a fence"
+let gpuFenceError _ : int = failwith "no frame has a fence"
 let gpuRelativePointer (_: GpuSurfaceState) (_: int) (_: int) (_: int) (_: int) = 0
 let gpuWindowControl (_: GpuSurfaceState) (_: int) (_: Graphics.Request) = 0
 // A posted request holds a reference to its frame.
@@ -578,6 +615,13 @@ sed -n 's/state\.Candidate\.IsNone/state.Candidate < 0/
 /^let private gpuRepaintAll /,/^$/p
 /^let private gpuDropImages /,/^$/p
 /^let private gpuCollectImages /,/^$/p
+/^let private gpuDirect /p
+/^let private gpuWatchImages /,/^$/p
+/^let private gpuUnwatchImages /,/^$/p
+/^let private gpuImagesRevoked /,/^$/p
+/^type private GpuReceive /{ s/private //; p; }
+/^let private gpuRecv /,/^$/p
+/^let private gpuImageWait /,/^$/p
 /^let private gpuSceneBytes /,/^$/p
 /^let private gpuLeaseKey /,/^$/p
 /^let private gpuLeaseFits /,/^$/p
@@ -595,6 +639,10 @@ sed -n 's/state\.Candidate\.IsNone/state.Candidate < 0/
 /^let private gpuSurfCreate /,/^$/p
 /^let private gpuSurfCancelPending /,/^$/p
 /^let private gpuSurfShowWith /,/^$/p
+/^let private gpuSurfShowImage /,/^$/p
+/^let private gpuSurfShow /,/^$/p
+/^let private gpuSurfSubmit /,/^$/p
+/^let private gpuTypedPresent /,/^$/p
 /^let private gpuSurfFits /,/^$/p
 /^let private gpuSurfDrop /,/^    if gpuSurfMine /p
 /^let private gpuDragged /,/^$/p
@@ -746,9 +794,9 @@ let sceneSized w h (parent: ParentSurface option) lane : GpuSurfaceState =
       LookChanged = false; LookDamage = false; Composes = 0; MaxSubmitUs = 0L; MaxPresentUs = 0L
       Width = w; Height = h; Desktop = Actor.create (); Titles = Array.create gpuSurfMax ""; Chrome = None
       Paste = PasteDesktop.create (fun () -> 0L)
-      ApplicationDesktop = false; FenceMask = 0; Candidate = -1
+      ApplicationDesktop = false; FenceMask = 0; FenceEpoch = 0L; Candidate = -1
       Prism = prismOutput (); Relative = RelativePointer.create 0; WindowsChanged = false; DragSid = -1; DragEdges = 0u; NextSerial = 0
-      SceneUploads = 0; SceneReuses = 0; Released = 0; MaxWorkerUs = 0L; MaxPaintUs = 0L
+      SceneUploads = 0; SceneReuses = 0; Released = 0; MaxWorkerUs = 0L; MaxPaintUs = 0L; ImageWatch = Never
       Look = { Decoration = Theme.current }; Shell = None; Layer = None; Overlay = None; OverlayKeys = false
       KeysTaken = [||]; InputSeat = SourceSeat.create (); Touch = TouchSeat.create ()
       Cursor = { W = 12; H = 16 }; ConsoleOutput = 0; MaxInputUs = 0L; FocusFollowsMouse = false
@@ -1417,7 +1465,9 @@ let hosted lane =
     // A full lane submits nothing, and loses nothing.
     rig.Client.Full <- true
     moveApp rig 0 0
-    check (posted rig = 0 && p.Blocked = EndpointWritable 1 && p.SceneSubmitted = 0L && gpuRegionCount p.Dirty > 0) "blocked frame"
+    // Events hold functions, so they cannot be compared.
+    let blocked = match p.Blocked with EndpointWritable 1 -> true | _ -> false
+    check (posted rig = 0 && blocked && p.SceneSubmitted = 0L && gpuRegionCount p.Dirty > 0) "blocked frame"
     rig.Client.Full <- false
     FrameClient.notify nested.Desktop 0L FrameWire.Writable |> ignore
     gpuSurfFlushDirty nested
@@ -1788,6 +1838,264 @@ testSnaps ()
 testProjection ()
 testMoves ()
 printfn "PASS: silent placement, snaps, projections, title drags, retargets and informed changes"
+
+// A Wayland window lends its completed image to the compositor. The production client
+// check runs over a synchronous call straight into the production request handler.
+module RawSurface =
+    type Lane = { Target: GpuSurfaceState; Owner: int; mutable Open: bool; mutable Calls: int }
+    type Client =
+        { Rootless: bool; Sid: int; mutable Serial: int; mutable Configured: bool; Gpu: Lane
+          mutable CloseRequested: bool; Width: int; Height: int; Stride: int }
+    let gpuClientAvailable (lane: Lane) = lane.Open
+    // The message carries a reference of its own. The sender keeps the one it had.
+    let gpuPresentFrame (lane: Lane) (sid: int) (serial: int) (image: int) (stride: int) (_: bool) : int =
+        lane.Calls <- lane.Calls + 1
+        bufRetain image
+        // An empty box damages the whole window.
+        let frame : Graphics.Frame =
+            { Sid = sid; Serial = serial; Stride = stride
+              Dx = 0; Dy = 0; Dw = 0; Dh = 0; Image = WireIpc.share image }
+        gpuRequest lane.Target lane.Target.Clients.[lane.Owner - 1].Port 7 lane.Owner image (Some (Graphics.Present frame))
+FS
+# At either indentation.
+sed -n '/^    let internal presentImage /,/^$/p
+/^let internal presentImage /,/^$/{ s/^/    /; p; }' lib/graphics/raw_surface.fs
+cat <<'FS'
+
+let testDirect () =
+    gpuDirtyClear ()
+    let imagesBefore, appBefore = liveImages (), refs appA.Buffer
+    let state =
+        { sceneState None None with Clients = [| clientOf Grant.Window None None; clientOf Grant.Window None None |] }
+    openWindow state 1 0 0 1 5 4
+    // Another client's ordinary window, above the first.
+    openWindow state 2 1 2 2 5 4
+    bufRetain appA.Buffer
+    gpuSurfShowWith state false 0 [||] DetachChild 1 appA.Buffer appA.Stride 0 0 0 0 kptrNull
+    gpuSurfSet state 0 gpuSurfSerial 3
+    // Too short for one row, so any CPU copy of the window fails.
+    let image w h = bufAdd (Array.create 16 0x7Fuy) w h
+    let first, second, third, turned, lost = image 5 4, image 5 4, image 5 4, image 4 5, image 5 4
+    (bufOf lost).Revoked <- true
+    let fresh = Array.init 7 (fun _ -> image 5 4)
+    let laneOf owner : RawSurface.Lane = { Target = state; Owner = owner; Open = true; Calls = 0 }
+    let lane = laneOf 1
+    let token = gpuSurfToken state 0
+    let app : RawSurface.Client =
+        { Rootless = false; Sid = token; Serial = 3; Configured = true; Gpu = lane
+          CloseRequested = false; Width = 5; Height = 4; Stride = 20 }
+    let present image = RawSurface.presentImage app image
+    let work () = buffers.Count, copiedBytes, freezes, frozenReads, state.SceneUploads, DeliveryClient.trace.Count
+    let started = work ()
+
+    // Every screen pixel which the device samples, with its image and source pixel.
+    let sampled () =
+        gpuSurfFlushDirty state
+        gpuCollectImages state |> ignore
+        let items = Slices.items state.Images
+        let pixels =
+            [ for i in 0 .. Slices.count state.Images - 1 do
+                let field n = items.[i * Slices.Fields + n]
+                for dy in 0 .. field 6 - 1 do
+                    for dx in 0 .. field 5 - 1 do
+                        yield (field 3 + dx, field 4 + dy, field 0, field 1 + dx, field 2 + dy) ]
+        check (List.length pixels = Set.count (set pixels)) "overlapping direct slices"
+        set pixels
+    // The window at x, y without what the screen edge and the other window hide.
+    let looks image x y msg =
+        let wanted =
+            set [ for sy in 0 .. 3 do
+                    for sx in 0 .. 4 do
+                        let px, py = x + sx, y + sy
+                        let above = px >= 2 && px < 7 && py >= 2 && py < 6
+                        if px >= 0 && px < canvasW && py >= 0 && py < canvasH && not above then
+                            yield (px, py, image, sx, sy) ]
+        let pixel px py = kRd32 state.Canvas ((py * state.Width + px) * 4<bytes>)
+        check (sampled () = wanted) (msg + ": wrong slices")
+        check (wanted |> Set.forall (fun (px, py, _, _, _) -> pixel px py = 0)) (msg + ": no zero matte")
+        check (pixel 2 2 = int 'a' && pixel 6 5 = int 't') (msg + ": wrong window above")
+        check (work () = started) (msg + ": copied, allocated or sent something")
+
+    // The display loop with the production actor, revocation wait and flush. Its first
+    // wake is over, so that only an event can end the next wait.
+    let input : GpuReceive = { Source = 0 }
+    let ask op arg extra = WM.invoke state.Desktop (CompositWire.request op arg extra)
+    ask Loop.Bind 2 0 |> ignore
+    WM.invoke state.Desktop (Loop.wake Loop.Timer 1 false false) |> ignore
+    gpuSurfFlushDirty state
+    let watching () = match state.ImageWatch with Never -> false | _ -> true
+    let asleep () = int (ask Loop.Wait (int (nowUs ())) 0) = -1 && gpuDirtyAny = 0
+    let quiet what =
+        check (asleep ()) (what + ": display has work left")
+        check (trySync (gpuImageWait state input) = NOT_READY) (what + ": revocation wake left")
+    // A context revokes this image: dead first, then the wake.
+    let revoke image =
+        (bufOf image).Revoked <- true
+        imageRevocations <- imageRevocations + 1L
+    // One wake of an idle display. It must ask for a flush exactly if an image was lost.
+    let wakes what flushes =
+        check (asleep ()) (what + ": display was not idle")
+        input.Source <- 0
+        let msg = trySync (gpuImageWait state input)
+        check (msg = 1 && input.Source = Loop.Timer) (what + ": no timer wake")
+        WM.invoke state.Desktop (Loop.wake input.Source msg (msg = ENDPOINT_CLOSED) false) |> ignore
+        let composes = state.Composes
+        let next = int (ask Loop.Work (int (nowUs ())) (if gpuDirtyAny = 1 then Loop.Dirty else 0)) &&& 255
+        check ((next = Loop.Flush) = flushes) (what + ": wrong work after the wake")
+        if next = Loop.Flush then gpuSurfFlushDirty state
+        check ((state.Composes > composes) = flushes) (what + ": wrong repaint")
+    let pass owner sid serial image = RawSurface.gpuPresentFrame (laneOf owner) sid serial image 20 true
+
+    // A refused image leaves no interest behind.
+    check (pass 1 token 3 turned <> 1 && refs turned = 1 && not (watching ())) "refused image is watched"
+    quiet "refused image"
+    let samples = imageSamples
+
+    // The compositor's reference outlives the application's.
+    check (present first && refs first = 2 && lane.Calls = 1) "direct image refused or not retained once"
+    bufRelease first
+    looks first 0 1 "direct image"
+    gpuApplyMove state 0 -1 1
+    looks first -1 1 "clipped direct image"
+    gpuApplyMove state 0 10 3
+    looks first 10 3 "moved direct image"
+    check (refs first = 1 && lane.Calls = 1) "move used the application"
+
+    // The application's own checks refuse these before anything is sent.
+    let unsent what image =
+        let before, held = front state 0, refs image
+        check (not (present image)) (what + ": sent")
+        check (lane.Calls = 1 && refs image = held && front state 0 = before) (what + ": left a trace")
+    unsent "wrong extent" turned
+    unsent "revoked image" lost
+    for what, other in
+        [ "rootless", { app with Rootless = true }; "no window", { app with Sid = -1 }; "no serial", { app with Serial = -1 } ] do
+        check (not (RawSurface.presentImage other second) && lane.Calls = 1 && refs second = 1) (what + ": sent")
+    app.Configured <- false
+    unsent "unconfigured" second
+    app.Configured <- true
+    app.CloseRequested <- true
+    unsent "closing window" second
+    app.CloseRequested <- false
+    lane.Open <- false
+    unsent "closed lane" second
+    lane.Open <- true
+
+    // The compositor does not rely on them.
+    let denied what owner sid serial image =
+        let before, other = front state 0, front state 1
+        check (RawSurface.gpuPresentFrame (laneOf owner) sid serial image 20 true <> 1) (what + ": accepted")
+        check (refs image = 1 && front state 0 = before && front state 1 = other) (what + ": changed a front or leaked")
+    denied "wrong extent" 1 token 3 turned
+    denied "revoked image" 1 token 3 lost
+    denied "foreign owner" 2 token 3 second
+    denied "foreign window" 1 (gpuSurfToken state 1) (gpuSurfGet state 1 gpuSurfSerial) second
+    denied "unknown token" 1 (token + 8) 3 second
+    denied "stale serial" 1 token 2 second
+    denied "unknown serial" 1 token 4 second
+    // A newer configure supersedes the frame which the application believes is current.
+    gpuSurfSet state 0 gpuSurfSerial 5
+    let before = front state 0
+    check (not (present second) && lane.Calls = 2) "superseded frame accepted or never sent"
+    check (refs second = 1 && front state 0 = before) "superseded frame changed the front"
+    looks first 10 3 "front after refusals"
+
+    // The next image of the same size replaces it. Showing that one again adds nothing.
+    app.Serial <- 5
+    check (present second && refs second = 2 && refs first = 0) "replacement kept the old image"
+    looks second 10 3 "replacement"
+    check (present second && refs second = 2) "repeated image retained twice"
+    looks second 10 3 "repeated image"
+    check (watching () && imageSamples = samples + 1) "direct images do not share one sample"
+
+    // Nothing but the wake lets go of a revoked image, and it holds nothing afterwards.
+    let gone what image =
+        check (refs image = 1 && gpuSurfGet state 0 1 = 0 && gpuSurfGet state 0 gpuSurfImage = 0) (what + ": image kept")
+        check (not (watching ())) (what + ": interest kept")
+        quiet what
+        check (Set.isEmpty (sampled ())) (what + ": image drawn")
+
+    // Revoked while the other window covers all of it.
+    gpuApplyMove state 0 2 2
+    looks second 2 2 "covered direct image"
+    check (refs second = 2) "covered image not kept"
+    revoke second
+    wakes "covered revocation" true
+    gone "covered revocation" second
+    gpuApplyMove state 0 10 3
+    check (Set.isEmpty (sampled ())) "revoked image drawn"
+    check (present third && refs third = 2) "fresh image refused after a revocation"
+    looks third 10 3 "fresh image"
+
+    // Another session loses an image. That is a wake, but no damage.
+    imageRevocations <- imageRevocations + 1L
+    wakes "other session" false
+    check (refs third = 2 && watching ()) "other session cost a valid image"
+    quiet "other session"
+    looks third 10 3 "after another session"
+
+    // Visible, with no damage and no frame owed: its last picture must go.
+    let shown = (4 * state.Width + 12) * 4<bytes>
+    kWr32 state.Canvas shown 0x777777
+    revoke third
+    wakes "visible revocation" true
+    check (kRd32 state.Canvas shown = 0) "revoked picture stayed on screen"
+    gone "visible revocation" third
+
+    // Hidden, for example minimized.
+    check (present fresh.[0] && refs fresh.[0] = 2) "image before hiding refused"
+    state.Hidden <- 1
+    revoke fresh.[0]
+    wakes "hidden revocation" true
+    gone "hidden revocation" fresh.[0]
+    state.Hidden <- 0
+
+    // Revoked between the check which accepts an image and the next wait.
+    afterCheck <- Some revoke
+    check (pass 1 token 5 fresh.[1] = 1 && refs fresh.[1] = 2) "image revoked after its check refused"
+    wakes "revoked after the check" true
+    gone "revoked after the check" fresh.[1]
+
+    // Revoked during the wake for another one: that wake has to be followed by another.
+    check (present fresh.[2]) "image before a double revocation refused"
+    imageRevocations <- imageRevocations + 1L
+    afterCheck <- Some revoke
+    wakes "first of two revocations" false
+    check (refs fresh.[2] = 2 && watching ()) "first wake lost the second"
+    wakes "second of two revocations" true
+    gone "second of two revocations" fresh.[2]
+
+    // Two direct windows. The one which stays valid keeps its image and the interest.
+    openWindow state 1 2 20 3 5 4
+    let samples = imageSamples
+    check (present fresh.[3]) "first of two images refused"
+    check (pass 1 (gpuSurfToken state 2) (gpuSurfGet state 2 gpuSurfSerial) fresh.[4] = 1) "second of two images refused"
+    check (imageSamples = samples + 1) "second window sampled again"
+    revoke fresh.[3]
+    wakes "one of two" true
+    check (refs fresh.[3] = 1 && gpuSurfGet state 2 1 = fresh.[4] && refs fresh.[4] = 2 && watching ()) "wrong window lost its image"
+    quiet "one of two"
+    check (gpuSurfDestroy state 1 2 = 1 && refs fresh.[4] = 1 && not (watching ())) "destroyed window kept its interest"
+
+    // Ordinary pixels end it too.
+    check (present fresh.[5] && watching ()) "image before pixels refused"
+    bufRetain appA.Buffer
+    gpuSurfShowWith state false 0 [||] DetachChild 0 appA.Buffer appA.Stride 0 0 0 0 kptrNull
+    check (refs fresh.[5] = 1 && not (watching ())) "pixels kept the interest"
+    check (present fresh.[6] && watching ()) "image after pixels refused"
+    looks fresh.[6] 10 3 "image after pixels"
+
+    check (gpuSurfDestroy state 1 0 = 1 && refs fresh.[6] = 1) "destroyed window kept its image"
+    check (not (watching ())) "last destroyed window kept its interest"
+    imageRevocations <- imageRevocations + 1L
+    quiet "revocation without direct images"
+    check (Set.isEmpty (sampled ())) "destroyed window drawn"
+    check (gpuSurfDestroy state 2 1 = 1 && refs appA.Buffer = appBefore) "window above leaked its frame"
+    check (work () = started) "revocations copied, allocated or sent something"
+    for image in Array.append [| second; third; turned; lost |] fresh do bufRelease image
+    check (liveImages () = imagesBefore) "direct images leaked"
+testDirect ()
+printfn "PASS: direct images, borrowed references, clipping, silent moves, refusals, replacement, idle revocation wakes and teardown"
 
 // Contacts on frames, through the entry which devices and parents share, beside a real
 // pointer. The frame of a 500x400 window at 100,100 starts at 99,72.

@@ -233,7 +233,7 @@ checkEq "capset_info[0] fence flag" 1u (respFlags ci0)
 checkEq "capset_info[0] fence id" 42UL (respFence ci0)
 checkEq "capset_info[0] id=virgl" 1u (readU32Le ci0 24)
 checkEq "capset_info[0] max_version=1" 1u (readU32Le ci0 28)
-checkEq "capset_info[0] max_size=64" 64u (readU32Le ci0 32)
+checkEq "capset_info[0] max_size=308" 308u (readU32Le ci0 32)
 
 let ci1 = processControl sCap (encodeGetCapsetInfo 1u 0UL) None
 checkEq "capset_info[1] rc" VIRTIO_GPU_RESP_OK_CAPSET_INFO (respCode ci1)
@@ -241,30 +241,138 @@ checkEq "capset_info[1] no fence" 0u (respFlags ci1)
 checkEq "capset_info[1] fence zero" 0UL (respFence ci1)
 checkEq "capset_info[1] id=virgl2" 2u (readU32Le ci1 24)
 checkEq "capset_info[1] max_version=2" 2u (readU32Le ci1 28)
-checkEq "capset_info[1] max_size=96" 96u (readU32Le ci1 32)
+checkEq "capset_info[1] max_size=1408" 1408u (readU32Le ci1 32)
 
 checkEq "capset_info[2] invalid" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER (respCode (processControl sCap (encodeGetCapsetInfo 2u 0UL) None))
 
+// Every word not listed must be zero. Offsets are bytes into the caps struct,
+// which follows the 24-byte control header.
+let checkCapsWords (name: string) (size: int) (words: (int * uint32) list) (resp: byte[]) =
+    checkEq (name + " len") (24 + size) resp.Length
+    if resp.Length = 24 + size then
+        let expected = Map.ofList words
+        for at in 0 .. 4 .. size - 4 do
+            let want = match Map.tryFind at expected with Some v -> v | None -> 0u
+            checkEq (sprintf "%s word at %d" name at) want (readU32Le resp (24 + at))
+
+// Formats 1 and 2 are word 0 bits 1..2, 67 is word 2 bit 3, 134 is word 4 bit 6.
+let capsColorMask (off: int) : (int * uint32) list = [ off, 0x6u; off + 8, 0x8u; off + 16, 0x40u ]
+
+let capsV1Words (capsetId: uint32) : (int * uint32) list =
+    [ 0, capsetId ]
+    @ capsColorMask 4 // sampler
+    @ capsColorMask 68 // render; depth/stencil at 132 is empty
+    @ [ 196, 0x80000000u // vertex: R32G32B32A32_FLOAT (31)
+        204, 0x8u // vertex: R8G8B8A8_UNORM (67)
+        264, 120u // glsl_level
+        280, 1u // max_render_targets
+        284, 1u // max_samples
+        288, 0x10u // prim_mask: triangle list
+        300, 1u ] // max_viewports; max_uniform_blocks at 296 is zero
+
+let capsV2Words : (int * uint32) list =
+    capsV1Words 2u
+    @ [ for at in 308 .. 4 .. 336 -> at, 0x3F800000u ] // point and line limits
+    @ [ 352, 16u // max_vertex_outputs
+        356, 16u // max_vertex_attribs
+        384, 16u // uniform_buffer_offset_alignment
+        428, 2048u // max_vertex_attrib_stride
+        484, 1024u // max_texture_2d_size
+        556, 15u ] // host_feature_check_version
+    @ capsColorMask 560 // readback; scanout at 624 is empty
+    @ [ 696, 0x20544252u // "RBT "
+        700, 0x646E6552u // "Rend"
+        704, 0x312F7265u // "er/1"
+        760, 0x3F800000u // max_anisotropy
+        764, 1u ] // max_texture_samplers; max_const_buffer_size at 832 is zero
+
 let cs1 = processControl sCap (encodeGetCapset 1u 1u 99UL) None
 checkEq "get_capset virgl v1 rc" VIRTIO_GPU_RESP_OK_CAPSET (respCode cs1)
-checkEq "get_capset virgl v1 len" (24 + 64) cs1.Length
-checkEq "get_capset virgl v1 max_version" 1u (readU32Le cs1 24)
+checkEq "get_capset virgl v1 fence flag" 1u (respFlags cs1)
 checkEq "get_capset virgl v1 fence" 99UL (respFence cs1)
+checkCapsWords "get_capset virgl v1" 308 (capsV1Words 1u) cs1
+checkEq "get_capset virgl v1 max_uniform_blocks" 0u (readU32Le cs1 (24 + 296))
 
 let cs2 = processControl sCap (encodeGetCapset 2u 2u 0UL) None
 checkEq "get_capset virgl2 v2 rc" VIRTIO_GPU_RESP_OK_CAPSET (respCode cs2)
-checkEq "get_capset virgl2 v2 len" (24 + 96) cs2.Length
-checkEq "get_capset virgl2 v2 max_version" 2u (readU32Le cs2 24)
-checkEq "get_capset virgl2 v2 glsl_level" 330u (readU32Le cs2 32)
+checkEq "get_capset virgl2 v2 no fence" 0u (respFlags cs2)
+checkCapsWords "get_capset virgl2 v2" 1408 capsV2Words cs2
+checkEq "get_capset virgl2 v2 capability_bits" 0u (readU32Le cs2 (24 + 392))
+checkEq "get_capset virgl2 v2 max_uniform_blocks" 0u (readU32Le cs2 (24 + 296))
+checkEq "get_capset virgl2 v2 fragment max_const_buffer_size" 0u (readU32Le cs2 (24 + 836))
+for stage in [ 0; 2; 3; 4; 5 ] do
+    checkEq (sprintf "get_capset virgl2 v2 stage %d max_const_buffer_size" stage) 0u (readU32Le cs2 (24 + 832 + stage * 4))
+checkEq "get_capset virgl2 v2 max_uniform_block_size" 0u (readU32Le cs2 (24 + 1372))
+checkEq "get_capset virgl2 v2 capability_bits_v2" 0u (readU32Le cs2 (24 + 688))
 
-let cs2v1 = processControl sCap (encodeGetCapset 2u 1u 0UL) None
-checkEq "get_capset virgl2 v1 rc" VIRTIO_GPU_RESP_OK_CAPSET (respCode cs2v1)
-checkEq "get_capset virgl2 v1 len" (24 + 64) cs2v1.Length
+// Mesa's DRM winsys requests version 0; any accepted version returns the full struct.
+check "get_capset virgl v0 full" (processControl sCap (encodeGetCapset 1u 0u 99UL) None = cs1)
+check "get_capset virgl2 v0 full" (processControl sCap (encodeGetCapset 2u 0u 0UL) None = cs2)
+check "get_capset virgl2 v1 full" (processControl sCap (encodeGetCapset 2u 1u 0UL) None = cs2)
 
 checkEq "get_capset virgl v2 bad" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER (respCode (processControl sCap (encodeGetCapset 1u 2u 0UL) None))
-checkEq "get_capset virgl v0 bad" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER (respCode (processControl sCap (encodeGetCapset 1u 0u 0UL) None))
 checkEq "get_capset virgl2 v3 bad" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER (respCode (processControl sCap (encodeGetCapset 2u 3u 0UL) None))
+checkEq "get_capset virgl2 max uint bad" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER (respCode (processControl sCap (encodeGetCapset 2u 0xFFFFFFFFu 0UL) None))
+checkEq "get_capset id 0" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER (respCode (processControl sCap (encodeGetCapset 0u 0u 0UL) None))
 checkEq "get_capset unknown id" VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER (respCode (processControl sCap (encodeGetCapset 99u 1u 0UL) None))
+
+// Worker profiles, straight from the payload encoder. checkCapsWords expects a
+// control header, so an empty one is put in front.
+let checkProfileCaps (profile: int) (capsetId: uint32) (version: uint32) (size: int) (words: (int * uint32) list) =
+    let name = sprintf "profile %d capset %u v%u" profile capsetId version
+    match capsetPayload profile capsetId version with
+    | Some payload -> checkCapsWords name size words (Array.append (Array.zeroCreate<byte> 24) payload)
+    | None -> check (name + " has a payload") false
+
+// Replaces baseline words: Map.ofList keeps the last entry for an offset.
+let scopedV1Words (capsetId: uint32) : (int * uint32) list =
+    capsV1Words capsetId @ [ 296, 1u ] // max_uniform_blocks: implicit slot 0, no user UBO
+
+let scopedV2Words : (int * uint32) list =
+    capsV2Words
+    @ [ 296, 1u // max_uniform_blocks
+        764, 8u // max_texture_samplers
+        832, 4096u // max_const_buffer_size[0]: vertex, 256 vec4
+        836, 4096u ] // max_const_buffer_size[1]: fragment, 256 vec4
+
+// D24S8 adds only sampler mask bit 20 (S8_UINT_Z24_UNORM) to color bits 1..2.
+// The exact words keep the depth/stencil mask at 132 and all other formats empty.
+let withDepthWord (words: (int * uint32) list) : (int * uint32) list = words @ [ 4, 0x100006u ]
+
+// Profile, D24S8, scoped shaders. 2 and 3 have descriptors without the scoped
+// translator, so they get no shader fields.
+for (profile, depth, shaders) in
+    [ 0, false, false
+      1, true, false
+      2, false, false
+      3, true, false
+      6, false, true
+      7, true, true ] do
+    check (sprintf "profile %d valid" profile) (isValidWorkerProfile profile)
+    checkEq (sprintf "profile %d D24S8" profile) depth (supportsDepth24Stencil8 profile)
+    checkEq (sprintf "profile %d shader profile" profile) shaders (supportsShaderProfile profile)
+    let v1Base = if shaders then scopedV1Words 1u else capsV1Words 1u
+    let v2Base = if shaders then scopedV2Words else capsV2Words
+    let v1Words = if depth then withDepthWord v1Base else v1Base
+    let v2Words = if depth then withDepthWord v2Base else v2Base
+    for version in [ 0u; 1u ] do
+        checkProfileCaps profile 1u version 308 v1Words
+    for version in [ 0u; 1u; 2u ] do
+        checkProfileCaps profile 2u version 1408 v2Words
+
+// A valid profile does not widen the accepted ids and versions.
+for profile in [ 0; 1; 2; 3; 6; 7 ] do
+    for (capsetId, version) in [ 0u, 0u; 1u, 2u; 2u, 3u; 2u, 0xFFFFFFFFu; 99u, 1u ] do
+        checkEq (sprintf "profile %d capset %u v%u refused" profile capsetId version) None (capsetPayload profile capsetId version)
+
+// 4 and 5 claim the scoped translator without descriptors. The odd values set
+// the D24S8 bit, which grants nothing on an invalid profile.
+for profile in [ 4; 5; 8; 9; 14; 15; 16; 256; -1; -2; System.Int32.MinValue; System.Int32.MaxValue ] do
+    check (sprintf "profile %d invalid" profile) (not (isValidWorkerProfile profile))
+    check (sprintf "profile %d no D24S8" profile) (not (supportsDepth24Stencil8 profile))
+    check (sprintf "profile %d no shader profile" profile) (not (supportsShaderProfile profile))
+    for (capsetId, version) in [ 1u, 0u; 1u, 1u; 2u, 0u; 2u, 1u; 2u, 2u ] do
+        checkEq (sprintf "profile %d capset %u v%u refused" profile capsetId version) None (capsetPayload profile capsetId version)
 
 // ============================================================================
 // 3. CTX_CREATE / CTX_DESTROY / Quotas

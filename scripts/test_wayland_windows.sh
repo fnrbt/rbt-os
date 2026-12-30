@@ -15,6 +15,7 @@ open System
 open System.Collections.Generic
 [<Measure>] type bytes
 [<Measure>] type pages
+[<Measure>] type ms
 [<Measure>] type procidentity
 type ProcIdentity = int64<procidentity>
 type KPtr = int
@@ -73,10 +74,13 @@ let ringTryWriteWake i value =
 let ringTryRead i = if rings.[i].Count = 0 then -1 else rings.[i].Dequeue()
 let putcLineAcquire () = ()
 let putcLineRelease () = ()
-let putS (_:string) = ()
-let putd (_:int) = ()
-let nl () = ()
+let console = Text.StringBuilder()
+let putS (s:string) = console.Append s |> ignore
+let putd (n:int) = console.Append n |> ignore
+let nl () = console.Append '\n' |> ignore
 // Types only: the admission checks look at whether a grant is there, not into it.
+module VirglWorkerHost =
+    type Port = | Port
 module CapRpc =
     type Value = | Value
 module Wire =
@@ -87,7 +91,17 @@ type HvBootMedia = | NoMedia
 let setupMessages = Dictionary<int,int>()
 let queueViews = ResizeArray<int>()
 let msgReadI64 m (_:int) = setupMessages.[m]
-let msgRelease m = if not (setupMessages.Remove m) then failwith "message ownership"
+// The one scratch message of an export request, in the unused first page.
+let exportMessage = 900000
+let mutable exportMessageHeld = false
+let msgAllocScoped (n:int) =
+    if exportMessageHeld || n <> 24 then failwith "export message"
+    exportMessageHeld <- true
+    exportMessage
+let msgPayloadK m : KPtr = if m = exportMessage && exportMessageHeld then 1024 else failwith "message payload"
+let msgRelease m =
+    if m = exportMessage && exportMessageHeld then exportMessageHeld <- false
+    elif not (setupMessages.Remove m) then failwith "message ownership"
 let bqSetup (view:KPtr) m =
     if not (setupMessages.ContainsKey m) then failwith "setup from a released message"
     queueViews.Add view
@@ -105,15 +119,89 @@ let spinLockK _ = if locked then failwith "recursive lock" else locked <- true
 let spinUnlockK _ = if not locked then failwith "unbalanced lock" else locked <- false
 let workers = HashSet<ProcIdentity>() // running window workers
 let rtProcRetired (worker:ProcIdentity) = worker <> 9L<procidentity> && not (workers.Contains worker)
+// GPU images by handle, each with one reference that must be released once.
+let gpuImages = Dictionary<int, struct (int * int)>()
+let mutable imageSerial = 987654000
+let newImage w h =
+    imageSerial <- imageSerial + 1
+    gpuImages.Add(imageSerial, struct (w, h))
+    imageSerial
+let bufRelease image = if not (gpuImages.Remove image) then failwith "image ownership"
+let vgpuImageFits image w h =
+    match gpuImages.TryGetValue image with
+    | true, struct (iw, ih) -> iw = w && ih = h
+    | _ -> false
+let mutable strictWorkers = 0
+let bufCapStrict () = strictWorkers <- strictWorkers + 1
+// A GPU worker as its two endpoints show it. Answer runs on every request.
+type Exporter(serial: int) =
+    member val Receiver = serial with get, set
+    member val Sender = serial with get, set
+    member val Gone = false with get, set
+    member val Requests = ResizeArray<int[]>()
+    member val Replies = Queue<struct (int[] * int)>()
+    member val Answer : int[] -> unit = ignore with get, set
+    member val SendClosed = 0 with get, set
+    member val ReceiveClosed = 0 with get, set
+type SendEndpoint = SendEndpoint of Exporter
+type RecvEndpoint = RecvEndpoint of Exporter
+let ENDPOINT_CLOSED = -2
+let endpointReceiverForSend (SendEndpoint gpu) = if gpu.SendClosed > 0 || gpu.Gone then 0 else gpu.Receiver
+let endpointSenderForRecv (RecvEndpoint gpu) = if gpu.ReceiveClosed > 0 || gpu.Gone then 0 else gpu.Sender
+let endpointTrySendRecordTo (SendEndpoint gpu) peer (p:KPtr) (n:int<bytes>) =
+    if locked then failwith "sent under the bridge lock"
+    if gpu.SendClosed > 0 || gpu.Gone || peer <> gpu.Receiver then ENDPOINT_CLOSED
+    else
+        let words = Array.init (int n / 4) (fun i -> kRd32 p (i * 4<bytes>))
+        gpu.Requests.Add words
+        gpu.Answer words
+        1
+// Returns the status and the attached image, which then belongs to the caller.
+let endpointReadRecordBuf (RecvEndpoint gpu) (p:KPtr) (n:int<bytes>) =
+    if gpu.ReceiveClosed > 0 || gpu.Replies.Count = 0 then struct (ENDPOINT_CLOSED, 0)
+    else
+        let struct (words, image) = gpu.Replies.Dequeue()
+        if words.Length * 4 <> int n then failwith "record read with a wrong length"
+        words |> Array.iteri (fun i word -> kWr32 p (i * 4<bytes>) word)
+        struct (1, image)
+let endpointCloseSend (SendEndpoint gpu) =
+    gpu.SendClosed <- gpu.SendClosed + 1
+    1
+let endpointCloseRecv (RecvEndpoint gpu) =
+    gpu.ReceiveClosed <- gpu.ReceiveClosed + 1
+    while gpu.Replies.Count > 0 do
+        let struct (_, image) = gpu.Replies.Dequeue()
+        if image <> 0 then bufRelease image
+    1
+let waits = ResizeArray<int64>()
+let deadlineInMs (limit:int64<ms>) =
+    waits.Add(int64 limit)
+    limit
 type Event =
     | WatchChanged of int * int64
     | Retired of ProcIdentity
+    | EndpointRecv of RecvEndpoint
+    | EndpointReadable of RecvEndpoint
+    | ReceiverClosed of SendEndpoint
+    | Readable of (unit -> bool)
     | Choose of Event * Event
     | Wrap of Event * (int -> int)
     | Never
+let endpointRecvEvent rx = EndpointRecv rx
 let NOT_READY = -1
 let rec trySync ev =
     match ev with
+    | EndpointRecv (RecvEndpoint gpu) ->
+        if gpu.ReceiveClosed > 0 then ENDPOINT_CLOSED
+        elif gpu.Replies.Count > 0 then
+            let struct (words, _) = gpu.Replies.Peek()
+            words.Length * 4
+        elif gpu.Gone then ENDPOINT_CLOSED
+        else NOT_READY
+    | EndpointReadable (RecvEndpoint gpu) ->
+        if gpu.ReceiveClosed > 0 || gpu.Gone || gpu.Replies.Count > 0 then 1 else NOT_READY
+    | ReceiverClosed (SendEndpoint gpu) -> if gpu.SendClosed > 0 || gpu.Gone then ENDPOINT_CLOSED else NOT_READY
+    | Readable ready -> if ready () then 1 else NOT_READY
     | WatchChanged (i,e) -> if epochs.[i] <> e then 1 else NOT_READY
     | Retired worker -> if rtProcRetired worker then 1 else NOT_READY
     | Choose (a,b) -> (match trySync a with -1 -> trySync b | n -> n)
@@ -137,6 +225,38 @@ let hvWaylandWindowSpawn placed (port:GpuPort) id (_:int) (_:int) w h : ProcIden
         workers.Add worker |> ignore
         opened.Add { OnLane=port.Lane; Window=id; Placed=placed; W=w; H=h; Worker=worker }
         worker
+// The compositor client of an accelerated window: it borrows images and gives input.
+module RawSurface =
+    type RawInput = { Scalar: int; Mods: int }
+    type Client(lane: int, w: int, h: int) =
+        member _.OnPort = lane
+        member _.Size = struct (w, h)
+        member val Input = Queue<int>()
+        member val Shown = ResizeArray<int>()
+        member val Accepts = true with get, set
+        member val Retirements = 0 with get, set
+    let clients = ResizeArray<Client>()
+    let mutable opens = true
+    // Consumes the port, also on failure.
+    let openClient (port:GpuPort) (w:int) (h:int) : Client option =
+        if locked then failwith "opened under the bridge lock"
+        if not opens || port.Lane = 0 then
+            gpuClosePort port
+            None
+        else
+            let client = Client(port.Lane, w, h)
+            clients.Add client
+            Some client
+    let presentImage (client:Client) (image:int) =
+        if locked then failwith "presented under the bridge lock"
+        let struct (w, h) = client.Size
+        let accepted = client.Accepts && client.Retirements = 0 && vgpuImageFits image w h
+        if accepted then client.Shown.Add image
+        accepted
+    let tryPoll (client:Client) : RawInput =
+        { Scalar=(if client.Input.Count = 0 then 0 else client.Input.Dequeue()); Mods=0 }
+    let inputReady (client:Client) = Readable (fun () -> client.Input.Count > 0)
+    let retire (client:Client) = client.Retirements <- client.Retirements + 1
 FS
 sed -n '/^type HvLinuxKind = /p; /^type HvBootInput = {/,/^}/p; /^let hvLinuxTransport /,/^$/p' services/virtualization/hv_boot.fs
 sed -n '/^let BQ_SIZE = /p' services/virtualization/hv_virtio.fs
@@ -169,7 +289,7 @@ let attach label accent system =
     wlBind { GuestCid=3UL; ListenPorts=[|5000u|]; CompartmentId=label
              Marking={Label=label; AccentRgb=accent; ForceSsd=true}
              SystemLinuxBridge=(if system then 1 else 0); WaylandBridge=root; Presentation=""
-             ScopedWindow=gpuNoPort; Documents=None; PastePort=None }
+             ScopedWindow=gpuNoPort; Documents=None; PastePort=None; VirglImages=None }
     root
 let frame root sid surf pixel =
     hvWaylandBridgePublishFrame root "" sid
@@ -255,21 +375,23 @@ let packet port op : HvVsock.VsockHdr =
       BufAlloc=1048576u; FwdCnt=0u }
 
 type private Guest = { Root: int; Mux: HvVsock.VsockMux; Svc: HvVsockService }
-let private guestWith root presentation port documents paste portals : Guest =
+let private guestWithImages root presentation port documents paste images portals : Guest =
     let marking : HvVsock.Rwl1Marking = { Label="APP"; AccentRgb=4u; ForceSsd=true }
     hvWaylandBridgePublish root
     let spec =
         { GuestCid=3UL; ListenPorts=[|HvVsock.VSOCK_PORT_WAYLAND|]; CompartmentId="app"; Marking=marking
           SystemLinuxBridge=0; WaylandBridge=root; Presentation=presentation
-          ScopedWindow=port; Documents=documents; PastePort=paste }
+          ScopedWindow=port; Documents=documents; PastePort=paste; VirglImages=images }
     wlBind spec
+    let imageView = hvImageViewOpen spec
     let mux = HvVsock.createMux 3UL
     HvVsock.listenPort mux HvVsock.VSOCK_PORT_WAYLAND |> ignore
     let store = LinuxCompartments.createStore ()
     { Root=root; Mux=mux
-      Svc = { Store=store; WlMarking=marking; Presentation=presentation
-              Scoped=(if gpuPortAvailable port then AwaitingWindow else NotScoped); ScopedWindow=port
-              KeepGrants=hvVsockHoldsGrants spec
+      Svc = { Store=store; WlMarking=marking; Presentation=presentation; ImageView=imageView
+              Scoped=(if gpuPortAvailable port && imageView.IsNone then AwaitingWindow else NotScoped)
+              ScopedWindow=(if imageView.IsNone then port else gpuNoPort)
+              KeepGrants=(hvVsockHoldsGrants spec || imageView.IsSome)
               Waylands=Array.create HvVsock.maxStreams None; WaylandBridge=root
               Portals=portals
               SystemLinuxDec=HvVsock.createRct1Decoder 65536
@@ -280,6 +402,8 @@ let private guestWith root presentation port documents paste portals : Guest =
               LastSystemLinuxStream = -1; SystemLinuxStream = -1
               BridgeInFlightSeq=0; BridgeInFlightStream = -1
               WlPointerX=0; WlPointerY=0; WlEntered=false; WlSerial=1u; WlTimeMs=1u } }
+let private guestWith root presentation port documents paste portals =
+    guestWithImages root presentation port documents paste None portals
 let private guest root presentation =
     guestWith root presentation gpuNoPort None None (LinuxPortal.createSession None None)
 let private feed (g:Guest) sid (bytes:byte[]) =
@@ -606,7 +730,7 @@ let admission () =
         { GuestCid=3UL; ListenPorts=[|wayland; portal|]; CompartmentId="app"
           Marking={Label="APP"; AccentRgb=4u; ForceSsd=true}
           SystemLinuxBridge=0; WaylandBridge=single; Presentation=""
-          ScopedWindow={ Lane=1 }; Documents=Some CapRpc.Value; PastePort=Some Wire.Channel }
+          ScopedWindow={ Lane=1 }; Documents=Some CapRpc.Value; PastePort=Some Wire.Channel; VirglImages=None }
     let gpu = { scoped with ScopedWindow=gpuNoPort; WaylandBridge=shared; ListenPorts=[|portal|] }
     let bare = { gpu with Documents=None; PastePort=None; ListenPorts=[|wayland|] }
     let system = { bare with SystemLinuxBridge=1; ListenPorts=[|wayland; portal; HvVsock.VSOCK_PORT_SYSTEM_LINUX|] }
@@ -639,9 +763,35 @@ let admission () =
     for ports in [ [||]; [|wayland|]; [|wayland; portal|]; [|portal; portal|]
                    [|portal; HvVsock.VSOCK_PORT_SYSTEM_LINUX|] ] do
         check (not (admitted { gpu with ListenPorts=ports })) (sprintf "gpu ports %A were admitted" ports)
+    // An accelerated appliance: its window and image route, a published bridge, and
+    // nothing of a portal. Each gate alone refuses every other mixture.
+    let route = Exporter 41
+    let images = Some (SendEndpoint route, RecvEndpoint route)
+    let accelerated = { android with ScopedWindow={ Lane=1 }; VirglImages=images }
+    check (hvVsockGrantsAllowed accelerated && not (hvVsockBridgeMatches accelerated)) "an unpublished bridge was admitted"
+    hvWaylandBridgePublish single
+    check (admitted accelerated && not (hvVsockHoldsGrants accelerated)) "accelerated was refused, or holds a portal grant"
+    check (admitted scoped && admitted android) "a published bridge changed another profile"
+    check (not (admitted { accelerated with VirglImages=None })) "an accelerated window without its images was admitted"
+    for name, spec in
+        [ "accelerated without its port", { accelerated with ScopedWindow=gpuNoPort }
+          "accelerated without a presentation", { accelerated with Presentation="" }
+          "accelerated with documents", { accelerated with Documents=Some CapRpc.Value }
+          "accelerated with paste", { accelerated with PastePort=Some Wire.Channel }
+          "accelerated with System Linux", { accelerated with SystemLinuxBridge=1 }
+          "accelerated on a shared bridge", { accelerated with WaylandBridge=shared }
+          "accelerated without a bridge", { accelerated with WaylandBridge=0 }
+          "scoped with images", { scoped with VirglImages=images }
+          "gpu with images", { gpu with VirglImages=images }
+          "component with images", { bare with VirglImages=images }
+          "system with images", { system with VirglImages=images }
+          "android with images alone", { android with VirglImages=images } ]
+        @ [ for ports in [ [||]; [|portal|]; [|wayland; portal|]; [|wayland; wayland|] ] ->
+              sprintf "accelerated with ports %A" ports, { accelerated with ListenPorts=ports } ] do
+        check (not (hvVsockGrantsAllowed spec) && not (hvVsockBridgeMatches spec)) (name + " was admitted")
     let boot =
         { Mode=2; LinuxKind=ComponentLinux; LinuxSession=true; LinuxX11=false; HomeAppliance=false
-          ComponentExchange=true; ComponentId="app"; PresentationId=""; RamMiB=512; CpuCount=1; MaxBoots=1; Repeats=1
+          Virgl=false; VirglWorker=None; ComponentExchange=true; ComponentId="app"; PresentationId=""; RamMiB=512; CpuCount=1; MaxBoots=1; Repeats=1
           PciProfile=false; BridgeXhci=false; Viommu=false; Managed=0; ManagedLifecycle=false; ManagerMiB=0
           ManagerCpus=0; XhciTest=false; PauseTest=false; RingProbe=false; EduProbe=false; ConsoleSync=false
           Agent=false; FbMode=0; GpuMode=0; Sound=0; Media=NoMedia }
@@ -679,6 +829,17 @@ let admission () =
           "an unnamed component was admitted"
     for launch, spec in [ boot,gpu; display,scoped; display,supervised; agent,gpu ] do
         check (not (hvVsockBootAllowed launch true spec)) "a boot was admitted with another profile's grants"
+    let rendered =
+        { boot with Virgl=true; VirglWorker=Some VirglWorkerHost.Port; HomeAppliance=true; ComponentExchange=false
+                    PresentationId=appId }
+    check (hvVsockBootAllowed rendered true accelerated && not (hvVsockBootAllowed rendered false accelerated))
+          "accelerated boot control"
+    for launch, spec in
+        [ boot,accelerated; rendered,android; rendered,scoped; rendered,bare
+          { rendered with VirglWorker=None },accelerated; { rendered with Virgl=false },accelerated
+          { rendered with ComponentExchange=true },accelerated; { rendered with GpuMode=1 },accelerated
+          { rendered with PresentationId="other" },accelerated; { rendered with MaxBoots=2 },accelerated ] do
+        check (not (hvVsockBootAllowed launch true spec)) "an accelerated boot was mixed with another profile"
     hvWaylandBridgeDestroy single
     hvWaylandBridgeDestroy shared
 admission ()
@@ -1019,6 +1180,376 @@ let gpuResets () =
     powerless s "gpu reset in use"
 gpuResets ()
 
+// ---- one accelerated appliance ----
+// The same packets and real Wayland servers, with images from the VM's own GPU
+// worker. The words of every request and reply are written out here on their own:
+// transaction, resource, width, height, fourcc, generation, and
+// transaction, resource, generation, status.
+type private Accelerated = { Link: Scope; Gpu: Exporter }
+let abgr = 0x34324241
+let respond (gpu:Exporter) words image = gpu.Replies.Enqueue(struct (words, image))
+let serveImages (gpu:Exporter) (r:int[]) =
+    if r.[5] = 0 then respond gpu [| r.[0]; r.[1]; 77; 1 |] 0
+    else respond gpu [| r.[0]; r.[1]; r.[5]; 2 |] (newImage r.[2] r.[3])
+let acceptedImages () =
+    console.ToString().Split([| "[WAYLAND-WIN] image accepted" |], StringSplitOptions.None).Length - 1
+let private imageView (a:Accelerated) = a.Link.G.Svc.ImageView.Value
+let private accelerate () : Accelerated =
+    grants <- grants + 1
+    let gpu = Exporter 41
+    gpu.Answer <- serveImages gpu
+    let g = guestWithImages (hvWaylandBridgeCreateDedicated ()) appId { Lane=grants } None None
+                            (Some (SendEndpoint gpu, RecvEndpoint gpu)) (LinuxPortal.createSession None None)
+    check g.Svc.ImageView.IsSome "a sound image route was refused"
+    let s = { G=g; Ports=[|wayland|]; Grant=grants; Asked=[|0|]; Released=[|0|]; Files=[|0|]; FilesClosed=[|0|] }
+    HvVsock.resetAll g.Mux
+    hvVsockListen g.Mux g.Svc s.Ports
+    let a = { Link=s; Gpu=gpu }
+    for _ in 1 .. 3 do
+        deviceReset s
+        check (gpuPortAvailable (imageView a).ImagePort && gpu.SendClosed = 0 && gpu.ReceiveClosed = 0 &&
+               HvVsock.isPortListening g.Mux wayland) "a probe reset cost the launch its images"
+    for q in 0 .. 2 do setUp s q
+    a
+// One turn of the vsock worker's loop, then as many as unread input asks for.
+let private cycle (a:Accelerated) =
+    let g = a.Link.G
+    let input = rings.[hvWaylandBridgeInputRing g.Root]
+    hvImagePoll g.Svc
+    hvVsockImageWatch g.Mux g.Svc |> ignore
+    if input.Count > 0 then hvVsockPumpWaylandInput g.Mux g.Svc (input.Dequeue())
+    hvVsockPumpServices g.Mux g.Svc received
+let private settle (a:Accelerated) =
+    cycle a
+    let mutable left = 100
+    while hvImageBacklogged a.Link.G.Svc && left > 0 do
+        cycle a
+        left <- left - 1
+    check (left > 0) "the backlog never ends"
+let titled (id:uint32) name =
+    [ request 5u WaylandWire.XDG_WM_BASE_OP_GET_XDG_SURFACE [ u32 (id + 1u); u32 id ]
+      request (id + 1u) WaylandWire.XDG_SURFACE_OP_GET_TOPLEVEL [ u32 (id + 2u) ]
+      request (id + 2u) WaylandWire.XDG_TOPLEVEL_OP_SET_APP_ID [ text name ] ]
+let import (buffer:uint32) (resource:uint32) (w:int) (h:int) =
+    [ request 10u WaylandWire.ZWP_LINUX_DMABUF_OP_CREATE_PARAMS [ u32 190u ]
+      request 190u WaylandWire.ZWP_LINUX_BUFFER_PARAMS_OP_ADD
+          [ u32 0u; u32 0u; u32 (uint32 (w * 4)); u32 0u; u32 0u; u32 resource ]
+      request 190u WaylandWire.ZWP_LINUX_BUFFER_PARAMS_OP_CREATE_IMMED
+          [ u32 buffer; u32 (uint32 w); u32 (uint32 h); u32 (uint32 abgr); u32 0u ]
+      request 190u WaylandWire.ZWP_LINUX_BUFFER_PARAMS_OP_DESTROY [] ]
+let private protocolOf (a:Accelerated) port =
+    a.Link.G.Svc.Waylands.[HvVsock.findStream a.Link.G.Mux wayland port].Value.Protocol
+let ackSerial (id:uint32) (serial:uint32) = request (id + 1u) WaylandWire.XDG_SURFACE_OP_ACK_CONFIGURE [ u32 serial ]
+let private meet (a:Accelerated) port =
+    dial a.Link port wayland
+    say a.Link port wayland hello
+    say a.Link port wayland
+        (wire [ bind WaylandWire.GLOBAL_LINUX_DMABUF "zwp_linux_dmabuf_v1" WaylandWire.VER_LINUX_DMABUF 10u ])
+    settle a
+    events a.Link.G |> ignore
+// A configured toplevel and one imported buffer, not yet committed.
+let private prepare (a:Accelerated) port (id:uint32) name buffer resource w h =
+    say a.Link port wayland (wire (surface id @ titled id name))
+    settle a
+    let entry = (protocolOf a port).Surfaces |> Array.find (fun s -> s.InUse && s.SurfaceId = id)
+    say a.Link port wayland (wire (ackSerial id entry.LastConfigureSerial :: import buffer resource w h))
+    settle a
+let private repaint (a:Accelerated) port id buffer =
+    say a.Link port wayland (wire (paint id buffer))
+    settle a
+let private ready () =
+    let a = accelerate ()
+    meet a 2000u
+    prepare a 2000u 140u appId 210u 7u 400 640
+    a
+let private showing () =
+    let a = ready ()
+    let before = RawSurface.clients.Count
+    repaint a 2000u 140u 210u
+    check (RawSurface.clients.Count = before + 1 && not (imageView a).ImagesOver) "the accelerated window did not open"
+    a, RawSurface.clients.[before]
+
+// Final: every grant went once, and nothing the guest does brings any of it back.
+let private endedOnce (a:Accelerated) name =
+    let s, g, gpu = a.Link, a.Link.G, a.Gpu
+    let struct (pinned, _, _) = wlPinnedWindow g.Root
+    check ((imageView a).ImagesOver && pinned = -1L && stops g = 1) (name + ": the launch did not end once")
+    let shown = RawSurface.clients |> Seq.filter (fun client -> client.OnPort = s.Grant) |> List.ofSeq
+    let once what =
+        let portsClosed = closedLanes |> Seq.filter ((=) s.Grant) |> Seq.length
+        check (gpu.SendClosed = 1 && gpu.ReceiveClosed = 1 && gpuImages.Count = 0 && not exportMessageHeld)
+              (name + ": images " + what)
+        check (shown.Length <= 1 && portsClosed = 1 - shown.Length && shown |> List.forall (fun c -> c.Retirements = 1))
+              (name + ": window " + what)
+    once "were not released once"
+    check (HvVsock.activeStreamCount g.Mux = 0 && g.Svc.OutBufs |> Array.forall (fun o -> o.Len = 0)) (name + ": a stream survived")
+    let clients, requests, spawned = RawSurface.clients.Count, gpu.Requests.Count, opened.Count
+    for again in 0 .. 1 do
+        for q in 0 .. 2 do setUp s q
+        dial s 2600u wayland
+        say s 2600u wayland hello
+        cycle a
+        check (not (linked s 2600u wayland)) (name + ": a listener came back")
+        deviceReset s
+    hvVsockEndImages g.Mux g.Svc
+    once "came back"
+    check (RawSurface.clients.Count = clients && gpu.Requests.Count = requests && opened.Count = spawned && quiet () &&
+           stops g = 1) (name + ": the launch came back")
+    hvWaylandBridgeDestroy g.Root
+
+rings.[wake].Clear()
+let acceleratedLife () =
+    let a = accelerate ()
+    let s, g, gpu = a.Link, a.Link.G, a.Gpu
+    let clients, accepted, frames = RawSurface.clients.Count, acceptedImages (), epochs.[wlFrames]
+    let released buffer sent = sent |> Seq.exists (fun (_:uint32,id,op,_:byte[]) -> id = buffer && op = WaylandWire.WL_BUFFER_EV_RELEASE)
+    let nothing what =
+        let struct (pinned, _, _) = wlPinnedWindow g.Root
+        check (pinned = 0L && RawSurface.clients.Count = clients && acceptedImages () = accepted && quiet () &&
+               epochs.[wlFrames] = frames && not (imageView a).ImagesOver) what
+    meet a 2000u
+    // Calibration keeps its protocol, but its image is never even asked for.
+    prepare a 2000u 100u "Waydroid" 209u 9u 64 64
+    repaint a 2000u 100u 209u
+    check (released 209u (events g)) "calibration lost its buffer release"
+    nothing "calibration was shown"
+    // Shared memory under the selected name neither opens nor selects a window.
+    say s 2000u wayland (Array.append buffers (wire (surface 120u @ toplevel 120u @ paint 120u 200u)))
+    settle a
+    nothing "shared memory was shown"
+    check (console.ToString().Contains "[HV-WAYLAND] err=shm refused") "refused shared memory was not reported"
+    prepare a 2000u 140u appId 210u 7u 400 640
+    nothing "an import opened a window"
+    events g |> ignore
+    repaint a 2000u 140u 210u
+    check (List.ofSeq gpu.Requests = [ [| 1; 9; 64; 64; 0x34324241; 0 |]; [| 2; 7; 400; 640; 0x34324241; 0 |]
+                                       [| 3; 7; 400; 640; 0x34324241; 77 |] ]) "request words"
+    check (RawSurface.clients.Count = clients + 1) "the selected window did not open"
+    let client = RawSurface.clients.[clients]
+    check (client.OnPort = s.Grant && client.Size = struct (400, 640) && client.Shown.Count = 1) "wrong port, size or image"
+    check (console.ToString().Contains
+            "[WAYLAND-WIN] image accepted seq=3 resource=7 generation=77 size=400x640\n") "acceptance record"
+    check (released 210u (events g) && gpuImages.Count = 0) "the image or its buffer was not released"
+    // A resource ID is unsigned.
+    say s 2000u wayland (wire (import 211u 4000000000u 400 640))
+    repaint a 2000u 140u 211u
+    check (client.Shown.Count = 2 && console.ToString().Contains
+            "[WAYLAND-WIN] image accepted seq=5 resource=4000000000 generation=77 size=400x640\n") "unsigned resource"
+    // The selected name on another surface or stream, even with equal IDs.
+    prepare a 2000u 160u appId 212u 8u 400 640
+    meet a 2001u
+    prepare a 2001u 140u appId 210u 8u 400 640
+    let requests = gpu.Requests.Count
+    repaint a 2000u 160u 212u
+    repaint a 2001u 140u 210u
+    // Neither these nor shared memory on the pinned surface itself is shown.
+    repaint a 2000u 140u 201u
+    check (gpu.Requests.Count = requests && client.Shown.Count = 2 && RawSurface.clients.Count = clients + 1 &&
+           epochs.[wlFrames] = frames && quiet ()) "something else was shown"
+    say s 2000u wayland (wire (destroyed 160u))
+    hangUp s 2001u
+    settle a
+    check (not (imageView a).ImagesOver) "a hidden surface stopped the launch"
+    repaint a 2000u 140u 210u
+    check (client.Shown.Count = 3 && acceptedImages () = accepted + 3) "a later image was not shown"
+
+    events g |> ignore
+    let idle = hvVsockImageWatch g.Mux g.Svc
+    check (trySync idle = NOT_READY) "an open window keeps the worker awake"
+    client.Input.Enqueue(motion ||| (320 <<< 12) ||| 200)
+    client.Input.Enqueue key
+    check (trySync idle = 0) "input did not wake the worker"
+    for _ in 1 .. 4 do cycle a
+    let sent = events g
+    check (sent |> Seq.forall (fun (port,_,_,_) -> port = 2000u) && saw sent 7u WaylandWire.WL_POINTER_EV_ENTER &&
+           saw sent 7u WaylandWire.WL_POINTER_EV_MOTION && saw sent 8u WaylandWire.WL_KEYBOARD_EV_KEY) "input"
+
+    // Many commits at once are served over several turns, and a close comes first.
+    let shown = client.Shown.Count
+    say s 2000u wayland (Array.concat [ for _ in 1 .. 60 -> wire (paint 140u 210u) ])
+    cycle a
+    let some = client.Shown.Count
+    check (some > shown && some < shown + 60 && hvImageBacklogged g.Svc) "a burst was served in one turn"
+    client.Input.Enqueue closeWord
+    client.Input.Enqueue key
+    cycle a
+    check (client.Shown.Count = some) "an image was shown after the close"
+    endedOnce a "accelerated close"
+    check (rings.[wake].Count = 0) "the desktop was told of an accelerated window"
+acceleratedLife ()
+
+// Each bad answer to a presentation ends the launch, whether or not a window is
+// open. Its image, if any, is released and never shown.
+let acceleratedReplies () =
+    let image (r:int[]) = newImage r.[2] r.[3]
+    let answers : (string * (Exporter -> int[] -> unit)) list =
+        [ "refused", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 0; 0 |] 0)
+          "refused with an image", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 0; 0 |] (image r))
+          "no image", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 77; 2 |] 0)
+          "a query's reply", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 77; 1 |] 0)
+          "a query's reply with an image", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 77; 1 |] (image r))
+          "an unknown status", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 77; 3 |] (image r))
+          "a stale generation", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 76; 2 |] (image r))
+          "a later generation", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 78; 2 |] (image r))
+          "no generation", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 0; 2 |] (image r))
+          "another resource", (fun gpu r -> respond gpu [| r.[0]; 8; 77; 2 |] (image r))
+          "a stale transaction", (fun gpu r -> respond gpu [| r.[0] - 1; r.[1]; 77; 2 |] (image r))
+          "a later transaction", (fun gpu r -> respond gpu [| r.[0] + 1; r.[1]; 77; 2 |] (image r))
+          "another width", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 77; 2 |] (newImage (r.[2] + 1) r.[3]))
+          "swapped sides", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 77; 2 |] (newImage r.[3] r.[2]))
+          "a short reply", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 77 |] (image r))
+          "an oversized reply", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 77; 2; 0 |] (image r))
+          "silence", (fun _ _ -> ())
+          "death", (fun gpu _ -> gpu.Gone <- true)
+          "another sender", (fun gpu r ->
+            serveImages gpu r
+            gpu.Sender <- 42)
+          "another receiver", (fun gpu r ->
+            serveImages gpu r
+            gpu.Receiver <- 42) ]
+    for name, answer in answers do
+        for openFirst in [ false; true ] do
+            let a = if openFirst then fst (showing ()) else ready ()
+            let clients, accepted, requests = RawSurface.clients.Count, acceptedImages (), a.Gpu.Requests.Count
+            a.Gpu.Answer <- answer a.Gpu
+            repaint a 2000u 140u 210u
+            check (a.Gpu.Requests.Count = requests + 1) (name + ": wrong number of requests")
+            check (RawSurface.clients.Count = clients && acceptedImages () = accepted) (name + ": an image was shown")
+            if openFirst then check (RawSurface.clients.[clients - 1].Shown.Count = 1) (name + ": an image reached the window")
+            endedOnce a name
+    // A bad answer to an import does too.
+    for name, answer in
+        [ "an import with an image", (fun (gpu:Exporter) (r:int[]) -> respond gpu [| r.[0]; r.[1]; 77; 1 |] (image r))
+          "an import without a generation", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 0; 1 |] 0)
+          "an import answered as a presentation", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 77; 2 |] (image r))
+          "a refusal with a generation", (fun gpu r -> respond gpu [| r.[0]; r.[1]; 77; 0 |] 0) ] do
+        let a = accelerate ()
+        meet a 2000u
+        a.Gpu.Answer <- answer a.Gpu
+        prepare a 2000u 140u appId 210u 7u 400 640
+        endedOnce a name
+    // A plain refusal of an import costs only its stream, but not without limit.
+    let a = accelerate ()
+    a.Gpu.Answer <- fun r -> respond a.Gpu [| r.[0]; r.[1]; 0; 0 |] 0
+    for n in 1 .. 16 do
+        let port = uint32 (2000 + n)
+        meet a port
+        prepare a port 140u appId 210u 7u 400 640
+        check (not (linked a.Link port wayland) && (imageView a).ImagesOver = (n = 16)) (sprintf "refused import %d" n)
+        events a.Link.G |> ignore
+    check (List.ofSeq a.Gpu.Requests = [ for n in 1 .. 16 -> [| n; 7; 400; 640; 0x34324241; 0 |] ]) "refused imports"
+    endedOnce a "refused imports"
+acceleratedReplies ()
+
+let acceleratedLosses () =
+    let says bytes = fun (a:Accelerated) (_:RawSurface.Client) -> say a.Link 2000u wayland bytes
+    let packets action = fun (a:Accelerated) (_:RawSurface.Client) ->
+        action a.Link
+        check (imageView a).ImagesOver "the loss outlived its packet"
+        // The same batch reconnects, which would land in the same mux slot.
+        dial a.Link 2000u wayland
+        say a.Link 2000u wayland hello
+    // The worker sleeps, so the loss itself must wake it.
+    let wakes action = fun (a:Accelerated) (client:RawSurface.Client) ->
+        let watch = hvVsockImageWatch a.Link.G.Mux a.Link.G.Svc
+        check (trySync watch = NOT_READY) "an idle window keeps the worker awake"
+        action a client
+        check (trySync watch = 0) "a loss did not wake the worker"
+    let losses =
+        [ "unmap", says (wire (paint 140u 0u))
+          "destroy", says (wire (destroyed 140u))
+          "protocol error", says (wire [ request 140u 99us [] ])
+          "another size", says (wire (import 211u 8u 300 300 @ paint 140u 211u))
+          "disconnect", packets (fun s -> hangUp s 2000u)
+          "half close", packets (fun s -> post s 2000u wayland HvVsock.OP_SHUTDOWN (uint32 HvVsock.SHUTDOWN_SEND) [||])
+          "duplicate connect", packets (fun s -> dial s 2000u wayland)
+          "device reset", packets deviceReset
+          "worker death", wakes (fun a _ -> a.Gpu.Gone <- true)
+          "an unasked reply", wakes (fun a _ -> respond a.Gpu [| 2; 7; 77; 2 |] (newImage 400 640))
+          "host close", wakes (fun _ client -> client.Input.Enqueue closeWord)
+          "a lost window", wakes (fun _ client -> client.Input.Enqueue(-1))
+          "bridge close", wakes (fun a _ -> hvWaylandBridgePushInput (imageView a).ImageId closeWord)
+          "another peer", (fun a _ -> a.Gpu.Receiver <- 42)
+          "a refusing compositor", (fun a client ->
+            client.Accepts <- false
+            say a.Link 2000u wayland (wire (paint 140u 210u)))
+          "teardown", (fun a _ -> hvVsockEndImages a.Link.G.Mux a.Link.G.Svc) ]
+    for name, lose in losses do
+        let a, client = showing ()
+        let accepted = acceptedImages ()
+        lose a client
+        settle a
+        check (client.Shown.Count = 1 && acceptedImages () = accepted) (name + ": an image was shown")
+        endedOnce a name
+    // Recycled IDs within one read are another mapping, however well it is set up.
+    for name, remap in remaps do
+        let a, client = showing ()
+        let requests = a.Gpu.Requests.Count
+        let next = (protocolOf a 2000u).NextSerial
+        let renamed = [ request 142u WaylandWire.XDG_TOPLEVEL_OP_SET_APP_ID [ text appId ]; ackSerial 140u next ]
+        say a.Link 2000u wayland (wire (paint 140u 210u @ remap @ renamed @ paint 140u 210u))
+        settle a
+        check (client.Shown.Count = 2 && a.Gpu.Requests.Count = requests + 1) ("accelerated " + name + ": the replacement was shown")
+        endedOnce a ("accelerated " + name)
+acceleratedLosses ()
+
+let acceleratedLimits () =
+    // Lost before any window: the unspent port is closed, once.
+    let unopened = accelerate ()
+    deviceReset unopened.Link
+    endedOnce unopened "accelerated reset without a window"
+    let unused = accelerate ()
+    hvVsockEndImages unused.Link.G.Mux unused.Link.G.Svc
+    endedOnce unused "accelerated teardown without a window"
+    let refused = ready ()
+    RawSurface.opens <- false
+    repaint refused 2000u 140u 210u
+    RawSurface.opens <- true
+    endedOnce refused "accelerated open failure"
+    // What a half-closed stream left behind is not shown.
+    let halfClosed = ready ()
+    let clients, requests = RawSurface.clients.Count, halfClosed.Gpu.Requests.Count
+    say halfClosed.Link 2000u wayland (wire (paint 140u 210u))
+    post halfClosed.Link 2000u wayland HvVsock.OP_SHUTDOWN (uint32 HvVsock.SHUTDOWN_SEND) [||]
+    settle halfClosed
+    check (RawSurface.clients.Count = clients && halfClosed.Gpu.Requests.Count = requests &&
+           not (imageView halfClosed).ImagesOver) "a half-closed stream opened an accelerated window"
+    hvVsockEndImages halfClosed.Link.G.Mux halfClosed.Link.G.Svc
+    endedOnce halfClosed "accelerated half close"
+    // One frame may not hold the worker for more than a turn's requests.
+    let flood, flooded = showing ()
+    say flood.Link 2000u wayland (wire (List.collect (fun _ -> paint 140u 210u) [ 1 .. 65 ]))
+    settle flood
+    check (flooded.Shown.Count = 65) "the turn limit is not 64 requests"
+    endedOnce flood "accelerated flood"
+    // Transactions are never reused, not even at the end of their range.
+    let last, client = showing ()
+    (imageView last).ImageLane.ExportLast <- Int32.MaxValue - 1
+    repaint last 2000u 140u 210u
+    let count = last.Gpu.Requests.Count
+    check (client.Shown.Count = 2 && last.Gpu.Requests.[count - 1].[0] = Int32.MaxValue) "the last transaction"
+    repaint last 2000u 140u 210u
+    check (client.Shown.Count = 2 && last.Gpu.Requests.Count = count) "a transaction was reused"
+    endedOnce last "accelerated exhaustion"
+    // Both halves must belong to one live process from the start.
+    for receiver, sender, lane in [ 0,0,true; -1,-1,true; 41,42,true; 42,41,true; 41,41,false ] do
+        grants <- grants + 1
+        let gpu = Exporter 41
+        gpu.Receiver <- receiver
+        gpu.Sender <- sender
+        let spec =
+            { GuestCid=3UL; ListenPorts=[|wayland|]; CompartmentId="app"
+              Marking={Label="APP"; AccentRgb=4u; ForceSsd=true}
+              SystemLinuxBridge=0; WaylandBridge=0; Presentation=appId
+              ScopedWindow=(if lane then { Lane=grants } else gpuNoPort); Documents=None; PastePort=None
+              VirglImages=Some (SendEndpoint gpu, RecvEndpoint gpu) }
+        check ((hvImageViewOpen spec).IsNone && gpu.SendClosed = 1 && gpu.ReceiveClosed = 1 &&
+               closedLanes.Contains grants = lane) (sprintf "image peers %d and %d" receiver sender)
+    // Every wait has a limit, the workers are strict, and no handle was ever logged.
+    check (waits.Count > 0 && waits |> Seq.forall ((=) 4000L) && strictWorkers > 0) "image waits"
+    check (not (console.ToString().Contains "98765")) "a native handle was logged"
+acceleratedLimits ()
+
 // Any other guest gets its listeners back after a reset, and needs no window.
 let private unscoped = guest (hvWaylandBridgeCreate ()) ""
 check (not unscoped.Svc.KeepGrants) "an ordinary guest has no grants to keep"
@@ -1033,8 +1564,8 @@ pageFreeContiguousK screen 250<pages>
 hvWaylandBridgeWatch 0
 ringFree wake
 pageFreeK dst
-check (not locked && live.Count=0 && rings.Count=0) "bridge resources leaked"
-printfn "Sparse virtio command line, Wayland VM/window isolation, generation reuse, input wrap, dedicated window, scoped window and portal, probe and queue resets, one-boot grants, and teardown passed"
+check (not locked && live.Count=0 && rings.Count=0 && gpuImages.Count=0) "bridge resources leaked"
+printfn "Sparse virtio command line, Wayland VM/window isolation, generation reuse, input wrap, dedicated window, scoped window and portal, accelerated images, probe and queue resets, one-boot grants, and teardown passed"
 FS
 } > "$f"
 dotnet fsi --define:HOST_TEST "$f"

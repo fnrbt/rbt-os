@@ -684,6 +684,9 @@ type private GpuSurfaceState = {
     Children: ChildScene option[]
     // The display shows images, not just the CPU desktop.
     mutable ImagesShown: bool
+    // Fires after the device revokes any image. Never unless a window, visible or
+    // not, shows an image directly.
+    mutable ImageWatch: Event
     mutable ImageFailures: int
     mutable ImageRetry: Deadline
     mutable ImageComposes: int
@@ -765,6 +768,7 @@ let private gpuSurfaceState surfaces clients (paste: PasteDesktop.State) console
       Inherited = Array.create gpuSurfMax [||]
       Children = Array.create gpuSurfMax None
       ImagesShown = false
+      ImageWatch = Never
       ImageFailures = 0
       ImageRetry = deadlineNever
       ImageComposes = 0
@@ -1201,12 +1205,51 @@ let private gpuDropImages (state: GpuSurfaceState) lost =
 
 // A lost fragment would show its matte. Paint the applications which have pixels
 // into the desktop then, and collect once more, for the images which have none.
+// A direct front revoked meanwhile keeps its reference until the loop waits again,
+// so no slice here can name a released image.
 let private gpuCollectImages (state: GpuSurfaceState) =
     gpuCollectSlices state
     if gpuDropImages state (Slices.overflowed state.Images) then
         gpuRepaintAll state
         gpuCollectSlices state
     Slices.count state.Images
+
+let private gpuDirect (state: GpuSurfaceState) sid = gpuSurfGet state sid 0 = 1 && gpuSurfGet state sid gpuSurfImage = 1
+
+// Call before the first check of an image which may become a direct front. A
+// revocation after that check then always fires. An older sample only fires early,
+// so later images share it.
+let private gpuWatchImages (state: GpuSurfaceState) =
+    match state.ImageWatch with
+    | Never -> state.ImageWatch <- vgpuImageRevocations ()
+    | _ -> ()
+
+// The interest ends with the last direct front.
+let private gpuUnwatchImages (state: GpuSurfaceState) =
+    let mutable direct = false
+    for sid = 0 to gpuSurfMax - 1 do
+        if gpuDirect state sid then direct <- true
+    if not direct then state.ImageWatch <- Never
+
+// The device revoked an image, perhaps of another desktop. Drop the direct fronts
+// which it no longer accepts, even of hidden windows. Such a window has no content
+// until its next frame. Only a drop asks for a repaint, which the work step of this
+// wake flushes. Sample first: a revocation during the checks fires again.
+let private gpuImagesRevoked (state: GpuSurfaceState) =
+    state.ImageWatch <- vgpuImageRevocations ()
+    let mutable dropped = false
+    for sid = 0 to gpuSurfMax - 1 do
+        if gpuDirect state sid then
+            let image = gpuSurfGet state sid 1
+            if not (vgpuImageFits image (gpuSurfGet state sid gpuSurfBufW) (gpuSurfGet state sid gpuSurfBufH)) then
+                // Without the flag a token would be read as pixels, so clear both first.
+                gpuSurfSet state sid 1 0
+                gpuSurfSet state sid gpuSurfImage 0
+                gpuProject state sid
+                gpuReleaseImage image
+                dropped <- true
+    gpuUnwatchImages state
+    if dropped then Server.request state.Desktop
 
 // Bytes of a frame layered with this window, or 0 if that exceeds the wire limit.
 let private gpuSceneBytes (state: GpuSurfaceState) sid =
@@ -1357,8 +1400,6 @@ let private gpuPrismUnretain (p: PrismOutput) sid = p.Retained <- p.Retained &&&
 
 let private gpuSurfFlushDirty (state: GpuSurfaceState) =
     gpuChooseScene state
-    // A revoked image damages nothing, so ask for the frame that replaces it.
-    if gpuDropImages state false then Server.request state.Desktop
     match DrawClient.call state.Desktop DrawWire.StartFlush 0 0 with
     | DrawWire.PaintNow -> gpuSurfComposeBox state 0 0 state.Width state.Height
     | 0L -> ()
@@ -1549,7 +1590,9 @@ let private gpuSurfShowWith (state: GpuSurfaceState) defer image layers change s
     gpuPrismUnretain state.Prism sid
     let full = changed || (dw = 0 && kIsNull regions)
     gpuSurfSet state sid gpuSurfAwaitFrame 0
+    let direct = gpuDirect state sid
     gpuSurfSet state sid gpuSurfImage image
+    if direct && image = 0 then gpuUnwatchImages state
     // Before any painting or flush below, which already depends on these.
     state.Inherited.[sid] <- layers
     state.Children.[sid] <- child
@@ -1686,9 +1729,11 @@ let private gpuSurfDrop (state: GpuSurfaceState) (sid: int) =
     state.Hidden <- state.Hidden &&& ~~~(1 <<< sid)
     state.WindowsChanged <- true
     Option.iter (fun (chrome: DesktopHost.Chrome) -> chrome.Nodes.[sid] <- None) state.Chrome
+    let direct = gpuDirect state sid
     gpuSurfSet state sid 0 0
     gpuSurfSet state sid 1 0
     gpuSurfSet state sid gpuSurfImage 0
+    if direct then gpuUnwatchImages state
     state.Titles.[sid] <- ""
     LeaseClient.release state.Desktop sid
     gpuSurfComposeSlot state sid
@@ -3373,6 +3418,16 @@ let private gpuRecv (input: GpuReceive) source event =
         input.Source <- source
         value)
 
+// The wake for direct fronts, or Never without any. It handles the revocation itself
+// and then counts as a timer wake, which consumes no message and only plans work.
+let private gpuImageWait (state: GpuSurfaceState) (input: GpuReceive) : Event =
+    match state.ImageWatch with
+    | Never -> Never
+    | watch ->
+        gpuRecv input Loop.Timer (Wrap(watch, fun value ->
+            gpuImagesRevoked state
+            value))
+
 // Spare launcher service sources, so that a change rarely needs a larger set.
 [<Literal>]
 let private gpuServiceSlots = 8
@@ -3407,6 +3462,9 @@ let private gpuControlWait (state: GpuSurfaceState) (input: GpuReceive) controls
         if words > 0 && gpuSurfGet state sid 0 = 1 && gpuSurfGet state sid 7 > 0 then
             let tx = gpuEventRing state sid
             extra <- Choose(gpuRecv input (Loop.ControlBase - sid) (EndpointWritable(tx, words)), extra)
+    match gpuImageWait state input with
+    | Never -> ()
+    | revoked -> extra <- Choose(revoked, extra)
     struct (extra, due)
 
 let private gpuClientSurfaces (state: GpuSurfaceState) owner =
@@ -3675,10 +3733,13 @@ let private gpuTypedPresent (state: GpuSurfaceState) owner (q: Graphics.Frame) =
                 let struct (w, h) = gpuBufferSize state sid
                 if not (damageFits w h x y dw dh) then 0
                 elif image then
+                    gpuWatchImages state
                     if stride = w * 4 && vgpuImageFits buf w h then
                         gpuSurfShowImage state sid buf stride x y dw dh
                         1
-                    else 0
+                    else
+                        gpuUnwatchImages state
+                        0
                 elif not (gpuSurfFits buf stride w h) then 0
                 else gpuSurfSubmit state sid buf stride 0 x y dw dh
             elif q.Serial >= 0 && q.Serial < serial &&

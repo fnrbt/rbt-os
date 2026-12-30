@@ -1,7 +1,7 @@
 // dotnet fsi user/gpu-worker/test_worker.fsx
 // Runs the worker's own request path, Program.fs, on its software device. Only the
-// ring and PAL calls in worker.c are left out: they are bound on first use, and
-// nothing here reaches them.
+// ring and PAL calls in worker.c are left out: they are bound on first use, and no test
+// may reach one. So no test passes a positive capability, which could open a real GPU.
 #load "../../../rbt-gpu/src/Core/Ir.fs" "../../../rbt-gpu/src/Core/IrBinary.fs" "../../../rbt-gpu/src/Core/Device.fs"
 #load "../../../rbt-gpu/src/Frontends/DxbcFormat.fs" "../../../rbt-gpu/src/Frontends/DxbcAlu.fs" "../../../rbt-gpu/src/Frontends/DxbcReader.fs"
 #load "../../../rbt-gpu/src/Frontends/D3D9Format.fs" "../../../rbt-gpu/src/Frontends/D3D9Alu.fs" "../../../rbt-gpu/src/Frontends/D3D9Reader.fs"
@@ -28,6 +28,8 @@ let newLanes () = Array.create (GpuWorker.MaxLane + 1) GpuWorker.Unopened
 let closeAll lanes = for index in 1 .. GpuWorker.MaxLane do GpuWorker.closeLane lanes index |> ignore
 /// The tag that worker_recv returns for a close from the trusted multiplexing host.
 let recycle lane = lane ||| GpuWorker.CloseFlag ||| GpuWorker.RecycleFlag
+/// The tag of a startup control. Only the one for lane 1 is valid.
+let accelerate lane = lane ||| GpuWorker.AcceleratedFlag
 
 /// The one frame that all lanes share, as in GpuWorker.serve.
 let shared = Array.zeroCreate<byte> GpuWorker.MaxFrameBytes
@@ -38,6 +40,26 @@ let send cap lanes lane (serial: uint32) (bytes: byte[]) =
     // The next request overwrites the frame, so nothing may still refer to it.
     Array.fill shared 0 bytes.Length 0xEEuy
     result
+
+/// Passes a new worker's first messages (tag, serial, payload) to GpuWorker.receive, as
+/// GpuWorker.serve does, and returns the step that each one led to.
+let boot cap lanes (messages: (uint32 * uint32 * byte[]) list) : GpuWorker.Step list =
+    let run phase (tag: uint32, serial: uint32, bytes: byte[]) =
+        Buffer.BlockCopy(bytes, 0, shared, 0, bytes.Length)
+        let struct (next, step) = GpuWorker.receive cap lanes phase tag serial shared bytes.Length
+        Array.fill shared 0 bytes.Length 0xEEuy
+        step, next
+    List.mapFold run (GpuWorker.newPhase ()) messages |> fst
+
+/// The two messages of a valid startup handshake, for the host's first spawn.
+let control: uint32 * uint32 * byte[] = accelerate GpuWorker.StartupLane, 0u, [||]
+let challenge: uint32 * uint32 * byte[] = GpuWorker.StartupLane, 0u, [| 0x04uy; 0uy; 0uy; 0x80uy |]
+
+/// The control was accepted without a reply, and the second message ended the handshake.
+let refusesChallenge label (reason: string) (steps: GpuWorker.Step list) =
+    match steps with
+    | [ GpuWorker.Wait; GpuWorker.Refused(1u, message) ] when message.Contains reason -> ()
+    | other -> failwithf "%s: expected a refusal with %A; got %A" label reason other
 
 let frame commands grants (present: uint64) =
     let batch: Protocol.Batch = { Serial = 1UL; Commands = Codec.encode commands |> ok; Grants = grants }
@@ -386,8 +408,19 @@ let testContexts () =
     try
         let neighbour = openScoped 8u (fun () -> true)
 
+        // A late control neither replaces nor drops a live context.
+        let scoped = lanes[8]
+        match send cap lanes (accelerate 8u) 0u [||] with
+        | Error _ -> ()
+        | other -> failwithf "Late control for a scoped lane: %A" other
+        ensure "A late control disturbed a scoped lane" (obj.ReferenceEquals(scoped, lanes[8]) && neighbour () = 0)
+
         // A trusted close, a client's close and a failed request each drop it once.
         let recycled = openScoped 1u (fun () -> true)
+        // Nor does a whole handshake that finds its lane in use.
+        let scoped = lanes[1]
+        boot cap lanes [ control; challenge ] |> refusesChallenge "handshake on a scoped lane" "not unopened"
+        ensure "A handshake disturbed a scoped lane" (obj.ReferenceEquals(scoped, lanes[1]) && recycled () = 0)
         send cap lanes (recycle 1u) 0u [||] |> succeeds "recycle"
         ensure "Recycled lane was not reset" (lanes[1].IsUnopened && recycled () = 1)
         let closed = openScoped 1u (fun () -> true)
@@ -437,8 +470,273 @@ let testContexts () =
     finally closeAll lanes
     printfn "PASS: a GPU context is dropped once, after its session, and a failed drop retires the lane"
 
+/// Startups that are refused before any native call. Acquiring a context, whether that
+/// succeeds or fails, needs the PAL, so it is not covered here.
+let testAccelerated () =
+    let idle = frame [| Cmd.WaitIdle |] [||] 0UL
+    let rejects label (result: Result<GpuWorker.Completion, string>) =
+        match result with
+        | Error _ -> ()
+        | other -> failwithf "%s: expected an error; got %A" label other
+    /// A new worker refuses its first message. Returns the reason as a dispatch error.
+    let refusesControl label message cap lanes lane : Result<GpuWorker.Completion, string> =
+        match boot cap lanes [ message ] with
+        | [ GpuWorker.Refused(replyLane, reason) ] when replyLane = lane -> Error reason
+        | other -> failwithf "%s: expected a refused control; got %A" label other
+
+    // A control on its own opens nothing and asks for nothing, whatever the capability.
+    for value in [ 0L; -1L ] do
+        let cap, lanes = (lazy value), newLanes ()
+        match boot cap lanes [ control ] with
+        | [ GpuWorker.Wait ] -> ()
+        | other -> failwithf "A control on its own: %A" other
+        // dispatch refuses it outright: there is no way around the challenge.
+        send cap lanes (accelerate 1u) 0u [||] |> fails "dispatched control" "first message" cap lanes 1u 1u
+        ensure "A control on its own asked for the GPU" (not cap.IsValueCreated)
+        ensure "A control on its own changed a neighbour" (lanes[2..] |> Array.forall (fun lane -> lane.IsUnopened))
+
+    // Malformed controls are refused before anything asks for the GPU, both as the first
+    // message and as a later one.
+    let cap, lanes = noGpu (), newLanes ()
+    for label, lane in
+        [ "lane 0", 0u
+          "lane 9", 9u
+          "unknown low flag", 0x101u
+          "unknown flag", 0x1001u
+          "high bit", 0x80000001u ] do
+        refusesControl label (accelerate lane, 0u, [||]) cap lanes lane |> rejects label
+        send cap lanes (accelerate lane) 0u [||] |> rejects (label + ", late")
+    ensure "An invalid lane changed another" (lanes |> Array.forall (fun lane -> lane.IsUnopened))
+    ensure "An invalid lane asked for the GPU" (not cap.IsValueCreated)
+    // The lane it does name is closed, so it cannot become a software one.
+    for label, lane, tag, serial, bytes, reason in
+        [ "nonzero serial", 1u, accelerate 1u, 1u, [||], "serial"
+          "payload", 1u, accelerate 1u, 0u, idle, "payload"
+          "another lane", 2u, accelerate 2u, 0u, [||], "tag"
+          "another lane with payload", 2u, accelerate 2u, 0u, idle, "tag"
+          "mixed with close", 3u, accelerate 3u ||| GpuWorker.CloseFlag, 0u, [||], "tag"
+          "mixed with recycle", 4u, accelerate 4u ||| GpuWorker.RecycleFlag, 0u, [||], "tag"
+          "mixed with trusted close", 5u, accelerate (recycle 5u), 0u, [||], "tag"
+          "startup lane with close", 1u, accelerate 1u ||| GpuWorker.CloseFlag, 0u, [||], "tag"
+          "startup lane with trusted close", 1u, accelerate (recycle 1u), 0u, [||], "tag" ] do
+        let check label reason (run: Lazy<int64> -> GpuWorker.Lane[] -> Result<GpuWorker.Completion, string>) =
+            let cap, lanes = noGpu (), newLanes ()
+            run cap lanes |> fails label reason cap lanes lane 1u
+            ensure (label + ": asked for the GPU") (not cap.IsValueCreated)
+            for other in 1 .. GpuWorker.MaxLane do
+                ensure (label + ": changed a neighbour") (other = int lane || lanes[other].IsUnopened)
+        check label reason (fun cap lanes -> refusesControl label (tag, serial, bytes) cap lanes lane)
+        check (label + ", late") "first message" (fun cap lanes -> send cap lanes tag serial bytes)
+
+    let cap, lanes = noGpu (), newLanes ()
+    try
+        send cap lanes 2u 1u idle |> succeeds "software neighbour"
+        let neighbour = lanes[2]
+
+        // Without a GPU the lane is refused, not opened in software.
+        match boot cap lanes [ control; challenge ] with
+        | [ GpuWorker.Wait; GpuWorker.Refused(1u, message) ] ->
+            Error message |> fails "no GPU" "no GPU" cap lanes 1u 1u
+        | other -> failwithf "Startup without a GPU: %A" other
+        ensure "Backend without a GPU" (GpuWorker.backendOf cap = 1u)
+        send cap lanes (accelerate 1u) 0u [||] |> rejects "late control on a closed lane"
+        boot cap lanes [ control; challenge ] |> refusesChallenge "retry on a closed lane" "not unopened"
+        ensure "A retry reopened the lane" (lanes[1].IsClosed)
+        ensure "A refused startup replaced a neighbour" (obj.ReferenceEquals(neighbour, lanes[2]))
+
+        // An open lane keeps its session, and the control uses up no serial.
+        for label, tag in
+            [ "duplicate", accelerate 2u
+              "duplicate with close", accelerate 2u ||| GpuWorker.CloseFlag
+              "duplicate with trusted close", accelerate (recycle 2u) ] do
+            send cap lanes tag 0u [||] |> rejects label
+            ensure (label + ": session was replaced") (obj.ReferenceEquals(neighbour, lanes[2]))
+        send cap lanes 2u 2u idle |> succeeds "neighbour after refused opens"
+
+        // Only a trusted close makes a refused lane usable again.
+        send cap lanes (recycle 1u) 0u [||] |> succeeds "recycle refused lane"
+        send cap lanes 1u 1u idle |> succeeds "ordinary request after recycling"
+    finally closeAll lanes
+
+    // Any negative capability is fatal once the challenge is valid.
+    for value in [ -1L; -22L; Int64.MinValue ] do
+        let cap, lanes = (lazy value), newLanes ()
+        let refused =
+            try
+                boot cap lanes [ control; challenge ] |> ignore
+                false
+            with GpuWorker.CapsFailed -> true
+        ensure (sprintf "Startup accepted capability %d" value) refused
+        ensure (sprintf "Capability %d left the lane usable" value) (lanes[1].IsClosed)
+        ensure (sprintf "Capability %d changed a neighbour" value)
+            (lanes[2..] |> Array.forall (fun lane -> lane.IsUnopened))
+    printfn "PASS: refused startups leave no session, no software fallback and no changed neighbour"
+
+/// The profile bits of a successful startup. The descriptor budget and the probe's
+/// result come from a real GPU context, so only the pure helper is covered here: what it
+/// encodes, and what it refuses.
+let testProfile () =
+    for descriptors, expected in [ 16, 1u; 24, 3u ] do
+        let bits = GpuWorker.profileBits descriptors true
+        ensure (sprintf "Profile %d: bits %08x" descriptors bits) (bits = expected)
+    let refuses descriptors stencil (reason: string) =
+        let refused =
+            try
+                GpuWorker.profileBits descriptors stencil |> ignore
+                false
+            with :? InvalidOperationException as e -> e.Message.Contains reason
+        ensure (sprintf "Profile %d, %b was not refused with %A" descriptors stencil reason) refused
+    let unsupported = [ Int32.MinValue; -1; 0; 1; 8; 15; 17; 23; 25; 32; Int32.MaxValue ]
+    for descriptors in unsupported do refuses descriptors true "unsupported descriptor budget"
+    // Wrong pixels are never a lesser profile, whatever was negotiated.
+    for descriptors in 16 :: 24 :: unsupported do refuses descriptors false "stencil probe"
+    printfn "PASS: both verified profiles have exact bits; a failed stencil probe and other budgets are refused"
+
+/// The startup handshake's checks, and what the worker does with a control or a challenge
+/// at any other time. A handshake that succeeds needs a real GPU context, and serve itself
+/// needs the ring, so neither is covered here.
+let testStartup () =
+    let idle = frame [| Cmd.WaitIdle |] [||] 0UL
+    let handshake = [ control; challenge ]
+    let (control, _, _), (_, _, payload) = control, challenge
+    let challenge = 0x80000004u // The host's first spawn, which payload holds.
+    ensure "Challenge payload" (payload = bytesOf [| challenge |])
+    let errs label (reason: string) result =
+        match result with
+        | Error(message: string) when message.Contains reason -> ()
+        | other -> failwithf "%s: expected an error with %A; got %A" label reason other
+    /// Any message outside the handshake. The worker's first message is a trusted close of
+    /// lane 8, which no test here opens, so it changes nothing.
+    let later cap lanes tag serial (bytes: byte[]) =
+        match boot cap lanes [ recycle 8u, 0u, [||]; tag, serial, bytes ] with
+        | [ GpuWorker.Completed first; GpuWorker.Completed result ] ->
+            first |> succeeds "first message"
+            result
+        | other -> failwithf "Message %08x was taken for a handshake: %A" tag other
+
+    // The control is one exact message.
+    ensure "Control tag" (control = 0x801u)
+    ensure "Exact control" (GpuWorker.checkControl control 0u 0 = Ok())
+    for label, tag, serial, length, reason in
+        [ "no flag", 1u, 0u, 0, "tag"
+          "lane 0", accelerate 0u, 0u, 0, "tag"
+          "lane 2", accelerate 2u, 0u, 0, "tag"
+          "with close", control ||| GpuWorker.CloseFlag, 0u, 0, "tag"
+          "with trusted close", accelerate (recycle 1u), 0u, 0, "tag"
+          "unknown flag", control ||| 0x1000u, 0u, 0, "tag"
+          "serial", control, 1u, 0, "serial"
+          "payload", control, 0u, 4, "payload" ] do
+        GpuWorker.checkControl tag serial length |> errs ("control: " + label) reason
+
+    // Valid challenges, from the first spawn serial to the last. The bytes after the
+    // message are left over from an earlier one and do not count.
+    for bytes, expected in
+        [ [| 0x04uy; 0uy; 0uy; 0x80uy |], 0x80000004u
+          [| 0x78uy; 0x56uy; 0x34uy; 0x92uy; 0xFFuy; 0xFFuy |], 0x92345678u
+          [| 0xFCuy; 0xFFuy; 0xFFuy; 0xFFuy |], 0xFFFFFFFCu ] do
+        ensure (sprintf "Challenge %08x" expected) (GpuWorker.checkChallenge 1u 0u bytes 4 = Ok expected)
+
+    // Any other second message closes the lane before anything asks for the GPU.
+    for label, tag, serial, bytes, reason in
+        [ "empty", 1u, 0u, [||], "length"
+          "short", 1u, 0u, payload[..2], "length"
+          "long", 1u, 0u, Array.append payload [| 0uy |], "length"
+          "two challenges", 1u, 0u, Array.append payload payload, "length"
+          "serial", 1u, 1u, payload, "serial"
+          "metadata as serial", 1u, challenge, payload, "serial"
+          "lane 0", 0u, 0u, payload, "tag"
+          "lane 2", 2u, 0u, payload, "tag"
+          "second control", control, 0u, [||], "tag"
+          "flagged challenge", control, 0u, payload, "tag"
+          "close", 1u ||| GpuWorker.CloseFlag, 0u, [||], "tag"
+          "ordinary request", 1u, 1u, idle, "serial"
+          "zero", 1u, 0u, bytesOf [| 0u |], "marker"
+          "no marker", 1u, 0u, bytesOf [| 4u |], "marker"
+          "spawn serial 0", 1u, 0u, bytesOf [| 0x80000000u |], "spawn"
+          "stencil bit", 1u, 0u, bytesOf [| challenge ||| 1u |], "low bits"
+          "descriptor bit", 1u, 0u, bytesOf [| challenge ||| 2u |], "low bits"
+          "profile bits", 1u, 0u, bytesOf [| GpuWorker.profileBits 24 true |], "marker"
+          "kernel's profile ticket", 1u, 0u, bytesOf [| 0x56504703u |], "marker"
+          "big-endian", 1u, 0u, Array.rev payload, "marker" ] do
+        let cap, lanes = noGpu (), newLanes ()
+        let label = "challenge: " + label
+        boot cap lanes [ control, 0u, [||]; tag, serial, bytes ] |> refusesChallenge label reason
+        ensure (label + ": asked for the GPU") (not cap.IsValueCreated)
+        ensure (label + ": lane is not closed") (lanes[1].IsClosed)
+        ensure (label + ": changed another lane") (lanes[2..] |> Array.forall (fun lane -> lane.IsUnopened))
+
+    // The reply has the challenge and the profile bits, and nothing else is a profile.
+    for spawned in [ challenge; 0x92345678u; 0xFFFFFFFCu ] do
+        for descriptors, bits in [ 16, 1u; 24, 3u ] do
+            let metadata = GpuWorker.startupMetadata spawned (GpuWorker.profileBits descriptors true)
+            ensure (sprintf "Metadata %08x for %d" metadata descriptors) (metadata = spawned + bits)
+    for bits in [ 0u; 2u; 4u; 5u; 7u; 0x80000001u; 0x56504700u; 0x56504701u; 0x56504703u ] do
+        let refused =
+            try
+                GpuWorker.startupMetadata challenge bits |> ignore
+                false
+            with :? InvalidOperationException -> true
+        ensure (sprintf "Bits %08x became metadata" bits) refused
+
+    // A valid challenge without a GPU opens nothing. Before it, nothing asks for the GPU.
+    // testAccelerated covers failed capabilities.
+    let cap, lanes = noGpu (), newLanes ()
+    boot cap lanes handshake |> refusesChallenge "no GPU" "no GPU"
+    ensure "A valid challenge did not ask for the GPU" cap.IsValueCreated
+    ensure "Startup fell back to software" (lanes[1].IsClosed)
+
+    // Outside the handshake, neither message opens a lane or asks for the GPU.
+    let cap, lanes = noGpu (), newLanes ()
+    match boot cap lanes [ 1u, 0u, payload ] with
+    | [ GpuWorker.Completed result ] -> result |> fails "challenge without a control" "serial 0" cap lanes 1u 1u
+    | other -> failwithf "Challenge without a control: %A" other
+    ensure "A challenge without a control asked for the GPU" (not cap.IsValueCreated)
+    let cap, lanes = noGpu (), newLanes ()
+    try
+        later cap lanes 1u 0u payload |> fails "stray challenge" "serial 0" cap lanes 1u 1u
+        later cap lanes (accelerate 2u) 0u [||] |> fails "late control" "first message" cap lanes 2u 1u
+        for tag in [ accelerate 0u; accelerate 9u; accelerate 0x80000001u ] do
+            later cap lanes tag 0u [||] |> errs "late control for no lane" "first message"
+        ensure "A late handshake asked for the GPU" (not cap.IsValueCreated)
+        ensure "A late handshake changed a neighbour" (lanes[3..] |> Array.forall (fun lane -> lane.IsUnopened))
+
+        // A closed lane can be recycled, but that does not start a new handshake.
+        later cap lanes (recycle 1u) 0u [||] |> succeeds "recycle"
+        later cap lanes control 0u [||] |> fails "control after recycling" "first message" cap lanes 1u 1u
+        later cap lanes (recycle 1u) 0u [||] |> succeeds "recycle again"
+        later cap lanes 1u 0u payload |> fails "challenge after recycling" "serial 0" cap lanes 1u 1u
+        ensure "A recycled lane asked for the GPU" (not cap.IsValueCreated)
+
+        // An active lane survives a repeated handshake with its session and serials.
+        later cap lanes 3u 1u idle |> succeeds "ordinary request"
+        let active = lanes[3]
+        for tag in [ accelerate 3u; accelerate 3u ||| GpuWorker.CloseFlag; accelerate (recycle 3u) ] do
+            later cap lanes tag 0u [||] |> errs "control on an active lane" "first message"
+            ensure "A late control replaced a session" (obj.ReferenceEquals(active, lanes[3]))
+        later cap lanes 3u 2u idle |> succeeds "request after late controls"
+        // A challenge is not a control: here it is a request with a bad serial, which ends
+        // the lane for good.
+        later cap lanes 3u 0u payload |> fails "challenge on an active lane" "" cap lanes 3u 3u
+        later cap lanes (4u ||| GpuWorker.CloseFlag) 0u [||] |> succeeds "ordinary close"
+    finally closeAll lanes
+
+    // Replaying a valid challenge into the handshake cannot replace an active lane either.
+    let cap, lanes = noGpu (), newLanes ()
+    try
+        later cap lanes 1u 1u idle |> succeeds "active lane 1"
+        let active = lanes[1]
+        boot cap lanes handshake |> refusesChallenge "replayed handshake" "not unopened"
+        boot cap lanes [ control, 0u, [||]; 1u, 0u, [||] ] |> refusesChallenge "malformed replay" "length"
+        ensure "A replayed handshake replaced a session" (obj.ReferenceEquals(active, lanes[1]))
+        later cap lanes 1u 2u idle |> succeeds "request after replays"
+    finally closeAll lanes
+    printfn "PASS: only an exact startup handshake may ask for the GPU; late, stray and replayed ones open nothing"
+
 testDrawAndIsolation ()
 testRecycling ()
 testLimits ()
 testCapability ()
 testContexts ()
+testAccelerated ()
+testProfile ()
+testStartup ()

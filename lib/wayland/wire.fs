@@ -17,6 +17,7 @@ let GLOBAL_OUTPUT = 6u
 let GLOBAL_DATA_DEVICE_MANAGER = 7u
 let GLOBAL_XDG_DECORATION_MANAGER = 8u
 let GLOBAL_VIEWPORTER = 9u
+let GLOBAL_LINUX_DMABUF = 10u // Advertised only by a host-selected DMA server.
 
 let VER_COMPOSITOR = 4u
 let VER_SHM = 1u
@@ -27,6 +28,7 @@ let VER_OUTPUT = 2u
 let VER_DATA_DEVICE_MANAGER = 3u
 let VER_XDG_DECORATION_MANAGER = 1u
 let VER_VIEWPORTER = 1u
+let VER_LINUX_DMABUF = 3u
 
 // wl_display error codes
 let WL_DISPLAY_ERR_INVALID_OBJECT = 0u
@@ -107,6 +109,35 @@ let WP_VIEWPORT_ERR_BAD_VALUE = 0u
 let WP_VIEWPORT_ERR_BAD_SIZE = 1u
 let WP_VIEWPORT_ERR_OUT_OF_BUFFER = 2u
 let WP_VIEWPORT_ERR_NO_SURFACE = 3u
+
+// linux-dmabuf-unstable-v1.xml v3
+let ZWP_LINUX_DMABUF_OP_DESTROY = 0us
+let ZWP_LINUX_DMABUF_OP_CREATE_PARAMS = 1us
+let ZWP_LINUX_DMABUF_EV_FORMAT = 0us
+let ZWP_LINUX_DMABUF_EV_MODIFIER = 1us
+let ZWP_LINUX_BUFFER_PARAMS_OP_DESTROY = 0us
+let ZWP_LINUX_BUFFER_PARAMS_OP_ADD = 1us
+let ZWP_LINUX_BUFFER_PARAMS_OP_CREATE = 2us
+let ZWP_LINUX_BUFFER_PARAMS_OP_CREATE_IMMED = 3us
+let ZWP_LINUX_BUFFER_PARAMS_ERR_ALREADY_USED = 0u
+let ZWP_LINUX_BUFFER_PARAMS_ERR_PLANE_IDX = 1u
+let ZWP_LINUX_BUFFER_PARAMS_ERR_PLANE_SET = 2u
+let ZWP_LINUX_BUFFER_PARAMS_ERR_INCOMPLETE = 3u
+let ZWP_LINUX_BUFFER_PARAMS_ERR_INVALID_FORMAT = 4u
+let ZWP_LINUX_BUFFER_PARAMS_ERR_INVALID_DIMENSIONS = 5u
+let ZWP_LINUX_BUFFER_PARAMS_ERR_OUT_OF_BOUNDS = 6u
+let ZWP_LINUX_BUFFER_PARAMS_ERR_INVALID_WL_BUFFER = 7u
+
+// An fd takes no wire bytes. The guest shim appends the virtio resource id it
+// resolved from that fd, so add is 32 bytes here instead of 28.
+let ZWP_LINUX_BUFFER_PARAMS_ADD_SIZE = 32
+
+let DRM_FORMAT_ABGR8888 = 0x34324241u // AB24
+let DRM_FORMAT_XBGR8888 = 0x34324258u // XB24
+let DRM_FORMAT_MOD_LINEAR_HI = 0u
+let DRM_FORMAT_MOD_LINEAR_LO = 0u
+let DRM_FORMAT_MOD_INVALID_HI = 0x00FFFFFFu
+let DRM_FORMAT_MOD_INVALID_LO = 0xFFFFFFFFu
 
 // xdg_wm_base opcodes
 let XDG_WM_BASE_OP_DESTROY = 0us
@@ -459,6 +490,20 @@ let encodeShmFormat (shmId: uint32) (format: uint32) : byte[] =
     let out = Array.zeroCreate<byte> 12
     writeHeader out shmId 12 WL_SHM_EV_FORMAT
     writeU32Le out 8 format
+    out
+
+let encodeDmabufFormat (dmabufId: uint32) (format: uint32) : byte[] =
+    let out = Array.zeroCreate<byte> 12
+    writeHeader out dmabufId 12 ZWP_LINUX_DMABUF_EV_FORMAT
+    writeU32Le out 8 format
+    out
+
+let encodeDmabufModifier (dmabufId: uint32) (format: uint32) (modifierHi: uint32) (modifierLo: uint32) : byte[] =
+    let out = Array.zeroCreate<byte> 20
+    writeHeader out dmabufId 20 ZWP_LINUX_DMABUF_EV_MODIFIER
+    writeU32Le out 8 format
+    writeU32Le out 12 modifierHi
+    writeU32Le out 16 modifierLo
     out
 
 let encodeBufferRelease (bufferId: uint32) : byte[] =

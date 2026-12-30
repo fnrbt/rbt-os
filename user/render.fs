@@ -33,6 +33,30 @@ let readyWord1 = 0x47505557
 let readyWord2 = 0x494E5354
 let readyWord3 = 1
 
+// The host of a strict accelerated worker sends a profile word in place of readyWord3.
+// It is local to this announcement: the worker's ring never carries it. The two low
+// bits are the profile that the worker verified on the lane's own virgl session:
+//   bit 0: stencil
+//   bit 1: at least 24 descriptors
+let profileMarker = 0x56504700
+
+/// True for exactly the four words that carry a profile.
+let validProfileWord (word: int) : bool = word >= profileMarker && word <= profileMarker + 3
+
+// Port.Profile is one of the first two, or the profile word of a strict lane that
+// was announced. None of these three is a valid profile word.
+let ordinaryProfile = 0
+let strictPending = 1
+let refusedProfile = -1
+
+/// The new Port.Profile of a lane that waits for its announcement and received these
+/// four words, or refusedProfile. Neither mode accepts the other's fourth word.
+let announcedProfile (profile: int) (a: int) (b: int) (c: int) (d: int) : int =
+    if a <> readyWord0 || b <> readyWord1 || c <> readyWord2 then refusedProfile
+    elif profile = ordinaryProfile && d = readyWord3 then ordinaryProfile
+    elif profile = strictPending && validProfileWord d then d
+    else refusedProfile
+
 // Submissions whose results the caller has not collected yet.
 let maxOutstanding = 8
 let private free = -2
@@ -56,7 +80,8 @@ type Port =
       Handles: int[]
       mutable Next: int     // serial of the next submission
       mutable Received: int // last serial with a completion
-      mutable Ready: bool   // false until an installed worker announces itself
+      mutable Ready: bool   // false until an installed or strict worker announces itself
+      mutable Profile: int  // ordinaryProfile, strictPending or a valid profile word
       mutable Closed: bool }
 
 // Smallest and largest framed envelope; the contents are opaque here. The largest
@@ -65,15 +90,19 @@ let private minEnvelope = 28
 let maxEnvelope = 0x1000000
 let validEnvelopeLength length = length >= minEnvelope && length <= maxEnvelope && length % 4 = 0
 
-let private portFrom isReady next submit result =
+let private portFrom isReady profile next submit result =
     { Submit = submit; Result = result
       Kinds = Array.create maxOutstanding free; Handles = Array.create maxOutstanding 0
-      Next = next; Received = next - 1; Ready = isReady; Closed = false }
+      Next = next; Received = next - 1; Ready = isReady; Profile = profile; Closed = false }
 
-let create submit result = portFrom true 1 submit result
+let create submit result = portFrom true ordinaryProfile 1 submit result
 
 /// A lane whose worker is not running yet. It takes no submissions until then.
-let createInstalled submit result = portFrom false 1 submit result
+let createInstalled submit result = portFrom false ordinaryProfile 1 submit result
+
+/// As createInstalled, for the client ends of a strict accelerated lane. Only an
+/// announcement with a valid profile word makes it ready.
+let createAccelerated submit result = portFrom false strictPending 1 submit result
 
 let private settle (port: Port) kind handle =
     let serial = port.Received + 1
@@ -90,17 +119,32 @@ let private disconnect (port: Port) =
     while port.Received < port.Next - 1 do settle port failed 0
 
 /// True if the lane takes submissions. An ordinary lane does until it closes. For
-/// an installed worker this collects its announcement, without blocking; after a
-/// false result, wait on ready unless the lane is Closed. Anything else in the
-/// ring, or a worker that ended before serving, closes the lane.
+/// an installed or strict worker this collects its announcement, without blocking;
+/// after a false result, wait on ready unless the lane is Closed. Anything else in
+/// the ring, or a worker that ended before serving, closes the lane.
 let readyForDraw (port: Port) : bool =
     if not port.Ready && not port.Closed then
         let struct (a, b, c, d) = endpointTryRecv4 port.Result
-        if a = readyWord0 && b = readyWord1 && c = readyWord2 && d = readyWord3 then port.Ready <- true
+        let profile = announcedProfile port.Profile a b c d
+        if profile <> refusedProfile then
+            port.Profile <- profile
+            port.Ready <- true
         elif a <> NOT_READY then disconnect port
     port.Ready && not port.Closed
 
-/// Move an idle lane to a child. With onward, the child may move it again.
+/// True if this is a strict accelerated lane that was announced and is not Closed, even
+/// if its profile has neither bit. This does not collect the announcement itself, so it
+/// is false until readyForDraw has returned true.
+let acceleratedReady (port: Port) : bool =
+    port.Ready && not port.Closed && validProfileWord port.Profile
+
+/// The profile of a strict accelerated lane: bit 0 for stencil, bit 1 for at least 24
+/// descriptors. It is 0 unless acceleratedReady, which tells that from a zero profile.
+let acceleratedProfile (port: Port) : int =
+    if acceleratedReady port then port.Profile - profileMarker else 0
+
+/// Move an idle lane to a child. With onward, the child may move it again. After
+/// success the caller's port of a strict lane is Closed, and reports no profile.
 let move child onward (port: Port) =
     if port.Closed || Array.exists (fun kind -> kind <> free) port.Kinds then None
     else
@@ -112,7 +156,14 @@ let move child onward (port: Port) =
             if int64 first = 0L && not port.Ready && readyForDraw port then
                 endpointMoveRecv port.Result child onward
             else first
-        if int64 tx <> 0L && int64 rx <> 0L then Some (portFrom port.Ready port.Next tx rx)
+        // Read Ready and Profile only now: the attempt above may have set both.
+        if int64 tx <> 0L && int64 rx <> 0L then
+            let moved = portFrom port.Ready port.Profile port.Next tx rx
+            // Only mark a strict source, after the copy: its endpoints now belong to
+            // the child, so disconnect must not close them. An idle lane has no
+            // outstanding submission to settle.
+            if port.Profile <> ordinaryProfile then port.Closed <- true
+            Some moved
         else None
 
 /// Queue a frozen envelope, which stays owned by the caller. Returns its serial,

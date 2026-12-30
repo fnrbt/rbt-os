@@ -45,6 +45,18 @@ let private exchangeRoute (boot: HvBootInput) (spec: LinuxSpec) (graphics: GpuPo
     let port = if gpuPortAvailable graphics then Some graphics else None
     LinuxExchange.route profile port documents paste endpoint
 
+// Everything an accelerated appliance may hold besides its worker. With a disk it has
+// one window port without a clipboard lane, and a presentation; without a disk, neither.
+// The supervisor asks before any grant moves, and the VMM again about what arrived.
+let private virglGrants (boot: HvBootInput) (spec: LinuxSpec) (disk: HvDiskPort option) (network: NdPort)
+                        (graphics: GpuPort) (agent: (HvAgentGrant * VmServer option) option) : bool =
+    // Only looks at a whole lane, as in startMachine.
+    let struct (window, paste) = gpuSplitPaste graphics
+    let windowed = gpuPortAvailable window
+    boot.Virgl && hvVirglAdmits boot && spec.Kind = ComponentLinux && spec.Id = boot.ComponentId &&
+    not (ndPortValid network) && Option.isNone agent && Option.isNone paste &&
+    windowed = Option.isSome disk && windowed = (boot.PresentationId.Length <> 0)
+
 // One bridge per worker lifetime (including guest resets). Only System Linux
 // can acquire the System service. A component gets the portal only through
 // scoped, an accepted exchangeRoute that runExchange alone supplies. Its Display
@@ -53,6 +65,8 @@ let private runLinux (scoped: LinuxExchange.Route<GpuPort, CapRpc.Value, Wire.Ch
                      (boot: HvBootInput) (spec: LinuxSpec) cid placement disk record network graphics display edu sound control agent =
     let struct (gpu, window) =
         match scoped with
+        // An accelerated appliance's port is for its window, never a guest scanout.
+        | None when boot.Virgl -> struct (gpuNoPort, graphics)
         | None -> struct (graphics, gpuNoPort)
         | Some route ->
             match route.Display with
@@ -60,6 +74,8 @@ let private runLinux (scoped: LinuxExchange.Route<GpuPort, CapRpc.Value, Wire.Ch
             | LinuxExchange.Display.Window port -> struct (gpuNoPort, port)
     let scopedWindow = gpuPortAvailable window
     // A scoped guest with a virtual GPU has a private bridge that nothing can find.
+    // A window worker finds its bridge by ID among the published ones; the desktop is
+    // never told of a scoped window.
     let published = Option.isNone scoped || scopedWindow
     let run vsock fs = hvVmmProcEx boot placement disk record network gpu display edu sound control agent vsock fs
     // The managed acceptance harness uses synthetic, disjoint proof data;
@@ -72,6 +88,16 @@ let private runLinux (scoped: LinuxExchange.Route<GpuPort, CapRpc.Value, Wire.Ch
             | None -> true
             | Some (HvAgentDesktop explicitPaste, _) -> not explicitPaste && spec.Kind = SystemLinux
             | Some (HvAgentProof _, _) -> spec.Kind = SystemLinux || boot.Managed <> 0
+    // Never run an opted-in guest without its worker, or a worker's guest as another.
+    let accelerable =
+        if not boot.Virgl then hvVirglAdmits boot
+        else
+            Option.isNone scoped && Option.isSome control && record = 0 &&
+            Option.isNone display && Option.isNone edu && Option.isNone sound &&
+            virglGrants boot spec disk network graphics agent
+    // An accelerated appliance without a disk only renders on the host. It has no
+    // window, Wayland bridge or vsock device.
+    let headless = boot.Virgl && Option.isNone disk
     // Only the host's appliance flag or a scoped window route selects the
     // single-window lifecycle. The presentation just matches an appliance's guest
     // app_id: refuse either without the other, and an appliance outside its one
@@ -79,11 +105,11 @@ let private runLinux (scoped: LinuxExchange.Route<GpuPort, CapRpc.Value, Wire.Ch
     let appliance = boot.HomeAppliance
     let dedicated = appliance || scopedWindow
     let presentable =
-        appliance = (boot.PresentationId.Length <> 0) &&
+        (appliance && not headless) = (boot.PresentationId.Length <> 0) &&
         (not appliance ||
          (spec.Kind = ComponentLinux && boot.Managed = 0 && Option.isSome control && hvLinuxTransport boot))
-    if not authorized || not presentable || boot.LinuxKind <> spec.Kind then false
-    elif not (hvLinuxTransport boot) then run None None
+    if not authorized || not accelerable || not presentable || boot.LinuxKind <> spec.Kind then false
+    elif headless || not (hvLinuxTransport boot) then run None None
     else
         let system = spec.Kind = SystemLinux
         let wl = if dedicated then hvWaylandBridgeCreateDedicated () else hvWaylandBridgeCreate ()
@@ -104,6 +130,8 @@ let private runLinux (scoped: LinuxExchange.Route<GpuPort, CapRpc.Value, Wire.Ch
                       SystemLinuxBridge = service; WaylandBridge = wl
                       Presentation = boot.PresentationId
                       ScopedWindow = window
+                      // The VMM adds the images it shares with the render device.
+                      VirglImages = None
                       Documents = (match scoped with Some route -> Some route.Documents | None -> None)
                       PastePort = (match scoped with Some route -> route.PastePort | None -> None) }
                 let launch fs =
@@ -215,19 +243,30 @@ let private runMachine (boot: HvBootInput, machine: Machine, documents: CapRpc.W
                              machine.Network machine.Graphics None None None (Some control) machine.Agent
             hvReleaseBootMedia boot.Media
             retired
+    // Closes only what no device worker took.
+    if boot.Virgl then
+        hvCloseVirgl boot
+        gpuClosePort machine.Graphics
     vmReply port (if ok then vmExited elif control.Retired then vmRetiredFailed else vmFailed) |> ignore
 
-// Only desktop passes exchange or documents. Every other launch path refuses a
-// ComponentExchange boot here, before any grant moves.
-let private startMachine (boot: HvBootInput) (slot: Slot) exchange (documents: CapRpc.Worker option) =
+// Only desktop passes exchange, accelerated or documents. Every other launch path
+// refuses a ComponentExchange or Virgl boot here, before any grant moves. A worker
+// port in boot is used up even if the start fails.
+let private startMachine (boot: HvBootInput) (slot: Slot) exchange accelerated (documents: CapRpc.Worker option) =
+    let config = slot.Config
     let allowed =
-        if exchange <> boot.ComponentExchange then false
+        if exchange <> boot.ComponentExchange || accelerated <> boot.Virgl || not (hvVirglAdmits boot) then false
+        elif accelerated then
+            Option.isNone documents &&
+            virglGrants boot config.Linux config.Disk config.Network config.Graphics config.Agent
         elif not exchange then Option.isNone documents
         else
             // Only looks at a whole lane, which still moves inside the port.
             let struct (graphics, paste) = gpuSplitPaste slot.Config.Graphics
             Option.isSome (exchangeRoute boot slot.Config.Linux graphics documents paste slot.Config.Agent)
-    if not allowed then putS "[HV] component exchange launch denied\n"
+    if not allowed then
+        putS (if boot.Virgl || accelerated then "[HV] accelerated launch denied\n"
+              else "[HV] component exchange launch denied\n")
     let struct (peer, server) = vmLinkOpen ()
     let mutable shared = 0L<procidentity>
     let wire child =
@@ -243,16 +282,21 @@ let private startMachine (boot: HvBootInput) (slot: Slot) exchange (documents: C
                     | None -> Some None
                     | Some worker -> Option.map Some (CapRpc.tryWireClient worker child true)
                 match route with
-                | Some wired when hvShareBootMedia boot.Media child ->
-                    shared <- child
-                    Some (boot, grant, wired, bound)
-                | _ -> None
+                | Some wired ->
+                    // Likewise for the render worker. Share the media last.
+                    let struct (moved, sent) = hvMoveVirgl boot child
+                    if moved && hvShareBootMedia boot.Media child then
+                        shared <- child
+                        Some (sent, grant, wired, bound)
+                    else None
+                | None -> None
             | None -> None
     let identity =
         if not allowed || not peer.Connected then 0L<procidentity>
         else spawnWithEndpointWiring "hv-vmm" 0 (heapSize 1048576L<bytes>) 0L<bytes> wire runMachine
     if identity = 0L<procidentity> then
         if shared <> 0L<procidentity> then hvReclaimBootMedia boot.Media shared
+        hvCloseVirgl boot
         vmLinkClose peer
         vmFailed
     else
@@ -288,7 +332,7 @@ type Instance = private Instance of Slot
 
 let startInstance boot machine =
     let slot = { Config = machine; State = vmCreated; Faulted = false; Owner = None }
-    slot.State <- startMachine boot slot false None
+    slot.State <- startMachine boot slot false false None
     if slot.State = vmRunning then Some (Instance slot)
     else
         retireSlot slot |> ignore
@@ -313,6 +357,7 @@ let private consolePlacement (boot: HvBootInput) =
 // agent, a test device or another display belongs to a different launch path.
 let private consoleProfile (boot: HvBootInput) =
     boot.Mode = 2 && boot.PciProfile && not (hvLinuxTransport boot) && not boot.ComponentExchange &&
+    not boot.Virgl && Option.isNone boot.VirglWorker &&
     boot.LinuxKind = ComponentLinux && not boot.LinuxSession && not boot.LinuxX11 &&
     boot.CpuCount >= 1 && boot.CpuCount <= 8 && boot.MaxBoots >= 1 && boot.Repeats = 1 &&
     boot.Managed = 0 && not boot.ManagedLifecycle && not boot.BridgeXhci && not boot.Viommu &&
@@ -337,7 +382,7 @@ let startConsole (boot: HvBootInput) (lease: HvDiskLease option) (graphics: GpuP
               Disk = Option.map hvDiskForChild lease; Network = ndNoPort
               Graphics = graphics; Agent = None }
         let slot = { Config = machine; State = vmCreated; Faulted = false; Owner = None }
-        slot.State <- startMachine boot slot false None
+        slot.State <- startMachine boot slot false false None
         if slot.State = vmRunning then Ok (Instance slot)
         else Error (retireSlot slot)
 
@@ -371,7 +416,7 @@ let consoleState (Instance slot) : int =
 // with a ComponentExchange boot. It is consumed; teardown stays with its creator.
 let desktop (boot: HvBootInput) machine cancel (exchange: (VmLink * (unit -> unit)) option) (documents: CapRpc.Worker option) =
     let slot = { Config = machine; State = vmCreated; Faulted = false; Owner = None }
-    slot.State <- startMachine boot slot boot.ComponentExchange documents
+    slot.State <- startMachine boot slot boot.ComponentExchange boot.Virgl documents
     let mutable healthy = slot.State = vmRunning
     match slot.Owner with
     | Some owner when healthy ->
@@ -436,7 +481,7 @@ let private manage (domain: Domain) (server: VmServer) =
         elif inactive slot then vmDenied
         elif op = vmDestroy then release slot
         elif op = vmStartSlot && slot.State = vmCreated then
-            let result = startMachine domain.Boot slot false None
+            let result = startMachine domain.Boot slot false false None
             slot.State <- result
             if result = vmFailed && Option.isNone slot.Owner then release slot |> ignore
             result

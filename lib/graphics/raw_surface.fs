@@ -31,8 +31,8 @@ type private RootlessSlot = {
 [<Struct>]
 type RawInput = { Scalar: int; Mods: int }
 
-// One client is owned by a single worker. Only snapshots, never the source
-// section or its mappings, go to the compositor.
+// One client is owned by a single worker. Only snapshots and finished GPU
+// images, never the source section or its mappings, go to the compositor.
 type Client = private {
     Gpu: GpuClient
     // This lane only. Inputs also has the children's lanes, and is rebuilt
@@ -667,6 +667,14 @@ let presentDamageWith (s: Client) (struct (x, y, w, h)) paint =
 
 let presentWith (s: Client) paint =
     presentDamageWith s (struct (0, 0, 0, 0)) (fun _ -> paint)
+
+// Borrows a finished GPU image of exactly the window's size, without a copy. The
+// caller may release it on return. True means that the compositor accepted this
+// very frame; a superseded one is false.
+let internal presentImage (s: Client) (image: int) : bool =
+    not s.Rootless && s.Configured && not s.CloseRequested && s.Sid >= 0 && s.Serial >= 0 &&
+    gpuClientAvailable s.Gpu && vgpuImageFits image s.Width s.Height &&
+    gpuPresentFrame s.Gpu s.Sid s.Serial image s.Stride true = 1
 
 let copyPixelRange handle (pixels: uint32[]) first count =
     let mutable ok = first >= 0 && count >= 0 && first <= min pixels.Length 0x1fffffff - count

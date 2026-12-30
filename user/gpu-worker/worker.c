@@ -19,6 +19,9 @@ enum { max_lane = 8, tag_close = 0x200 };
 /* Never on the wire, where it is refused like any unknown flag. worker_recv adds it
  * to a checked close from the multiplexing host, whose lanes can be opened again. */
 enum { tag_recycle = 0x400 };
+/* Opens a lane that must run on the GPU. Accepted only from the multiplexing host,
+ * never with another flag, and as empty as a close. */
+enum { tag_accelerated = 0x800 };
 enum { serial_bytes = 4 };
 enum { max_readback_bytes = 64 * 1024 * 1024 };
 enum { max_extent = 16384 }; /* Render.maxReadbackExtent */
@@ -121,7 +124,8 @@ static int64_t recv_message(uint32_t *tag, void *frame, size_t capacity, size_t 
 
 /* Returns the client byte count, excluding the serial. tag is the checked lane,
  * plus tag_close for a close message, which has serial 0 and no client bytes, plus
- * tag_recycle if that close came from the multiplexing host.
+ * tag_recycle if that close came from the multiplexing host. Or it is the lane plus
+ * tag_accelerated, only from the multiplexing host, also with serial 0 and no bytes.
  * Any error closes the ring, including a request longer than capacity, or a
  * dedicated client that names a lane other than its own. After an error the
  * frame contents are unspecified. */
@@ -136,21 +140,26 @@ int worker_recv(uint32_t *tag, uint32_t *serial, void *frame, int capacity) {
     if (n < 0) return fail_ring(n);
 
     /* Unknown flags are left in the lane here, so they are rejected too. */
-    if (n < serial_bytes || !lane_allowed(message_tag & ~(uint32_t)tag_close))
+    const uint32_t control_flags = (uint32_t)tag_close | (uint32_t)tag_accelerated;
+    uint32_t control = message_tag & control_flags;
+    if (n < serial_bytes || !lane_allowed(message_tag & ~control_flags))
         return fail_ring(-RBT_EINVAL);
+    if (control == control_flags) return fail_ring(-RBT_EINVAL);
+    /* The kernel's lane, not the message, says whether the peer is the host. */
+    if (control == tag_accelerated && dedicated_lane != 0) return fail_ring(-RBT_EINVAL);
     /* A grant replaces the inline bytes; it never adds to them. */
     if (grant_size != 0 && n != serial_bytes) return fail_ring(-RBT_EINVAL);
 
     uint32_t message_serial;
     memcpy(&message_serial, message, sizeof message_serial);
     size_t length = grant_size != 0 ? grant_size : (size_t)n - serial_bytes;
-    if ((message_tag & tag_close) && (length != 0 || message_serial != 0))
+    if (control != 0 && (length != 0 || message_serial != 0))
         return fail_ring(-RBT_EINVAL);
     if (length > (size_t)capacity) return fail_ring(-RBT_EINVAL);
 
     if (grant_size == 0 && length > 0) memcpy(frame, message + serial_bytes, length);
     /* Everything is validated: only now can a flag be added, from the kernel's lane. */
-    if ((message_tag & tag_close) && dedicated_lane == 0) message_tag |= tag_recycle;
+    if (control == tag_close && dedicated_lane == 0) message_tag |= tag_recycle;
     *tag = message_tag;
     *serial = message_serial;
     return (int)length;

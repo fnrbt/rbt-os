@@ -18,10 +18,31 @@ let MAX_MESSAGE_BYTES = 65536
 let MAX_WIRE_BUF_BYTES = 1048576
 let MAX_COMMITTED_FRAMES = 64
 let MAX_PENDING_FRAME_CBS = 16
+let MAX_DMA_PARAMS = 64
+let MAX_DMA_WIDTH = 1280
+let MAX_DMA_HEIGHT = 800
 
 // ============================================================================
 // Server state types
 // ============================================================================
+
+// A host-validated import. Generation is the backend's nonzero generation of
+// the resource, not a surface mapping generation.
+type DmaBuffer =
+    { Resource: uint32
+      Generation: uint32
+      Width: int
+      Height: int
+      Fourcc: uint32 }
+
+// Supplied only by the host. A guest resource id is a name to be checked here;
+// it grants nothing.
+type DmaBackend =
+    { // resource width height fourcc -> resource generation, or 0 to refuse.
+      Query: uint32 -> int -> int -> uint32 -> uint32
+      // surfaceId mappingGeneration appId buffer. Captures the image before
+      // returning, since the client may reuse it right after; false refuses.
+      Present: uint32 -> int64 -> string -> DmaBuffer -> bool }
 
 type CommittedFrame =
     { SurfaceId: uint32
@@ -66,12 +87,23 @@ type ObjKind =
     | ObjDataSource
     | ObjViewporter
     | ObjViewport
+    | ObjLinuxDmabuf
+    | ObjDmaParams
 
 type ObjEntry =
     { mutable InUse: bool
       mutable Id: uint32
       mutable Kind: ObjKind
       mutable Version: uint32 }
+
+// The single plane is validated by add, so only what create needs is kept.
+type DmaParamsEntry =
+    { mutable InUse: bool
+      mutable ParamsId: uint32
+      mutable Used: bool
+      mutable HasPlane: bool
+      mutable PlaneStride: uint32
+      mutable PlaneResource: uint32 }
 
 type PoolLink =
     { mutable InUse: bool
@@ -89,13 +121,19 @@ type BufferEntry =
       mutable Width: int
       mutable Height: int
       mutable Stride: int
-      mutable Format: uint32 }
+      mutable Format: uint32
+      mutable Dma: DmaBuffer option
+      // Never reused on this stream; zero for SHM.
+      mutable DmaSerial: int64 }
 
 type SurfaceEntry =
     { mutable InUse: bool
       mutable SurfaceId: uint32
       mutable HasPendingBuffer: bool
       mutable PendingBufferId: uint32
+      // DmaSerial of the buffer attached, so that a recycled wl_buffer id
+      // cannot stand in for it at commit.
+      mutable PendingDmaSerial: int64
       mutable BufferScale: int
       mutable BufferTransform: int
       mutable ViewportId: uint32
@@ -110,6 +148,8 @@ type SurfaceEntry =
       // A viewport-only commit must not read SHM after wl_buffer.release.
       // Present exactly while mapped, so it also carries the generation.
       mutable RawFrame: CommittedFrame option
+      // RawFrame describes a host-captured image and has no pixels to map.
+      mutable RawIsDma: bool
       mutable EmptyCommitConfigured: bool
       mutable XdgSurfaceId: uint32
       mutable ToplevelId: uint32
@@ -118,6 +158,8 @@ type SurfaceEntry =
       mutable GeoY: int
       mutable GeoW: int
       mutable GeoH: int
+      // First configure of the live toplevel role; zero without one.
+      mutable FirstConfigureSerial: uint32
       mutable LastConfigureSerial: uint32
       mutable LastAckedSerial: uint32
       mutable Title: string
@@ -160,6 +202,10 @@ type PopupEntry =
 type WaylandServer =
     { BorrowPool: uint32 -> byte[] option
       TrySendEvent: byte[] -> bool
+      // Fixed at construction by the host. None means no DMA global at all.
+      DmaBackend: DmaBackend option
+      DmaParams: DmaParamsEntry[]
+      mutable NextDmaSerial: int64
       Objects: ObjEntry[]
       mutable ObjectCount: int
       Pools: PoolLink[]
@@ -188,6 +234,7 @@ let private initSurface () : SurfaceEntry =
       SurfaceId = 0u
       HasPendingBuffer = false
       PendingBufferId = 0u
+      PendingDmaSerial = 0L
       BufferScale = 1
       BufferTransform = 0
       ViewportId = 0u
@@ -199,6 +246,7 @@ let private initSurface () : SurfaceEntry =
       DstH = 0
       MappingChanged = false
       RawFrame = None
+      RawIsDma = false
       EmptyCommitConfigured = false
       XdgSurfaceId = 0u
       ToplevelId = 0u
@@ -207,6 +255,7 @@ let private initSurface () : SurfaceEntry =
       GeoY = 0
       GeoW = 0
       GeoH = 0
+      FirstConfigureSerial = 0u
       LastConfigureSerial = 0u
       LastAckedSerial = 0u
       Title = ""
@@ -218,7 +267,20 @@ let private initSurface () : SurfaceEntry =
       PendingFrameCbs = Array.zeroCreate<uint32> MAX_PENDING_FRAME_CBS
       PendingFrameCbCount = 0 }
 
-let createServer (borrowPool: uint32 -> byte[] option) (trySendEvent: byte[] -> bool) : WaylandServer =
+let private buildServer (dmaBackend: DmaBackend option) (borrowPool: uint32 -> byte[] option)
+                        (trySendEvent: byte[] -> bool) : WaylandServer =
+    let dmaParams = Array.zeroCreate<DmaParamsEntry> (if dmaBackend.IsSome then MAX_DMA_PARAMS else 0)
+    let mutable d = 0
+    while d < dmaParams.Length do
+        dmaParams.[d] <-
+            { InUse = false
+              ParamsId = 0u
+              Used = false
+              HasPlane = false
+              PlaneStride = 0u
+              PlaneResource = 0u }
+        d <- d + 1
+
     let objects = Array.zeroCreate<ObjEntry> MAX_OBJECTS
     let mutable i = 0
     while i < MAX_OBJECTS do
@@ -252,7 +314,9 @@ let createServer (borrowPool: uint32 -> byte[] option) (trySendEvent: byte[] -> 
               Width = 0
               Height = 0
               Stride = 0
-              Format = 0u }
+              Format = 0u
+              Dma = None
+              DmaSerial = 0L }
         b <- b + 1
 
     let surfaces = Array.zeroCreate<SurfaceEntry> MAX_SURFACES
@@ -299,6 +363,9 @@ let createServer (borrowPool: uint32 -> byte[] option) (trySendEvent: byte[] -> 
 
     { BorrowPool = borrowPool
       TrySendEvent = trySendEvent
+      DmaBackend = dmaBackend
+      DmaParams = dmaParams
+      NextDmaSerial = 1L
       Objects = objects
       ObjectCount = 1
       Pools = pools
@@ -321,6 +388,13 @@ let createServer (borrowPool: uint32 -> byte[] option) (trySendEvent: byte[] -> 
       DefaultHeight = DEFAULT_OUTPUT_HEIGHT
       ErrorCount = 0
       LastError = None }
+
+let createServer (borrowPool: uint32 -> byte[] option) (trySendEvent: byte[] -> bool) : WaylandServer =
+    buildServer None borrowPool trySendEvent
+
+let createDmaServer (backend: DmaBackend) (borrowPool: uint32 -> byte[] option)
+                    (trySendEvent: byte[] -> bool) : WaylandServer =
+    buildServer (Some backend) borrowPool trySendEvent
 
 let private allocSerial (srv: WaylandServer) : uint32 =
     let s = srv.NextSerial
@@ -361,6 +435,16 @@ let drainCommittedFrames (srv: WaylandServer) : CommittedFrame[] =
         | None -> ()
         i <- i + 1
     out
+
+// Imported images are shown during commit, but queued SHM frames only after
+// the whole read. Drop the older ones or they would replace the import.
+let private dropQueuedFrames (srv: WaylandServer) (surfaceId: uint32) : unit =
+    let mutable left = srv.CommittedCount
+    while left > 0 do
+        match takeCommittedFrame srv with
+        | Some f when f.SurfaceId <> surfaceId -> enqueueCommitted srv f |> ignore
+        | _ -> ()
+        left <- left - 1
 
 // ============================================================================
 // Object, pool, buffer, and surface tables
@@ -492,6 +576,36 @@ let private freeBuffer (srv: WaylandServer) (bufId: uint32) : unit =
         b.Height <- 0
         b.Stride <- 0
         b.Format <- 0u
+        b.Dma <- None
+        b.DmaSerial <- 0L
+
+let private findDmaParamsIdx (srv: WaylandServer) (paramsId: uint32) : int =
+    if paramsId = 0u then -1
+    else
+        let mutable found = -1
+        let mutable i = 0
+        while i < srv.DmaParams.Length && found < 0 do
+            if srv.DmaParams.[i].InUse && srv.DmaParams.[i].ParamsId = paramsId then
+                found <- i
+            i <- i + 1
+        found
+
+let private freeDmaParamsSlot (srv: WaylandServer) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while i < srv.DmaParams.Length && found < 0 do
+        if not srv.DmaParams.[i].InUse then
+            found <- i
+        i <- i + 1
+    found
+
+let private resetDmaParams (p: DmaParamsEntry) (paramsId: uint32) : unit =
+    p.InUse <- paramsId <> 0u
+    p.ParamsId <- paramsId
+    p.Used <- false
+    p.HasPlane <- false
+    p.PlaneStride <- 0u
+    p.PlaneResource <- 0u
 
 let private findSurfaceIdx (srv: WaylandServer) (surfId: uint32) : int =
     if surfId = 0u then -1
@@ -541,6 +655,9 @@ let private allocSurface (srv: WaylandServer) (surfId: uint32) : int =
             s.SurfaceId <- surfId
             s.HasPendingBuffer <- false
             s.PendingBufferId <- 0u
+            s.PendingDmaSerial <- 0L
+            s.RawIsDma <- false
+            s.FirstConfigureSerial <- 0u
             s.BufferScale <- 1
             s.BufferTransform <- 0
             s.ViewportId <- 0u
@@ -745,6 +862,8 @@ let private emitRegistryGlobals (srv: WaylandServer) (registryId: uint32) : unit
     srv.TrySendEvent (encodeRegistryGlobal registryId GLOBAL_DATA_DEVICE_MANAGER "wl_data_device_manager" VER_DATA_DEVICE_MANAGER) |> ignore
     srv.TrySendEvent (encodeRegistryGlobal registryId GLOBAL_XDG_DECORATION_MANAGER "zxdg_decoration_manager_v1" VER_XDG_DECORATION_MANAGER) |> ignore
     srv.TrySendEvent (encodeRegistryGlobal registryId GLOBAL_VIEWPORTER "wp_viewporter" VER_VIEWPORTER) |> ignore
+    if srv.DmaBackend.IsSome then
+        srv.TrySendEvent (encodeRegistryGlobal registryId GLOBAL_LINUX_DMABUF "zwp_linux_dmabuf_v1" VER_LINUX_DMABUF) |> ignore
 
 let private emitOutputAdvert (srv: WaylandServer) (outputId: uint32) version : unit =
     srv.TrySendEvent
@@ -771,6 +890,17 @@ let private emitSeatAdvert (srv: WaylandServer) (seatId: uint32) version : unit 
 let private emitShmAdvert (srv: WaylandServer) (shmId: uint32) : unit =
     srv.TrySendEvent (encodeShmFormat shmId WL_SHM_FORMAT_ARGB8888) |> ignore
     srv.TrySendEvent (encodeShmFormat shmId WL_SHM_FORMAT_XRGB8888) |> ignore
+
+// From v3 modifier replaces format; older clients have no handler for it.
+let private emitDmabufAdvert (srv: WaylandServer) (dmabufId: uint32) (version: uint32) : bool =
+    if version >= 3u then
+        srv.TrySendEvent (encodeDmabufModifier dmabufId DRM_FORMAT_ABGR8888 DRM_FORMAT_MOD_LINEAR_HI DRM_FORMAT_MOD_LINEAR_LO)
+        && srv.TrySendEvent (encodeDmabufModifier dmabufId DRM_FORMAT_ABGR8888 DRM_FORMAT_MOD_INVALID_HI DRM_FORMAT_MOD_INVALID_LO)
+        && srv.TrySendEvent (encodeDmabufModifier dmabufId DRM_FORMAT_XBGR8888 DRM_FORMAT_MOD_LINEAR_HI DRM_FORMAT_MOD_LINEAR_LO)
+        && srv.TrySendEvent (encodeDmabufModifier dmabufId DRM_FORMAT_XBGR8888 DRM_FORMAT_MOD_INVALID_HI DRM_FORMAT_MOD_INVALID_LO)
+    else
+        srv.TrySendEvent (encodeDmabufFormat dmabufId DRM_FORMAT_ABGR8888)
+        && srv.TrySendEvent (encodeDmabufFormat dmabufId DRM_FORMAT_XBGR8888)
 
 // ============================================================================
 // Request handlers (per interface)
@@ -828,6 +958,8 @@ let private handleRegistry (srv: WaylandServer) (objId: uint32) (opcode: uint16)
                     elif name = GLOBAL_DATA_DEVICE_MANAGER then (ObjDataDeviceManager, "wl_data_device_manager", VER_DATA_DEVICE_MANAGER)
                     elif name = GLOBAL_XDG_DECORATION_MANAGER then (ObjXdgDecorationManager, "zxdg_decoration_manager_v1", VER_XDG_DECORATION_MANAGER)
                     elif name = GLOBAL_VIEWPORTER then (ObjViewporter, "wp_viewporter", VER_VIEWPORTER)
+                    elif name = GLOBAL_LINUX_DMABUF && srv.DmaBackend.IsSome then
+                        (ObjLinuxDmabuf, "zwp_linux_dmabuf_v1", VER_LINUX_DMABUF)
                     else (ObjNone, "", 0u)
                 if expectedKind = ObjNone then
                     failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "registry_unknown_global"
@@ -842,7 +974,10 @@ let private handleRegistry (srv: WaylandServer) (objId: uint32) (opcode: uint16)
                         if expectedKind = ObjShm then emitShmAdvert srv newId
                         elif expectedKind = ObjSeat then emitSeatAdvert srv newId ver
                         elif expectedKind = ObjOutput then emitOutputAdvert srv newId ver
-                        Ok ()
+                        if expectedKind = ObjLinuxDmabuf && not (emitDmabufAdvert srv newId ver) then
+                            failProtocol srv newId WL_DISPLAY_ERR_NO_MEMORY "dmabuf_advert_backpressure"
+                        else
+                            Ok ()
 
 let private handleCompositor (srv: WaylandServer) (objId: uint32) (opcode: uint16) (msg: byte[]) (off: int) (size: int) : Result<unit, string> =
     if opcode = WL_COMPOSITOR_OP_CREATE_SURFACE then
@@ -986,6 +1121,8 @@ let private handleShmPool (srv: WaylandServer) (objId: uint32) (opcode: uint16) 
                                 b.Height <- height
                                 b.Stride <- stride
                                 b.Format <- fmt
+                                b.Dma <- None
+                                b.DmaSerial <- 0L
                                 Ok ()
         elif opcode = WL_SHM_POOL_OP_DESTROY && size = 8 then
             pool.HasCreatePool <- false
@@ -1009,6 +1146,130 @@ let private handleBuffer (srv: WaylandServer) (objId: uint32) (opcode: uint16) (
         Ok ()
     else
         failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "buffer_invalid_request"
+
+let private handleLinuxDmabuf (srv: WaylandServer) (objId: uint32) (version: uint32) (opcode: uint16) (msg: byte[]) (off: int) (size: int) : Result<unit, string> =
+    if opcode = ZWP_LINUX_DMABUF_OP_DESTROY && size = 8 then
+        // Params and buffers made through it outlive it.
+        freeObj srv objId true
+        Ok ()
+    elif opcode = ZWP_LINUX_DMABUF_OP_CREATE_PARAMS && size = 12 then
+        let paramsId = readU32Le msg (off + 8)
+        let slot = freeDmaParamsSlot srv
+        if slot < 0 then
+            failProtocol srv objId WL_DISPLAY_ERR_NO_MEMORY "dmabuf_params_table_full"
+        else
+            match allocObj srv paramsId ObjDmaParams version with
+            | Error _ -> failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "dmabuf_params_bad_id"
+            | Ok () ->
+                resetDmaParams srv.DmaParams.[slot] paramsId
+                Ok ()
+    else
+        failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "dmabuf_invalid_request"
+
+let private addDmaPlane (srv: WaylandServer) (p: DmaParamsEntry) (msg: byte[]) (off: int) : Result<unit, string> =
+    let plane = readU32Le msg (off + 8)
+    let offset = readU32Le msg (off + 12)
+    let stride = readU32Le msg (off + 16)
+    let modifierHi = readU32Le msg (off + 20)
+    let modifierLo = readU32Le msg (off + 24)
+    let resource = readU32Le msg (off + 28)
+    if plane <> 0u then
+        failProtocol srv p.ParamsId ZWP_LINUX_BUFFER_PARAMS_ERR_PLANE_IDX "dmabuf_bad_plane"
+    elif p.HasPlane then
+        failProtocol srv p.ParamsId ZWP_LINUX_BUFFER_PARAMS_ERR_PLANE_SET "dmabuf_plane_already_set"
+    elif offset <> 0u then
+        failProtocol srv p.ParamsId ZWP_LINUX_BUFFER_PARAMS_ERR_OUT_OF_BOUNDS "dmabuf_bad_offset"
+    elif stride = 0u || stride > uint32 (MAX_DMA_WIDTH * 4) || (stride &&& 3u) <> 0u then
+        failProtocol srv p.ParamsId ZWP_LINUX_BUFFER_PARAMS_ERR_OUT_OF_BOUNDS "dmabuf_bad_stride"
+    elif not ((modifierHi = DRM_FORMAT_MOD_LINEAR_HI && modifierLo = DRM_FORMAT_MOD_LINEAR_LO)
+              || (modifierHi = DRM_FORMAT_MOD_INVALID_HI && modifierLo = DRM_FORMAT_MOD_INVALID_LO)) then
+        failProtocol srv p.ParamsId ZWP_LINUX_BUFFER_PARAMS_ERR_INVALID_FORMAT "dmabuf_bad_modifier"
+    elif resource = 0u then
+        failProtocol srv p.ParamsId ZWP_LINUX_BUFFER_PARAMS_ERR_INVALID_WL_BUFFER "dmabuf_bad_resource"
+    else
+        p.HasPlane <- true
+        p.PlaneStride <- stride
+        p.PlaneResource <- resource
+        Ok ()
+
+let private createDmaBuffer (srv: WaylandServer) (backend: DmaBackend) (p: DmaParamsEntry) (msg: byte[]) (off: int) : Result<unit, string> =
+    let bufId = readU32Le msg (off + 8)
+    let width = readI32Le msg (off + 12)
+    let height = readI32Le msg (off + 16)
+    let fourcc = readU32Le msg (off + 20)
+    let flags = readU32Le msg (off + 24)
+    if not p.HasPlane then
+        failProtocol srv p.ParamsId ZWP_LINUX_BUFFER_PARAMS_ERR_INCOMPLETE "dmabuf_params_incomplete"
+    elif fourcc <> DRM_FORMAT_ABGR8888 && fourcc <> DRM_FORMAT_XBGR8888 then
+        failProtocol srv p.ParamsId ZWP_LINUX_BUFFER_PARAMS_ERR_INVALID_FORMAT "dmabuf_bad_format"
+    elif flags <> 0u then
+        failProtocol srv p.ParamsId ZWP_LINUX_BUFFER_PARAMS_ERR_INVALID_FORMAT "dmabuf_bad_flags"
+    elif width < 1 || height < 1 || width > MAX_DMA_WIDTH || height > MAX_DMA_HEIGHT then
+        failProtocol srv p.ParamsId ZWP_LINUX_BUFFER_PARAMS_ERR_INVALID_DIMENSIONS "dmabuf_bad_dimensions"
+    elif p.PlaneStride <> uint32 (width * 4) then
+        failProtocol srv p.ParamsId ZWP_LINUX_BUFFER_PARAMS_ERR_OUT_OF_BOUNDS "dmabuf_stride_not_tight"
+    else
+        let bidx = allocBufferSlot srv
+        if bidx < 0 then
+            failProtocol srv p.ParamsId WL_DISPLAY_ERR_NO_MEMORY "dmabuf_buffer_table_full"
+        else
+            match allocObj srv bufId ObjBuffer 1u with
+            | Error _ -> failProtocol srv p.ParamsId WL_DISPLAY_ERR_INVALID_OBJECT "dmabuf_buffer_bad_id"
+            | Ok () ->
+                let generation = backend.Query p.PlaneResource width height fourcc
+                if generation = 0u then
+                    freeObj srv bufId false
+                    failProtocol srv p.ParamsId ZWP_LINUX_BUFFER_PARAMS_ERR_INVALID_WL_BUFFER "dmabuf_resource_refused"
+                else
+                    let imported : DmaBuffer =
+                        { Resource = p.PlaneResource
+                          Generation = generation
+                          Width = width
+                          Height = height
+                          Fourcc = fourcc }
+                    let b = srv.Buffers.[bidx]
+                    b.InUse <- true
+                    b.BufferId <- bufId
+                    b.PoolId <- 0u
+                    b.Offset <- 0
+                    b.Width <- width
+                    b.Height <- height
+                    b.Stride <- width * 4
+                    b.Format <- fourcc
+                    b.Dma <- Some imported
+                    b.DmaSerial <- srv.NextDmaSerial
+                    srv.NextDmaSerial <- srv.NextDmaSerial + 1L
+                    Ok ()
+
+let private handleDmaParams (srv: WaylandServer) (objId: uint32) (version: uint32) (opcode: uint16) (msg: byte[]) (off: int) (size: int) : Result<unit, string> =
+    let pidx = findDmaParamsIdx srv objId
+    match srv.DmaBackend with
+    | Some backend when pidx >= 0 ->
+        let p = srv.DmaParams.[pidx]
+        if opcode = ZWP_LINUX_BUFFER_PARAMS_OP_DESTROY && size = 8 then
+            resetDmaParams p 0u
+            freeObj srv objId true
+            Ok ()
+        elif p.Used then
+            failProtocol srv objId ZWP_LINUX_BUFFER_PARAMS_ERR_ALREADY_USED "dmabuf_params_already_used"
+        elif opcode = ZWP_LINUX_BUFFER_PARAMS_OP_ADD then
+            if size <> ZWP_LINUX_BUFFER_PARAMS_ADD_SIZE then
+                failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "dmabuf_add_bad_size"
+            else
+                addDmaPlane srv p msg off
+        elif opcode = ZWP_LINUX_BUFFER_PARAMS_OP_CREATE then
+            p.Used <- true
+            failProtocol srv objId WL_DISPLAY_ERR_IMPLEMENTATION "dmabuf_async_create_unsupported"
+        elif opcode = ZWP_LINUX_BUFFER_PARAMS_OP_CREATE_IMMED && size = 28 then
+            // A create consumes the params whether or not it succeeds.
+            p.Used <- true
+            if version < 2u then
+                failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "dmabuf_create_immed_needs_v2"
+            else
+                createDmaBuffer srv backend p msg off
+        else
+            failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "dmabuf_params_invalid_request"
+    | _ -> failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "dmabuf_params_missing"
 
 let private handleViewporter (srv: WaylandServer) (objId: uint32) (opcode: uint16) (msg: byte[]) (off: int) (size: int) : Result<unit, string> =
     if opcode = WP_VIEWPORTER_OP_DESTROY && size = 8 then
@@ -1148,6 +1409,15 @@ let private mapFrame (s: SurfaceEntry) (raw: CommittedFrame) (tw: int) (th: int)
                 y <- y + 1
         { raw with Width = fw; Height = fh; Stride = rowBytes; Pixels = pixels }
 
+// Stable while the surface stays mapped; a fresh, never reused value otherwise.
+let private mappingGeneration (srv: WaylandServer) (s: SurfaceEntry) : int64 =
+    match s.RawFrame with
+    | Some mapped -> mapped.Generation
+    | None ->
+        let next = srv.NextGeneration
+        srv.NextGeneration <- next + 1L
+        next
+
 let private commitPixels (srv: WaylandServer) (s: SurfaceEntry) (width: int) (height: int)
                          (stride: int) (format: uint32) (src: byte[]) (offset: int) : Result<unit, string> =
     let swapped = s.BufferTransform &&& 1 <> 0
@@ -1166,26 +1436,70 @@ let private commitPixels (srv: WaylandServer) (s: SurfaceEntry) (width: int) (he
                 copyBytes src offset snapshot 0 snapshot.Length
                 snapshot
             else src
-        let generation =
-            match s.RawFrame with
-            | Some mapped -> mapped.Generation
-            | None ->
-                let next = srv.NextGeneration
-                srv.NextGeneration <- next + 1L
-                next
+        let generation = mappingGeneration srv s
         let raw =
             { SurfaceId = s.SurfaceId; Generation = generation; Width = width; Height = height
               Stride = stride; Format = format; Pixels = pixels
               Offset = 0; Title = s.Title; AppId = s.AppId }
         s.RawFrame <- Some raw
+        s.RawIsDma <- false
         enqueueCommitted srv (mapFrame s raw tw th) |> ignore
         Ok ()
+
+// Imports are shown whole at 1:1. The geometry rule is the one in mapFrame: a
+// rectangle that does not fit the surface is ignored.
+let private checkDmaIdentity (srv: WaylandServer) (s: SurfaceEntry) (width: int) (height: int) : Result<unit, string> =
+    if s.BufferScale <> 1 then
+        failProtocol srv s.SurfaceId WL_DISPLAY_ERR_IMPLEMENTATION "dmabuf_scale_unsupported"
+    elif s.BufferTransform <> 0 then
+        failProtocol srv s.SurfaceId WL_DISPLAY_ERR_IMPLEMENTATION "dmabuf_transform_unsupported"
+    elif s.SrcW > 0 && (s.SrcX <> 0 || s.SrcY <> 0 || s.SrcW <> width * 256 || s.SrcH <> height * 256) then
+        failProtocol srv s.SurfaceId WL_DISPLAY_ERR_IMPLEMENTATION "dmabuf_crop_unsupported"
+    elif s.DstW > 0 && (s.DstW <> width || s.DstH <> height) then
+        failProtocol srv s.SurfaceId WL_DISPLAY_ERR_IMPLEMENTATION "dmabuf_viewport_unsupported"
+    elif s.GeoW > 0 && s.GeoH > 0 && s.GeoX >= 0 && s.GeoY >= 0
+         && s.GeoX <= width - s.GeoW && s.GeoY <= height - s.GeoH
+         && (s.GeoW <> width || s.GeoH <> height) then
+        failProtocol srv s.SurfaceId WL_DISPLAY_ERR_IMPLEMENTATION "dmabuf_geometry_unsupported"
+    else
+        Ok ()
+
+let private commitDma (srv: WaylandServer) (s: SurfaceEntry) (imported: DmaBuffer) : Result<unit, string> =
+    // The client must have acked a configure sent to this toplevel role.
+    // Unsigned distances stay correct when serials wrap.
+    let acked =
+        s.FirstConfigureSerial <> 0u && s.LastAckedSerial <> 0u
+        && s.LastAckedSerial - s.FirstConfigureSerial <= s.LastConfigureSerial - s.FirstConfigureSerial
+    match srv.DmaBackend with
+    | None -> failProtocol srv s.SurfaceId WL_DISPLAY_ERR_IMPLEMENTATION "dmabuf_no_backend"
+    | Some _ when s.XdgSurfaceId = 0u || s.ToplevelId = 0u || not acked ->
+        failProtocol srv s.SurfaceId WL_DISPLAY_ERR_INVALID_OBJECT "dmabuf_requires_configured_toplevel"
+    | Some backend ->
+        match checkDmaIdentity srv s imported.Width imported.Height with
+        | Error e -> Error e
+        | Ok () ->
+            let generation = mappingGeneration srv s
+            if not (backend.Present s.SurfaceId generation s.AppId imported) then
+                failProtocol srv s.SurfaceId WL_DISPLAY_ERR_IMPLEMENTATION "dmabuf_present_refused"
+            else
+                s.RawFrame <-
+                    Some { SurfaceId = s.SurfaceId; Generation = generation
+                           Width = imported.Width; Height = imported.Height
+                           Stride = imported.Width * 4; Format = imported.Fourcc
+                           Pixels = Array.zeroCreate<byte> 0; Offset = 0
+                           Title = s.Title; AppId = s.AppId }
+                s.RawIsDma <- true
+                dropQueuedFrames srv s.SurfaceId
+                Ok ()
 
 let private commitAttachment (srv: WaylandServer) (s: SurfaceEntry) : Result<unit, string> =
     if s.DstW = 0 && ((s.SrcW ||| s.SrcH) &&& 255) <> 0 then
         failProtocol srv s.ViewportId WP_VIEWPORT_ERR_BAD_SIZE "viewport_bad_size"
     elif not s.HasPendingBuffer then
         match s.RawFrame with
+        | Some raw when s.RawIsDma ->
+            // The buffer is released, so the captured image must still fit as is.
+            if s.MappingChanged then checkDmaIdentity srv s raw.Width raw.Height else Ok ()
         | Some raw when s.MappingChanged ->
             commitPixels srv s raw.Width raw.Height raw.Stride raw.Format raw.Pixels 0
         | _ -> Ok ()
@@ -1195,30 +1509,40 @@ let private commitAttachment (srv: WaylandServer) (s: SurfaceEntry) : Result<uni
     else
         let bidx = findBufferIdx srv s.PendingBufferId
         if bidx < 0 then
-            failProtocol srv s.SurfaceId WL_DISPLAY_ERR_INVALID_OBJECT "commit_missing_buffer"
+            failProtocol srv s.SurfaceId WL_DISPLAY_ERR_INVALID_OBJECT
+                (if s.PendingDmaSerial <> 0L then "dmabuf_commit_missing_buffer" else "commit_missing_buffer")
+        elif srv.Buffers.[bidx].DmaSerial <> s.PendingDmaSerial then
+            // The id was recycled since attach, to or from an import.
+            failProtocol srv s.SurfaceId WL_DISPLAY_ERR_INVALID_OBJECT "dmabuf_stale_attachment"
         else
             let b = srv.Buffers.[bidx]
-            match srv.BorrowPool b.PoolId with
-            | None -> failProtocol srv s.SurfaceId WL_DISPLAY_ERR_IMPLEMENTATION "commit_missing_shm_pool"
-            | Some poolBytes ->
-                let span = int64 b.Height * int64 b.Stride
-                if b.Offset < 0 || span <= 0L || int64 b.Offset + span > int64 poolBytes.Length then
-                    failProtocol srv s.SurfaceId WL_DISPLAY_ERR_INVALID_METHOD "commit_buffer_out_of_bounds"
-                else
-                    commitPixels srv s b.Width b.Height b.Stride b.Format poolBytes b.Offset
+            match b.Dma with
+            | Some imported -> commitDma srv s imported
+            | None ->
+                match srv.BorrowPool b.PoolId with
+                | None -> failProtocol srv s.SurfaceId WL_DISPLAY_ERR_IMPLEMENTATION "commit_missing_shm_pool"
+                | Some poolBytes ->
+                    let span = int64 b.Height * int64 b.Stride
+                    if b.Offset < 0 || span <= 0L || int64 b.Offset + span > int64 poolBytes.Length then
+                        failProtocol srv s.SurfaceId WL_DISPLAY_ERR_INVALID_METHOD "commit_buffer_out_of_bounds"
+                    else
+                        commitPixels srv s b.Width b.Height b.Stride b.Format poolBytes b.Offset
 
-let private completeSurfaceFrameCallbacks (srv: WaylandServer) (s: SurfaceEntry) : unit =
+// False if any done event could not be queued.
+let private completeSurfaceFrameCallbacks (srv: WaylandServer) (s: SurfaceEntry) : bool =
+    let mutable sent = true
     if s.PendingFrameCbCount > 0 then
         srv.TimestampMs <- srv.TimestampMs + 16u
         let ts = srv.TimestampMs
         let mutable i = 0
         while i < s.PendingFrameCbCount do
             let cbId = s.PendingFrameCbs.[i]
-            srv.TrySendEvent (encodeCallbackDone cbId ts) |> ignore
+            if not (srv.TrySendEvent (encodeCallbackDone cbId ts)) then sent <- false
             freeObj srv cbId true
             s.PendingFrameCbs.[i] <- 0u
             i <- i + 1
         s.PendingFrameCbCount <- 0
+    sent
 
 let private handleSurface (srv: WaylandServer) (objId: uint32) (opcode: uint16) (msg: byte[]) (off: int) (size: int) : Result<unit, string> =
     let sidx = findSurfaceIdx srv objId
@@ -1234,15 +1558,18 @@ let private handleSurface (srv: WaylandServer) (objId: uint32) (opcode: uint16) 
             Ok ()
         elif opcode = WL_SURFACE_OP_ATTACH && size = 20 then
             let bufId = readU32Le msg (off + 8)
+            let bidx = findBufferIdx srv bufId
             if bufId = 0u then
                 s.HasPendingBuffer <- true
                 s.PendingBufferId <- 0u
+                s.PendingDmaSerial <- 0L
                 Ok ()
-            elif findBufferIdx srv bufId < 0 then
+            elif bidx < 0 then
                 failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "attach_unknown_buffer"
             else
                 s.HasPendingBuffer <- true
                 s.PendingBufferId <- bufId
+                s.PendingDmaSerial <- srv.Buffers.[bidx].DmaSerial
                 Ok ()
         elif (opcode = WL_SURFACE_OP_DAMAGE || opcode = WL_SURFACE_OP_DAMAGE_BUFFER) && size = 24 then
             Ok ()
@@ -1285,18 +1612,25 @@ let private handleSurface (srv: WaylandServer) (objId: uint32) (opcode: uint16) 
             match commitAttachment srv s with
             | Error e -> Error e
             | Ok () ->
-                if s.HasPendingBuffer && s.PendingBufferId <> 0u then
-                    srv.TrySendEvent (encodeBufferRelease s.PendingBufferId) |> ignore
+                let imported = s.HasPendingBuffer && s.PendingDmaSerial <> 0L
+                let released =
+                    not s.HasPendingBuffer || s.PendingBufferId = 0u
+                    || srv.TrySendEvent (encodeBufferRelease s.PendingBufferId)
                 s.HasPendingBuffer <- false
                 s.PendingBufferId <- 0u
+                s.PendingDmaSerial <- 0L
                 s.MappingChanged <- false
                 match s.RawFrame with
                 | None when not s.EmptyCommitConfigured && s.ToplevelId <> 0u ->
                     s.EmptyCommitConfigured <- true
                     emitToplevelConfigure srv s
                 | _ -> ()
-                completeSurfaceFrameCallbacks srv s
-                Ok ()
+                let completed = completeSurfaceFrameCallbacks srv s
+                // A lost release would strand the client's image for good.
+                if imported && not (released && completed) then
+                    failProtocol srv objId WL_DISPLAY_ERR_NO_MEMORY "dmabuf_event_backpressure"
+                else
+                    Ok ()
         else
             failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "surface_invalid_request"
 
@@ -1393,6 +1727,7 @@ let private handleXdgSurface (srv: WaylandServer) (objId: uint32) (opcode: uint1
                 freePopup srv s.PopupId
                 s.PopupId <- 0u
             s.XdgSurfaceId <- 0u
+            s.FirstConfigureSerial <- 0u
             s.RawFrame <- None
             freeObj srv objId true
             Ok ()
@@ -1410,6 +1745,7 @@ let private handleXdgSurface (srv: WaylandServer) (objId: uint32) (opcode: uint1
                     // Content committed before the role never maps the toplevel.
                     s.RawFrame <- None
                     emitToplevelConfigure srv s
+                    s.FirstConfigureSerial <- s.LastConfigureSerial
                     Ok ()
         elif opcode = XDG_SURFACE_OP_GET_POPUP && size = 20 then
             let popupId = readU32Le msg (off + 8)
@@ -1474,6 +1810,7 @@ let private handleXdgToplevel (srv: WaylandServer) (objId: uint32) (opcode: uint
         let s = srv.Surfaces.[sidx]
         if opcode = XDG_TOPLEVEL_OP_DESTROY && size = 8 then
             s.ToplevelId <- 0u
+            s.FirstConfigureSerial <- 0u
             s.RawFrame <- None
             freeObj srv objId true
             Ok ()
@@ -1685,6 +2022,8 @@ let private dispatchMessage (srv: WaylandServer) (msg: byte[]) (off: int) (size:
         | ObjSurface -> handleSurface srv objId opcode msg off size
         | ObjViewporter -> handleViewporter srv objId opcode msg off size
         | ObjViewport -> handleViewport srv objId opcode msg off size
+        | ObjLinuxDmabuf -> handleLinuxDmabuf srv objId srv.Objects.[idx].Version opcode msg off size
+        | ObjDmaParams -> handleDmaParams srv objId srv.Objects.[idx].Version opcode msg off size
         | ObjXdgWmBase -> handleXdgWmBase srv objId opcode msg off size
         | ObjXdgPositioner -> handleXdgPositioner srv objId opcode msg off size
         | ObjXdgSurface -> handleXdgSurface srv objId opcode msg off size

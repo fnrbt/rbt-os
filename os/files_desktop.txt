@@ -412,6 +412,11 @@ services/virtualization/hv_xhci.fs
 services/virtualization/hv_acpi.fs
 services/virtualization/hv_input.fs
 services/virtualization/hv_gpu_virgl.fs
+user/virgl-worker/host.fs
+user/virgl-worker/leases.fs
+user/virgl-worker/probe.fs
+user/virgl-worker/admission.fs
+user/virgl-worker/server.fs
 services/virtualization/hv_gpu.fs
 harness/probes/hv_nettest.fs
 services/virtualization/hv_assign.fs

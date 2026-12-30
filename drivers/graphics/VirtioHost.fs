@@ -1017,7 +1017,8 @@ let vgpuRetireRenderClient (seam: RenderTable) (client: int) =
 // Render targets kept alive on the host GPU after their submission. They have
 // no guest backing, so there is never DMA memory to pin or to free early. The
 // table is raw memory shared by all procs; every change happens under vgpuLock.
-//   header: 0 last session (i64), 8 last serial (i64)
+//   header: 0 last session (i64), 8 last serial (i64), 16 watch on revocations
+//           of live images, to the end of the header
 //   record: 0 state, 4 buffer, 8 serial (i64), 16 session (i64), 24 ticket,
 //           28 device ID, 32 VirGL format, 36 width, 40 height, 44 owner
 // A serial names one retained image forever. It is also stamped into the
@@ -1035,6 +1036,10 @@ let private vgpuExportLost = 4             // release failed: never reuse the re
 
 let private vgpuExportTable () = kAdd vgpuCmdBuf vgpuExportOff
 let private vgpuExportRec i = kAdd (vgpuExportTable ()) (64<bytes> + i * 64<bytes>)
+
+// A standard runtime watch: its generation is at 8. Setup checks that it fits.
+let private vgpuExportWatchMax = 48<bytes>
+let private vgpuExportWatch () = kAdd (vgpuExportTable ()) 16<bytes>
 
 let private vgpuExportNext (off: int<bytes>) =
     let next = kRd64 (vgpuExportTable ()) off + 1L
@@ -1166,14 +1171,31 @@ let private vgpuExportReapLocked () =
                     kWr32 r 0<bytes> vgpuExportLost
                     vgpuVirgl <- false
 
-// Retire this session's records in the given state, or all of them for -1.
+// Retire this session's records in the given state, or all of them for -1. If any
+// was live, wake the observers of vgpuImageRevocations once, after the last of them.
 let private vgpuExportRevoke (session: int64) only =
+    let mutable revoked = false
     for i = 0 to vgpuExportSlots - 1 do
         let r = vgpuExportRec i
         let state = kRd32 r 0<bytes>
         if (state = vgpuExportPending || state = vgpuExportLive) &&
            (only < 0 || state = only) && kRd64 r 16<bytes> = session then
             vgpuExportRetire r
+            if state = vgpuExportLive then revoked <- true
+    if revoked then
+        let row = vgpuExportWatch ()
+        kWr64 row 8<bytes> (kRd64 row 8<bytes> + 1L)
+        rtWatchWake row
+
+// Fires after redeemed images were revoked explicitly, not when a ticket ends or a
+// last reference goes. It samples the generation now, so an observer must make the
+// event before it checks its images, or it can miss a revocation in between. The
+// table is permanent once setup has succeeded, so this takes no vgpuLock.
+let internal vgpuImageRevocations () : Event =
+    if kIsNull vgpuCmdBuf then Never
+    else
+        let row = vgpuExportWatch ()
+        WatchChanged(row, kRd64 row 8<bytes>)
 
 // A free record, or -1 when the table or the calling proc's share is full. The
 // share covers all its sessions, so opening more of them gains nothing. This
@@ -1244,7 +1266,7 @@ let private vgpuSubmitUser3dForUnlocked
     : int =
     let nRes = resources.Length
     if not vgpuVirgl || not (vgpuTakeControl ()) then RENDER_ERR_RETIRED
-    elif nRes < 1 || nRes > RENDER_MAX_USER3D_RESOURCES then RENDER_ERR_BAD_ARG
+    elif nRes < 1 || nRes > renderUser3dLimit seam client then RENDER_ERR_BAD_ARG
     elif words.Length < 1 || words.Length > RENDER_MAX_SUBMIT_BYTES / 4 then RENDER_ERR_BAD_BOUNDS
     else
         let uploadLen = if uploadBuf <> 0 && bufRefs uploadBuf > 0 then bufLen uploadBuf else 0
@@ -1260,6 +1282,7 @@ let private vgpuSubmitUser3dForUnlocked
         let mutable valid = err = RENDER_OK
         if not valid then err
         else
+            // -1 = no handle: a scoped persistent texture needs none.
             let handles = Array.create nRes -1
             let deviceIds = Array.create nRes 0
             // Persistent textures and leases: any key, a key's first use, and whether
@@ -1268,28 +1291,28 @@ let private vgpuSubmitUser3dForUnlocked
             let fresh = Array.create nRes false
             let made = Array.create nRes false
             let mutable freshCount = 0
-            let mutable createdCount = 0
             let mutable k = 0
             while valid && k < nRes do
                 let r = resources.[k]
-                let req =
-                    { Target = r.Target
-                      Format = r.Format
-                      Bind = r.Bind
-                      Width = r.Width
-                      Height = r.Height
-                      ByteSize = r.ByteSize }
-                let struct (rc, h) = renderCreateGpu1 seam client req 0
-                if rc <> RENDER_OK then
-                    valid <- false; err <- rc
-                else
-                    handles.[k] <- h
-                    deviceIds.[k] <- renderDeviceId seam client h
-                    createdCount <- createdCount + 1
-                    // Never let a transient ID name another client's retained image.
-                    if deviceIds.[k] >= vgpuExportFirstId then
-                        valid <- false; err <- RENDER_ERR_GEN_EXHAUSTED
-                    elif k = outputIdx then deviceIds.[k] <- outputId
+                if renderNeedsHandle seam client r then
+                    let req =
+                        { Target = r.Target
+                          Format = r.Format
+                          Bind = r.Bind
+                          Width = r.Width
+                          Height = r.Height
+                          ByteSize = r.ByteSize }
+                    let struct (rc, h) = renderCreateGpu1 seam client req 0
+                    if rc <> RENDER_OK then
+                        valid <- false; err <- rc
+                    else
+                        handles.[k] <- h
+                        deviceIds.[k] <- renderDeviceId seam client h
+                        // Never let a transient ID name another client's retained image.
+                        if deviceIds.[k] >= vgpuExportFirstId then
+                            valid <- false; err <- RENDER_ERR_GEN_EXHAUSTED
+                if valid then
+                    if k = outputIdx then deviceIds.[k] <- outputId
                     elif renderCacheKey r <> 0 then
                         cached.[k] <- true
                         let existing = renderCacheDevice seam client (renderCacheKey r)
@@ -1305,7 +1328,8 @@ let private vgpuSubmitUser3dForUnlocked
             if valid && freshCount > 0 && freshCount > vgpuCacheFree () then
                 valid <- false; err <- RENDER_ERR_TABLE_FULL
             let destroyHandles () =
-                for idx = createdCount - 1 downto 0 do
+                // Visit every entry: those without a handle may lie between the others.
+                for idx = nRes - 1 downto 0 do
                     if handles.[idx] >= 0 then
                         renderDestroy seam client handles.[idx] (fun _ -> ()) |> ignore
             if not valid then
@@ -2049,11 +2073,15 @@ let private vgpuBackendInit () : int =
     if vgpuCommon = mmioOf 0L || vgpuNotify = mmioOf 0L || vgpuDevice = mmioOf 0L then
         putS "[GPU-V] No caps\n"
         0
+    elif rtWatchBytes > vgpuExportWatchMax then
+        putS "[GPU-V] Watch does not fit the image table header\n"
+        0
     else
     vgpuCmdBuf <- vqAllocPages vgpuCmdBufPages
     if vgpuCmdBuf = kptrNull then 0
     else
     kZero (kAdd vgpuCmdBuf vgpuLockOff) 64<bytes>
+    kZero (vgpuExportWatch ()) vgpuExportWatchMax
     kZero (kAdd vgpuCmdBuf vgpuContextOff) 4096<bytes>
     let mutable cfg = regStruct<VirtioCommonCfg> vgpuCommon
     cfg.deviceStatus <- 0uy

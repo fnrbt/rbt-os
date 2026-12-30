@@ -37,7 +37,10 @@ open GpuRenderSeam
 type KPtr = int       // offset into memory
 type DmaAddr = int64  // the same offset plus dmaBase, so that the two cannot be confused
 type MmioBase = int64
-type Event = WaitIrq of int<irqwait>
+type Event =
+    | Never
+    | WaitIrq of int<irqwait>
+    | WatchChanged of KPtr * int64
 let check condition msg = if not condition then failwith msg
 
 // Pinned, because the renderer keeps pointers to attached backing.
@@ -426,6 +429,7 @@ let deadOwners = HashSet<int>()
 let bufMe () = owner
 let vgpuExportOwnerGone id = deadOwners.Contains id
 let vgpuExportStamp (_: int) : int64 = failwith "no image was redeemed"
+let rtWatchWake (_: KPtr) : unit = failwith "announced a revocation, but no image was redeemed"
 let vgpuCompletePresent (_: int) : unit = failwith "no presentation is pending"
 FS
 sed -n '/^let vgpuIsVirglReady /,/^let private vgpuRect /{ /^let private vgpuRect /!p; }

@@ -1670,4 +1670,137 @@ do
         check (fst (run (vertices 901)) = RENDER_ERR_BAD_HANDLE) "raw device ID"
     printfn "PASS: 26. read-only use of leased geometry"
 
+// 27. Descriptor budgets. Only persistent textures of a scoped client go past 16.
+do
+    let textures first count = [| for i in first .. first + count - 1 -> color i i 8 8 |] // key = client resource ID
+    let buffers first count = [| for i in first .. first + count - 1 -> buffer i RENDER_BIND_VERTEX_BUFFER 64 0 0 |]
+    let staged first count = [| for i in 0 .. count - 1 -> tex (first + i) RENDER_FMT_BGRA8_UNORM RENDER_BIND_SAMPLER_VIEW 4 4 (i * 64) 64 |]
+    let withLast r (rs: RenderUser3dResource[]) = Array.append (Array.sub rs 0 (rs.Length - 1)) [| r |]
+
+    // Without the context grant: 16 of any kind, and every one takes a handle.
+    for t in [renderTableCreate 1; granted 1] do
+        check (renderUser3dLimit t 0 = 16 && renderNeedsHandle t 0 (color 1 1 8 8)) "unscoped limit"
+        check (plan t 0 (buffers 1 16) = RENDER_OK && plan t 0 (buffers 1 17) = RENDER_ERR_BAD_ARG) "16 unscoped descriptors"
+    let cacheOnly = granted 1
+    check (plan cacheOnly 0 (textures 1 16) = RENDER_OK && plan cacheOnly 0 (textures 1 17) = RENDER_ERR_BAD_ARG) "16 cache-only textures"
+    check (plan cacheOnly 0 (Array.append (textures 1 16) (buffers 101 1)) = RENDER_ERR_BAD_ARG) "cache-only textures get no exemption"
+
+    // The grant belongs to one client.
+    let mixed = granted 2
+    check (renderGrantContext mixed 0 = RENDER_OK) "scope one client"
+    check (renderUser3dLimit mixed 0 = 24 && renderUser3dLimit mixed 1 = 16) "limits are per client"
+    check (plan mixed 0 (textures 1 17) = RENDER_OK && plan mixed 1 (textures 1 17) = RENDER_ERR_BAD_ARG) "sibling keeps the old limit"
+
+    // Totals.
+    let t = leasing 1
+    check (plan t 0 (textures 1 24) = RENDER_OK && plan t 0 (textures 1 25) = RENDER_ERR_BAD_ARG) "24 scoped descriptors"
+    let target = { color 101 1 8 8 with UploadOffset = 0 }
+    let frame = Array.append (textures 1 16) [| target; buffer 102 RENDER_BIND_VERTEX_BUFFER 64 0 64 |]
+    for readback, output, expected in [-1, 16, 4096L; 16, -1, 8192L] do
+        let rc, backed, slices = planFull t 0 frame 64L readback output
+        check (rc = RENDER_OK && backed = expected) "8 + 8 textures, color and vertices"
+        check (Array.forall ((=) -1) slices.[0 .. 15] && slices.[17] >= 0) "persistent textures have no backing"
+
+    // Transient descriptors, in any order and beside any number of textures.
+    check (plan t 0 (buffers 101 16) = RENDER_OK && plan t 0 (buffers 101 17) = RENDER_ERR_BAD_ARG) "16 transient buffers"
+    for textureCount, transientCount, expected in [8, 16, RENDER_OK; 7, 17, RENDER_ERR_BAD_ARG] do
+        for transient in [buffers 101 transientCount; staged 101 transientCount] do
+            check (planUpload t 0 (Array.append (textures 1 textureCount) transient) = expected) "transients after textures"
+            check (planUpload t 0 (Array.append transient (textures 1 textureCount)) = expected) "transients before textures"
+    let leases = [| for i in 201 .. 208 -> cold i i 64 |]
+    let besideLeases leases textureCount bufferCount =
+        planUpload t 0 (Array.concat [textures 1 textureCount; leases; buffers 101 bufferCount])
+    check (besideLeases leases 8 8 = RENDER_OK && besideLeases leases 7 9 = RENDER_ERR_BAD_ARG) "new leases are transient"
+    check (renderCacheLive t 0 = 0 && renderLeaseLive t 0 = 0 && t.LiveResources = 0) "plans change nothing"
+    for r in leases do commitLease t 0 r (1000 + r.ClientResId)
+    let live = Array.map warm leases
+    check (besideLeases live 8 8 = RENDER_OK && besideLeases live 7 9 = RENDER_ERR_BAD_ARG) "live leases are transient"
+
+    // A descriptor that only looks persistent fails as it does in a small submission.
+    let all = textures 1 24
+    let last = all.[23]
+    let rejects expected label r =
+        check (planUpload t 0 (withLast r all) = expected) label
+    rejects RENDER_ERR_BAD_HANDLE "key alias" { last with UploadOffset = -1 }
+    rejects RENDER_ERR_BAD_HANDLE "client resource ID alias" { last with ClientResId = 1 }
+    rejects RENDER_ERR_BAD_ARG "INT_MIN" { last with UploadOffset = Int32.MinValue }
+    rejects RENDER_ERR_BAD_BOUNDS "key with an upload" { last with UploadBytes = last.ByteSize }
+    rejects RENDER_ERR_BAD_BIND "not an attachment" { last with Bind = RENDER_BIND_SAMPLER_VIEW }
+    rejects RENDER_ERR_BAD_BIND "key of a lease" { last with UploadOffset = -201 }
+    rejects RENDER_ERR_LEASE_MISS "buffer under an unused key" (warm (cold 24 24 64))
+    for readback, output in [23, -1; -1, 23] do
+        let rc, _, _ = planFull t 0 all 0L readback output
+        check (rc = RENDER_ERR_BAD_ARG) "a persistent texture is neither read back nor exported"
+
+    // Live keys must repeat their descriptors, and are never replaced.
+    for r in all do commit t 0 r (900 + r.ClientResId)
+    check (plan t 0 all = RENDER_OK) "24 live textures"
+    rejects RENDER_ERR_BAD_FORMAT "other format" { last with Format = RENDER_FMT_RGBA8_UNORM }
+    rejects RENDER_ERR_BAD_BIND "other bind" { last with Bind = RENDER_BIND_RENDER_TARGET }
+    rejects RENDER_ERR_BAD_DIMS "other dimensions" { last with Width = 16; Height = 4 }
+    rejects RENDER_ERR_BAD_BOUNDS "other size" { last with ByteSize = last.ByteSize + 4 }
+    check (renderCacheCommit t 0 last 999 = RENDER_ERR_BAD_HANDLE && renderCacheDevice t 0 24 = 924) "live key stays"
+
+    // A full submission fits the unchanged table of 16 handles, wherever its textures stand.
+    let full = Array.concat [textures 1 4; buffers 101 8; textures 5 4; buffers 109 8]
+    check (plan t 0 full = RENDER_OK) "interleaved"
+    let needing = Array.filter (renderNeedsHandle t 0) full
+    check (needing.Length = 16 && Array.forall (fun (r: RenderUser3dResource) -> r.Target = RENDER_TARGET_BUFFER) needing) "handles for transients only"
+    let handles = [| for _ in needing do
+                        let struct (rc, h) = renderCreateGpu1 t 0 (bufReq 64) 0
+                        check (rc = RENDER_OK) "transient handle"
+                        yield h |]
+    check (renderCreateGpu1 t 0 (bufReq 64) 0 = struct (RENDER_ERR_TABLE_FULL, -1)) "no 17th handle"
+    let released = ResizeArray<int>()
+    let onRelease (info: RenderReleaseInfo) = released.Add info.DeviceId
+    for h in handles do
+        check (renderDestroy t 0 h onRelease = RENDER_OK && renderDestroy t 0 h onRelease = RENDER_ERR_BAD_HANDLE) "release a handle once"
+    check (released.Count = 16 && t.LiveResources = 0 && renderCacheLive t 0 = 24) "handles released, textures kept"
+    check (Array.forall (renderNeedsHandle t 0) live) "live leases need handles"
+
+    // Streams can name the last descriptor.
+    let out = Array.zeroCreate<int> 6
+    let devices = [| for r in all -> renderCacheDevice t 0 (renderCacheKey r) |]
+    check (renderValidateAndRewriteStream (surfaceOf 1 24) all devices out = RENDER_OK && out = surfaceOf 1 924) "24th resource rewritten"
+    printfn "PASS: 27. scoped descriptor budget"
+
+// 28. The larger budget ends with its scope, and no quota grew with it.
+do
+    let textures first count = [| for i in first .. first + count - 1 -> color i i 4 4 |]
+    let t = leasing 1
+    for client in [-1; 1] do
+        check (renderUser3dLimit t client = 16 && not (renderIsScoped t client)) "limit of a bad client"
+        check (plan t client (textures 1 17) = RENDER_ERR_BAD_CLIENT) "bad client"
+    for r in textures 1 17 do commit t 0 r (900 + r.ClientResId)
+    t.Clients.[0].ContextGranted <- false
+    check (renderUser3dLimit t 0 = 16 && renderNeedsHandle t 0 (color 1 1 4 4)) "limit after revocation"
+    check (plan t 0 (textures 1 16) = RENDER_OK && plan t 0 (textures 1 17) = RENDER_ERR_BAD_ARG) "live keys do not keep the budget"
+    check (renderGrantContext t 0 = RENDER_OK && plan t 0 (textures 1 17) = RENDER_OK) "granted again"
+    renderRetireClient t 0 ignore |> ignore
+    check (renderUser3dLimit t 0 = 16 && plan t 0 (textures 1 17) = RENDER_ERR_RETIRED) "retired scope"
+    check (renderCacheDrop t 0 ignore = 17 && renderResetClient t 0 = RENDER_OK) "reset"
+    check (renderUser3dLimit t 0 = 16 && plan t 0 (textures 1 17) = RENDER_ERR_BAD_ARG) "no inherited budget"
+
+    // 64 slots.
+    let slots = leasing 1
+    for r in textures 1 47 do commit slots 0 r (1000 + r.ClientResId)
+    check (plan slots 0 (textures 48 17) = RENDER_OK && plan slots 0 (textures 48 18) = RENDER_ERR_TABLE_FULL) "slot limit"
+    check (plan slots 0 (textures 41 24) = RENDER_OK) "live keys need no new slot"
+    check (renderCacheRelease slots 0 1 ignore = RENDER_OK && plan slots 0 (textures 48 18) = RENDER_OK) "a release makes room"
+
+    // 256 MiB, and 64 MiB of backing in one submission.
+    let side = RENDER_GPU1_MAX_SIDE
+    let bytes = leasing 1
+    let large = [| for i in 101 .. 104 -> color i i side side |]
+    check (plan bytes 0 large = RENDER_OK) "exactly 256 MiB"
+    check (plan bytes 0 (Array.append large (textures 1 20)) = RENDER_ERR_TABLE_FULL) "byte limit"
+    check (plan bytes 0 (Array.append large.[0 .. 2] (textures 1 20)) = RENDER_OK) "below the byte limit"
+    let upload id w h = tex id RENDER_FMT_BGRA8_UNORM RENDER_BIND_SAMPLER_VIEW w h 0 (w * h * 4)
+    let backing uploads =
+        let rc, _, _ = planFull bytes 0 (Array.append (textures 1 20) uploads) (int64 RENDER_GPU1_MAX_BACKED_BYTES) -1 -1
+        rc
+    check (backing [| upload 201 side side |] = RENDER_OK) "exactly 64 MiB of backing"
+    check (backing [| upload 201 side side; upload 202 1 1 |] = RENDER_ERR_BAD_BOUNDS) "backing limit"
+    printfn "PASS: 28. scoped budget lifetime and unchanged quotas"
+
 printfn "ALL GPU RENDER SEAM CHECKS PASS"

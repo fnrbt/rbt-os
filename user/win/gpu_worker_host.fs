@@ -33,8 +33,82 @@ let private provisionTag = 1
 let private provisionRingWords = 8
 let private maxInstalledImage = 64 * 1024 * 1024
 
+// ---- accelerated lane rules: pure, so that tests can call them ---------------
+
+// A ring tag with this flag asks the worker to open the lane's session on virgl.
+// Only the host writes ring tags, so a client cannot send it.
+let private startLane = 0x800u
+let private virglBackend = 2
+// Successful images, and separately readbacks, that an accelerated lane logs.
+let private maxStrictLogs = 16
+
+// Private startup control of a strict lane, which is always lane 1. It runs once,
+// before the lane is announced and before any render serial. Words are little-endian.
+//   host, two adjacent frames, both queued before the worker runs:
+//     tag 0x801, 4 bytes: 0
+//     tag 0x001, 8 bytes: 0, challenge
+//   worker, one frame and no sidecar:
+//     tag 0x001, 16 bytes: challenge ||| profile bits, Render.completed, 2 (virgl), 0
+//   challenge = 0x80000000 ||| (the host process's spawn serial <<< 2)
+//   profile bits = the low two bits of a Render profile word
+// Spawn serials never repeat, so neither do challenges. The first word of the answer
+// is not a serial: only openAccelerated reads it this way. Every other reply must
+// repeat a serial that is not negative, so it cannot carry a challenge.
+let private startupLane = 1u
+let private maxChallengeSpawn = 0x1fffffff
+
+/// The startup challenge of the host with this spawn serial, or 0, which is never a
+/// challenge, if the serial does not fit. It is not truncated: that could repeat one.
+let startupChallenge (spawn: int) : int =
+    if spawn < 1 || spawn > maxChallengeSpawn then 0
+    else int (0x80000000u ||| (uint32 spawn <<< 2))
+
+/// True if this word is the challenge with any profile bits.
+let echoesChallenge (challenge: int) (word: int) : bool =
+    challenge < 0 && (challenge &&& 3) = 0 && (word ||| 3) = (challenge ||| 3)
+
+/// Why the answer to the startup control is refused, or "" if it is accepted.
+/// The four words of the answer are echo, kind, backend and value.
+/// sidecar: the worker's channel has a message. virgl: vgpuIsVirglReady () now.
+let acceleratedStartupFault (challenge: int) (echo: int) (kind: int) (backend: int) (value: int) (sidecar: bool) (virgl: bool) : string =
+    if backend <> virglBackend then "startup backend is not virgl"
+    elif not virgl then "virgl is not ready"
+    elif kind <> Render.completed then "worker refused startup"
+    elif not (echoesChallenge challenge echo) then "mismatched startup challenge"
+    elif value <> 0 then "invalid startup value"
+    elif sidecar then "unexpected startup sidecar"
+    else ""
+
+/// True if a frame from the worker has the tag and length of a reply for this lane.
+let replyShaped (lane: uint32) (tag: uint32) (length: int) : bool = tag = lane && length = 16
+
+/// True if the first word of a reply is the serial it must answer: a request's, or 0
+/// for a close. A startup challenge is negative, so it never is.
+let answersSerial (serial: int) (word: int) : bool = serial >= 0 && word = serial
+
+/// Why a completion on an accelerated lane is refused, or "" if it is accepted.
+/// Only a readback has a sidecar, and it must have one.
+let acceleratedCompletionFault (kind: int) (backend: int) (value: int) (sidecar: bool) (virgl: bool) : string =
+    if backend <> virglBackend then "accelerated completion backend is not virgl"
+    elif not virgl then "virgl is no longer ready"
+    elif kind = Render.readback then
+        if value < 1 || value > maxReadback then "invalid readback length"
+        elif not sidecar then "missing readback"
+        else ""
+    elif sidecar then "unexpected worker data"
+    elif kind = Render.image then
+        if value > 0 then "" else "invalid image ticket"
+    elif kind = Render.completed || kind = Render.failed then
+        if value = 0 then "" else "invalid completion value"
+    else "invalid completion kind"
+
+/// An accelerated lane takes generic buffer readbacks only. Any other extent means
+/// presented pixels, which only the software backend returns.
+let acceleratedReadbackExtent (width: int) (height: int) : bool = width = 0 && height = 0
+
 type private Lane =
     { Tag: uint32
+      Strict: bool         // accelerated: the rules above apply to every completion
       Requests: RecvEndpoint
       Replies: SendEndpoint
       ReplyWords: int      // room in Replies that means it is empty
@@ -42,6 +116,8 @@ type private Lane =
       mutable Active: bool // the worker may hold a session for this lane
       mutable Spare: bool  // a new client may take this tag
       mutable Exported: bool // this session's first image has been logged
+      mutable ImageLogs: int    // strict lane: images logged, up to maxStrictLogs
+      mutable ReadbackLogs: int // strict lane: readbacks logged, up to maxStrictLogs
       mutable Backend: int // last one logged for this session, or 0
       mutable Serial: int  // last request accepted
       mutable Owed: bool   // Kind and Handle have not been delivered yet
@@ -55,8 +131,9 @@ type private Issuer =
       mutable Accepting: bool }
 
 let private newLane index requests replies replyWords : Lane =
-    { Tag = uint32 (index + 1); Requests = requests; Replies = replies; ReplyWords = replyWords
-      Open = true; Active = false; Spare = false; Exported = false; Backend = 0
+    { Tag = uint32 (index + 1); Strict = false; Requests = requests; Replies = replies; ReplyWords = replyWords
+      Open = true; Active = false; Spare = false; Exported = false
+      ImageLogs = 0; ReadbackLogs = 0; Backend = 0
       Serial = 0; Owed = false; Kind = Render.failed; Handle = 0 }
 
 // A tag that has no client yet.
@@ -89,6 +166,12 @@ let private snapshot cap size =
 let private putWord (data: byte[]) offset value =
     for i = 0 to 3 do data.[offset + i] <- byte ((value >>> (8 * i)) &&& 255)
 
+// The second startup frame: 0, then the challenge.
+let private startupMessage (challenge: int) : byte[] =
+    let message : byte[] = Array.zeroCreate 8
+    putWord message 4 challenge
+    message
+
 let private rejected = "worker ring rejected a request"
 
 // Send the serial and a valid envelope as one message, inline when it fits in a
@@ -113,9 +196,10 @@ let private sendRequest link (lane: Lane) grant length : Result<bool, string> =
         elif sent = noMemory || sent = unreadable then Ok false
         else Error rejected
 
-// Run the worker until it answers the message just sent.
-let private awaitCompletion (worker: PalProbe.ChanWorkerSession) link (lane: Lane) serial
-    : Result<struct (int * int * int), string> =
+// Run the worker once, until it answers what was just sent. Returns the four words of
+// its reply for this lane. The caller must check the first one.
+let private awaitReply (worker: PalProbe.ChanWorkerSession) link (lane: Lane)
+    : Result<struct (int * int * int * int), string> =
     match worker.PumpUntilPending pumpSteps with
     | Error reason -> Error reason
     | Ok () ->
@@ -123,10 +207,18 @@ let private awaitCompletion (worker: PalProbe.ChanWorkerSession) link (lane: Lan
         | Error reason -> Error reason
         | Ok None -> Error "missing worker completion"
         | Ok (Some (tag, data)) ->
-            if tag <> lane.Tag || data.Length <> 16 || BitConverter.ToInt32(data, 0) <> serial then
-                Error "mismatched worker completion"
+            if not (replyShaped lane.Tag tag data.Length) then Error "mismatched worker completion"
             else
-                Ok (struct (BitConverter.ToInt32(data, 4), BitConverter.ToInt32(data, 8), BitConverter.ToInt32(data, 12)))
+                Ok (struct (BitConverter.ToInt32(data, 0), BitConverter.ToInt32(data, 4),
+                            BitConverter.ToInt32(data, 8), BitConverter.ToInt32(data, 12)))
+
+// awaitReply for a request or a close, whose reply must repeat its serial.
+let private awaitCompletion worker link (lane: Lane) serial : Result<struct (int * int * int), string> =
+    match awaitReply worker link lane with
+    | Error reason -> Error reason
+    | Ok (struct (word, kind, backend, value)) ->
+        if answersSerial serial word then Ok (struct (kind, backend, value))
+        else Error "mismatched worker completion"
 
 // The channel carries only the readback of the current batch. Serials repeat
 // across lanes, so a message left behind could reach the wrong client.
@@ -143,7 +235,7 @@ let private extentValid width height size =
     (width > 0 && width <= Render.maxReadbackExtent && height > 0 && height <= Render.maxReadbackExtent &&
      int64 width * int64 height * 4L = int64 size)
 
-let private takeReadback (worker: PalProbe.ChanWorkerSession) serial size : Result<struct (int * int), string> =
+let private takeReadback (worker: PalProbe.ChanWorkerSession) strict serial size : Result<struct (int * int), string> =
     if size < 1 || size > maxReadback then Error "invalid readback length"
     else
         match OsChan.tryRecvFramedWithCap worker.Channel with
@@ -157,6 +249,7 @@ let private takeReadback (worker: PalProbe.ChanWorkerSession) serial size : Resu
                 let height = if framed then BitConverter.ToInt32(body, 8) else 0
                 let valid =
                     framed && BitConverter.ToInt32(body, 0) = serial && extentValid width height size &&
+                    (not strict || acceleratedReadbackExtent width height) &&
                     Shm.sizeBytes cap >= int64 size && not (channelReadable worker)
                 let h = if valid then snapshot cap size else 0
                 Shm.release cap
@@ -172,13 +265,16 @@ let private takeReadback (worker: PalProbe.ChanWorkerSession) serial size : Resu
             | _ -> Error "readback without shared memory"
 
 // Turn a completion into a kind and an owned buffer. Failing to allocate or
-// redeem on the host side fails this batch only.
-let private takeResult (worker: PalProbe.ChanWorkerSession) serial kind value : Result<struct (int * int), string> =
-    if kind = Render.readback then takeReadback worker serial value
+// redeem on the host side fails this batch only. The exception is a strict lane's
+// image: closing the worker disposes of the ticket that could not be redeemed.
+let private takeResult (worker: PalProbe.ChanWorkerSession) strict serial kind value : Result<struct (int * int), string> =
+    if kind = Render.readback then takeReadback worker strict serial value
     elif channelReadable worker then Error "unexpected worker data"
     elif kind = Render.image && value > 0 then
         let h = worker.TakeImage value
-        if h > 0 then Ok (struct (Render.image, h)) else Ok (struct (Render.failed, 0))
+        if h > 0 then Ok (struct (Render.image, h))
+        elif strict then Error "image ticket was not redeemed"
+        else Ok (struct (Render.failed, 0))
     elif (kind = Render.failed || kind = Render.completed) && value = 0 then Ok (struct (kind, 0))
     else Error "invalid worker completion"
 
@@ -188,9 +284,14 @@ let private finishRender worker link (lane: Lane) : Result<struct (int * int), s
     match awaitCompletion worker link lane lane.Serial with
     | Error reason -> Error reason
     | Ok (struct (kind, backend, value)) ->
-        if backend <> 1 && backend <> 2 then Error "invalid worker backend"
+        let fault =
+            if lane.Strict then
+                acceleratedCompletionFault kind backend value (channelReadable worker) (vgpuIsVirglReady ())
+            elif backend <> 1 && backend <> 2 then "invalid worker backend"
+            else ""
+        if fault <> "" then Error fault
         else
-            let result = takeResult worker lane.Serial kind value
+            let result = takeResult worker lane.Strict lane.Serial kind value
             match result with
             | Ok (struct (outcome, _)) when outcome <> Render.failed ->
                 // Not for every batch: only the first success, and any change.
@@ -204,6 +305,16 @@ let private finishRender worker link (lane: Lane) : Result<struct (int * int), s
                     putS "[WIN-GPU] first image lane="; putd (int lane.Tag)
                     putS " serial="; putd lane.Serial
                     putS " ticket="; putd value; nl ()
+                if lane.Strict && outcome = Render.image && lane.ImageLogs < maxStrictLogs then
+                    lane.ImageLogs <- lane.ImageLogs + 1
+                    putS "[VGW-GPU] image backend=virgl lane="; putd (int lane.Tag)
+                    putS " serial="; putd lane.Serial
+                    putS " ticket="; putd value; nl ()
+                if lane.Strict && outcome = Render.readback && lane.ReadbackLogs < maxStrictLogs then
+                    lane.ReadbackLogs <- lane.ReadbackLogs + 1
+                    putS "[VGW-GPU] readback backend=virgl lane="; putd (int lane.Tag)
+                    putS " serial="; putd lane.Serial
+                    putS " bytes="; putd value; nl ()
             | Ok _ ->
                 putS "[WIN-GPU] render failed lane="; putd (int lane.Tag)
                 putS " serial="; putd lane.Serial; nl ()
@@ -401,6 +512,7 @@ let private serveLanes worker link scratch (lanes: Lane[]) (issuer: Issuer) =
 type private Source =
     | Granted of FrozenBuf      // shared with this process when it was spawned
     | Installed of RecvEndpoint * Issuer // sent later by the provider, at most once
+    | Accelerated of FrozenBuf  // shared like Granted, for one strict lane
 
 // Block until the provider sends the image or closes its end. The grant is
 // redeemed before the channel closes, because closing drops whatever is still
@@ -424,19 +536,92 @@ let private takeImage (source: Source) : FrozenBuf =
     match source with
     | Granted elf -> if bufFrozenTake elf then elf else noFrozenBuf
     | Installed (provision, _) -> receiveInstalled provision
+    | Accelerated elf ->
+        if bufFrozenTake elf then elf
+        else
+            putS "[VGW-GPU] startup failed: no worker image\n"
+            noFrozenBuf
 
-// Tell each client of an installed worker that its lane is served from now on. The
-// reply rings are empty, so a send fails only if that client is gone. That ends
-// its own lane and no other. The factory's holder is told last.
+// Tell a client that its lane is served from now on. The last word is readyWord3 for
+// an installed lane, and the worker's profile word for a strict one. The reply ring
+// is empty, so this is false only if the client is gone.
+let private sendReady (lane: Lane) (last: int) : bool =
+    endpointTrySend4 lane.Replies Render.readyWord0 Render.readyWord1 Render.readyWord2 last = 1
+
+// Announce the lanes of an installed worker. A client that is gone ends its own
+// lane and no other. The factory's holder is told last.
 let private announce (source: Source) (lanes: Lane[]) : unit =
     match source with
-    | Granted _ -> ()
     | Installed (_, issuer) ->
         for lane in lanes do
-            let sent = endpointTrySend4 lane.Replies Render.readyWord0 Render.readyWord1 Render.readyWord2 Render.readyWord3
-            if sent <> 1 then disconnect lane
+            if not (sendReady lane Render.readyWord3) then disconnect lane
         if endpointTrySend issuer.Announce Render.factoryServing <> 1 then closeIssuer issuer
         endpointCloseSend issuer.Announce |> ignore
+    | _ -> ()
+
+// Wait for the GPU actor to bind virgl. The client may send nothing before it is
+// told that the lane is ready, so a readable lane means that it has closed or broken
+// that rule. Either one ends the wait. The lane is checked at least once.
+let private awaitVirgl (lane: Lane) : Result<unit, string> =
+    let deadline = deadlineInMs 5000L<ms>
+    let readable = [| false |]
+    let mutable virgl = false
+    let mutable waiting = true
+    while waiting do
+        let event =
+            Wrap (EndpointReadable lane.Requests, fun _ ->
+                readable.[0] <- true
+                0)
+        syncUntil event (deadlineInMs 20L<ms>) |> ignore
+        virgl <- vgpuIsVirglReady ()
+        waiting <- not readable.[0] && not virgl && not (deadlinePassed deadline)
+    if readable.[0] then Error "client closed or sent before ready"
+    elif not virgl then Error "virgl was not ready in time"
+    else Ok ()
+
+// Queue both frames of the startup control. The ring is empty and has 16 slots.
+let private sendStartup link (lane: Lane) (challenge: int) : bool =
+    let message = startupMessage challenge
+    RingLink.trySend link (lane.Tag ||| startLane) (Array.zeroCreate<byte> serialBytes) = serialBytes &&
+    RingLink.trySend link lane.Tag message = message.Length
+
+// Have the worker open the lane's session on virgl, by the startup control above. This
+// uses no serial, so the client's first request is still serial 1. Returns the lane's
+// profile word for Render, made here from the two bits in the worker's answer.
+let private openAccelerated worker link (lane: Lane) : Result<int, string> =
+    let challenge = startupChallenge (bufMe ())
+    if lane.Tag <> startupLane then Error "startup on another lane"
+    elif challenge = 0 then Error "no startup challenge for this spawn serial"
+    else
+        lane.Active <- true
+        if not (sendStartup link lane challenge) then Error rejected
+        else
+            match awaitReply worker link lane with
+            | Error reason -> Error reason
+            | Ok (struct (echo, kind, backend, value)) ->
+                // Two frames get one answer. A second one could pass for a later reply.
+                match RingLink.tryRecv link with
+                | Error reason -> Error reason
+                | Ok (Some _) -> Error "more than one startup answer"
+                | Ok None ->
+                    let fault =
+                        acceleratedStartupFault challenge echo kind backend value
+                            (channelReadable worker) (vgpuIsVirglReady ())
+                    if fault = "" then Ok (Render.profileMarker ||| (echo &&& 3)) else Error fault
+
+// Announce an accelerated lane, once virgl and the worker have both proved ready.
+let private announceAccelerated worker link (lane: Lane) : Result<unit, string> =
+    match awaitVirgl lane with
+    | Error reason -> Error reason
+    | Ok () ->
+        match openAccelerated worker link lane with
+        | Error reason -> Error reason
+        | Ok word ->
+            if sendReady lane word then
+                putS "[VGW-GPU] ready backend=virgl lane="; putd (int lane.Tag); nl ()
+                putS "[VGW-GPU] profile="; putd (word - Render.profileMarker); nl ()
+                Ok ()
+            else Error "client closed before ready"
 
 let private run (gate, source, wired: Lane[]) =
     bufCapStrict ()
@@ -453,7 +638,7 @@ let private run (gate, source, wired: Lane[]) =
                 let issuer : Issuer =
                     match source with
                     | Installed (_, issuer) -> issuer
-                    | Granted _ ->
+                    | _ ->
                         { Mints = 0L<recvendpoint>; Announce = 0L<sendendpoint>; Accepting = false }
                 let lanes =
                     if not issuer.Accepting then wired
@@ -463,8 +648,15 @@ let private run (gate, source, wired: Lane[]) =
                 let m = msgAlloc (int Render.completionBytes)
                 match worker.Ring with
                 | Some link when m > 0 ->
-                    announce source wired
-                    serveLanes worker link (msgPayloadK m) lanes issuer
+                    let started =
+                        match source with
+                        | Accelerated _ -> announceAccelerated worker link wired.[0]
+                        | _ ->
+                            announce source wired
+                            Ok ()
+                    match started with
+                    | Ok () -> serveLanes worker link (msgPayloadK m) lanes issuer
+                    | Error reason -> putS "[VGW-GPU] startup failed: "; putS reason; nl ()
                 | _ -> putS "[WIN-GPU] open: no ring or scratch memory\n"
                 if m > 0 then msgRelease m
                 // Wake the clients before the slower worker teardown.
@@ -473,14 +665,19 @@ let private run (gate, source, wired: Lane[]) =
                 worker.Close ()
     // Every other exit retires this process, which closes its lanes.
 
-let private wireLane installed index =
+// announced: the port waits for an announcement, which needs the larger reply ring.
+// strict: an announced lane that is accelerated.
+let private wireLane announced strict index =
     let struct (requestCtl, submit, requests) = endpointCreate Render.requestRingWords
     let struct (resultCtl, replies, result) =
-        endpointCreate (if installed then Render.installedRingWords else Render.completionRingWords)
+        endpointCreate (if announced then Render.installedRingWords else Render.completionRingWords)
     let lane =
-        newLane index requests replies (if installed then Render.installedReplyWords else Render.completionWords)
-    let port = if installed then Render.createInstalled submit result else Render.create submit result
-    struct (port, lane, requestCtl, resultCtl)
+        newLane index requests replies (if announced then Render.installedReplyWords else Render.completionWords)
+    let port =
+        if strict then Render.createAccelerated submit result
+        elif announced then Render.createInstalled submit result
+        else Render.create submit result
+    struct (port, { lane with Strict = strict }, requestCtl, resultCtl)
 
 // Spawn the owner of these lanes. bind gives the child its image source, or None.
 // On failure the lanes are revoked.
@@ -516,7 +713,7 @@ let startLanes gate elf count : Render.Port[] =
         bufFrozenRelease elf
         [||]
     else
-        let wired = Array.init count (fun index -> wireLane false index)
+        let wired = Array.init count (fun index -> wireLane false false index)
         let started = launch gate wired (fun child -> if bufFrozenShare elf child then Some (Granted elf) else None)
         bufFrozenRelease elf
         if started then Array.map (fun struct (port, _, _, _) -> port) wired else [||]
@@ -532,7 +729,7 @@ let startInstalled gate
     let struct (provisionCtl, provider, provision) = endpointCreate provisionRingWords
     let struct (mintCtl, mintRequests, mints) = endpointCreate Render.factoryRingWords
     let struct (announceCtl, announcer, announced) = endpointCreate Render.factoryRingWords
-    let wired = Array.init fixedLanes (fun index -> wireLane true index)
+    let wired = Array.init fixedLanes (fun index -> wireLane true false index)
     let bind child =
         let moved = endpointMoveRecv provision child false
         let issuer : Issuer =
@@ -550,6 +747,27 @@ let startInstalled gate
         endpointRevoke mintCtl |> ignore
         endpointRevoke announceCtl |> ignore
         struct (0L<sendendpoint>, None, None, None)
+
+/// Start a private worker with one lane that only ever renders on virgl. Consumes the
+/// caller's grant of the trusted worker ELF. The port takes no submissions until
+/// Render.readyForDraw, and then has a Render.acceleratedProfile. If virgl or the
+/// worker does not become ready, or a completion breaks the rules above, the lane
+/// ends: there is no software fallback.
+let startAccelerated (gate: Ring3Gate) (elf: FrozenBuf) : Render.Port option =
+    let size = if elf = noFrozenBuf then 0 else bufFrozenLength elf
+    if size < 1 || size > maxInstalledImage then
+        if elf <> noFrozenBuf then bufFrozenRelease elf
+        putS "[VGW-GPU] startup failed: invalid worker image size\n"
+        None
+    else
+        let struct (port, lane, requestCtl, resultCtl) = wireLane true true 0
+        let wired = [| struct (port, lane, requestCtl, resultCtl) |]
+        let started = launch gate wired (fun child -> if bufFrozenShare elf child then Some (Accelerated elf) else None)
+        bufFrozenRelease elf
+        if started then Some port
+        else
+            putS "[VGW-GPU] startup failed: owner unavailable\n"
+            None
 
 /// The two lanes of the existing Win32 desktop.
 let start gate elf =

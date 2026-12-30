@@ -2135,7 +2135,7 @@ int rbt_pal_gpu_submit3d(
     uint64_t readback_offset,
     uint32_t readback_len)
 {
-    if (gpu_cap == 0ULL || resources == NULL || res_count == 0U || res_count > 16U ||
+    if (gpu_cap == 0ULL || resources == NULL || res_count == 0U || res_count > 24U ||
         stream_words == NULL || word_count == 0U || word_count > 16376U) {
         rbt_set_errno(RBT_EINVAL);
         return -1;

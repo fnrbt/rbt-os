@@ -383,54 +383,74 @@ type Linux = private {
 
 // hvBoot already refused every other option. Check the assembled grants too:
 // exactly one disk label, no network, and one boot without display or agent.
+// An accelerated appliance may have no disk (-1), but never a malformed label (-2).
 let private applianceInstall (boot: HvBootInput) (first, second, cowBase) (network: NdPort[]) =
     boot.LinuxKind = ComponentLinux && hvLinuxTransport boot && boot.MaxBoots = 1 && boot.Repeats = 1 &&
     boot.GpuMode = 0 && not boot.Agent && not boot.LinuxX11 && not boot.RingProbe && not boot.ConsoleSync &&
     hvBootInputSize boot.Media = 0<bytes> && not (hvHasTestPayload boot.Media) &&
-    first > 0 && second = -1 && cowBase = -1 && network.Length = 0
+    (first > 0 || (boot.Virgl && first = -1)) && second = -1 && cowBase = -1 && network.Length = 0
 
+/// Owns the boot's media and any worker port from here on, even if it refuses them.
 let linux (input: HvBootInput option) labels scan network =
     match input with
     | Some boot when boot.Mode = 2 && boot.Managed = 0 && (boot.GpuMode > 0 || hvLinuxTransport boot) &&
                      boot.Sound = 0 && boot.FbMode = 0 && not boot.EduProbe && not boot.PauseTest &&
-                     (not boot.HomeAppliance || applianceInstall boot labels network) ->
+                     hvVirglAdmits boot && (not boot.HomeAppliance || applianceInstall boot labels network) ->
         Some { Boot = { boot with LinuxSession = true }; Network = network; Provision = Pending (labels, scan); Next = 0
                ApplianceUsed = false
                Slots = Array.init 3 (fun _ -> { Current = 0L<procidentity>; Cancel = 0L<endpointctl> }) }
     | _ ->
-        Option.iter (fun (boot: HvBootInput) -> hvReleaseBootMedia boot.Media) input
+        Option.iter (fun (boot: HvBootInput) ->
+            hvCloseVirgl boot
+            hvReleaseBootMedia boot.Media) input
         hvDiskReleaseLabels labels
         if int64 scan <> 0L then endpointCloseRecv scan |> ignore
         for port in network do ndClosePort port
         putS "[LINUX] unsupported installation\n"
         None
 
-let bindLinux installation child =
+let private moveLinux installation child =
     match installation with
     | Some spec ->
         match spec.Provision with
         | Pending (labels, scan) ->
             let rx = if int64 scan = 0L then scan else endpointMoveRecv scan child false
             let ports = Array.map (fun port -> ndMovePort port child true) spec.Network
-            if (int64 scan <> 0L && int64 rx = 0L) || Array.exists (fun p -> not (ndPortValid p)) ports ||
-               not (hvShareBootMedia spec.Boot.Media child) then None
+            if (int64 scan <> 0L && int64 rx = 0L) || Array.exists (fun p -> not (ndPortValid p)) ports then None
             else
-                spec.Provision <- Delegated (labels, child)
-                Some { spec with Network = ports; Provision = Pending (labels, rx) }
+                // Share the media last: no earlier failure then has a share to reclaim.
+                let struct (moved, boot) = hvMoveVirgl spec.Boot child
+                if not moved || not (hvShareBootMedia spec.Boot.Media child) then None
+                else
+                    spec.Provision <- Delegated (labels, child)
+                    Some { spec with Boot = boot; Network = ports; Provision = Pending (labels, rx) }
         | _ -> None
     | None -> None
+
+/// Move an installation to an unpublished child. Linux is optional: after None the child
+/// may still start, without it, and closeLinux here releases the rest. Call this in the
+/// process that made the worker port. On failure the port may already belong to the child,
+/// where VirglWorkerHost.close here does nothing; only the maker's revoke still ends the worker.
+let bindLinux installation child : Linux option =
+    match moveLinux installation child, installation with
+    | None, Some spec ->
+        Option.iter VirglWorkerHost.revoke spec.Boot.VirglWorker
+        None
+    | bound, _ -> bound
 
 let takeLinux installation =
     match installation with
     | Some (spec: Linux) ->
         match spec.Provision with
-        | Pending (labels, scan) ->
+        | Pending (((first, _, _) as labels), scan) ->
             if not (hvTakeBootMedia spec.Boot.Media) then failwith "Linux media grant"
             spec.Provision <-
                 match hvDiskResolveBoot labels scan with
                 | Some disks when (disks.Second.IsNone || spec.Boot.LinuxKind = SystemLinux) &&
-                                    (not spec.Boot.HomeAppliance || disks.First.IsSome) -> Installed disks
+                                    (not spec.Boot.HomeAppliance || disks.First.IsSome ||
+                                     (spec.Boot.Virgl && first = -1)) -> Installed disks
                 | _ ->
+                    hvCloseVirgl spec.Boot
                     putS "[LINUX] disk grant rejected\n"
                     Unavailable
         | _ -> ()
@@ -481,6 +501,8 @@ let closeLinux installation =
     match installation with
     | Some spec ->
         for slot in spec.Slots do cancelLinux slot
+        // Closes only a worker port that was never handed on.
+        hvCloseVirgl spec.Boot
         match spec.Provision with
         | Delegated (labels, child) ->
             // Bootstrap closes its copy before scheduling any worker. A
@@ -644,11 +666,20 @@ let private desktop (boot: HvBootInput, disk, network, display, environment, can
                 ok
         Option.iter (fun (b: Document) -> CapRpc.release b.Target |> ignore) document
         ok
+    // An accelerated boot needs its worker before anything opens the disk. Other boots never wait.
+    let renderReady () =
+        not boot.Virgl ||
+        (match boot.VirglWorker with
+         | Some port -> VirglWorkerHost.awaitServingOrCancel port cancel
+         | None -> false)
     let ok =
         if not (hvTakeBootMedia boot.Media) then false
         else
             let result =
                 match disk with
+                | _ when not (renderReady ()) ->
+                    putS "[LINUX] render worker unavailable or cancelled\n"
+                    false
                 // An opted-in agent boot off pasteRoute, or without its Paste grant.
                 // Without an agent, HvManager checks the lane still in the port.
                 | _ when boot.ComponentExchange && boot.Agent && paste.IsNone -> false
@@ -661,6 +692,10 @@ let private desktop (boot: HvBootInput, disk, network, display, environment, can
                         hvDiskClose lease && clean
             hvReleaseBootMedia boot.Media
             result
+    // Closes only what never reached the machine.
+    if boot.Virgl then
+        hvCloseVirgl boot
+        gpuClosePort graphics
     Option.iter Paste.close paste
     Option.iter (fun route -> CapRpc.release route |> ignore) environment
     putS (if ok then "[LINUX] retired\n" else "[LINUX] launch or retirement failed\n")
@@ -668,7 +703,8 @@ let private desktop (boot: HvBootInput, disk, network, display, environment, can
 // Shared by launchLinux and homeAppliance, which decide whether to launch and with
 // which boot value: spec.Boot, or one derived from it that shares its media. The
 // caller still owns client and environment if this returns zero. It always keeps
-// teardown authority over documents; only the client route moves.
+// teardown authority over documents; only the client route moves. A worker port in
+// boot is used up either way.
 let private spawnLinux (spec: Linux) (slot: LaunchSlot) (disks: HvBootDisks) (boot: HvBootInput) client environment
                        (documents: CapRpc.Worker option) =
     cancelLinux slot
@@ -695,14 +731,17 @@ let private spawnLinux (spec: Linux) (slot: LaunchSlot) (disks: HvBootDisks) (bo
                 spec.Next <- spec.Next + 1
                 port
         let route = Option.bind (fun w -> CapRpc.tryWireClient w child true) documents
-        // An exchange component without a GPU still gets one mapped Wayland window.
+        let struct (moved, sent) = hvMoveVirgl boot child
+        // An exchange component without a GPU still gets one mapped Wayland window,
+        // and so does an accelerated appliance with a disk.
+        let displayed = boot.GpuMode > 0 || boot.ComponentExchange || (boot.Virgl && Option.isSome disk)
         // Share the media last: every earlier failure then has no share to reclaim.
-        if gpuPortAvailable display <> (boot.GpuMode > 0 || boot.ComponentExchange) || int64 rx = 0L ||
+        if gpuPortAvailable display <> displayed || int64 rx = 0L || not moved ||
            env.IsSome <> environment.IsSome || route.IsSome <> documents.IsSome ||
            (networked && not (ndPortValid net)) || not (hvShareBootMedia boot.Media child) then None
         else
             shared <- child
-            Some (boot, disk, net, display, env, rx, route)
+            Some (sent, disk, net, display, env, rx, route)
     let id =
         if int64 ctl = 0L then 0L<procidentity>
         else spawnWithEndpointWiring "linux" 0 (heapSize 1048576L<bytes>) 131072L<bytes> wire desktop
@@ -710,6 +749,7 @@ let private spawnLinux (spec: Linux) (slot: LaunchSlot) (disks: HvBootDisks) (bo
     slot.Current <- id
     if int64 id = 0L then
         if int64 shared <> 0L then hvReclaimBootMedia boot.Media shared
+        hvCloseVirgl boot
         cancelLinux slot
     id
 
@@ -742,20 +782,36 @@ let launchLinux installation kind client environment (documents: CapRpc.Worker o
 /// start. stopLinux and closeLinux cancel it like any other launch.
 type HomeAppliance =
     { ApplianceId: string
-      /// Takes the PresentationId, which only selects what is displayed. Zero if it
-      /// did not start. An empty presentation is refused and does not count as the
-      /// start; otherwise every call after the first returns zero.
-      StartOnce: string -> ProcIdentity }
+      /// It has its own render worker.
+      Accelerated: bool
+      /// False only for an accelerated appliance that shows nothing.
+      HasDisk: bool
+      /// Takes the PresentationId, which only selects what is displayed, and the
+      /// graphics port of the appliance's one window. The presentation is empty
+      /// exactly without a disk. The port has no clipboard lane, and is gpuNoPort
+      /// unless Accelerated and HasDisk. Zero if it did not start. Arguments of
+      /// another shape are refused and do not count as the start; otherwise every
+      /// call after the first returns zero. On zero the caller still owns the port and
+      /// must close it; otherwise the port has moved to the new process.
+      StartOnce: string -> GpuPort -> ProcIdentity }
 
 /// Call after takeLinux. None unless this process holds a clean appliance
-/// installation: its sole disk resolved, no network, and never started.
+/// installation: its sole disk resolved, or none requested by an accelerated one,
+/// no network, and never started.
 let homeAppliance (installation: Linux option) : HomeAppliance option =
     match installation with
-    | Some spec when spec.Boot.HomeAppliance && not spec.ApplianceUsed && spec.Network.Length = 0 ->
+    | Some spec when spec.Boot.HomeAppliance && not spec.ApplianceUsed && spec.Network.Length = 0 &&
+                     hvVirglAdmits spec.Boot ->
         match spec.Provision with
-        | Installed disks when disks.First.IsSome && disks.Second.IsNone ->
-            let start (presentation: string) : ProcIdentity =
-                if presentation.Length = 0 || spec.ApplianceUsed then 0L<procidentity>
+        | Installed disks when (disks.First.IsSome || spec.Boot.Virgl) && disks.Second.IsNone ->
+            let accelerated = spec.Boot.Virgl
+            let hasDisk = disks.First.IsSome
+            let start (presentation: string) (port: GpuPort) : ProcIdentity =
+                let struct (window, paste) = gpuSplitPaste port
+                let shaped = (presentation.Length <> 0) = hasDisk && Option.isNone paste &&
+                             gpuPortAvailable window = (accelerated && hasDisk)
+                // Never closes port on zero: the caller does.
+                if not shaped || spec.ApplianceUsed then 0L<procidentity>
                 else
                     // Used even if the spawn fails: the disk is disposable, and a
                     // failure does not prove that it is still pristine.
@@ -765,11 +821,21 @@ let homeAppliance (installation: Linux option) : HomeAppliance option =
                     | Installed _ ->
                         // applianceInstall made ComponentLinux the kind of spec.Boot.
                         let boot: HvBootInput = { spec.Boot with PresentationId = presentation }
-                        spawnLinux spec spec.Slots.[linuxNumber ComponentLinux] disks boot gpuNoPort None None
+                        spawnLinux spec spec.Slots.[linuxNumber ComponentLinux] disks boot window None None
                     | _ -> 0L<procidentity>
-            Some { ApplianceId = spec.Boot.ComponentId; StartOnce = start }
+            Some { ApplianceId = spec.Boot.ComponentId; Accelerated = accelerated; HasDisk = hasDisk; StartOnce = start }
         | _ -> None
     | _ -> None
+
+/// Give up an appliance that Home will not offer: it can no longer start, and its unused
+/// worker closes now. The media stays with closeLinux. Does nothing to one already
+/// started, or to any other installation.
+let refuseAppliance (installation: Linux option) : unit =
+    match installation with
+    | Some spec when spec.Boot.HomeAppliance && not spec.ApplianceUsed ->
+        spec.ApplianceUsed <- true
+        hvCloseVirgl spec.Boot
+    | _ -> ()
 
 // Each slot receives its own payloads and import bytes. The sibling token
 // range is supplied only to exercise denial; it conveys no endpoint.
@@ -789,6 +855,12 @@ let launchWithTrigger desktopHome (triggerRing: int) (input: HvBootInput option)
     let identity =
         match input with
         | None -> 0L<procidentity>
+        // Only homeAppliance starts an accelerated guest.
+        | Some boot when boot.Virgl || Option.isSome boot.VirglWorker ->
+            putS "[HV] accelerated launch denied\n"
+            hvCloseVirgl boot
+            hvReleaseBootMedia boot.Media
+            0L<procidentity>
         | Some boot when boot.Sound <> 0 && Option.isNone sound ->
             putS "[HV] requested sound grant unavailable\n"
             hvReleaseBootMedia boot.Media
