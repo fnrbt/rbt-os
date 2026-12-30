@@ -14,7 +14,9 @@ ARENA_BYTES = 8 << 20
 
 I64 = ctypes.c_int64
 Submit = ctypes.CFUNCTYPE(I64, I64, I64, I64, I64)
-Resolve = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_char_p)
+
+# Exported by RBT's libvulkan.so.1, but never through a Vulkan proc lookup.
+PRIVATE_PRESENT = b"rbt_window_present_vk_image"
 
 # The libraries retain these pointers, so they live as long as the process.
 KEEP = []
@@ -102,7 +104,13 @@ def check_mapping(library):
     require(mapped == {str(library.resolve())}, f"unexpected Vulkan mappings: {mapped}")
 
 
+def symbol(library, name):
+    """The dlsym address of an export; a missing one raises AttributeError."""
+    return ctypes.cast(library[name], ctypes.c_void_p).value
+
+
 def bind(out, provider):
+    """Install the host services; return the canonical root and the SDK facade."""
     # Appended, so nothing beside host.py can shadow the consumer or the binding.
     sys.path.append(str(Path(__file__).resolve().parents[2]))
     from host import bind_heap
@@ -114,24 +122,21 @@ def bind(out, provider):
     wait_host.install(root)
     facade = ctypes.CDLL(str(out / "libvulkan.so.1"))
 
-    def resolve(name):
-        try:
-            return ctypes.cast(facade[name.decode("ascii")], ctypes.c_void_p).value
-        except (AttributeError, ValueError):
-            return None
+    # Reachable by its explicit symbol; check_facade proves proc lookups hide it.
+    require(symbol(facade, PRIVATE_PRESENT.decode()), "private present has a null address")
 
     submit = Submit(provider.submit)
-    resolver = Resolve(resolve)
-    KEEP.extend((root, facade, submit, resolver))
+    KEEP.extend((root, facade, submit))
 
     root.rbt_env_render.argtypes = [Submit, ctypes.c_void_p, I64]
     root.rbt_env_render.restype = I64
-    root.rbt_env_bind_vulkan.argtypes = [ctypes.c_void_p, I64, Resolve]
+    root.rbt_env_bind_vulkan.argtypes = [I64, I64]
     root.rbt_env_bind_vulkan.restype = I64
     result = root.rbt_env_render(submit, aligned(SCRATCH_BYTES), SCRATCH_BYTES)
     require(result == 0, f"rbt_env_render: {result}")
-    result = root.rbt_env_bind_vulkan(aligned(ARENA_BYTES), ARENA_BYTES, resolver)
+    result = root.rbt_env_bind_vulkan(aligned(ARENA_BYTES), ARENA_BYTES)
     require(result == 0, f"rbt_env_bind_vulkan: {result}")
+    return root, facade
 
 
 def expect(result, wanted, what):
@@ -281,8 +286,8 @@ def check_image_formats(physical, device):
         scope.push(v.vkDestroyImage, device, image, None)
 
 
-def check_facade(provider):
-    """Procedure scopes, capability rejection and edge cases on a live device."""
+def check_facade(provider, root, facade):
+    """Procedure scopes and addresses, capability rejection and edge cases."""
     import consumer
     import vulkan as v
     import wait_host
@@ -291,12 +296,18 @@ def check_facade(provider):
     null = ffi.NULL
 
     def proc(lookup, scope, name):
-        address = lookup(scope, name.encode())
-        require(address != null, f"{name} did not resolve")
-        return ffi.cast(ffi.typeof(getattr(lib, name)), address)
+        """Look up a command, prove which code it names, and return it callable."""
+        pointer = lookup(scope, name.encode())
+        require(pointer != null, f"{name} did not resolve")
+        address = int(ffi.cast("uintptr_t", pointer))
+        canonical = symbol(root, f"rbt_{name}")
+        require(address == canonical,
+                f"{name} resolved to {address:#x}, not rbt_{name} at {canonical:#x}")
+        require(address != symbol(facade, name), f"{name} resolved to its facade veneer")
+        return ffi.cast(ffi.typeof(getattr(lib, name)), pointer)
 
     def absent(lookup, scope, *names):
-        for name in (null, b"vkRbtUnknown", b"vkCreateSwapchainKHR", *names):
+        for name in (null, b"vkRbtUnknown", b"vkCreateSwapchainKHR", PRIVATE_PRESENT, *names):
             require(lookup(scope, name) == null, f"{name} resolved out of scope")
 
     instance_proc = lib.vkGetInstanceProcAddr
@@ -321,6 +332,9 @@ def check_facade(provider):
     expect(create_instance(ffi.addressof(info), null, output), v.VK_SUCCESS, "vkCreateInstance")
     instance = output[0]
     require(instance != null, "null instance")
+    absent(instance_proc, instance)
+    # From here on, lookups go through the returned pointers themselves.
+    instance_proc = proc(instance_proc, instance, "vkGetInstanceProcAddr")
     absent(instance_proc, instance)
     check_enumeration(instance)
 
@@ -354,8 +368,27 @@ def check_facade(provider):
     device = output[0]
     require(device != null, "null device")
 
-    absent(device_proc, device, b"vkCreateInstance", b"vkCreateDevice",
-           b"vkEnumeratePhysicalDevices")
+    out_of_scope = (b"vkCreateInstance", b"vkCreateDevice", b"vkEnumeratePhysicalDevices")
+    absent(device_proc, device, *out_of_scope)
+    # Both routes must give the same address; later device lookups call it.
+    proc(device_proc, device, "vkGetDeviceProcAddr")
+    device_proc = proc(instance_proc, instance, "vkGetDeviceProcAddr")
+    absent(device_proc, device, *out_of_scope)
+
+    buffer_info = v.VkBufferCreateInfo(
+        sType=v.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, size=256,
+        usage=v.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, sharingMode=v.VK_SHARING_MODE_EXCLUSIVE)
+    buffer, needs = ffi.new("VkBuffer*"), ffi.new("VkMemoryRequirements*")
+    measure = proc(device_proc, device, "vkGetBufferMemoryRequirements")
+    expect(proc(device_proc, device, "vkCreateBuffer")(
+        device, ffi.addressof(buffer_info), null, buffer), v.VK_SUCCESS, "vkCreateBuffer")
+    measure(device, buffer[0], needs)
+    expect(needs.size, 256, "looked-up buffer requirements")
+    # Also an instance-level lookup of a device command.
+    proc(instance_proc, instance, "vkDestroyBuffer")(device, buffer[0], null)
+    measure(device, buffer[0], needs)
+    expect(needs.size, 0, "requirements after the looked-up destroy")
+
     looked_up, direct = ffi.new("VkQueue*"), ffi.new("VkQueue*")
     proc(device_proc, device, "vkGetDeviceQueue")(device, 0, 0, looked_up)
     lib.vkGetDeviceQueue(device, 0, 0, direct)
@@ -383,12 +416,12 @@ def check_facade(provider):
 def run_rbt(out):
     provider = Provider()
     try:
-        bind(out, provider)
+        root, facade = bind(out, provider)
         # Imported only now: the binding opens libvulkan.so.1 at import time.
-        check_facade(provider)
+        check_facade(provider, root, facade)
         check_mapping(out / "libvulkan.so.1")
         import consumer
-        pixels = consumer.run(out, True)
+        pixels = consumer.run(out, True, lambda: provider.calls)
         check_mapping(out / "libvulkan.so.1")
         provider.finish()
     finally:

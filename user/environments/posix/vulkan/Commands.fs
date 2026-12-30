@@ -51,7 +51,10 @@ type CommandPool =
 
 type Fence =
     { FenceId: int64
-      mutable FenceState: int }
+      mutable FenceState: int
+      // Ticket of the submission that signaled the fence. Zero while unsignaled,
+      // and for a fence created signaled, which proves no submission complete.
+      mutable FenceTicket: int64 }
 
 type Recording =
     { RecorderId: int64
@@ -559,9 +562,11 @@ let queueSubmissions (count: int) (submits: int64) : int64 =
     result
 
 /// Runs queued submissions in order. A failure can leave earlier work applied,
-/// which Vulkan only permits to be reported as device loss.
-let runSubmissions (count: int) (submits: int64) : bool =
+/// which Vulkan only permits to be reported as device loss. Color writes made
+/// meanwhile are attributed to the ticket.
+let runSubmissions (count: int) (submits: int64) (ticket: int64) : bool =
     busy <- true
+    currentSubmission <- ticket
     let mutable ok: bool = true
     let mutable i: int = 0
     while ok && i < count do
@@ -569,6 +574,7 @@ let runSubmissions (count: int) (submits: int64) : bool =
         i <- i + 1
     if not ok then lost <- true
     retireRecorders ok
+    currentSubmission <- 0L
     busy <- false
     ok
 
@@ -580,9 +586,12 @@ let fenceSubmittable (fenceId: int64) : bool =
         | Some fence -> fence.FenceState = fenceUnsignaled
         | None -> false
 
-let setFenceState (fenceId: int64) (state: int) : unit =
+/// Only a signaled fence carries a ticket; other states take zero.
+let setFenceState (fenceId: int64) (state: int) (ticket: int64) : unit =
     match getFence fenceId with
-    | Some fence -> fence.FenceState <- state
+    | Some fence ->
+        fence.FenceState <- state
+        fence.FenceTicket <- ticket
     | None -> ()
 
 let hasWaiters () : bool =
@@ -619,13 +628,14 @@ let vkQueueSubmit (queue: int64) (countArg: int64) (submits: int64) (fenceId: in
         if queued <> 0L then
             queued
         else
-            setFenceState fenceId fencePending
-            if runSubmissions count submits then
-                setFenceState fenceId fenceSignaled
+            let ticket: int64 = fresh ()
+            setFenceState fenceId fencePending 0L
+            if runSubmissions count submits ticket then
+                setFenceState fenceId fenceSignaled ticket
                 if fenceId <> 0L then wakeWaiters ()
                 0L
             else
-                setFenceState fenceId fenceUnsignaled
+                setFenceState fenceId fenceUnsignaled 0L
                 wakeWaiters ()
                 -4L
 
@@ -668,7 +678,7 @@ let vkCreateFence (device: int64) (info: int64) (allocator: int64) (output: int6
             else
                 let id: int64 = fresh ()
                 let state: int = if flags = 1 then fenceSignaled else fenceUnsignaled
-                let fence: Fence = { FenceId = id; FenceState = state }
+                let fence: Fence = { FenceId = id; FenceState = state; FenceTicket = 0L }
                 fences.[slot] <- Some fence
                 own ()
                 wp output 0 id
@@ -708,7 +718,7 @@ let vkResetFences (device: int64) (countArg: int64) (handles: int64) : int64 =
             -3L
         else
             for j in 0 .. count - 1 do
-                setFenceState (p (handles + int64 j * 8L) 0) fenceUnsignaled
+                setFenceState (p (handles + int64 j * 8L) 0) fenceUnsignaled 0L
             0L
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint = "rbt_vkGetFenceStatus")>]
@@ -724,7 +734,9 @@ let vkGetFenceStatus (device: int64) (fenceId: int64) : int64 =
             else 1L
 
 /// Evaluates a wait against current state: 0L satisfied, 1L (VK_NOT_READY) not
-/// yet satisfied, negative on error. Makes no native calls.
+/// yet satisfied, negative on error. A satisfied wait is always reported to the
+/// application, so it also records the newest submission its signaled fences
+/// prove complete. Makes no native calls.
 let fencesResult (device: int64) (count: int) (handles: int64) (waitAll: bool) : int64 =
     if not (validDevice device) then
         -3L
@@ -733,15 +745,20 @@ let fencesResult (device: int64) (count: int) (handles: int64) (waitAll: bool) :
     else
         let mutable valid: bool = true
         let mutable signaled: int = 0
+        let mutable newest: int64 = 0L
         let mutable i: int = 0
         while valid && i < count do
             match getFence (p (handles + int64 i * 8L) 0) with
             | Some fence ->
-                if fence.FenceState = fenceSignaled then signaled <- signaled + 1
+                if fence.FenceState = fenceSignaled then
+                    signaled <- signaled + 1
+                    if fence.FenceTicket > newest then newest <- fence.FenceTicket
             | None -> valid <- false
             i <- i + 1
         if not valid then -3L
-        elif signaled = count || (not waitAll && signaled > 0) then 0L
+        elif signaled = count || (not waitAll && signaled > 0) then
+            if newest > observedSubmission then observedSubmission <- newest
+            0L
         else 1L
 
 let leaseWaitSlot () : int =

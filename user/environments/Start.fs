@@ -87,6 +87,17 @@ let registerRender (submitFn: int64) (scratch: int64) (bytes: int64) : bool =
     width = 0 && height = 0 && envRender submitFn scratch bytes = 0L
 #endif
 
+#if RBT_VULKAN
+[<CompilerIntrinsic("sysv:rbt_env_bind_vulkan")>]
+let envBindVulkan (arena: int64) (bytes: int64) : int64 = failwith "intrinsic"
+
+/// Grants the Vulkan fragments their own 16 MiB arena, once, after render registration.
+/// PAL pages are zeroed on demand, so nothing is cleared here.
+let grantVulkan () : bool =
+    let arena = palAllocPages 0L 4096L 2L // RBT_PROT_READWRITE
+    arena > 0L && (arena &&& 4095L) = 0L && envBindVulkan arena 16777216L = 0L
+#endif
+
 /// Logs "[SDK-CLIENT] backend=N\n" when a validated submit observed backend 1 or 2.
 /// This is untrusted telemetry: it grants nothing, and its delivery result is ignored.
 /// NativeRender reserves privatePage bytes 4000..4023 for the launcher; 23 are used.
@@ -120,6 +131,9 @@ let runDemo () : int64 =
         else
             let status =
                 if not (registerRender submitFn (privatePage + 4096L) 4198400L) then 125L
+#if RBT_VULKAN
+                elif not (grantVulkan ()) then 125L
+#endif
                 else
                     let result = int64 (int (demoMain ())) // C int result
                     reportBackend privatePage

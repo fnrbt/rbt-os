@@ -83,3 +83,5 @@ libvulkan.so.1	vkFreeDescriptorSets	rbt_vkFreeDescriptorSets	RBT_POSIX_1.0	-
 libvulkan.so.1	vkUpdateDescriptorSets	rbt_vkUpdateDescriptorSets	RBT_POSIX_1.0	-
 libvulkan.so.1	vkCmdBindDescriptorSets	rbt_vkCmdBindDescriptorSets	RBT_POSIX_1.0	-
 libvulkan.so.1	vkCmdCopyBufferToImage	rbt_vkCmdCopyBufferToImage	RBT_POSIX_1.0	-
+#sdk
+libvulkan.so.1	rbt_window_present_vk_image	rbt_vk_window_present_image	RBT_POSIX_1.0	-

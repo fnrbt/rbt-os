@@ -8,18 +8,23 @@
 # yet (its parent must exist).
 #
 # Set RBT_VULKAN=1 to add the optional Vulkan fragments to a posix build. Unset
-# or 0 builds the default; any other value, or 1 with nt, is an error. Vulkan is
-# dynamic only: it cannot be combined with RBT_STATIC_START=1.
+# or 0 builds the default; any other value, or 1 with nt, is an error.
 #
 # Set RBT_STATIC_START=1 (same rules) to also emit rbt_posix_start.o, the heap-free
-# app startup. The startup object is never linked into the shared library.
+# app startup. With RBT_VULKAN=1 the startup object also grants Vulkan its arena,
+# and the demo objects vk_3d_demo.o and vkcube.o are built.
 #
 # Set RBT_WINDOW=1 (same rules, and only with RBT_STATIC_START=1) to build a startup
 # object that requires a presentation size from the render service. The default
-# startup object is headless and refuses one.
+# startup object is headless and refuses one. Only with RBT_VULKAN=1 as well is the
+# demo object gles_3d_demo.o built; without it, no demo files or demo compiler are
+# needed.
+#
+# Startup and demo objects are separate relocatable files for static apps. They are
+# never linked into the canonical library.
 #
 # Every posix build writes rbt-posix.sha256, which covers the published files and
-# any startup object.
+# any startup and demo objects.
 #
 # Set RBT_EXTERNAL_HEAP=1 (same rules) to build the canonical runtime with a heap
 # that the loader allocates and binds. The startup object, if built, does so.
@@ -54,7 +59,7 @@ case $static_start in
   0) ;;
   1)
     [[ $environment != nt ]] || die 'RBT_STATIC_START=1 is only supported for posix'
-    (( ${#vulkan_files[@]} == 0 )) || die 'RBT_STATIC_START=1 cannot be combined with RBT_VULKAN=1' ;;
+    if [[ ${RBT_VULKAN-0} == 1 ]]; then start_defines+=(--define RBT_VULKAN); fi ;;
   *) die "RBT_STATIC_START must be 0 or 1: '$static_start'" ;;
 esac
 
@@ -191,8 +196,25 @@ static_files=()
 if [[ $static_start == 1 ]]; then
   "$RBTC" --shared --no-heap --target "$target" --define "$define" "${start_defines[@]}" --emit-obj \
     -o "$out/rbt_posix_start.o" "$here/graphics/NativeRender.fs" "$here/Start.fs"
-  [[ -s $out/rbt_posix_start.o ]] || die 'compiler produced no rbt_posix_start.o'
   static_files=(rbt_posix_start.o)
+
+  if [[ ${RBT_VULKAN-0} == 1 ]]; then
+    # posix/vulkan's prepare.sh generates the shaders that the demos embed.
+    for shader in triangle.vert.spv triangle.frag.spv; do
+      [[ -s $out/$shader ]] || die "prepare.sh produced no $shader"
+    done
+    RBT_WINDOW=${RBT_WINDOW-0} VK_CAPTURE=0 bash "$here/../gpu-c/demos/VkBuild.sh" "$out"
+    static_files+=(vk_3d_demo.o vkcube.o)
+    # Window-only startup (RBT_VULKAN=0) must not depend on GlesBuild.sh.
+    if [[ ${RBT_WINDOW-0} == 1 ]]; then
+      bash "$here/../gpu-c/demos/GlesBuild.sh" "$out"
+      static_files+=(gles_3d_demo.o)
+    fi
+  fi
+
+  for file in "${static_files[@]}"; do
+    [[ -s $out/$file ]] || die "static build produced no $file"
+  done
 fi
 
 if [[ $environment == posix ]]; then

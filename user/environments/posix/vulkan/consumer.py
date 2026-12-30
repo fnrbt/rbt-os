@@ -1,8 +1,9 @@
 """Vulkan 1.0 consumer shared by the native and RBT differential processes.
 
-run() uses only the unmodified `vulkan` binding, and both processes issue the
-same calls for the compared frame. `rbt` changes the provider identity that is
-required and adds the shader entry point selection check before the draws.
+The compared frames use only the unmodified `vulkan` binding, and both processes
+issue the same calls for them. `rbt` changes the provider identity that is
+required, adds the shader entry point selection check before the draws, and adds
+negative controls of RBT's private window present symbol, called via ctypes.
 
 Submission 1 clears an image by transfer and reads it back. Submission 2 draws
 two triangles in a render pass and reads that back. Submission 3 draws a near
@@ -14,6 +15,7 @@ CFFI copies structs into arrays without retaining what they point to, so every
 struct that holds pointers is bound to a local until the call using it returns.
 """
 
+import ctypes
 import os
 import struct
 from pathlib import Path
@@ -810,14 +812,53 @@ def render_depth(scope, device, memory_properties, queue, command, fence,
     return frame
 
 
+# ---- Private window present, RBT only ----
+
+def reject_present(out, render_calls, device, image, what):
+    """Require the real private symbol to refuse, without entering the renderer."""
+    # The library is already loaded, so this opens the same instance of it.
+    present = ctypes.CDLL(str(out / "libvulkan.so.1")).rbt_window_present_vk_image
+    present.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    present.restype = ctypes.c_int
+    before = render_calls()
+    result = present(int(ffi.cast("uintptr_t", device)), int(ffi.cast("uintptr_t", image)))
+    check(result == -1, f"window present of {what} returned {result}, expected -1")
+    check(render_calls() == before, f"window present of {what} reached the renderer")
+
+
+def check_present_rejected(out, render_calls, instance, device, queue, image):
+    """The image must be rendered, waited for and in TRANSFER_SRC_OPTIMAL.
+
+    No window was granted to this process, so even the valid pair is refused.
+    """
+    def reject(other_device, other_image, what):
+        reject_present(out, render_calls, other_device, other_image, what)
+
+    reject(device, image, "a rendered image without a window grant")
+    reject(ffi.NULL, image, "a rendered image on a null device")
+    reject(instance, image, "a rendered image on an instance handle")
+    reject(queue, image, "a rendered image on a queue handle")
+    reject(device, ffi.NULL, "a null image")
+
+
+def check_stale_present(out, render_calls, device, rendered):
+    """Teardown step: the device is live, but its rendered image is destroyed."""
+    for image in rendered:
+        check(v.vkGetImageMemoryRequirements(device, image).size == 0,
+              "rendered image outlived its destruction")
+        reject_present(out, render_calls, device, image, "a destroyed image")
+
+
 # ---- Entry point ----
 
-def run(out: Path, rbt: bool) -> bytes:
+def run(out: Path, rbt: bool, render_calls=lambda: 0) -> bytes:
     """Exercise the loaded Vulkan library; return the packed 64x48 BGRA frame.
 
     The depth frame is written to OUT/native-depth.bgra or OUT/rbt-depth.bgra.
+    render_calls() counts entries into RBT's renderer; native runs ignore it.
     """
     out = Path(out)
+    rendered = []
     with Scope() as scope:
         application = v.VkApplicationInfo(
             sType=v.VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -846,6 +887,9 @@ def run(out: Path, rbt: bool) -> bytes:
             pQueueCreateInfos=[queue_info])
         device = handle(v.vkCreateDevice(physical, device_info, None), "VkDevice")
         scope.push(v.vkDestroyDevice, device, None)
+        if rbt:
+            # Runs after every child is destroyed and before the device is.
+            scope.push(check_stale_present, out, render_calls, device, rendered)
         queue = handle(v.vkGetDeviceQueue(device, family, 0), "VkQueue")
 
         image = create_image(scope, device, memory_properties)
@@ -915,6 +959,10 @@ def run(out: Path, rbt: bool) -> bytes:
             expected_draws(TRIANGLE_A, FACE_A, TRIANGLE_B, FACE_B, PASS_CLEAR),
             "triangles")
         verify_landmarks(frame)
+        if rbt:
+            # Submission 3 then proves the refusals left the image and queue usable.
+            check_present_rejected(out, render_calls, instance, device, queue, image)
+            rendered.append(image)
 
         v.vkResetFences(device, 1, [fence])
         v.vkResetCommandBuffer(command, 0)
@@ -927,5 +975,7 @@ def run(out: Path, rbt: bool) -> bytes:
         # Checked while the instance is alive and any driver is still mapped.
         check_provider(out, rbt)
 
+    if rbt:
+        reject_present(out, render_calls, device, image, "a destroyed image and device")
     (out / f"{'rbt' if rbt else 'native'}-depth.bgra").write_bytes(depth_frame)
     return frame

@@ -19,8 +19,15 @@ let mutable waitBase : int64 = 0L
 /// Host-visible heap, which starts directly after the wait storage.
 let mutable arena : int64 = 0L
 let mutable capacity : int64 = 0L
-let mutable resolver : int64 = 0L
+/// Ticket of the vkQueueSubmit call now executing commands, else zero. Tickets
+/// come from `fresh`, so a later submission always has a greater one.
+let mutable currentSubmission : int64 = 0L
+/// Greatest ticket the application has seen complete through vkWaitForFences.
+/// The one queue is ordered, so every earlier submission is complete as well.
+let mutable observedSubmission : int64 = 0L
 
+/// The compositor window, held from the device's first present until its end.
+let mutable private windowLease : WindowLease option = None
 let mutable private lastHandle : int64 = 0L
 let mutable private children : int64 = 0L
 let mutable private activeInstance : int64 = 0L
@@ -75,6 +82,25 @@ let validDevice (dev: int64) : bool =
 let validQueue (q: int64) : bool =
     q <> 0L && q = activeQueue
 
+/// Takes the window for the active device unless it already holds it. The caller
+/// holds busy, which keeps the device alive. False when another owner has it.
+let claimWindow () : bool =
+    match windowLease with
+    | Some _ -> true
+    | None ->
+        match tryClaimWindow () with
+        | Some lease ->
+            windowLease <- Some lease
+            true
+        | None -> false
+
+let private surrenderWindow () : unit =
+    match windowLease with
+    | Some lease ->
+        windowLease <- None
+        releaseWindow lease
+    | None -> ()
+
 // ---------------------------------------------------------------------------
 // Capability
 // ---------------------------------------------------------------------------
@@ -95,14 +121,14 @@ let maxDim () : int =
     dimensionFor capacity
 
 let private hardwareReady () : bool =
-    arena <> 0L && resolver <> 0L && renderReady () && maxDim () > 0
+    arena <> 0L && renderReady () && maxDim () > 0
 
-/// Private loader entry: installs the exclusive arena and proc resolver once.
+/// Private loader entry: installs the exclusive arena once.
 /// The first 320 bytes become wait storage; the heap needs at least 64 more.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint = "rbt_env_bind_vulkan")>]
-let bindVulkan (arenaAddress: int64) (bytes: int64) (resolverFn: int64) : int64 =
+let bindVulkan (arenaAddress: int64) (bytes: int64) : int64 =
     if arena <> 0L || not (renderReady ()) then -3L
-    elif arenaAddress <= 0L || (arenaAddress &&& 63L) <> 0L || resolverFn = 0L then -3L
+    elif arenaAddress <= 0L || (arenaAddress &&& 63L) <> 0L then -3L
     elif bytes < 384L || bytes > 2147483648L then -3L
     elif arenaAddress > 9223372036854775807L - bytes then -3L
     elif not (separateFromScratch arenaAddress bytes) then -3L
@@ -112,7 +138,6 @@ let bindVulkan (arenaAddress: int64) (bytes: int64) (resolverFn: int64) : int64 
         waitBase <- arenaAddress
         arena <- arenaAddress + 320L
         capacity <- bytes - 320L
-        resolver <- resolverFn
         0L
 
 // ---------------------------------------------------------------------------
@@ -266,6 +291,9 @@ let vkDestroyDevice (device: int64) (pAllocator: int64) : int64 =
     if validDevice device && pAllocator = 0L && children = 0L && not busy then
         activeQueue <- 0L
         activeDevice <- 0L
+        currentSubmission <- 0L
+        observedSubmission <- 0L
+        surrenderWindow ()
     0L
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint = "rbt_vkGetDeviceQueue")>]

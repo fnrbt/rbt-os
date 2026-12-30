@@ -27,6 +27,9 @@ type Image =
       Height: int
       Usage: int
       mutable Layout: int
+      // Ticket of the submission that last cleared or drew color here; zero while
+      // the contents are undefined. Layout transitions that keep contents keep it.
+      mutable LastWrite: int64
       mutable ImageMemory: int64
       mutable ImageOffset: int64
       mutable Backing: EnvGraphics.Target option
@@ -232,6 +235,7 @@ let releaseImage (image: Image) : bool =
     | Some live ->
         if destroyBacking live then
             image.Backing <- None
+            image.LastWrite <- 0L
             true
         else false
     | None ->
@@ -426,6 +430,7 @@ let vkCreateImage (device: int64) (info: int64) (allocator: int64) (output: int6
                       Height = height
                       Usage = usage
                       Layout = 0
+                      LastWrite = 0L
                       ImageMemory = 0L
                       ImageOffset = 0L
                       Backing = None

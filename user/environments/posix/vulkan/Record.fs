@@ -1,4 +1,5 @@
-/// Transfer, render-pass and draw command recording.
+/// Transfer, render-pass and draw command recording, and window presentation of
+/// the images those commands write.
 ///
 /// Each entry point validates and copies its borrowed arguments while recording,
 /// then appends a closure over immutable values and resource objects. Lifetimes,
@@ -95,6 +96,12 @@ let private clearArgb (address: int64) : uint32 =
     let alpha : int = EnvGraphics.unorm8 (r address 12)
     uint32 ((alpha <<< 24) ||| (red <<< 16) ||| (green <<< 8) ||| blue)
 
+/// Attributes a color write to the executing submission if the write succeeded,
+/// and passes its outcome on.
+let private wrote (image: VulkanMemory.Image) (succeeded: bool) : bool =
+    if succeeded then image.LastWrite <- currentSubmission
+    succeeded
+
 // ---------------------------------------------------------------------------
 // Pipeline barriers
 // ---------------------------------------------------------------------------
@@ -139,6 +146,8 @@ let private executeTransition (image: VulkanMemory.Image) (before: int) (after: 
     if not (imageBound image) then false
     elif before <> layoutUndefined && image.Layout <> before then false
     else
+        // A transition from UNDEFINED discards the contents.
+        if before = layoutUndefined then image.LastWrite <- 0L
         image.Layout <- after
         true
 
@@ -205,7 +214,7 @@ let private executeClear (image: VulkanMemory.Image) (layout: int) (argb: uint32
     else
         match target image with
         | None -> false
-        | Some surface -> EnvGraphics.clear surface argb
+        | Some surface -> wrote image (EnvGraphics.clear surface argb)
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint = "rbt_vkCmdClearColorImage")>]
 let vkCmdClearColorImage (commandBuffer: int64) (imageHandle: int64) (imageLayout: int64) (color: int64) (rangeCount: int64) (ranges: int64) : int64 =
@@ -408,6 +417,9 @@ let private executeBegin (passHandle: int64) (frame: VulkanPass.Frame) (argb: ui
             | Some surface ->
                 let loaded : bool = loadAttachments surface pass argb
                 if loaded then
+                    // Without a clear the color contents are only loaded. Passes
+                    // that start from UNDEFINED always clear.
+                    if pass.Clear then frame.Image.LastWrite <- currentSubmission
                     frame.Image.Layout <- layoutColorAttachment
                     setDepthLayout frame layoutDepthAttachment
                 loaded
@@ -786,11 +798,11 @@ let private executeDraw (state: DrawState) (requested: int) (first: int64) : boo
                 if state.DrawPipeline.FloatColor then
                     let fetchFloat (index: int) : EnvGraphics.FloatVertex option =
                         Some (fetchFloatVertex (start + int64 index * stride) position color)
-                    drawFloat surface state.DrawPipeline count fetchFloat
+                    wrote state.DrawFrame.Image (drawFloat surface state.DrawPipeline count fetchFloat)
                 else
                     let fetch (index: int) : EnvGraphics.Vertex =
                         fetchVertex (start + int64 index * stride) position color
-                    EnvGraphics.drawProgram surface state.DrawPipeline.Program count fetch
+                    wrote state.DrawFrame.Image (EnvGraphics.drawProgram surface state.DrawPipeline.Program count fetch)
 
 /// Uniform data and texture are resolved here, so the draw sees the set, buffer
 /// and image as they are at submission.
@@ -811,7 +823,8 @@ let private executeProcedural (state: ProceduralState) (requested: int) (first: 
                     let raster : EnvGraphics.Raster = rasterState state.ProceduralPipeline
                     let vertexData : EnvGraphics.UniformSpan = uniformSpan address words
                     let fragmentData : EnvGraphics.UniformSpan = uniformSpan 0L 0
-                    EnvGraphics.drawProcedural surface state.ProceduralPipeline.Program raster vertexData fragmentData (Some texture) first count
+                    let drawn : bool = EnvGraphics.drawProcedural surface state.ProceduralPipeline.Program raster vertexData fragmentData (Some texture) first count
+                    wrote state.ProceduralFrame.Image drawn
 
 let private readIndex (address: int64) (indexBytes: int) : int64 =
     if indexBytes = 2 then int64 (ptrRead16 address &&& 0xFFFF)
@@ -841,13 +854,13 @@ let private executeIndexed (state: DrawState) (indices: VulkanMemory.Buffer) (in
                         let vertex : int64 = readIndex (source + int64 corner * width) indexBytes + baseVertex
                         if vertex < 0L || vertex > last then None
                         else Some (fetchFloatVertex (start + vertex * stride) position color)
-                    drawFloat surface state.DrawPipeline count fetchFloat
+                    wrote state.DrawFrame.Image (drawFloat surface state.DrawPipeline count fetchFloat)
                 else
                     let fetch (corner: int) : EnvGraphics.Vertex option =
                         let vertex : int64 = readIndex (source + int64 corner * width) indexBytes + baseVertex
                         if vertex < 0L || vertex > last then None
                         else Some (fetchVertex (start + vertex * stride) position color)
-                    EnvGraphics.drawProgramChecked surface state.DrawPipeline.Program count fetch
+                    wrote state.DrawFrame.Image (EnvGraphics.drawProgramChecked surface state.DrawPipeline.Program count fetch)
 
 /// One instance is supported. Zero instances is a legal draw of nothing.
 let private validInstances (instanceCount: int64) (firstInstance: int64) : bool =
@@ -918,3 +931,45 @@ let vkCmdDrawIndexed (commandBuffer: int64) (indexCount: int64) (instanceCount: 
                     let indexBytes : int = recorder.IndexBytes
                     append recorder (fun () -> executeIndexed state indices indexOffset indexBytes count first baseVertex)
     0L
+
+// ---------------------------------------------------------------------------
+// Window presentation (RBT SDK, not a Vulkan command)
+// ---------------------------------------------------------------------------
+
+/// True for a window-sized color image in TRANSFER_SRC_OPTIMAL whose latest write
+/// belongs to a submission the application has waited for with a fence.
+let private presentable (image: VulkanMemory.Image) : bool =
+    image.Format = colorFormat
+    && hasBits image.Usage (imageColorAttachment ||| imageTransferSource)
+    && image.Layout = layoutTransferSource
+    && image.LastWrite <> 0L
+    && image.LastWrite <= observedSubmission
+    && image.Width = presentWidth ()
+    && image.Height = presentHeight ()
+
+/// The caller holds busy, so the image and device can not change underneath. The
+/// window is claimed only once everything else about the request is acceptable.
+let private presentImage (handle: int64) : bool =
+    if not (renderPresentReady ()) then false
+    else
+        match getImage handle with
+        | None -> false
+        | Some image ->
+            if not (presentable image) then false
+            else
+                match target image with
+                | None -> false
+                | Some surface ->
+                    if claimWindow () then EnvGraphics.present surface else false
+
+/// Exported to applications as rbt_window_present_vk_image. Returns 0 only when
+/// the compositor accepted the image, else -1. The compositor keeps its own
+/// snapshot, so the image can be reused as soon as this returns.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint = "rbt_vk_window_present_image")>]
+let windowPresentImage (device: int64) (image: int64) : int64 =
+    if not (validDevice device) || lost || busy then -1L
+    else
+        busy <- true
+        let accepted : bool = presentImage image
+        busy <- false
+        if accepted then 0L else -1L
