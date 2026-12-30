@@ -9,6 +9,9 @@
 # including the snapshot, dirty regions, actor, resize and CPU present queue. The
 # adapters are kernel memory, the lock, image lookup, and the device behind vgpuPost.
 # That device runs each request on byte arrays, or on virglrenderer. No VM.
+#
+# Uploads are bytes transferred from the guest, and blits are bytes copied within the
+# GPU. A flush (0x104) only announces changed pixels, so it is measured in pixels.
 set -eu
 host=${1:-}
 [ -z "$host" ] || host=$(realpath -- "$host")
@@ -405,7 +408,23 @@ let verify name layers =
     compare (name + ", screen") layers screen
 
 let boxes op (log: ResizeArray<Event>) = [ for e in log do if e.Op = op then yield! e.Boxes ]
-let bytesOf op log = boxes op log |> List.sumBy (fun (struct (_, _, w, h)) -> w * h * 4)
+let area list = list |> List.sumBy (fun (struct (_, _, w, h)) -> w * h)
+let bytesOf op log = area (boxes op log) * 4
+let written log = boxes 0x105 log @ boxes 0x207 log
+// The area of the one box around all of these.
+let hull list =
+    let left = list |> List.map (fun (struct (x, _, _, _)) -> x) |> List.min
+    let top = list |> List.map (fun (struct (_, y, _, _)) -> y) |> List.min
+    let right = list |> List.map (fun (struct (x, _, w, _)) -> x + w) |> List.max
+    let bottom = list |> List.map (fun (struct (_, y, _, h)) -> y + h) |> List.max
+    (right - left) * (bottom - top)
+// Is every pixel of the inner boxes in the union of the outer ones?
+let covers (outer: struct (int * int * int * int) list) (inner: struct (int * int * int * int) list) =
+    let mask = Array.zeroCreate<bool> (gpuFbWidth * gpuFbHeight)
+    for struct (x, y, w, h) in outer do
+        for row = y to y + h - 1 do Array.fill mask (row * gpuFbWidth + x) w true
+    inner |> List.forall (fun (struct (x, y, w, h)) ->
+        Seq.forall (fun row -> System.Array.IndexOf<bool>(mask, false, row * gpuFbWidth + x, w) < 0) (seq { y .. y + h - 1 }))
 let compose (layers: int[] list) =
     let mark = events.Count
     let ok = vgpuComposeImages (Array.concat layers) layers.Length = 1
@@ -421,16 +440,21 @@ let run report name layers =
     check (steps.IsEmpty || List.last steps = 2) (name + ": changed the desktop without a flush")
     for e in log do check (e.Fenced || (e.Op <> 0x105 && e.Op <> 0x207)) (name + ": unfenced transfer or blit")
     if report then
-        printfn "%-36s upload %8d B in %2d, blit %8d B in %3d, flush %8d B in %2d" name
+        printfn "%-36s upload %8d B in %3d, blit %8d B in %3d, flush %7d px in %2d" name
             (bytesOf 0x105 log) (boxes 0x105 log).Length (bytesOf 0x207 log) (boxes 0x207 log).Length
-            (bytesOf 0x104 log) (boxes 0x104 log).Length
+            (area (boxes 0x104 log)) (boxes 0x104 log).Length
+    check (covers (boxes 0x104 log) (written log)) (name + ": wrote pixels without flushing them")
     verify name layers
     log
 
 // A composition that may not trust the old desktop, by either driver.
 let isFull name log =
     check (bytesOf 0x105 log = gpuFbWidth * gpuFbHeight * 4) (name + ": did not upload the whole desktop")
-let full name layers = run true name layers |> isFull name
+    check (covers (boxes 0x104 log) [ struct (0, 0, gpuFbWidth, gpuFbHeight) ]) (name + ": did not flush the whole desktop")
+let full name layers =
+    let log = run true name layers
+    isFull name log
+    if enforce then check (log.Exists(fun e -> e.Op = 0x103)) (name + ": did not select the desktop")
 let settle layers =
     vgpuFootprintClear ()
     damage 0 0 1 1
@@ -453,6 +477,12 @@ let scene name needed redraw layers =
         | AtMost limit -> if drawn > limit then failwithf "%s: drew %d bytes, but only %d are needed" name drawn limit
         | NoBlit | Nothing -> check (drawn = 0) (name + ": drew unchanged images again")
         if redraw = Nothing then check (boxes 0x104 log).IsEmpty (name + ": flushed an unchanged screen")
+        // While the region has room, it merges boxes only at no cost in pixels.
+        // Beyond that it joins neighbors, but never needs more than the box around all.
+        let writes, flushes = written log, boxes 0x104 log
+        let limit = if writes.Length <= gpuRegionMax then area writes else hull writes
+        if area flushes > limit then failwithf "%s: flushed %d pixels, but only %d are needed" name (area flushes) limit
+        check (flushes.Length <= min gpuRegionMax writes.Length) (name + ": too many flushes")
 
 let test () =
     vgpuCmdBuf <- vqAllocPages vgpuCmdBufPages
@@ -538,7 +568,15 @@ let test () =
     damage 100 650 8 8
     scene "clipped image leaves the edge" (10 * 200 * 4) Any [ layer 3 0 30 10 600 340 200 ]
 
+    // The same at the far corner, which uncovers an L along both edges.
+    settle [ layer 3 0 0 (W - 200) (H - 100) 200 100 ]
+    scene "clipped image leaves the corner" ((200 * 100 - 190 * 90) * 4) Any
+        [ layer 3 0 0 (W - 240) (H - 120) 230 110 ]
+
     let a, b = layer 2 0 0 100 100 200 150, layer 3 0 0 1000 600 200 150
+    settle [ a; b ]
+    scene "two distant images change" 0 (AtMost (2 * 200 * 150 * 4))
+        [ layer 2 7 5 100 100 200 150; layer 3 7 5 1000 600 200 150 ]
     settle [ a; b ]
     damage 400 20 40 30
     scene "move, unrelated damage" (200 * 150 * 4 + 40 * 30 * 4) Any [ layer 2 0 0 500 100 200 150; b ]
@@ -617,37 +655,48 @@ let test () =
     vgpuPresentService true
     check (events.Count = mark && not vgpuPresenting) "a superseded CPU batch ran after the composition"
 
-    // A failed composition falls back to the framebuffer alone.
-    damage 0 0 8 8
+    // Refuse one command of an update that needs three flushes: the two corners, and the
+    // moved image with the strip it uncovers. Was the command sent, and so refused?
     let moved = layer 2 0 0 320 200 500 400
-    refuseOp <- 0x207
-    refuseNth <- 1
-    let struct (ok, _) = compose [ moved ]
-    check (not ok && refuseOp = 0) "refused blits did not fail the composition"
-    let mutable steps = 0
-    while vgpuDue <> deadlineNever do
-        steps <- steps + 1
-        check (steps < 10) "CPU fallback does not finish"
-        vgpuPresentService true
-    verify "CPU fallback" []
-    full "after the CPU fallback" [ moved ]
-    vgpuAsync <- false
-
-    for op, nth in [ 0x105, 1; 0x105, 2; 0x207, 1; 0x104, 1 ] do
-        let name = sprintf "refused command %x, number %d" op nth
+    let refused name op nth =
         settle [ window ]
         corners ()
         refuseOp <- op
         refuseNth <- nth
         let struct (ok, log) = compose [ moved ]
-        if refuseOp <> 0 then // one bounding box has no second transfer
+        if refuseOp <> 0 then // one bounding box has no second transfer or flush
             check (not enforce && ok && nth = 2) (name + ": never sent")
             refuseOp <- 0
             gpuDirtyClear ()
             verify name [ moved ]
+            false
         else
             check (not ok) (name + ": the composition succeeded")
             check (nth = 1 || bytesOf 0x105 log > 0) (name + ": failed before any transfer")
+            // The log has only the commands that were not refused.
+            let sent = log.FindAll(fun e -> e.Op = op).Count
+            check (sent = nth - 1) (name + ": did not stop at the failure")
+            check (op = 0x104 || (boxes 0x104 log).IsEmpty) (name + ": flushed after the failure")
+            true
+
+    // A failed composition falls back to the framebuffer alone, all of it.
+    for op, nth in [ 0x207, 1; 0x104, 1; 0x104, 2 ] do
+        let name = sprintf "CPU fallback after %x number %d" op nth
+        if refused name op nth then
+            let mark = events.Count
+            let mutable steps = 0
+            while vgpuDue <> deadlineNever do
+                steps <- steps + 1
+                check (steps < 10) (name + " does not finish")
+                vgpuPresentService true
+            isFull name (events.GetRange(mark, events.Count - mark))
+            verify name []
+            full (sprintf "after the fallback, %x number %d" op nth) [ moved ]
+    vgpuAsync <- false
+
+    // Without that fallback, the next composition must not trust the old one.
+    for op, nth in [ 0x105, 1; 0x105, 2; 0x207, 1; 0x104, 1; 0x104, 2 ] do
+        if refused (sprintf "refused command %x, number %d" op nth) op nth then
             full (sprintf "retry after %x number %d" op nth) [ moved ]
 
     // Bad requests must not reach the device, even behind a good layer.
@@ -680,6 +729,8 @@ let test () =
     scene (sprintf "%d images, covered damage" most) 0 Nothing (tiles most)
     damage 8 0 4 8
     scene (sprintf "%d images, damage between" most) (4 * 8 * 4) NoBlit (tiles most)
+    scene (sprintf "%d images change" most) 0 (AtMost (most * 8 * 8 * 4))
+        (tiles most |> List.map (fun l -> layer l.[0] (l.[1] + 3) l.[2] l.[3] l.[4] l.[5] l.[6]))
     settle (tiles (most + 1))
     damage 2 2 4 4
     full (sprintf "%d images are not retained" (most + 1)) (tiles (most + 1))

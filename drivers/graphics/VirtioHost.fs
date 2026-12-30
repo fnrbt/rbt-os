@@ -2644,6 +2644,31 @@ let private vgpuUploadPlanned uploads =
         i <- i + 1
     status
 
+// Flush what this composition wrote: the planned uploads and the trimmed box
+// of each drawn layer. With no draws the formats mean nothing, since an
+// unchanged request never clears them. The damage is dead once the uploads are
+// planned, so its scratch holds the region, which bounds the number of
+// commands. Stop at the first failure and return its status.
+let private vgpuFlushWritten uploads draws count (images: int[]) =
+    let region = vgpuDamageRec 0
+    gpuRegionClear region
+    for i = 0 to uploads - 1 do
+        let struct (x, y, x1, y1) = vgpuBoxRead (vgpuUploadRec i)
+        gpuRegionAdd region x y x1 y1
+    if draws > 0 then
+        for i = 0 to count - 1 do
+            if images.[count + i] <> 0 then
+                let low = images.[2 * count + i]
+                let high = images.[3 * count + i]
+                gpuRegionAdd region (low &&& 65535) (low >>> 16) (high &&& 65535) (high >>> 16)
+    let mutable status = vgpuOk
+    let mutable i = 0
+    while status = vgpuOk && i < gpuRegionCount region do
+        let struct (x, y, x1, y1) = gpuRegionBox region i
+        status <- vgpuCmd (vgpuRect true vgpuResource x y (x1 - x) (y1 - y)) 24<bytes>
+        i <- i + 1
+    status
+
 let private vgpuComposeImagesLocked (layers: int[]) count =
     if not vgpuControlLive || not vgpuVirgl then vgpuImageFail 10 "VirGL unavailable" -1
     elif count < 1 || count > layers.Length / vgpuImageFields ||
@@ -2697,7 +2722,7 @@ let private vgpuComposeImagesLocked (layers: int[]) count =
                 elif draws > 0 && not (vgpuImageDraw ids words) then false
                 elif reuse then
                     // The footprint proves that the desktop is still selected.
-                    let flushed = vgpuCmd (vgpuRect true vgpuResource 0 0 w h) 24<bytes>
+                    let flushed = vgpuFlushWritten uploads draws count images
                     if flushed = vgpuOk then true
                     else
                         vgpuReportFailure "desktop flush" flushed
