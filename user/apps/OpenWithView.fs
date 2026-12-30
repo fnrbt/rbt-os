@@ -473,8 +473,9 @@ let blur (state: State) : unit =
     | Choosing _ -> dismiss state |> ignore
     | _ ->
         releasePointer state
-        state.Pressed <- Nowhere
         state.HeldKey <- 0
+        // A pre-blur frame, even if presented late, cannot authorize discard.
+        changed state |> ignore
 
 let close (state: State) : unit =
     if not state.Closed then

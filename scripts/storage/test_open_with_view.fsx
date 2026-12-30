@@ -258,6 +258,11 @@ scenario "unsaved edits are lost only by an explicit discard" (fun () ->
         chord s 1 letterD
         asks "a held or modified key"
         OpenWithView.blur s.View
+        leave ()
+        retained "Discard before repaint after blur"
+        OpenWithView.presented s.View
+        leave ()
+        retained "Discard on a delayed pre-blur frame"
         asks "blur while asking"
         capture "discard" s.Frame
         leave ()
