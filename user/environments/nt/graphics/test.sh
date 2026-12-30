@@ -4,6 +4,8 @@
 # image in OUT, on a physical GPU. OUT must be fresh: this adds OUT/vertices and OUT/tutorial.dll,
 # and writes nowhere else unless DIRECTX_SAMPLES_CACHE names a cache to fill.
 # A second process then checks that the GPU service itself refuses to present.
+# RBT_NT_COMBINED=1 (default 0) also runs ../combined.py last. It needs avi_reader.obj from ../test.sh
+# and the side facades from ../publish.sh in OUT, as `build.sh nt OUT --test` leaves them.
 set -euo pipefail
 unset CDPATH
 
@@ -17,6 +19,14 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 work=$out/vertices
 [[ -f $out/rbt_nt.dll && -f $out/d3d9.dll ]] || die "no published NT image with d3d9.dll in $out"
 [[ ! -e $work && ! -e $out/tutorial.dll ]] || die "OUT is not fresh: $out"
+case ${RBT_NT_COMBINED-0} in
+    0) ;;
+    1)
+        for input in "$here/../combined.py" "$out"/avi_reader.obj "$out"/rbt_{kernel32,ntdll,d3d9}.{lib,dll}; do
+            [[ -f $input && -s $input ]] || die "RBT_NT_COMBINED=1 needs a nonempty $input"
+        done ;;
+    *) die "RBT_NT_COMBINED must be 0 or 1, not '$RBT_NT_COMBINED'" ;;
+esac
 
 mkdir -- "$work" "$work/tmp"
 # Keep the temporary files and caches of the compiler, dotnet and the GPU driver in OUT too.
@@ -57,3 +67,6 @@ vertices=(timeout --kill-after=5 60 /usr/bin/python3 -B "$here/vertices.py" "$ou
 "${vertices[@]}"
 # RBT_RENDER_CAPTURE may only record the run above.
 env -u RBT_RENDER_CAPTURE "${vertices[@]}" --deny-present
+if [[ ${RBT_NT_COMBINED-0} == 1 ]]; then
+    env -u RBT_RENDER_CAPTURE timeout --kill-after=5 90 /usr/bin/python3 -B "$here/../combined.py" "$out"
+fi

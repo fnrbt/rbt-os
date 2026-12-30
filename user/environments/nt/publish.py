@@ -1,5 +1,8 @@
 """Publish code-free forwarder DLLs and import libraries over OUT/rbt_nt.dll; see publish.sh.
 
+Every logical DLL is published twice with the same exports: under its own name, for a process that
+has only this environment, and as rbt_NAME.dll, which can stand beside a desktop's DLL of that name.
+
 GNU dlltool writes each export directory as a data-only object, which lld-link adopts verbatim.
 Forwarders given to lld-link itself (/def, /export) do not reliably keep sparse ordinals.
 Everything is built and verified in a private directory, then moved into OUT.
@@ -16,6 +19,8 @@ import pefile
 CANONICAL = "rbt_nt.dll"
 START = "rbt_env_start"
 PREFIX = "rbt_nt_"
+SIDE_PREFIX = "rbt_"
+RESERVED = {CANONICAL, "rbt_nt.lib", "client.dll", "client.lib", "unused.lib"}  # Ours or Builder's.
 MINGW = "x86_64-w64-mingw32-"
 REFERENCES = {"ntdll.dll": "dll/ntdll/ntdll.dll", "kernel32.dll": "dll/win32/kernel32/kernel32.dll"}
 EXPORT, IMPORT, TLS, BOUND_IMPORT, DELAY_IMPORT, CLR = 0, 1, 9, 11, 13, 14
@@ -84,6 +89,22 @@ def load_manifest(path):
         exports[public] = int(ordinal)
     check(modules, f"{path}: no exports")
     return modules
+
+
+def library(dll):
+    return dll.removesuffix(".dll") + ".lib"
+
+
+def add_sides(modules):
+    """Return the modules and their side facades. No two outputs may share a name."""
+    facades = dict(modules)
+    for dll, exports in modules.items():
+        side = SIDE_PREFIX + dll
+        check(side not in facades, f"side facade {side} collides with a logical DLL")
+        facades[side] = exports
+    reserved = sorted(RESERVED & {name for dll in facades for name in (dll, library(dll))})
+    check(not reserved, f"facades would use reserved names: {', '.join(reserved)}")
+    return facades
 
 
 def check_canonical(path, modules):
@@ -178,8 +199,8 @@ def main():
     check(len(sys.argv) == 3, "usage: publish.py OUT RBT_NT_CACHE")
     out, cache = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
     modules = load_manifest(out / "exports.tsv")
-    outputs = [name for dll in modules for name in (dll, dll.removesuffix(".dll") + ".lib")]
-    for name in outputs:
+    facades = add_sides(modules)
+    for name in (name for dll in facades for name in (dll, library(dll))):
         check(not os.path.lexists(out / name), f"{out / name} already exists; use a fresh OUT")
     check_canonical(out / CANONICAL, modules)
     for dll in REFERENCES.keys() & modules.keys():
@@ -187,10 +208,10 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix=".publish.", dir=out) as directory:
         builder = Builder(Path(directory))
-        published = [name for dll, exports in modules.items() for name in builder.facade(dll, exports)]
+        published = [name for dll, exports in facades.items() for name in builder.facade(dll, exports)]
         for name in published:
             os.rename(builder.work / name, out / name)
-    for dll, exports in modules.items():
+    for dll, exports in facades.items():
         print(f"{dll}: " + ", ".join(f"{public} @{ordinal}" for public, ordinal in exports.items()))
 
 

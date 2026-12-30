@@ -8,9 +8,9 @@ Generated consumers import every row of OUT/exports.tsv by name and by ordinal, 
 
 isolated  Only the consumer and the DLLs in OUT are granted, under their exact names. Granting the
           desktop's DLLs as well must be refused, because the names collide.
-mixed     All of the desktop's own DLLs are granted, unmodified. Temporary facades with names of
-          their own (rbt_ntdll.dll, ...) stand beside them, and per-import bindings lead only the
-          selected imports there. The consumer's other import must reach the desktop's DLL.
+mixed     All of the desktop's own DLLs are granted, unmodified. The published side facades, with
+          names of their own (rbt_ntdll.dll, ...), stand beside them, and per-import bindings lead
+          only the selected imports there. The consumer's other import must reach the desktop's DLL.
 
 Nothing is executed, installed or replaced. Needs x86_64-w64-mingw32-{as,dlltool} and lld-link.
 """
@@ -32,7 +32,7 @@ import publish  # noqa: E402  The one beside this file.
 CANONICAL = 'rbt_nt.dll'
 CONSUMER = 'rbt_closure_consumer.dll'
 MIXED_CONSUMER = 'rbt_mixed_consumer.dll'
-SIDE_PREFIX = 'rbt_'
+SIDE_PREFIX = publish.SIDE_PREFIX
 UPSTREAM = 'kernel32.dll', 'GetLastError'  # A desktop export that we do not publish.
 EXECUTABLE = 0x20000020  # IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE
 RX = 2  # compose.layout's page kind.
@@ -253,22 +253,19 @@ def desktop_collisions(out, artifacts, providers, window):
 
 
 def check_mixed(native, out, rows, providers, work, window):
-    """Lead only selected imports to side facades, beside all of the desktop's own DLLs.
+    """Lead only selected imports to the published side facades, beside all of the desktop's own DLLs.
 
     Return the numbers of bound slots, desktop DLLs in the closure, and denials.
     """
     check(UPSTREAM not in {(row.dll, row.public) for row in rows}, f'{"!".join(UPSTREAM)} is one of our own exports')
     names = {row.dll: SIDE_PREFIX + row.dll for row in rows}
-    builder = publish.Builder(work)
-    for logical, side in names.items():
-        builder.facade(side, {row.public: row.ordinal for row in rows if row.dll == logical})
     build_consumer(MIXED_CONSUMER, rows, work, [UPSTREAM])
 
     # Staging refuses any name that the desktop or the canonical DLL already has.
     stage = work / 'stage'
     stage.mkdir()
     external = [*names.values(), MIXED_CONSUMER]
-    staged = native._stage_external([work / name for name in external], stage,
+    staged = native._stage_external([*(out / name for name in names.values()), work / MIXED_CONSUMER], stage,
                                     [path.name for path in providers], reserved=(CANONICAL,))
     check(list(staged) == external, f'staged {staged}, expected {external}')
 
@@ -299,20 +296,25 @@ def stamps(paths):
     return {(path, info.st_ino, info.st_size, info.st_mtime_ns) for path in paths for info in [path.stat()]}
 
 
-def main():
-    if len(sys.argv) != 2:
-        sys.exit('usage: closure_test.py OUT')
-    out = Path(sys.argv[1]).resolve(strict=True)
+def load_desktop():
+    """Return native.py, the desktop's own DLLs, and the address window of external DLLs."""
     cache = Path(os.environ.get('RBT_NT_CACHE', ''))
     check(cache.is_absolute(), 'RBT_NT_CACHE must be an absolute path')
     providers, _, _ = ci.launch_profile(cache, cache / 'engine-amd64')
     # The planner resolves its root, so resolve directories here too, but keep the granted file names.
     providers = [path.parent.resolve() / path.name for path in providers]
     import native  # Only now: launch_profile loads it with the split desktop's settings.
+    return native, providers, {'base': native.EXTERNAL_BASE, 'limit': native.EXTERNAL_LIMIT}
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit('usage: closure_test.py OUT')
+    out = Path(sys.argv[1]).resolve(strict=True)
+    native, providers, window = load_desktop()
 
     rows = read_rows(out / 'exports.tsv')
     names = {row.dll: row.dll for row in rows}
-    window = {'base': native.EXTERNAL_BASE, 'limit': native.EXTERNAL_LIMIT}
     with TemporaryDirectory(prefix='.closure-', dir=out) as directory:
         work = Path(directory)
         build_consumer(CONSUMER, rows, work)
@@ -327,7 +329,8 @@ def main():
             check_denial(out, CONSUMER, withheld, artifacts, names, window)
         collisions = desktop_collisions(out, artifacts, providers, window)
 
-        originals = [out / CANONICAL, *(out / name for name in names), *providers]
+        originals = [out / CANONICAL, *(out / (prefix + name) for prefix in ('', SIDE_PREFIX) for name in names),
+                     *providers]
         before = stamps(originals)
         mixed = work / 'mixed'
         mixed.mkdir()

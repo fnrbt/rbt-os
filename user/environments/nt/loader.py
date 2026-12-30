@@ -171,15 +171,31 @@ class Image:
     """One closure of rbt_nt.dll, its facades and consumers; one can be open at a time."""
 
     def __init__(self, out, consumers=()):
-        self.out = Path(out).resolve()
+        artifacts = _artifacts(Path(out).resolve(), consumers)
+        self._load(out, artifacts, [name.lower() for name in artifacts], START, LIMIT, True)
+
+    @classmethod
+    def from_files(cls, root, grants, consumer, base=START, limit=LIMIT):
+        """Load what one consumer reaches of the granted files, whose paths are relative to root.
+
+        As in production, only forwarders that are reached are resolved and delay imports stay
+        unbound. Granting a file does not load it.
+        """
+        image = cls.__new__(cls)
+        image._load(root, grants, [consumer], base, limit, False)
+        return image
+
+    def _load(self, root, grants, roots, base, limit, eager):
+        self.out = Path(root).resolve()
         self.stats = {}
         self._mapped = False
         self._code = set()
-        artifacts = _artifacts(self.out, consumers)
+        self._base, self._limit, self._eager = base, limit, eager
         # Keep the planner: plan_closure() returns no way to resolve further exports.
-        self._planner = closure._Planner(self.out, artifacts, {}, True, True)
-        self.plan = self._planner.finish([name.lower() for name in artifacts],
-                                         START, LIMIT, {}, [])
+        # The last two arguments are eager_forwarders and bind_delay.
+        self._planner = closure._Planner(self.out, grants, {}, eager, eager)
+        self.plan = self._planner.finish(roots, base, limit, {}, [])
+        self._loaded = frozenset(self.plan['images'])
         problems = [str(blocker) for blocker in self.plan['blockers']]
         for name, record in self.plan['images'].items():
             if record['entry_rva']:
@@ -193,7 +209,7 @@ class Image:
         if self._mapped:
             raise RuntimeError('image is already mapped')
         pages = {}
-        compose.link(self.out, self.plan, pages, origin=compose.BASE, bind_delay=True)
+        compose.link(self.out, self.plan, pages, origin=compose.BASE, bind_delay=self._eager)
         try:
             self._map(pages)
         except BaseException:
@@ -208,16 +224,16 @@ class Image:
             self._unmap()
 
     def _map(self, pages):
-        size = LIMIT - START
+        base, size = self._base, self._limit - self._base
         flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | _MAP_FIXED_NOREPLACE
-        address = _mmap(START, size, _PROT_NONE, flags, -1, 0)
-        if address != START:
-            _check(address == _MASK, f'reserve {START:#x}-{LIMIT:#x} (is another Image open?)')
+        address = _mmap(base, size, _PROT_NONE, flags, -1, 0)
+        if address != base:
+            _check(address == _MASK, f'reserve {base:#x}-{self._limit:#x} (is another Image open?)')
             _munmap(address, size)  # Kernels before 4.17 treat the address as a hint.
-            raise OSError(f'kernel did not honor MAP_FIXED_NOREPLACE at {START:#x}')
+            raise OSError(f'kernel did not honor MAP_FIXED_NOREPLACE at {base:#x}')
         self._mapped = True
         # Huge pages would populate untouched BSS. Failure means the kernel has none.
-        _madvise(START, size, _MADV_NOHUGEPAGE)
+        _madvise(base, size, _MADV_NOHUGEPAGE)
 
         zero = {offset for offset, (_, data) in pages.items() if data == _ZERO}
         # Consecutive pages with the same access share one key, hence one mprotect.
@@ -244,7 +260,7 @@ class Image:
 
     def _unmap(self):
         if self._mapped:
-            _check(_munmap(START, LIMIT - START), 'release images')
+            _check(_munmap(self._base, self._limit - self._base), 'release images')
             self._mapped = False
             self._code.clear()
 
@@ -260,9 +276,18 @@ class Image:
             raise RuntimeError('image is not mapped')
         if module not in self._planner.images:
             raise LookupError(f'{module!r} is not loaded; have {", ".join(self.plan["images"])}')
+        if not self._eager:
+            # The planner has no target for a forwarder that nothing in the closure reached.
+            export = self._planner.images[module].exports.get(symbol)
+            if export is not None:
+                ordinal, _, forwarder = export
+                if forwarder is not None and (module, ordinal) not in self._planner.forward_to:
+                    raise LookupError(f'{module}!{symbol} forwards to {forwarder}, which the plan did not reach')
         target = self._planner.resolve(module, symbol)
         if isinstance(target, int):
             raise LookupError(f'{module}!{symbol}: {self._planner.blockers[target]}')
+        if target['module'] not in self._loaded:  # A forwarder that the plan did not reach.
+            raise LookupError(f'{module}!{symbol} leads to {target["module"]}, which is not mapped')
         return target['va']
 
     def call(self, module, symbol, *args):
