@@ -2296,18 +2296,31 @@ let private vgpuImageCheck (layers: int[]) count (images: int[]) =
         i <- i + 1
     valid
 
-// Encode the layers whose format was not cleared by vgpuImageKeep, in order.
-// Only the box to draw is sent, from the matching part of the source.
-let private vgpuImageEncode (layers: int[]) count (images: int[]) (ids: int[]) (words: int[]) =
+// After upload planning the damage scratch is dead. Its first gpuRegionBytes
+// hold pending cuts, then the flush region. The rest can hold a split draw
+// list (validated layer index and two corners), separate from the uploads.
+let private vgpuCutMax = gpuRegionBytes / 8<bytes>
+let private vgpuPieceMax = (vgpuDamageMax * 8<bytes> - gpuRegionBytes) / 12<bytes>
+let private vgpuPieceRec i = kAdd (vgpuDamageRec 0) (gpuRegionBytes + i * 12<bytes>)
+
+// A negative piece count means the original one-box-per-layer plan.
+let private vgpuDrawBox (images: int[]) count pieces n =
+    if pieces < 0 then struct (n, images.[2 * count + n], images.[3 * count + n])
+    else
+        let r = vgpuPieceRec n
+        struct (kRd32 r 0<bytes>, kRd32 r 4<bytes>, kRd32 r 8<bytes>)
+
+// Encode only the box to draw, from the matching part of the source.
+let private vgpuImageEncode (layers: int[]) count (images: int[]) pieces (ids: int[]) (words: int[]) =
     // CREATE_2D in VirtioActor uses B8G8R8A8_UNORM.
     let desktopFormat = renderVirglFormat RENDER_FMT_BGRA8_UNORM
     let mutable n = 0
-    for i = 0 to count - 1 do
+    let entries = if pieces < 0 then count else pieces
+    for j = 0 to entries - 1 do
+        let struct (i, low, high) = vgpuDrawBox images count pieces j
         let format = images.[count + i]
         if format <> 0 then
             let p = i * vgpuImageFields
-            let low = images.[2 * count + i]
-            let high = images.[3 * count + i]
             let x = low &&& 65535
             let y = low >>> 16
             let sx = layers.[p + 1] + x - layers.[p + 3]
@@ -2452,8 +2465,18 @@ let private vgpuFootprintDisjoint previous =
         i <- i + 1
     disjoint
 
-// Trim from the box to draw for layer i what the desktop already shows of it:
-// the same device ID at the same offset from image to desktop. Is nothing left?
+// Equal device ID and translation mean the same immutable source pixels,
+// even when the compositor partitioned the image differently last time.
+let private vgpuSameMapping id sx sy j =
+    let r = vgpuFootprintRec j
+    if kRd32 r 12<bytes> <> id then false
+    else
+        let pos = kRd32 r 0<bytes>
+        let src = kRd32 r 8<bytes>
+        (src &&& 65535) - (pos &&& 65535) = sx && (src >>> 16) - (pos >>> 16) = sy
+
+// Trim from the box to draw for layer i what the desktop already shows of it.
+// Return whether nothing is left, and whether an interior match needs a split.
 // The caller has checked that the saved layers are disjoint, so each is still
 // intact, and that the new ones are, so no other draw touches this box.
 // A saved box must span a whole side of the remaining box to cut it, so that a
@@ -2470,14 +2493,12 @@ let private vgpuLayerTrim (layers: int[]) count (images: int[]) previous i =
     let shiftY = layers.[p + 2] - y
     let mutable j = 0
     let mutable idle = 0 // saved layers tried since the last cut
+    let mutable split = false
     while idle < previous && x < x1 && y < y1 do
         idle <- idle + 1
-        let record = vgpuFootprintRec j
-        if kRd32 record 12<bytes> = images.[i] then
+        if vgpuSameMapping images.[i] shiftX shiftY j then
             let struct (l, t, r, b) = vgpuFootprintBox j
-            let source = kRd32 record 8<bytes>
-            if (source &&& 65535) - l = shiftX && (source >>> 16) - t = shiftY &&
-               x < r && l < x1 && y < b && t < y1 then
+            if x < r && l < x1 && y < b && t < y1 then
                 if l <= x && r >= x1 then
                     if t <= y then
                         y <- min b y1
@@ -2493,24 +2514,28 @@ let private vgpuLayerTrim (layers: int[]) count (images: int[]) previous i =
                     elif r >= x1 then
                         x1 <- l
                         idle <- 0
+                // A cut restarts the search; only the final round matters.
+                split <- idle <> 0
         j <- if j + 1 = previous then 0 else j + 1
     images.[2 * count + i] <- vgpuPack x y
     images.[3 * count + i] <- vgpuPack x1 y1
-    x >= x1 || y >= y1
+    struct (x >= x1 || y >= y1, split)
 
-// Clear the format of each layer that needs no blit; return how many do. Trim
-// the others only if no two layers overlapped then or do now. Otherwise a layer
-// is kept or drawn whole.
+// Keep the one-box fast path for ordinary changes, including cursor motion.
+// If occlusion or interior matches remain, the boxes are a safe fallback.
 let private vgpuImageKeep (layers: int[]) count (images: int[]) previous =
     let disjoint = vgpuLayersDisjoint layers count && vgpuFootprintDisjoint previous
     let mutable draws = 0
+    let mutable refine = not disjoint
     for i = 0 to count - 1 do
-        let shown =
+        let struct (shown, split) =
             if disjoint then vgpuLayerTrim layers count images previous i
-            else vgpuLayerKept layers count images previous i
+            else struct (vgpuLayerKept layers count images previous i, false)
         if shown then images.[count + i] <- 0
-        else draws <- draws + 1
-    draws
+        else
+            draws <- draws + 1
+            if split then refine <- true
+    struct (draws, refine)
 
 // Pure: is this half-open box inside the destination of one opaque layer?
 let private vgpuBoxCovered (layers: int[]) count x y x1 y1 =
@@ -2533,6 +2558,92 @@ let private vgpuBoxRead (r: KPtr) =
 let private vgpuBoxWrite (r: KPtr) x y x1 y1 =
     kWr32 r 0<bytes> (vgpuPack x y)
     kWr32 r 4<bytes> (vgpuPack x1 y1)
+
+let private vgpuCutPush n x y x1 y1 =
+    if n < 0 || x >= x1 || y >= y1 then n
+    elif n >= vgpuCutMax then -1
+    else
+        vgpuBoxWrite (vgpuDamageRec n) x y x1 y1
+        n + 1
+
+// A single trimmed box can still span two distant reveals. Resolve each
+// remaining box front to back: discard what a new foreground layer hides,
+// then consult only the topmost previous image at each pixel. Newly visible
+// pixels without an old image must be drawn. Never mutate the conservative
+// plan: on fragmentation or excessive work it is still valid in its entirety.
+let private vgpuImagePieces (layers: int[]) count (images: int[]) previous =
+    let mutable pieces = 0
+    let mutable budget = vgpuDamageMax * 4
+    let mutable i = 0
+    while pieces >= 0 && i < count do
+        if images.[count + i] <> 0 then
+            let p = i * vgpuImageFields
+            let sx = layers.[p + 1] - layers.[p + 3]
+            let sy = layers.[p + 2] - layers.[p + 4]
+            let struct (_, low, high) = vgpuDrawBox images count -1 i
+            let x = low &&& 65535
+            let y = low >>> 16
+            let x1 = high &&& 65535
+            let y1 = high >>> 16
+            // Do not split an entirely new image along unrelated old edges.
+            let mutable first = 0
+            let mutable found = false
+            while not found && first < previous do
+                if vgpuSameMapping images.[i] sx sy first then
+                    let struct (l, t, r, b) = vgpuFootprintBox first
+                    found <- l < x1 && x < r && t < y1 && y < b
+                if not found then first <- first + 1
+            let start = pieces
+            let mutable omitted = false
+            let mutable pending = vgpuCutPush 0 x y x1 y1
+            while pending > 0 && pieces >= 0 && budget > 0 do
+                pending <- pending - 1
+                budget <- budget - 1
+                let struct (l, t, r, b) = vgpuBoxRead (vgpuDamageRec pending)
+                let mutable left = l
+                let mutable top = t
+                let mutable right = r
+                let mutable bottom = b
+                let mutable draw = true
+                let mutable hit = false
+                // New layers above i, then old layers down through first.
+                let mutable j = previous + count - i - 2
+                while not hit && j >= first do
+                    let struct (x0, y0, u, v) =
+                        if j < previous then vgpuFootprintBox j
+                        else
+                            let q = (i + 1 + j - previous) * vgpuImageFields
+                            let u = layers.[q + 3]
+                            let v = layers.[q + 4]
+                            struct (u, v, u + layers.[q + 5], v + layers.[q + 6])
+                    if x0 < r && l < u && y0 < b && t < v then
+                        hit <- true
+                        left <- max l x0
+                        top <- max t y0
+                        right <- min r u
+                        bottom <- min b v
+                        draw <- j < previous && not (vgpuSameMapping images.[i] sx sy j)
+                        if not draw then omitted <- true
+                        pending <- vgpuCutPush pending l t r top
+                        pending <- vgpuCutPush pending l bottom r b
+                        pending <- vgpuCutPush pending l top left bottom
+                        pending <- vgpuCutPush pending right top r bottom
+                    j <- j - 1
+                if draw then
+                    if pieces >= vgpuPieceMax then pieces <- -1
+                    else
+                        let recPtr = vgpuPieceRec pieces
+                        kWr32 recPtr 0<bytes> i
+                        vgpuBoxWrite (kAdd recPtr 4<bytes>) left top right bottom
+                        pieces <- pieces + 1
+            if pending <> 0 then pieces <- -1
+            elif not omitted && pieces > start + 1 then
+                // A matching image can itself have been completely hidden.
+                // Its old occluders are not useful cuts in the new blit.
+                vgpuBoxWrite (kAdd (vgpuPieceRec start) 4<bytes>) x y x1 y1
+                pieces <- start + 1
+        i <- i + 1
+    pieces
 
 // Collect the damage: the dirty boxes, clipped to the desktop, and the first
 // `previous` old layers, which left image pixels behind. Skip a box inside one
@@ -2678,17 +2789,17 @@ let private vgpuUploadPlanned uploads =
 // unchanged request never clears them. The damage is dead once the uploads are
 // planned, so its scratch holds the region, which bounds the number of
 // commands. Stop at the first failure and return its status.
-let private vgpuFlushWritten uploads draws count (images: int[]) =
+let private vgpuFlushWritten uploads draws count (images: int[]) pieces =
     let region = vgpuDamageRec 0
     gpuRegionClear region
     for i = 0 to uploads - 1 do
         let struct (x, y, x1, y1) = vgpuBoxRead (vgpuUploadRec i)
         gpuRegionAdd region x y x1 y1
     if draws > 0 then
-        for i = 0 to count - 1 do
+        let entries = if pieces < 0 then count else pieces
+        for j = 0 to entries - 1 do
+            let struct (i, low, high) = vgpuDrawBox images count pieces j
             if images.[count + i] <> 0 then
-                let low = images.[2 * count + i]
-                let high = images.[3 * count + i]
                 gpuRegionAdd region (low &&& 65535) (low >>> 16) (high &&& 65535) (high >>> 16)
     let mutable status = vgpuOk
     let mutable i = 0
@@ -2724,20 +2835,24 @@ let private vgpuComposeImagesLocked (layers: int[]) count =
         let uploads = if damage < 0 then -1 else vgpuImageUpload layers count damage
         // Otherwise upload the whole desktop and draw every layer.
         let reuse = uploads >= 0
-        let draws =
-            if not reuse then count
-            elif same then 0
+        let struct (boxesToDraw, refine) =
+            if not reuse then struct (count, false)
+            elif same then struct (0, false)
             else vgpuImageKeep layers count images previous
+        let pieces =
+            if refine && boxesToDraw > 0 && boxesToDraw <= vgpuPieceMax then
+                vgpuImagePieces layers count images previous
+            else -1
+        let draws = if pieces < 0 then boxesToDraw else pieces
         if reuse && uploads = 0 && draws = 0 then
-            // The desktop is right already, and still selected. At most the
-            // order of layers that do not touch has changed, or how they are
-            // sliced.
+            // New slices or hidden layers can change the footprint without
+            // changing any visible pixels. Keep validated identities only.
             if not same then vgpuFootprintSave layers count images
             true
         else
             let ids = Array.zeroCreate<int> draws
             let words = Array.zeroCreate<int> (draws * vgpuBlitWords)
-            if draws > 0 then vgpuImageEncode layers count images ids words
+            if draws > 0 then vgpuImageEncode layers count images pieces ids words
             // A full snapshot supersedes the active and pending batches; reuse
             // requires them empty. Left queued, they would later paint
             // placeholders over the images. This also forgets the footprint
@@ -2751,7 +2866,7 @@ let private vgpuComposeImagesLocked (layers: int[]) count =
                 elif draws > 0 && not (vgpuImageDraw ids words) then false
                 elif reuse then
                     // The footprint proves that the desktop is still selected.
-                    let flushed = vgpuFlushWritten uploads draws count images
+                    let flushed = vgpuFlushWritten uploads draws count images pieces
                     if flushed = vgpuOk then true
                     else
                         vgpuReportFailure "desktop flush" flushed

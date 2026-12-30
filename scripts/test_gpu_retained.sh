@@ -329,6 +329,9 @@ upto "$host" 'let private vgpuPublishMode' 'let private vgpuReleaseFailedSetup'
 upto "$host" 'let private vgpuModeTransaction' 'let private vgpuReserveInterrupt'
 upto "$host" 'let private vgpuPresentRegion' 'let vgpuTrySetScanoutResource'
 upto "$host" 'let private vgpuSetModeLocked' 'let mutable vgpuBound'
+# Use the compositor's real subtract-and-pack path, including its fragment ordering.
+upto services/graphics/Drawing.fs 'module Slices' '    let private solid'
+sed -n '/^    let pack s =/,/^$/p' services/graphics/Drawing.fs
 cat <<'FS'
 
 // ---- Scenes ----
@@ -587,16 +590,52 @@ let test () =
     let under, over = layer 2 0 0 200 200 300 200, layer 3 0 0 350 300 300 200
     settle [ under; over ]
     damage 360 310 8 8
-    scene "reorder overlapping images" 0 Any [ over; under ]
+    scene "reorder overlapping images" 0 (AtMost (150 * 100 * 4)) [ over; under ]
     damage 360 310 8 8
-    scene "remove the overlapping image" ((300 * 200 - 150 * 100) * 4) Any [ over ]
+    scene "remove the overlapping image" ((300 * 200 - 150 * 100) * 4) (AtMost (150 * 100 * 4)) [ over ]
 
     // Overlaps: a layer that did not change can still be hidden, or need drawing again.
     settle [ under ]
     damage 360 310 8 8
-    scene "new image over a stable one" 0 Any [ under; over ]
+    scene "new image over a stable one" 0 (AtMost (300 * 200 * 4)) [ under; over ]
     damage 360 310 8 8
-    scene "lower changes, upper is stable" 0 Any [ layer 2 7 5 200 200 300 200; over ]
+    scene "lower changes, upper is stable" 0 (AtMost ((300 * 200 - 150 * 100) * 4))
+        [ layer 2 7 5 200 200 300 200; over ]
+
+    // A fully hidden image is validated, not drawn. On reveal the desktop may
+    // have no remaining pixels of that source, even if its identity is stable.
+    let hidden = layer 2 0 0 320 220 200 120
+    let blind = layer 3 0 0 320 220 200 120
+    settle [ blind ]
+    scene "unchanged front hides a new layer" 0 Nothing [ hidden; blind ]
+    scene "previously hidden image revealed" 0 (AtMost (200 * 120 * 4)) [ hidden ]
+    scene "reveal remains visible" 0 Nothing [ hidden ]
+    let blinds = [ layer 3 0 0 320 220 100 120; layer 3 100 0 420 220 100 120 ]
+    settle (hidden :: blinds)
+    let uncovered = run true "reveal behind adjacent covers" [ hidden ]
+    if enforce then
+        check ((boxes 0x105 uncovered).IsEmpty &&
+               boxes 0x207 uncovered = [ struct (320, 220, 200, 120) ] &&
+               area (boxes 0x104 uncovered) = 200 * 120) "replayed the old cuts of a fully hidden image"
+
+    // Multiple small independent occluders on a live desktop image. Closing both
+    // must not repaint the strip of unchanged content between their old positions.
+    let sliced (fronts: int[] list) =
+        let s = Slices.create ()
+        Slices.add s 1 0 0 0 0 W H W H
+        for l in fronts do
+            Slices.subtract s l.[3] l.[4] (l.[3] + l.[5]) (l.[4] + l.[6])
+            Slices.add s l.[0] l.[1] l.[2] l.[3] l.[4] l.[5] l.[6] 500 400
+        check (not (Slices.overflowed s)) "lost a compositor slice"
+        let packed = Slices.pack s
+        List.init (Slices.count s) (fun i -> Array.sub packed (7 * i) 7)
+    let floating x = layer 2 70 30 x 300 60 40
+    let pair = sliced [ floating 20; floating 1110 ]
+    settle pair
+    scene "reveal under distant windows" 0 (AtMost (2 * 60 * 40 * 4)) (sliced [])
+    scene "show two retained windows" 0 (AtMost (2 * 60 * 40 * 4)) pair
+    scene "move both retained windows" 0 (AtMost (4 * 60 * 40 * 4))
+        (sliced [ floating 200; floating 900 ])
 
     // The same image and destination, but another part of the image.
     settle [ layer 3 0 0 300 200 200 150 ]
@@ -718,6 +757,20 @@ let test () =
     gpuDirtyClear ()
     damage 0 0 8 8
     full "after rejected requests" [ window ]
+    let mark = events.Count
+    check (vgpuComposeImages (Array.append (layer 9 0 0 320 220 200 120) blind) 2 = 0)
+          "accepted a hidden revoked image"
+    check (events.Count = mark && not locked) "a hidden revoked image reached the device"
+    full "after hidden rejection" [ window ]
+
+    // A backdrop behind many holes can need more split blits than fit the
+    // planner. Discard the partial result, not the CPU upload below it.
+    let backdrop = layer 1 0 0 0 0 W 500
+    let patches = List.init 64 (fun i -> layer 2 0 0 (i * 18) 180 8 8)
+    settle (backdrop :: patches)
+    damage 20 700 8 8
+    scene "fragmented reveal" (8 * 8 * 4) (AtMost (W * 500 * 4)) [ backdrop ]
+    scene "stable after fragmented reveal" 0 Nothing [ backdrop ]
 
     // The largest retained footprint, and one more. Tiles are 8 pixels, 12 apart.
     let tiles n = List.init n (fun i -> layer 1 (i % 100 * 7) (i / 100 * 5) (i % 100 * 12) (i / 100 * 12) 8 8)
