@@ -2,20 +2,29 @@
 # Builds the opt-in POSIX root launcher object. Never links or selects it.
 #   RBTC=/abs/rbtc bash build.sh /abs/private/out          guest object
 #   RBTC=/abs/rbtc bash build.sh /abs/private/out --host   host validation object
+#   RBTC=/abs/rbtc bash build.sh /abs/private/out --scope  test-only package binder
 set -euo pipefail
 export LC_ALL=C
 umask 077
 
 die() { printf 'build.sh: %s\n' "$*" >&2; exit 1; }
 
-(( $# == 1 || $# == 2 )) || die 'usage: RBTC=/abs/rbtc bash build.sh /abs/out [--host]'
+(( $# == 1 || $# == 2 )) || die 'usage: RBTC=/abs/rbtc bash build.sh /abs/out [--host|--scope]'
 out=$1
-defines=(--define RBT_GUEST)
+defines=(--define RBT_PACKAGE --define RBT_GUEST)
 object=rbt_posix_dynamic_start.o
 if (( $# == 2 )); then
-    [[ $2 == --host ]] || die "unknown option: $2"
-    defines=()
-    object=activation.o
+    case $2 in
+        --host)
+            defines=()
+            object=activation.o
+            ;;
+        --scope)
+            defines=(--define RBT_PACKAGE --define RBT_SCOPE)
+            object=scope.o
+            ;;
+        *) die "unknown option: $2" ;;
+    esac
 fi
 
 RBTC=${RBTC:-}
@@ -36,7 +45,8 @@ names=(
     'envStart rbt_env_start'
     'envPages rbt_env_pages'
     'envSeal  rbt_env_seal'
-    'rootPath /pkg/librbt_posix.so.1'
+    'packageDir /pkg'
+    'rootName librbt_posix.so.1' # bare: a custom loader dir rejects paths
 )
 
 # --no-heap has no string data, so each name becomes little-endian word stores.

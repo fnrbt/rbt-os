@@ -1,5 +1,7 @@
 // Gate the opt-in POSIX runtime images through the production RBT loader.
 // dotnet fsi --exec Posix.fsx /absolute/loader.so /absolute/OUT MEMCPY_SLOT_HEX normal|unbound|native|denied full|libc
+// dotnet fsi --exec Posix.fsx /absolute/loader.so /absolute/OUT PREFLIGHT_PLAN APP.so apps
+// run.sh validates APP.so and writes its plan, which carries the selected ENTRY.
 #load "LoaderHost.fsx"
 
 open System
@@ -39,13 +41,17 @@ type BindRoot = delegate of nativeint * nativeint * nativeint * nativeint * nati
 extern int mincore(nativeint address, unativeint length, byte[] residency)
 
 let args = fsi.CommandLineArgs
-need (args.Length = 6) "usage: Posix.fsx LOADER OUT MEMCPY_SLOT_HEX normal|unbound|native|denied full|libc"
-let memcpySlot = Convert.ToUInt64(args[3], 16)
-let mode = args[4]
-need (List.contains mode [ "normal"; "unbound"; "native"; "denied" ]) $"unknown mode: {mode}"
+need (args.Length = 6)
+    "usage: Posix.fsx LOADER OUT (MEMCPY_SLOT_HEX normal|unbound|native|denied full|libc) | (PREFLIGHT_PLAN APP.so apps)"
 let profile = args[5]
-need (profile = "full" || profile = "libc") $"unknown profile: {profile}"
+need (List.contains profile [ "full"; "libc"; "apps" ]) $"unknown profile: {profile}"
 let full = (profile = "full")
+let apps = (profile = "apps")
+let memcpySlot = if apps then 0UL else Convert.ToUInt64(args[3], 16)
+
+/// The apps profile runs one application per process; its mode is that file name.
+let mode = args[4]
+need (apps || List.contains mode [ "normal"; "unbound"; "native"; "denied" ]) $"unknown mode: {mode}"
 
 let page = 4096L
 let EPERM = 1
@@ -58,7 +64,8 @@ let EglBadParameter = 0x300c
 let EglOpenGlEsApi = 0x30a0
 
 // Catalog and export contract. The loader performs unversioned lookup, so the
-// version and ordinal columns are not something this gate can claim to enforce.
+// version and ordinal columns are not something this driver can claim to enforce;
+// run.sh matches application import versions statically.
 let rootSoname = "librbt_posix.so.1"
 let libcSoname = "libc.musl-x86_64.so.1"
 let eglSoname = "libEGL.so.1"
@@ -69,7 +76,7 @@ let matrixSoname = "matrix.so"
 type Export = { Soname: string; Public: string; Implementation: string }
 
 let permittedSonames =
-    if full then [ libcSoname; eglSoname; glesSoname; vulkanSoname ] else [ libcSoname ]
+    if profile = "libc" then [ libcSoname ] else [ libcSoname; eglSoname; glesSoname; vulkanSoname ]
 
 let exports =
     File.ReadAllLines(Path.Combine(elfDirectory, "exports.tsv"))
@@ -84,7 +91,7 @@ let exports =
 let facadeSonames =
     permittedSonames
     |> List.filter (fun soname ->
-        soname <> vulkanSoname || exports |> Array.exists (fun export -> export.Soname = soname))
+        apps || soname <> vulkanSoname || exports |> Array.exists (fun export -> export.Soname = soname))
 
 let publicNames soname =
     exports |> Seq.filter (fun export -> export.Soname = soname) |> Seq.map _.Public |> Set.ofSeq
@@ -105,7 +112,7 @@ let publicCall<'T when 'T :> Delegate> soname handle name =
 let imageBase soname = (images |> Array.find (fun image -> image.Name = soname)).Base
 
 // Load root first; it stays held until every client has stopped.
-configure rootSoname (rootSoname :: facadeSonames @ [ matrixSoname ]) true
+configure rootSoname (rootSoname :: facadeSonames @ [ (if apps then mode else matrixSoname) ]) true
 initialize ()
 let root = openModule rootSoname
 let rootBase = imageBase rootSoname
@@ -268,6 +275,13 @@ let checkCompare () =
     need (compareBytes.Invoke(left, right, 2L) > 0) "memcmp is not unsigned"
     need (compareBytes.Invoke(right, left, 2L) < 0) "memcmp is not antisymmetric"
 
+/// The public name is facade code; its implementation is canonical root code.
+let checkExport handle (export: Export) =
+    requireCodeIn export.Soname export.Public (symbol handle export.Public)
+    let implementation = symbol root export.Implementation
+    requireCodeIn rootSoname export.Implementation implementation
+    equal $"{export.Soname}: {export.Implementation}" implementation (symbol handle export.Implementation)
+
 let checkExports facades =
     let everyPublicName = exports |> Seq.map _.Public |> Set.ofSeq
     for soname, handle in facades do
@@ -275,11 +289,7 @@ let checkExports facades =
         let foreign = Set.difference everyPublicName (publicNames soname)
         foreign |> Set.iter (rejectSymbol handle soname)
         let declared = exports |> Array.filter (fun export -> export.Soname = soname)
-        for export in declared do
-            requireCodeIn soname export.Public (symbol handle export.Public)
-            let implementation = symbol root export.Implementation
-            requireCodeIn rootSoname export.Implementation implementation
-            equal $"{soname}: {export.Implementation}" implementation (symbol handle export.Implementation)
+        declared |> Array.iter (checkExport handle)
         printfn "%s: checked %d exports, rejected %d foreign names" soname declared.Length foreign.Count
 
 let checkRepeatOpens modules =
@@ -294,14 +304,10 @@ let checkRepeatOpens modules =
         closeModule soname again
     expectLoaded "repeat opens closed" loaded
 
-let checkMatrix libc matrix =
-    let slot = nativeint (imageBase matrixSoname + memcpySlot)
-    let target = Marshal.ReadIntPtr slot
-    printfn "slot %s memcpy: 0x%x -> 0x%x" matrixSoname slot target
-    equal "matrix memcpy relocation" (publicSymbol libcSoname libc "memcpy") target
+let checkTransforms soname handle =
     let run name (input: float32[]) =
-        let address = symbol matrix name
-        requireCodeIn matrixSoname name address
+        let address = symbol handle name
+        requireCodeIn soname name address
         Marshal.Copy(input, 0, scratch, 16)
         (native<MatrixOperation> address).Invoke scratch
         let output = Array.zeroCreate<float32> 16
@@ -311,6 +317,13 @@ let checkMatrix libc matrix =
         (run "mat4_identity" (Array.create 16 7f))
     equal "mat4_transpose" (Array.init 16 (fun i -> float32 (i % 4 * 4 + i / 4)))
         (run "mat4_transpose" (Array.init 16 float32))
+
+let checkMatrix libc matrix =
+    let slot = nativeint (imageBase matrixSoname + memcpySlot)
+    let target = Marshal.ReadIntPtr slot
+    printfn "slot %s memcpy: 0x%x -> 0x%x" matrixSoname slot target
+    equal "matrix memcpy relocation" (publicSymbol libcSoname libc "memcpy") target
+    checkTransforms matrixSoname matrix
 
 /// A dedicated, joined thread: a waited pool task could run inline on this one.
 let onWorker action =
@@ -489,12 +502,83 @@ let runNormal () =
     equal "resident pages after setup" 0L (measureHeap "setup" heap)
     runClients heap false (fun () -> equal "unmap heap" 0 (munmap(heap, unativeint heapBytes)))
 
+let freeNativeHeap (heap: nativeint) () =
+    equal "alloc/free calls before teardown" (1, 0) (allocCalls, freeCalls)
+    equal "free native heap" 0L (freePages.Invoke(int64 heap, heapPages))
+
 let runNative () =
     checkCompare ()
     let heap = launchNative ()
-    runClients heap true (fun () ->
-        equal "alloc/free calls before teardown" (1, 0) (allocCalls, freeCalls)
-        equal "free native heap" 0L (freePages.Invoke(int64 heap, heapPages)))
+    runClients heap true (freeNativeHeap heap)
+
+/// Plan rows from run.sh: `function NAME` for functions the application defines, the
+/// selected entry first; then slot offset, relocation kind, public name per import.
+let readPlan () =
+    let functions, imports =
+        File.ReadAllLines(args[3])
+        |> Array.map (fun line -> line.Split '\t')
+        |> Array.partition (fun row -> row[0] = "function")
+    let readFunction (row: string[]) =
+        match row with
+        | [| _; name |] -> name
+        | _ -> failwith $"{mode}: invalid function row"
+    let readImport (row: string[]) =
+        match row with
+        | [| offset; kind; name |] ->
+            match exports |> Array.filter (fun export -> export.Public = name) with
+            | [| owner |] -> Convert.ToUInt64(offset, 16), kind, owner
+            | owners -> failwith $"{mode}: import {name} has {owners.Length} public owners, expected 1"
+        | _ -> failwith $"{mode}: invalid import row"
+    Array.map readFunction functions, Array.map readImport imports
+
+let checkImport app facade offset (export: Export) =
+    let image = images |> Array.find (fun image -> image.Name = mode)
+    let slot = image.Base + offset
+    need (image.Segments |> Array.exists (fun s -> s.Write && s.State = Writable && s.Contains(slot, 8UL)))
+        $"{mode}: {export.Public} slot 0x{offset:x} is outside writable data"
+    let target = Marshal.ReadIntPtr(nativeint slot)
+    equal $"{mode}: {export.Public} slot" (publicSymbol export.Soname facade export.Public) target
+    equal $"{mode}: {export.Public} lookup" target (symbol app export.Public)
+    checkExport facade export
+
+/// Link and relocate one application; its entry is resolved but never called.
+let runApp () =
+    let functions, imports = readPlan ()
+    need (functions.Length > 0 && imports.Length > 0) $"{mode}: incomplete preflight plan"
+    let owners = imports |> Seq.map (fun (_, _, export) -> export.Soname) |> Seq.distinct |> List.ofSeq
+    let loaded = rootSoname :: mode :: owners
+
+    let heap = launchNative ()
+    let app = openModule mode
+    expectLoaded "application opened" loaded
+    let facades = owners |> List.map (fun soname -> soname, openModule soname)
+    equal "slots used after facade opens" loaded.Length slotPlans.Count
+
+    let handles = Map.ofList facades
+    for offset, _, export in imports do
+        checkImport app (Map.find export.Soname handles) offset export
+    for name in functions do
+        requireCodeIn mode name (symbol app name)
+    if Array.contains "mat4_identity" functions && Array.contains "mat4_transpose" functions then
+        checkTransforms mode app
+        printfn "%s: mat4_identity and mat4_transpose correct" mode
+    expectLoaded "application checked" loaded
+
+    let kinds =
+        imports
+        |> Array.countBy (fun (_, kind, _) -> kind)
+        |> Array.map (fun (kind, count) -> $"{kind} {count}")
+        |> String.concat ", "
+    printfn "%s: checked %d import slots, %d bytes (%s), owners %s" mode imports.Length
+        (imports.Length * IntPtr.Size) kinds (String.concat " " owners)
+    printfn "%s: guest claims 0 (entry %s resolved, not called; no PAL or graphics calls)" mode (Array.head functions)
+
+    for soname, handle in List.rev facades do
+        closeModule soname handle
+    expectLoaded "explicit facades closed" loaded
+    closeModule mode app
+    expectLoaded "application closed" [ rootSoname ]
+    teardown (freeNativeHeap heap)
 
 /// A failed launch is terminal: even a correct table is refused afterwards.
 let runDenied () =
@@ -511,6 +595,7 @@ let runDenied () =
 
 let passed, run =
     match mode with
+    | _ when apps -> "application imports", runApp
     | "normal" -> "runtime images", runNormal
     | "native" -> "runtime images", runNative
     | "denied" -> "unsafe TLS launch denied, startup poisoned", runDenied

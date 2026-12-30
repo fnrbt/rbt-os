@@ -5,6 +5,9 @@
 ///
 /// Prerequisite: the PAL backend is built WITHOUT RBT_PAL_USE_LIBC_ERRNO. Its
 /// errno callback must return the TLS slot itself, not recurse into libc.
+///
+/// Builds: RBT_PACKAGE + RBT_GUEST = guest launcher; RBT_PACKAGE + RBT_SCOPE =
+/// test-only package binder; neither = host activation over a supplied rbt_dl.
 module DynamicRoot
 
 type CompilerIntrinsicAttribute(name: string) =
@@ -107,10 +110,66 @@ let activate (ctx: int64) (rootHandle: int64) (backend: int64)
         elif callRaw0 seal <> 0L then -1L
         else 0L
 
-#if RBT_GUEST
+#if RBT_PACKAGE
 
 [<CompilerIntrinsic("sysv:rbt_musl_dl_ctx")>]
 let loaderContext () : int64 = failwith "intrinsic"
+
+[<CompilerIntrinsic("sysv:rbt_musl_get_host_syms")>]
+let hostSymbols (outCount: int64) : int64 = failwith "intrinsic"
+
+[<CompilerIntrinsic("sysv:rbt_musl_dl_set_shared_libc")>]
+let setSharedLibc (enabled: int64) : unit = failwith "intrinsic"
+
+[<CompilerIntrinsic("sysv:rbt_posix_init")>]
+let posixInit (ctxStorage: int64) (config: int64) : int = failwith "intrinsic"
+
+[<CompilerIntrinsic("sysv:rbt_posix_mount_pal_pkg")>]
+let mountPackage (ctxStorage: int64) (dir: int64) (package: int64) : int = failwith "intrinsic"
+
+[<CompilerIntrinsic("sysv:rbt_musl_dl_bind")>]
+let bindLoader (ctxStorage: int64) (backend: int64) (mem: int64) (dir: int64) : int =
+    failwith "intrinsic"
+
+/// Binds a fresh loader to one sealed package, with no fallback search and no
+/// ambient host symbols. Returns the loader context, or 0 on failure. Failure
+/// is terminal: nothing is unwound, and the caller must not retry.
+///
+/// ctxStorage: fresh, suitably sized and aligned rbt_posix_ctx_t storage.
+/// package: initialized, immutable, registered rbt_pal_pkg_adapter_t.
+/// Both, and backend, must stay valid until process exit. scratch is one
+/// writable page for this call only: mount and bind must copy the directory.
+let preparePackage (ctxStorage: int64) (package: int64)
+                   (backend: int64) (scratch: int64) : int64 =
+    if ctxStorage <= 0L || package <= 0L || backend <= 0L || scratch <= 0L then
+        0L
+    elif loaderContext () <> 0L then
+        0L
+    else
+        ptrWrite64 scratch 0L
+        let symbols = hostSymbols scratch
+        if symbols <> 0L || ptrRead64 scratch <> 0L then 0L
+        elif posixInit ctxStorage 0L <> 0 then 0L // 0: default config
+        elif mountPackage ctxStorage (Names.packageDir scratch) package <> 0 then 0L
+        // mem 0: the PAL slot policy. A custom dir disables fallback search.
+        elif bindLoader ctxStorage backend 0L (Names.packageDir scratch) <> 0 then 0L
+        else
+            setSharedLibc 1L
+            loaderContext ()
+
+#endif
+
+#if RBT_SCOPE
+
+/// Test-only: validates package file policy; opens and runs no library.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint = "rbt_posix_prepare_package")>]
+let preparePackageEntry (ctxStorage: int64) (package: int64)
+                        (backend: int64) (scratch: int64) : int64 =
+    preparePackage ctxStorage package backend scratch
+
+#endif
+
+#if RBT_GUEST
 
 [<CompilerIntrinsic("sysv:rbt_pal_default_backend")>]
 let defaultBackend () : int64 = failwith "intrinsic"
@@ -121,14 +180,8 @@ let palAllocPages (hint: int64) (pages: int64) (prot: int64) : int64 = failwith 
 [<CompilerIntrinsic("sysv:rbt_pal_free_pages")>]
 let palFreePages (address: int64) (pages: int64) : int = failwith "intrinsic"
 
-[<CompilerIntrinsic("sysv:rbt_musl_get_host_syms")>]
-let hostSymbols (outCount: int64) : int64 = failwith "intrinsic"
-
-[<CompilerIntrinsic("sysv:rbt_musl_dl_set_shared_libc")>]
-let setSharedLibc (enabled: int64) : unit = failwith "intrinsic"
-
 [<CompilerIntrinsic("sysv:rbt_musl_dlopen")>]
-let openLibrary (path: int64) (flags: int64) : int64 = failwith "intrinsic"
+let openLibrary (name: int64) (flags: int64) : int64 = failwith "intrinsic"
 
 [<NativeCallable>]
 let allocPages (hint: int64) (pages: int64) (prot: int64) : int64 =
@@ -138,33 +191,27 @@ let allocPages (hint: int64) (pages: int64) (prot: int64) : int64 =
 let freePages (address: int64) (pages: int64) : int64 =
     int64 (palFreePages address pages)
 
-/// Opens the one trusted package, with no ambient host symbols. 0 on failure.
-let openRoot (scratch: int64) : int64 =
-    ptrWrite64 scratch 0L
-    let symbols = hostSymbols scratch
-    if symbols <> 0L || ptrRead64 scratch <> 0L then
-        0L
-    else
-        setSharedLibc 1L
-        openLibrary (Names.rootPath scratch) 2L // RTLD_NOW
-
-/// Call after crt0 has bound the loader and PAL TLS. 0 success, -1 failure.
+/// Call once from crt0, after it has set up PAL TLS but not the loader, and
+/// before any app code. Both pointers follow the preparePackage contract.
+/// 0 success, -1 failure.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint = "rbt_posix_dynamic_start")>]
-let dynamicStart () : int64 =
+let dynamicStart (posixStorage: int64) (package: int64) : int64 =
     if claim () <> 0L then
         -1L
     else
-        let ctx = loaderContext ()
         let backend = defaultBackend ()
-        if ctx <= 0L || backend <= 0L then
+        if posixStorage <= 0L || package <= 0L || backend <= 0L then
             -1L
         else
             let scratch = palAllocPages 0L 1L 2L
             if scratch <= 0L || (scratch &&& 4095L) <> 0L then
                 -1L
             else
+                let ctx = preparePackage posixStorage package backend scratch
                 // Never dlclosed: a failed start is terminal for the process.
-                let root = openRoot scratch
+                let root =
+                    if ctx <= 0L then 0L
+                    else openLibrary (Names.rootName scratch) 2L // RTLD_NOW
                 let result =
                     if root <= 0L then
                         -1L
@@ -180,6 +227,9 @@ let dynamicStart () : int64 =
                     ptrWrite64 (rootState ()) root
                     0L
 
+#endif
+
+#if RBT_PACKAGE
 #else
 
 /// Host validation entry over a real rbt_dl. 0 success, -1 failure.
