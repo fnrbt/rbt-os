@@ -1378,6 +1378,56 @@ let acceleratedLife () =
     check (rings.[wake].Count = 0) "the desktop was told of an accelerated window"
 acceleratedLife ()
 
+// A dedicated launch is one-shot. Reopening gets a new window, even if the
+// next client uses the same surface, callback, buffer and GPU resource IDs.
+let acceleratedReopen () =
+    let mutable old = 0L
+    for launch in 1 .. 3 do
+        let a = ready ()
+        let g = a.Link.G
+        let before = RawSurface.clients.Count
+        let frame = request 140u WaylandWire.WL_SURFACE_OP_FRAME [ u32 220u ]
+        let attach = request 140u WaylandWire.WL_SURFACE_OP_ATTACH [ u32 210u; u32 0u; u32 0u ]
+        events g |> ignore
+        for turn in 1 .. 2 do
+            say a.Link 2000u wayland (wire [ attach; frame ])
+            settle a
+            check ((events g).Count = 0 && a.Gpu.Requests.Count = turn)
+                  "a pending redraw released or presented before commit"
+            say a.Link 2000u wayland (wire [ commit 140u ])
+            settle a
+            let replies = events g |> Seq.map (fun (port,id,op,args) ->
+                check (port = 2000u) "redraw reached another stream"
+                id, op, (if id = 1u then argument args 0 else 0)) |> List.ofSeq
+            check (replies = [ 210u, WaylandWire.WL_BUFFER_EV_RELEASE, 0
+                               220u, WaylandWire.WL_CALLBACK_EV_DONE, 0
+                               1u, WaylandWire.WL_DISPLAY_EV_DELETE_ID, 220 ])
+                  "a committed redraw did not release and complete exactly once"
+            check (RawSurface.clients.Count = before + 1 && RawSurface.clients.[before].Shown.Count = turn &&
+                   gpuImages.Count = 0) "a reattached image was lost or retained"
+        let client = RawSurface.clients.[before]
+        let current = (imageView a).ImageId
+        if launch > 1 then
+            check (current <> old) "reopen reused a retired window ticket"
+            hvWaylandBridgePushInput old key
+            hvWaylandBridgePushInput old closeWord
+            cycle a
+            check ((events g).Count = 0 && stops g = 0) "a retired window affected its successor"
+        client.Input.Enqueue(motion ||| (320 <<< 12) ||| 200)
+        cycle a
+        let input = events g
+        check (saw input 7u WaylandWire.WL_POINTER_EV_ENTER && saw input 7u WaylandWire.WL_POINTER_EV_MOTION)
+              "reopened window did not receive fresh input"
+        say a.Link 2000u wayland (wire [ attach; frame ])
+        settle a
+        client.Input.Enqueue closeWord
+        cycle a
+        check (client.Shown.Count = 2 && a.Gpu.Requests.Count = 3 && (events g).Count = 0)
+              "closing mid-redraw presented or completed an uncommitted frame"
+        endedOnce a "close with pending callback"
+        old <- current
+acceleratedReopen ()
+
 // Each bad answer to a presentation ends the launch, whether or not a window is
 // open. Its image, if any, is released and never shown.
 let acceleratedReplies () =

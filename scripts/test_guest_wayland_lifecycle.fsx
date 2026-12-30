@@ -95,19 +95,22 @@ type ServerLog =
       Cancelled: uint32[]
       Fault: string option }
 
-// The first frame gets an enter and a click, the second only a click elsewhere.
-let interact (server: WaylandServer) (surface: uint32) (index: int) =
+// Enter each new mapping, not each new image. A client can recycle surface IDs.
+let interact (server: WaylandServer) (frame: CommittedFrame) (previous: ResizeArray<CommittedFrame>) =
     let pointer = (server.Objects |> Array.find (fun o -> o.InUse && o.Kind = ObjPointer)).Id
     let click x y serial time =
         [ encodePointerMotion pointer time (toWlFixed x) (toWlFixed y)
           encodePointerButton pointer serial (time + 1u) 272u 1u
           encodePointerButton pointer (serial + 1u) (time + 2u) 272u 0u
           encodePointerFrame pointer ]
+    let index = previous.Count
+    let serial = 1000u + 3u * uint32 index
+    let time = 2000u + 1000u * uint32 index
     let events =
-        match index with
-        | 0 -> encodePointerEnter pointer 1000u surface (toWlFixed 2) (toWlFixed 1) :: click 3 2 1001u 2000u
-        | 1 -> click 1 3 1003u 3000u
-        | _ -> []
+        if index = 0 || previous.[index - 1].Generation <> frame.Generation then
+            encodePointerEnter pointer serial frame.SurfaceId (toWlFixed 2) (toWlFixed 1)
+            :: click 3 2 (serial + 1u) time
+        else click 1 3 serial time
     for event in events do
         if not (server.TrySendEvent event) then failwith "input was not queued"
 
@@ -133,7 +136,7 @@ let serve (listener: Socket) (token: CancellationToken) (stop: CancellationToken
         while count > 0 do
             let fed = feedRwl1Bytes session chunk 0 count
             for frame in drainCommittedFrames session.Protocol do
-                interact session.Protocol frame.SurfaceId delivered.Count
+                interact session.Protocol frame delivered
                 delivered.Add frame
             let outgoing = drainOutFrames session
             for event in outgoing do
@@ -188,9 +191,8 @@ let decode (proxy: nativeint) (opcode: uint32) (args: nativeint) : ClientEvent =
     | "wl_pointer", 5u -> PointerFrame
     | iface, _ -> Other(iface, opcode)
 
-// Returns the mapped surface's ID and every object given up without a done
-// event, one entry per use of an ID.
-let runClient (t: Checks) (display: nativeint) (shmPath: string) : uint32 * uint32 list =
+// Record one ID per mapping and one per object given up without a done event.
+let runClient (t: Checks) (display: nativeint) (shmPath: string) =
     let events = ResizeArray<ClientEvent>()
     let retired = ResizeArray<uint32>()
     let dispatcher =
@@ -273,9 +275,9 @@ let runClient (t: Checks) (display: nativeint) (shmPath: string) : uint32 * uint
         request target WL_SURFACE_OP_ATTACH [ buffer; 0n; 0n ]
         request target WL_SURFACE_OP_DAMAGE [ 0n; 0n; 4n; 4n ]
     // Commits with a frame callback; returns its ID and everything that followed.
-    let commit () =
-        let callback = requestFrame surface
-        request surface WL_SURFACE_OP_COMMIT []
+    let commit target =
+        let callback = requestFrame target
+        request target WL_SURFACE_OP_COMMIT []
         let seen = settle ()
         let id = idOf callback
         Native.wl_proxy_destroy callback
@@ -290,19 +292,19 @@ let runClient (t: Checks) (display: nativeint) (shmPath: string) : uint32 * uint
 
     // First content: one release, one done, and only then the input for this surface.
     stage surface
-    let first, mapped = commit ()
+    let first, mapped = commit surface
     let completion, input = split mapped
     t.Equal("first commit releases and completes once", [ Released(idOf buffer); Done first ], completion)
     t.Equal("input reaches the mapped surface",
             Enter(1000u, idOf surface, 2 * 256, 1 * 256) :: click 3 2 1001u 2000u, input)
 
-    let idle, seen = commit ()
+    let idle, seen = commit surface
     t.Equal("frame-only commit completes without a second release", [ Done idle ], seen)
 
     // The buffer is released, so it may be repainted and attached again.
     paint (pattern 101)
     stage surface
-    let second, updated = commit ()
+    let second, updated = commit surface
     let completion, input = split updated
     t.Equal("same buffer releases and completes once more", [ Released(idOf buffer); Done second ], completion)
     t.Equal("updated surface gets a click at new coordinates without a new enter", click 1 3 1003u 3000u, input)
@@ -330,9 +332,33 @@ let runClient (t: Checks) (display: nativeint) (shmPath: string) : uint32 * uint
     t.Equal(sprintf "callback IDs are recycled (%d distinct of %d)" distinct abandoned.Length,
             true, distinct <= perCycle + 3)
 
-    let surfaceId = idOf surface
+    // Close a *mapped* surface mid-redraw. Keep the callback proxies alive
+    // through the next commit so a stray done would reach the dispatcher.
+    // Reuse the released buffer without a roundtrip between close and reopen.
+    let mutable current = surface
+    let mappings = Array.zeroCreate<uint32> 4
+    mappings.[0] <- idOf current
+    for cycle in 1 .. mappings.Length - 1 do
+        stage current
+        let pending = [ requestFrame current; requestFrame current ]
+        retired.AddRange(List.map idOf pending)
+        retire current WL_SURFACE_OP_DESTROY
+        current <- createSurface ()
+        mappings.[cycle] <- idOf current
+        paint (pattern (101 + cycle))
+        stage current
+        let callback, seen = commit current
+        let completion, input = split seen
+        t.Equal(sprintf "reopen %d completes only the new redraw" cycle,
+                [ Released(idOf buffer); Done callback ], completion)
+        let serial = 1003u + 3u * uint32 cycle
+        t.Equal(sprintf "reopen %d gets fresh pointer focus and a click" cycle,
+                Enter(serial, idOf current, 2 * 256, 1 * 256)
+                :: click 3 2 (serial + 1u) (3000u + 1000u * uint32 cycle), input)
+        for proxy in pending do Native.wl_proxy_destroy proxy
+
     retire buffer WL_BUFFER_OP_DESTROY
-    retire surface WL_SURFACE_OP_DESTROY
+    retire current WL_SURFACE_OP_DESTROY
     retire pointer WL_POINTER_OP_RELEASE
     retire seat WL_SEAT_OP_RELEASE
     t.Equal("teardown is silent", [], settle ())
@@ -341,7 +367,7 @@ let runClient (t: Checks) (display: nativeint) (shmPath: string) : uint32 * uint
     // libwayland held only the native thunk. It calls it only from a roundtrip, and
     // the caller makes none before disconnecting.
     GC.KeepAlive dispatcher
-    surfaceId, List.ofSeq retired
+    mappings, List.ofSeq retired
 
 // ============================================================================
 // Harness
@@ -354,14 +380,23 @@ let startShim (binary: string) (listen: string) (host: string) : Process =
         info.ArgumentList.Add argument
     Process.Start info
 
-let checkServer (t: Checks) (surface: uint32, retired: uint32 list) (server: ServerLog) =
+let checkServer (t: Checks) (mappings: uint32[], retired: uint32 list) (server: ServerLog) =
     t.Equal("server saw no error", None, server.Fault)
-    // Both snapshots come from the same memory; the first must survive the repaint.
-    let expected pixels = surface, 1L, (4, 4, 16), WL_SHM_FORMAT_ARGB8888, pixels
-    t.Equal("two independent snapshots of one mapping",
-            [| expected (pattern 1); expected (pattern 101) |],
+    // Every snapshot has the same backing file; later writes cannot change it.
+    let expected index seed =
+        mappings.[index], (4, 4, 16), WL_SHM_FORMAT_ARGB8888, pattern seed
+    t.Equal("repaints survive buffer reuse across fresh mappings",
+            [| expected 0 1; expected 0 101; expected 1 102; expected 2 103; expected 3 104 |],
             server.Delivered |> Array.map (fun f ->
-                f.SurfaceId, f.Generation, (f.Width, f.Height, f.Stride), f.Format, f.Pixels))
+                f.SurfaceId, (f.Width, f.Height, f.Stride), f.Format, f.Pixels))
+    // Only the first two images belong to one mapping. Object IDs, unlike
+    // mapping generations, may have been recycled by libwayland.
+    let generations = server.Delivered |> Array.map (fun f -> f.Generation)
+    t.Equal("only a repaint retains the original mapping", true,
+            match generations with
+            | [| 1L; 1L; a; b; c |] ->
+                a > 0L && b > 0L && c > 0L && (Array.distinct generations).Length = mappings.Length
+            | _ -> false)
     t.Equal("one delete_id per destroyed object", List.sort retired, List.sort (List.ofArray server.Cancelled))
 
 let run (t: Checks) (binary: string) =
