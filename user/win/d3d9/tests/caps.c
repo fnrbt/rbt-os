@@ -321,11 +321,12 @@ static void testVertexTextureShader(void)
 }
 
 // pixelCode with other sampler declarations. Its texld reads all of v0, which suits each type.
+// Both must accept dcl_cube, although ours does not report cube textures.
 static void testSamplerDeclarations(void)
 {
     enum { Info = 5, Sampler = 6 }; // the operands of dcl_2d s0
     static const struct { const char *name; DWORD info, sampler; HRESULT wanted; } cases[] = {
-        {"dcl_cube", 0x98000000, 0xa00f0800, D3DERR_NOTAVAILABLE},
+        {"dcl_cube", 0x98000000, 0xa00f0800, D3D_OK},
         {"dcl_volume", 0xa0000000, 0xa00f0800, D3DERR_NOTAVAILABLE},
         // Malformed dcl_2d
         {"lowest reserved bit", 0x90000001, 0xa00f0800, D3DERR_INVALIDCALL},
@@ -342,12 +343,46 @@ static void testSamplerDeclarations(void)
         fprintf(stderr, "caps.c: sampler declaration: %s\n", cases[i].name);
         code[Info] = cases[i].info;
         code[Sampler] = cases[i].sampler;
-        if (builtin) {
+        if (builtin || cases[i].wanted == D3D_OK) {
             OK(IDirect3DDevice9_CreatePixelShader(device, code, &pixel));
             CHECK(pixel);
             CHECK(IDirect3DPixelShader9_Release(pixel) == 0);
         } else {
             REFUSED(pixel, IDirect3DDevice9_CreatePixelShader(device, code, &pixel), cases[i].wanted);
+        }
+    }
+}
+
+// pixelCode with dcl_cube and the other ways to sample, which ours must refuse for cubes. This only
+// creates the shaders, so it does not show what Wine makes of them.
+static void testCubeInstructions(void)
+{
+    enum { Info = 5, Load = 7, Rest = 11, Gradients = 2 }; // dcl_2d's type, texld, and what follows it
+    static const DWORD gradients[Gradients] = {0xa0e40002, 0xa0e40003}; // c2, c3
+    static const struct { const char *name; DWORD instruction; size_t extra; } cases[] = {
+        {"texldp", 0x03010042, 0},
+        {"texldb", 0x03020042, 0},
+        {"texldl", 0x0300005f, 0},
+        {"texldd", 0x0500005d, Gradients}
+    };
+    CHECK(pixelCode[Info] == 0x90000000 && pixelCode[Load] == 0x03000042 && pixelCode[Rest] == 0x04000004);
+    for (size_t i = 0; i < COUNT(cases); ++i) {
+        const size_t extra = cases[i].extra;
+        IDirect3DPixelShader9 *pixel = NULL;
+        DWORD code[COUNT(pixelCode) + Gradients] = {0};
+        fprintf(stderr, "caps.c: cube instruction: %s\n", cases[i].name);
+        // The gradients go between texld's operands and the next instruction.
+        memcpy(code, pixelCode, Rest * sizeof *code);
+        memcpy(code + Rest, gradients, extra * sizeof *code);
+        memcpy(code + Rest + extra, pixelCode + Rest, sizeof pixelCode - Rest * sizeof *code);
+        code[Info] = 0x98000000; // dcl_cube
+        code[Load] = cases[i].instruction;
+        if (builtin) {
+            OK(IDirect3DDevice9_CreatePixelShader(device, code, &pixel));
+            CHECK(pixel);
+            CHECK(IDirect3DPixelShader9_Release(pixel) == 0);
+        } else {
+            REFUSED(pixel, IDirect3DDevice9_CreatePixelShader(device, code, &pixel), D3DERR_NOTAVAILABLE);
         }
     }
 }
@@ -540,6 +575,7 @@ int main(void)
     testShaderModel2();
     testVertexTextureShader();
     testSamplerDeclarations();
+    testCubeInstructions();
     if (!builtin) testUnsupportedObjects();
     testDrawing();
 

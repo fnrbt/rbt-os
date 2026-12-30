@@ -346,6 +346,37 @@ let testLimits () =
     finally closeAll lanes
     printfn "PASS: 16 MiB frames are accepted; larger, truncated and over-long command frames are refused"
 
+/// Cube uploads and the worker's own quota. The oversized cube is only described: the
+/// provider refuses it while planning, before any backend call, so it needs no data.
+let testCubeLimits () =
+    let cap, lanes = noGpu (), newLanes ()
+    let create side =
+        Cmd.CreateTexture(
+            image,
+            { Width = side; Height = side; DepthOrArrayLayers = 6u; MipLevelCount = 1u
+              Dimension = TextureDimension.Cube; Format = BGRA8Unorm
+              Usage = TextureUsage.TextureBinding ||| TextureUsage.CopyDst; Label = "" })
+    // Two rows of 8 bytes, from offset 1 and 9 bytes apart, end at byte 18.
+    let face = Array.init 18 byte
+    let write layer grant = Cmd.WriteTextureLayer(image, layer, grant, 1UL, 9u, 0u, 0u, 2u, 2u)
+    try
+        let upload = [| yield create 2u; for layer in 0 .. 5 do yield write (uint32 layer) layer |]
+        send cap lanes 1u 1u (frame upload (Array.replicate 6 face) 0UL) |> succeeds "cube upload"
+
+        send cap lanes 2u 1u (frame [| create 2u; write 0u 0; write 1u 0 |] [| face |] 0UL)
+        |> fails "repeated cube grant" "Invalid or out of order grant index" cap lanes 2u 2u
+
+        let bytes = 4096UL * 4096UL * 6UL * 4UL
+        ensure "Cube is not 384 MiB against a 256 MiB quota"
+            (bytes = 402653184UL && GpuWorker.MaxLiveBytes = 268435456UL)
+        send cap lanes 3u 1u (frame [| create 4096u |] [||] 0UL)
+        |> fails "cube over quota" "Resource memory limit exceeded" cap lanes 3u 2u
+
+        // The first lane still has its session and its cube.
+        send cap lanes 1u 2u (frame [| write 5u 0 |] [| face |] 0UL) |> succeeds "cube lane survives"
+    finally closeAll lanes
+    printfn "PASS: cube faces upload; a repeated grant or a cube over the worker's quota ends only its own lane"
+
 let testCapability () =
     let cap, lanes = noGpu (), newLanes ()
     try
@@ -735,6 +766,7 @@ let testStartup () =
 testDrawAndIsolation ()
 testRecycling ()
 testLimits ()
+testCubeLimits ()
 testCapability ()
 testContexts ()
 testAccelerated ()

@@ -62,6 +62,19 @@ let transfer write id width height (data: byte[]) =
         else virgl_renderer_transfer_read_iov(id, 1, 0, stride, data.Length, box, 0L, iov, 1) |> check "readback"
     finally pin.Free()
 
+/// Upload a cube's six packed faces. A cube is never read back.
+let uploadCube id side (data: byte[]) =
+    let stride = side * 4
+    let layerStride = side * stride
+    if int64 data.Length <> 6L * int64 layerStride then failwith "Invalid cube upload length"
+    let pin = GCHandle.Alloc(data, GCHandleType.Pinned)
+    try
+        let iov = [| pin.AddrOfPinnedObject(); nativeint data.Length |]
+        for face in 0 .. 5 do
+            let box = [| 0; 0; face; side; side; 1 |]
+            virgl_renderer_transfer_write_iov(id, 1, 0, stride, layerStride, box, int64 face * int64 layerStride, iov, 1) |> check "cube upload"
+    finally pin.Free()
+
 /// The driver's side of Gpu/1 image mode: planning, stream rewriting and persistent
 /// textures by the OS seam, then virglrenderer. A ticket is the retained image's
 /// device ID, which the caller must unref. EGL contexts are thread-affine, so this
@@ -107,16 +120,24 @@ let createTransport (reportRenderer: string -> unit) =
                 let id = deviceIds.[i]
                 if known.[i] = 0 then
                     // As in the driver, the compositor can sample an exported image.
-                    let bind = if i = imageIndex then r.Bind ||| RENDER_BIND_SAMPLER_VIEW else r.Bind
-                    let args = [| id; r.Target; renderVirglFormat r.Format; bind; r.Width; r.Height; 1; 1; 0; 0; 0 |]
+                    // It also clears a new persistent cube's faces as render targets.
+                    let cube = r.Target = RENDER_TARGET_CUBE
+                    let bind =
+                        if i = imageIndex then r.Bind ||| RENDER_BIND_SAMPLER_VIEW
+                        elif cube && fresh.[i] then r.Bind ||| RENDER_BIND_RENDER_TARGET
+                        else r.Bind
+                    let layers = if cube then 6 else 1
+                    let args = [| id; r.Target; renderVirglFormat r.Format; bind; r.Width; r.Height; 1; layers; 0; 0; 0 |]
                     virgl_renderer_resource_create(args, 0n, 0) |> check "create resource"
                     temporary.Add id
                 virgl_renderer_ctx_attach_resource(1, id)
-                if uploads.[i].Length > 0 then transfer true id r.Width r.Height uploads.[i]
+                if uploads.[i].Length > 0 then
+                    if r.Target = RENDER_TARGET_CUBE then uploadCube id r.Width uploads.[i]
+                    else transfer true id r.Width r.Height uploads.[i]
             // The driver zeroes every new texture that outlives its submission.
             for i in 0 .. count - 1 do
                 if fresh.[i] || i = imageIndex then
-                    let clear = renderInitialClear deviceIds.[i] resources.[i].Format
+                    let clear = renderInitialResourceClear deviceIds.[i] resources.[i]
                     virgl_renderer_submit_cmd(clear, 1, clear.Length) |> check "initial clear"
             virgl_renderer_submit_cmd(commands, 1, commands.Length) |> check "submit"
             reportRenderer (Marshal.PtrToStringAnsi(glGetString 0x1F01u))

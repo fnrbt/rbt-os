@@ -117,8 +117,7 @@ static const struct Refused refusedPixel[] = {
     {"no dcl t0", D3DERR_INVALIDCALL, {{1, 0x0200001f, REMOVE}}},
     {"no dcl v0", D3DERR_INVALIDCALL, {{4, 0x0200001f, REMOVE}}},
     {"no dcl_2d s0", D3DERR_INVALIDCALL, {{7, 0x0200001f, REMOVE}}},
-    // Legal: dcl t0.xyz, dcl_cube s0
-    {"dcl_cube s0", D3DERR_NOTAVAILABLE, {{3, 0xb0030000, 0xb0070000}, {8, 0x90000000, 0x98000000}}}
+    {"dcl_cube s0 with dcl t0.xy", D3DERR_INVALIDCALL, {{8, 0x90000000, 0x98000000}}}
 };
 
 static void edit(DWORD *code, size_t count, const struct Refused *refused)
@@ -176,6 +175,20 @@ static void testScalarSource(void)
     memcpy(code, valid, sizeof code);
     edit(code, COUNT(code), &identity);
     REFUSED(vertex, IDirect3DDevice9_CreateVertexShader(device, code, &vertex), identity.wanted);
+}
+
+// pixelCode with a cube sampler, which both must accept.
+static void testCubeSampler(void)
+{
+    IDirect3DPixelShader9 *pixel = NULL;
+    DWORD code[COUNT(pixelCode)];
+    memcpy(code, pixelCode, sizeof code);
+    CHECK(code[3] == 0xb0030000 && code[8] == 0x90000000);
+    code[3] = 0xb0070000; // dcl t0.xyz
+    code[8] = 0x98000000; // dcl_cube s0
+    OK(IDirect3DDevice9_CreatePixelShader(device, code, &pixel));
+    CHECK(pixel);
+    CHECK(IDirect3DPixelShader9_Release(pixel) == 0);
 }
 
 // GetFunction must report the size of the code, and copy all of it and no more.
@@ -460,6 +473,7 @@ static void testShaders(void)
     OK(IDirect3DDevice9_SetVertexShader(device, vertex));
     OK(IDirect3DDevice9_SetPixelShader(device, pixel));
     testScalarSource();
+    testCubeSampler();
     if (!builtin) testRefusedShaders(); // must leave the bound shaders alone
     checkBound(vertex, pixel);
 

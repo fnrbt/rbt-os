@@ -512,6 +512,158 @@ let testAlphaTest () =
         | Ok _ -> failwithf "malformed RD9A shader was accepted (%s)" name
     printfn "PASS: RD9A alpha tests match D3DCMPFUNC, keep texkill, depth and derivatives, and reject malformed prefixes"
 
+// --- D3D9 cube textures ---------------------------------------------------------
+
+/// ps_2_0 sampling a cube with a coordinate which has no w.
+let cubePixel2 =
+    tokens [ 0xFFFF0200u
+             0x0200001Fu; 0x80000000u; 0xB0070000u               // dcl t0.xyz
+             0x0200001Fu; 0x98000000u; 0xA00F0800u               // dcl_cube s0
+             0x03000042u; 0x800F0000u; 0xB0E40000u; 0xA0E40800u  // texld r0, t0, s0
+             0x02000001u; 0x800F0800u; 0x80E40000u               // mov oC0, r0
+             0x0000FFFFu ]
+
+/// ps_3_0 with a cube and a 2D texture in adjacent samplers, and swizzles on the cube.
+let cubePixel3 =
+    tokens [ 0xFFFF0300u
+             0x0200001Fu; 0x80000005u; 0x90070000u               // dcl_texcoord0 v0.xyz
+             0x0200001Fu; 0x80010005u; 0x90030001u               // dcl_texcoord1 v1.xy
+             0x0200001Fu; 0x98000000u; 0xA00F0800u               // dcl_cube s0
+             0x0200001Fu; 0x90000000u; 0xA00F0801u               // dcl_2d s1
+             0x03000042u; 0x800F0000u; 0x90520000u; 0xA01B0800u  // texld r0, v0.zxyy, s0.wzyx
+             0x03000042u; 0x800F0001u; 0x90E40001u; 0xA0E40801u  // texld r1, v1, s1
+             0x03000002u; 0x800F0000u; 0x80E40000u; 0x80E40001u  // add r0, r0, r1
+             0x02000001u; 0x800F0800u; 0x80E40000u               // mov oC0, r0
+             0x0000FFFFu ]
+
+let testCubeTextures () =
+    let decodeRaw blob = shaderFrame [ blob ] |> Rbt.Gpu.Render.Codec.decodeWithDxbc Dxbc.decode
+    let decodeStrict blob = shaderFrame [ blob ] |> Rbt.Gpu.Render.Codec.decode
+    let kernelOf commands =
+        match commands with
+        | [| Rbt.Gpu.Render.Protocol.Command.CreateShaderModule(_, { Source = IrKernel kernel }) |] -> kernel
+        | other -> failwithf "expected one IR shader module; got %A" other
+    /// Texture and sampler bindings of the 2D samples. These shaders have no control flow around them.
+    let flatSamples (kernel: Kernel) =
+        kernel.Body.Instrs
+        |> List.choose (function Instr.SampleTextureWithSampler(_, _, tb, sb, _) -> Some(tb, sb) | _ -> Option.None)
+        |> Set.ofList
+    let load name cubes flat blob =
+        let commands = decodeRaw blob |> ok
+        let kernel = kernelOf commands
+        let encoded = Gpu.IrBinary.encode kernel
+        equal (name + " worker") (worker blob |> Gpu.IrBinary.encode) encoded
+        let again = Rbt.Gpu.Render.Codec.encode commands |> ok |> Rbt.Gpu.Render.Codec.decode |> ok |> kernelOf
+        equal (name + " round trip") encoded (Gpu.IrBinary.encode again)
+        for stage, kernel in [ "decoded", kernel; "round trip", again ] do
+            let name = name + " " + stage
+            Validate.kernel kernel |> ok
+            equal (name + " cube samples") (Set.ofList cubes) (TextureOps.cubeSamples kernel)
+            equal (name + " 2D samples") (Set.ofList flat) (flatSamples kernel)
+            let tgsi: string = Gpu.Virgl.emitTgsi kernel |> ok
+            equal (name + " TGSI cube target") true (tgsi.Contains ", CUBE")
+        match decodeStrict blob with
+        | Error _ -> ()
+        | Ok _ -> failwithf "%s: strict decode accepted raw D3D9 bytecode" name
+        kernel
+    /// Input components making up the direction, and result components in the order they are used.
+    let lanesOf (kernel: Kernel) =
+        let instrs = kernel.Body.Instrs
+        let texel, direction =
+            instrs |> List.pick (function Instr.SampleCubeWithSampler(v, _, _, _, d) -> Some(v, d) | _ -> Option.None)
+        let ty, parts = instrs |> List.pick (function Instr.Compose(v, t, xs) when v = direction -> Some(t, xs) | _ -> Option.None)
+        equal "cube direction type" (Vec(F32, 3)) ty
+        let laneOf id = instrs |> List.pick (function Instr.Extract(v, _, _, i) when v = id -> Some i | _ -> Option.None)
+        let results = instrs |> List.choose (function Instr.Extract(_, _, source, i) when source = texel -> Some i | _ -> Option.None)
+        List.map laneOf parts, results
+
+    // Pixel s# is texture binding 8 + # and sampler binding 136 + #.
+    let cube0 = [ 8, 136 ]
+    equal "ps_2_0 cube lanes" ([ 0; 1; 2 ], [ 0; 1; 2; 3 ]) (load "ps_2_0 cube" cube0 [] cubePixel2 |> lanesOf)
+    equal "ps_3_0 cube lanes" ([ 2; 0; 1 ], [ 3; 2; 1; 0 ]) (load "ps_3_0 cube and 2D" cube0 [ 9, 137 ] cubePixel3 |> lanesOf)
+    for func, reference in [ 8u, 0u; 5u, 128u ] do
+        alphaTested func reference cubePixel2 |> load (sprintf "ps_2_0 cube, alpha %d" func) cube0 [] |> ignore
+        alphaTested func reference cubePixel3 |> load (sprintf "ps_3_0 cube, alpha %d" func) cube0 [ 9, 137 ] |> ignore
+        for tag in 0x30474F46u .. 0x01000000u .. 0x35474F46u do // "FOG0".."FOG5"
+            alphaTested func reference (Array.append (tokens [ tag ]) cubePixel2)
+            |> load (sprintf "ps_2_0 cube, fog %08x, alpha %d" tag func) cube0 [] |> ignore
+
+    // Everything below differs from an accepted shader only in what its name says.
+    let flat, cube = 0x90000000u, 0x98000000u
+    let dcl usage register = [ 0x0200001Fu; usage; register ]
+    let s0, s1, s15 = 0xA00F0800u, 0xA00F0801u, 0xA00F080Fu
+    let pixel3 declarations body =
+        tokens ([ 0xFFFF0300u ]
+                @ dcl 0x80000005u 0x900F0000u // dcl_texcoord0 v0
+                @ declarations
+                @ body
+                @ [ 0x02000001u; 0x800F0800u; 0x80E40000u; 0x0000FFFFu ]) // mov oC0, r0
+    let texld = [ 0x03000042u; 0x800F0000u; 0x90E40000u; 0xA0E40800u ] // texld r0, v0, s0
+    let texldS15 = [ 0x03000042u; 0x800F0000u; 0x90E40000u; 0xA0E4080Fu ]
+    pixel3 (dcl cube s15) texldS15 |> load "cube in s15" [ 23, 151 ] [] |> ignore
+    pixel3 (dcl cube s0 @ dcl flat s1) texld |> load "unused 2D sampler" cube0 [] |> ignore
+
+    let coordinate mask = // ps_2_0 texld from a partly declared t0
+        tokens ([ 0xFFFF0200u ]
+                @ dcl 0x80000000u (0xB0000000u ||| (mask <<< 16))
+                @ dcl cube s0
+                @ [ 0x03000042u; 0x800F0000u; 0xB0E40000u; 0xA0E40800u
+                    0x02000001u; 0x800F0800u; 0x80E40000u; 0x0000FFFFu ])
+    coordinate 7u |> load "xyz coordinate" cube0 [] |> ignore
+    let temporary mask = // mov r1.mask, v0; texld r0, r1, s0
+        pixel3 (dcl cube s0) [ 0x02000001u; 0x80000001u ||| (mask <<< 16); 0x90E40000u
+                               0x03000042u; 0x800F0000u; 0x80E40001u; 0xA0E40800u ]
+    temporary 7u |> load "xyz temporary" cube0 [] |> ignore
+
+    let controls =
+        [ "texldp", [ 0x03010042u; 0x800F0000u; 0x90E40000u; 0xA0E40800u ]
+          "texldb", [ 0x03020042u; 0x800F0000u; 0x90E40000u; 0xA0E40800u ]
+          "texldd", [ 0x0500005Du; 0x800F0000u; 0x90E40000u; 0xA0E40800u; 0x90E40000u; 0x90E40000u ]
+          "texldl", [ 0x0300005Fu; 0x800F0000u; 0x90E40000u; 0xA0E40800u ] ]
+    let vertex dimension =
+        tokens ([ 0xFFFE0300u ]
+                @ dcl 0x80000000u 0x900F0000u                          // dcl_position0 v0
+                @ dcl dimension s0
+                @ dcl 0x80000000u 0xE00F0000u                          // dcl_position0 o0
+                @ [ 0x0300005Fu; 0x800F0000u; 0x90E40000u; 0xA0E40800u // texldl r0, v0, s0
+                    0x02000001u; 0xE00F0000u; 0x80E40000u              // mov o0, r0
+                    0x0000FFFFu ])
+    // The 2D forms are fine, so only the cube is at fault.
+    for _, body in controls do worker (pixel3 (dcl flat s0) body) |> ignore
+    worker (vertex flat) |> ignore
+
+    let dimension = "only 2D samplers and pixel shader cube samplers are supported"
+    let duplicate, unused = "duplicate sampler declaration", "unused cube sampler declaration"
+    let unwritten = "undeclared or unwritten register component"
+    let rejects =
+        [ for name, body in controls do
+              yield name, "cube samplers only support plain texld", pixel3 (dcl cube s0) body
+              // An earlier plain sample does not make the other forms acceptable.
+              yield "texld, then " + name, "cube samplers only support plain texld", pixel3 (dcl cube s0) (texld @ body)
+          yield "unknown texld control", "unsupported texture instruction controls",
+                pixel3 (dcl cube s0) [ 0x03040042u; 0x800F0000u; 0x90E40000u; 0xA0E40800u ]
+          yield "vertex cube", dimension, vertex cube
+          yield "volume", dimension, pixel3 (dcl 0xA0000000u s0) texld
+          yield "unknown dimension", dimension, pixel3 (dcl 0x80000000u s0) texld
+          yield "cube with usage bits", dimension, pixel3 (dcl 0x98000001u s0) texld
+          yield "cube with a partial mask", dimension, pixel3 (dcl cube 0xA0070800u) texld
+          yield "cube twice", duplicate, pixel3 (dcl cube s0 @ dcl cube s0) texld
+          yield "cube, then 2D", duplicate, pixel3 (dcl cube s0 @ dcl flat s0) texld
+          yield "2D, then cube", duplicate, pixel3 (dcl flat s0 @ dcl cube s0) texld
+          yield "unused cube", unused, pixel3 (dcl flat s0 @ dcl cube s1) texld
+          yield "unused second cube", unused, pixel3 (dcl cube s0 @ dcl cube s15) texld
+          yield "xy coordinate", unwritten, coordinate 3u
+          yield "xy temporary", unwritten, temporary 3u ]
+    for name, reason, blob in rejects do
+        match Dxbc.decode blob with
+        | Error(message: string) when message.Contains(reason: string) -> ()
+        | Error message -> failwithf "%s: expected \"%s\"; got \"%s\"" name reason message
+        | Ok _ -> failwithf "malformed cube shader was accepted (%s)" name
+        match decodeRaw blob with
+        | Error _ -> ()
+        | Ok _ -> failwithf "malformed cube shader was accepted in a frame (%s)" name
+    printfn "PASS: D3D9 cube samples keep their bindings and xyz direction through RGCS, RD9A, RGIR and TGSI; other cube uses are rejected"
+
 // --- whole draw ---------------------------------------------------------------
 
 let size = 4
@@ -583,4 +735,5 @@ testExecution ()
 testOtherStages ()
 testD3D9Stream ()
 testAlphaTest ()
+testCubeTextures ()
 testDraw ()

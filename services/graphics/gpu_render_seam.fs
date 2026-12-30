@@ -22,6 +22,9 @@ let RENDER_MAX_GENERATION = 0x00FFFFFF
 // Explicit resource target allowlist.
 let RENDER_TARGET_BUFFER = 0
 let RENDER_TARGET_TEX2D = 2
+// Gpu/1 only: six square, tightly packed faces that fragment shaders sample. It is
+// either uploaded in full or persistent, and then filled by copies to single faces.
+let RENDER_TARGET_CUBE = 4
 
 // Explicit pixel/buffer format allowlist (mapped to VirGL formats inside driver).
 let RENDER_FMT_BGRA8_UNORM = 1
@@ -230,6 +233,7 @@ type RenderResourceSlot = {
 type RenderCacheSlot = {
     mutable CacheKey: int
     mutable CacheDevice: int
+    mutable CacheTarget: int
     mutable CacheFormat: int
     mutable CacheBind: int
     mutable CacheWidth: int
@@ -420,11 +424,22 @@ let renderValidateCreate (req: RenderCreateReq) =
         renderValidateCreateWithin RENDER_MAX_WIDTH RENDER_MAX_HEIGHT RENDER_MAX_BYTES
                                    RENDER_MAX_VERTEX_BYTES RENDER_MAX_BUFFER_BYTES req
 
+let private renderValidateCube (req: RenderCreateReq) =
+    if req.Format <> RENDER_FMT_BGRA8_UNORM && req.Format <> RENDER_FMT_RGBA8_UNORM then RENDER_ERR_BAD_FORMAT
+    elif req.Bind <> RENDER_BIND_SAMPLER_VIEW then RENDER_ERR_BAD_BIND
+    elif req.Width < 1 || req.Width > RENDER_GPU1_MAX_SIDE || req.Height <> req.Width then RENDER_ERR_BAD_DIMS
+    else
+        let needed = 6L * int64 req.Width * int64 req.Height * 4L
+        if needed > int64 RENDER_GPU1_MAX_TEXTURE_BYTES then RENDER_ERR_BAD_DIMS
+        elif int64 req.ByteSize <> needed then RENDER_ERR_BAD_BOUNDS
+        else RENDER_OK
+
 let renderValidateGpu1Create (req: RenderCreateReq) =
+    if req.Target = RENDER_TARGET_CUBE then renderValidateCube req
     // virglrenderer creates a buffer for exactly one use, and refuses a combined mask
     // such as vertex | index. Data with two uses needs two resources.
-    if req.Target = RENDER_TARGET_BUFFER && req.Format = RENDER_FMT_R8_UNORM &&
-       (req.Bind &&& (req.Bind - 1)) <> 0 then RENDER_ERR_BAD_BIND
+    elif req.Target = RENDER_TARGET_BUFFER && req.Format = RENDER_FMT_R8_UNORM &&
+         (req.Bind &&& (req.Bind - 1)) <> 0 then RENDER_ERR_BAD_BIND
     else
         renderValidateCreateWithin RENDER_GPU1_MAX_SIDE RENDER_GPU1_MAX_SIDE RENDER_GPU1_MAX_TEXTURE_BYTES
                                    RENDER_GPU1_MAX_BUFFER_BYTES RENDER_GPU1_MAX_BUFFER_BYTES req
@@ -540,6 +555,7 @@ let private renderCacheSlots (count: int) =
     Array.init count (fun _ ->
         { CacheKey = 0
           CacheDevice = 0
+          CacheTarget = 0
           CacheFormat = 0
           CacheBind = 0
           CacheWidth = 0
@@ -583,7 +599,7 @@ let renderUser3dLimit (table: RenderTable) (client: int) : int =
 // Whether a descriptor has the form of a persistent texture: a key and no upload.
 // Only renderPlanUser3d decides whether it is a valid one.
 let renderIsPersistentTexture (r: RenderUser3dResource) : bool =
-    r.Target = RENDER_TARGET_TEX2D && renderCacheKey r <> 0
+    (r.Target = RENDER_TARGET_TEX2D || r.Target = RENDER_TARGET_CUBE) && renderCacheKey r <> 0
 
 // Whether a planned descriptor takes one of the client's transient slots. A scoped
 // persistent texture has no backing, upload or fence to track, and its own quotas.
@@ -660,18 +676,21 @@ let renderCacheDevice (table: RenderTable) (client: int) (key: int) =
 
 // Whether a descriptor repeats the one that created a live key.
 let private renderCacheSame (slot: RenderCacheSlot) (r: RenderUser3dResource) =
-    if slot.CacheFormat <> r.Format then RENDER_ERR_BAD_FORMAT
+    if slot.CacheTarget <> r.Target then RENDER_ERR_BAD_BIND
+    elif slot.CacheFormat <> r.Format then RENDER_ERR_BAD_FORMAT
     elif slot.CacheBind <> r.Bind then RENDER_ERR_BAD_BIND
     elif slot.CacheWidth <> r.Width || slot.CacheHeight <> r.Height then RENDER_ERR_BAD_DIMS
     elif slot.CacheBytes <> r.ByteSize then RENDER_ERR_BAD_BOUNDS
     else RENDER_OK
 
 // A valid descriptor is also an attachment the driver can clear, and repeats
-// the creating descriptor exactly if its key is live.
+// the creating descriptor exactly if its key is live. A cube is only sampled: the
+// driver adds the bind it needs to clear one.
 let private renderCacheCheck (conn: RenderClientTable) (r: RenderUser3dResource) =
     let key = renderCacheKey r
-    if conn.Cache.Length = 0 || key = 0 || r.Target <> RENDER_TARGET_TEX2D then RENDER_ERR_BAD_ARG
-    elif not (renderIsDepthFormat r.Format) && (r.Bind &&& RENDER_BIND_RENDER_TARGET) = 0 then RENDER_ERR_BAD_BIND
+    if conn.Cache.Length = 0 || not (renderIsPersistentTexture r) then RENDER_ERR_BAD_ARG
+    elif r.Target = RENDER_TARGET_CUBE && r.Bind <> RENDER_BIND_SAMPLER_VIEW then RENDER_ERR_BAD_BIND
+    elif r.Target <> RENDER_TARGET_CUBE && not (renderIsDepthFormat r.Format) && (r.Bind &&& RENDER_BIND_RENDER_TARGET) = 0 then RENDER_ERR_BAD_BIND
     else
         let i = renderCacheFind conn.Cache key
         if i >= 0 then renderCacheSame conn.Cache.[i] r
@@ -765,6 +784,8 @@ let renderPlanUser3d (table: RenderTable) (client: int) (resources: RenderUser3d
                          r.UploadBytes > r.ByteSize then rc <- RENDER_ERR_BAD_BOUNDS
                     elif r.Target = RENDER_TARGET_BUFFER then
                         if r.UploadBytes > r.Width then rc <- RENDER_ERR_BAD_BOUNDS
+                    elif r.Target = RENDER_TARGET_CUBE then
+                        if r.UploadBytes <> r.ByteSize then rc <- RENDER_ERR_BAD_BOUNDS
                     elif int64 r.UploadBytes < int64 r.Width * int64 r.Height * 4L then rc <- RENDER_ERR_BAD_BOUNDS
                 elif r.UploadOffset < 0 then
                     // GPU-only: it is neither read back nor handed out itself.
@@ -774,6 +795,8 @@ let renderPlanUser3d (table: RenderTable) (client: int) (resources: RenderUser3d
                         if rc = RENDER_OK && renderCacheFind conn.Cache key < 0 then
                             newSlots <- newSlots + 1
                             newBytes <- newBytes + int64 r.ByteSize
+                // Nothing could ever fill an unnamed cube without an upload.
+                elif r.Target = RENDER_TARGET_CUBE then rc <- RENDER_ERR_BAD_ARG
                 uploaded <- uploaded + int64 r.UploadBytes
             // Refused here, before the driver, whose transfers assume 4-byte texels.
             if rc = RENDER_OK && r.Format = RENDER_FMT_RGBA16_FLOAT &&
@@ -806,6 +829,7 @@ let renderPlanUser3d (table: RenderTable) (client: int) (resources: RenderUser3d
 
 let private renderCacheStore (slot: RenderCacheSlot) (r: RenderUser3dResource) (deviceId: int) =
     slot.CacheDevice <- deviceId
+    slot.CacheTarget <- r.Target
     slot.CacheFormat <- r.Format
     slot.CacheBind <- r.Bind
     slot.CacheWidth <- r.Width
@@ -852,6 +876,7 @@ let private renderCacheClear (slot: RenderCacheSlot) (release: int -> unit) =
     let device = slot.CacheDevice
     slot.CacheKey <- 0
     slot.CacheDevice <- 0
+    slot.CacheTarget <- 0
     slot.CacheFormat <- 0
     slot.CacheBind <- 0
     slot.CacheWidth <- 0
@@ -928,6 +953,20 @@ let renderInitialClear (deviceId: int) (format: int) : int[] =
            destroy
            handle |]
 
+// The initial clear of any new texture: for a cube, that of each face in turn.
+let renderInitialResourceClear (deviceId: int) (r: RenderUser3dResource) : int[] =
+    let clear = renderInitialClear deviceId r.Format
+    if r.Target <> RENDER_TARGET_CUBE then clear
+    else
+        let words = Array.zeroCreate<int> (6 * clear.Length)
+        for face = 0 to 5 do
+            let at = face * clear.Length
+            for i = 0 to clear.Length - 1 do
+                words.[at + i] <- clear.[i]
+            // The surface's last word: first and last layer.
+            words.[at + 5] <- face ||| (face <<< 16)
+        words
+
 // Driver-private lookup of the internal VirGL device ID for a validated handle.
 let renderDeviceId (table: RenderTable) (client: int) (handle: int) =
     let struct (rc, idx) = renderResolveIdx table client handle
@@ -963,6 +1002,11 @@ let renderValidateUpload (slot: RenderResourceSlot) (req: RenderUploadReq) =
             if int64 req.RowStride < minStride || (req.RowStride % bpp) <> 0 then RENDER_ERR_BAD_BOUNDS
             elif int64 req.RowStride * int64 req.Height > int64 req.Length then RENDER_ERR_BAD_BOUNDS
             else RENDER_OK
+    elif slot.Target = RENDER_TARGET_CUBE then
+        // All six faces at once. The dimensions are those of one.
+        if req.Width <> slot.Width || req.Height <> slot.Height then RENDER_ERR_BAD_DIMS
+        elif req.Offset <> 0 || req.Length <> slot.ByteSize || req.RowStride <> slot.Width * 4 then RENDER_ERR_BAD_BOUNDS
+        else RENDER_OK
     else RENDER_ERR_BAD_ARG
 
 let renderBeginUpload (table: RenderTable) (client: int) (req: RenderUploadReq) =
@@ -1129,9 +1173,24 @@ let private renderResIsFloat (resources: RenderUser3dResource[]) (idx: int) =
 let private renderResIsLease (resources: RenderUser3dResource[]) (idx: int) =
     resources.[idx].UploadOffset < 0 && resources.[idx].Target = RENDER_TARGET_BUFFER
 
-// Whether a resource is no lease, or a lease with one of the given binds.
-let private renderLeaseAllows (resources: RenderUser3dResource[]) (idx: int) (binds: int) =
-    not (renderResIsLease resources idx) || (resources.[idx].Bind &&& binds) <> 0
+// Leases and cubes: only the commands that check for them by name may use them.
+let private renderResIsRestricted (resources: RenderUser3dResource[]) (idx: int) =
+    renderResIsLease resources idx || resources.[idx].Target = RENDER_TARGET_CUBE
+
+// Whether a resource is not restricted, or has one of the given binds.
+let private renderBufferAllows (resources: RenderUser3dResource[]) (idx: int) (binds: int) =
+    not (renderResIsRestricted resources idx) || (resources.[idx].Bind &&& binds) <> 0
+
+// A cube has exactly one kind of sampler view: all faces of its only level, in its
+// own format, unswizzled. No other resource may be viewed as a cube.
+let private renderCheckCubeView (words: int[]) (p: int) (len: int) (r: RenderUser3dResource) =
+    let isCube = r.Target = RENDER_TARGET_CUBE
+    if (len >= 3 && (words.[p + 2] >>> 24) = RENDER_TARGET_CUBE) <> isCube then RENDER_ERR_BAD_ARG
+    elif not isCube then RENDER_OK
+    elif len <> 6 then RENDER_ERR_BAD_STREAM
+    elif words.[p + 2] <> ((RENDER_TARGET_CUBE <<< 24) ||| renderVirglFormat r.Format) then RENDER_ERR_BAD_FORMAT
+    elif words.[p + 3] <> (5 <<< 16) || words.[p + 4] <> 0 || words.[p + 5] <> 0x688 then RENDER_ERR_BAD_ARG
+    else RENDER_OK
 
 // R16G16B16A16_FLOAT (94) views name RGBA16_FLOAT targets with the needed binds,
 // and those targets have no other views. Other formats may alias as before.
@@ -1163,11 +1222,30 @@ let private renderIsColor2D (r: RenderUser3dResource) =
 let private renderSpanFits (start: int) (size: int) (limit: int) =
     start >= 0 && size > 0 && size <= limit && start <= limit - size
 
+// RESOURCE_COPY_REGION into one face of a persistent cube: all of a texture that this
+// submission uploaded for it, tightly packed.
+let private renderCheckFaceCopy (words: int[]) (p: int) (dst: RenderUser3dResource) (src: RenderUser3dResource) =
+    let w = words.[p + 10]
+    let h = words.[p + 11]
+    if not (renderIsPersistentTexture dst) || src.Target <> RENDER_TARGET_TEX2D ||
+       src.Bind <> RENDER_BIND_SAMPLER_VIEW || src.UploadOffset < 0 then RENDER_ERR_BAD_BIND
+    elif src.Format <> dst.Format then RENDER_ERR_BAD_FORMAT
+    elif words.[p + 1] <> 0 || words.[p + 4] < 0 || words.[p + 4] > 5 || words.[p + 6] <> 0 ||
+         words.[p + 7] <> 0 || words.[p + 8] <> 0 || words.[p + 9] <> 0 || words.[p + 12] <> 1 then RENDER_ERR_BAD_ARG
+    elif w <> src.Width || h <> src.Height || src.UploadBytes <> src.ByteSize ||
+         int64 src.UploadBytes <> int64 w * int64 h * 4L then RENDER_ERR_BAD_BOUNDS
+    elif renderSpanFits words.[p + 2] w dst.Width && renderSpanFits words.[p + 3] h dst.Height then RENDER_OK
+    else RENDER_ERR_BAD_BOUNDS
+
 // RESOURCE_COPY_REGION between two color textures, whose payload starts at p: one
 // rectangle inside both, between different resources. Other copies are the host's
-// to check, as before.
+// to check, as before, except those that involve a cube.
 let private renderCheckCopy (words: int[]) (p: int) (resources: RenderUser3dResource[]) (dst: int) (src: int) =
-    if not (renderIsColor2D resources.[dst] && renderIsColor2D resources.[src]) then RENDER_OK
+    if resources.[src].Target = RENDER_TARGET_CUBE then RENDER_ERR_BAD_BIND
+    elif resources.[dst].Target = RENDER_TARGET_CUBE then renderCheckFaceCopy words p resources.[dst] resources.[src]
+    elif not (renderIsColor2D resources.[dst] && renderIsColor2D resources.[src]) then
+        // Only cubes have layers. renderScanCopy cannot tell, and relies on this.
+        if words.[p + 4] <> 0 then RENDER_ERR_BAD_ARG else RENDER_OK
     elif dst = src then RENDER_ERR_BAD_HANDLE
     elif words.[p + 1] <> 0 || words.[p + 4] <> 0 || words.[p + 6] <> 0 || words.[p + 9] <> 0 || words.[p + 12] <> 1 then
         RENDER_ERR_BAD_ARG // a mip level, layer or depth
@@ -1185,7 +1263,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
     else
         let objHandles = Array.zeroCreate<int> RENDER_MAX_OBJECTS_PER_SUBMIT
         let objTypes = Array.zeroCreate<int> RENDER_MAX_OBJECTS_PER_SUBMIT
-        let objStages = Array.zeroCreate<int> RENDER_MAX_OBJECTS_PER_SUBMIT // of shaders
+        let objStages = Array.zeroCreate<int> RENDER_MAX_OBJECTS_PER_SUBMIT // of shaders; 1 (fragment) for cube views
         let total = words.Length
         let mutable pos = 0
         let mutable rc = RENDER_OK
@@ -1222,7 +1300,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                                     else
                                         let res = renderFindRes resources deviceResIds words.[p + 1]
                                         if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
-                                        elif renderResIsLease resources res then rc <- RENDER_ERR_BAD_BIND
+                                        elif renderResIsRestricted resources res then rc <- RENDER_ERR_BAD_BIND
                                         elif not (renderValidateSurfaceFormat words.[p + 2]) then rc <- RENDER_ERR_BAD_FORMAT
                                         else
                                             rc <- renderCheckFloatView resources res words.[p + 2] RENDER_BIND_RENDER_TARGET
@@ -1240,6 +1318,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                                         else
                                             // A sampled float texture is a render target too.
                                             rc <- renderCheckFloatView resources res viewFmt RENDER_BIND_OFFSCREEN_MASK
+                                            if rc = RENDER_OK then rc <- renderCheckCubeView words p len resources.[res]
                                             if rc = RENDER_OK then outWords.[p + 1] <- deviceResIds.[res]
                                 elif objType = VIRGL_OBJ_SHADER then
                                     if len < 5 then rc <- RENDER_ERR_BAD_STREAM
@@ -1252,7 +1331,11 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                                 if rc = RENDER_OK then
                                     objHandles.[freeIdx] <- handle
                                     objTypes.[freeIdx] <- objType
-                                    objStages.[freeIdx] <- if objType = VIRGL_OBJ_SHADER then words.[p + 1] else 0
+                                    objStages.[freeIdx] <-
+                                        if objType = VIRGL_OBJ_SHADER then words.[p + 1]
+                                        elif objType = VIRGL_OBJ_SAMPLER_VIEW && len = 6 &&
+                                             (words.[p + 2] >>> 24) = RENDER_TARGET_CUBE then 1
+                                        else 0
                 elif ccmd = VIRGL_CCMD_BIND_OBJECT then
                     if objType < 1 || objType > VIRGL_OBJ_MAX || len <> 1 then
                         rc <- RENDER_ERR_BAD_STREAM
@@ -1293,7 +1376,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                                 let res = renderFindRes resources deviceResIds resId
                                 if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
                                 elif renderResIsFloat resources res ||
-                                     not (renderLeaseAllows resources res RENDER_BIND_VERTEX_BUFFER) then
+                                     not (renderBufferAllows resources res RENDER_BIND_VERTEX_BUFFER) then
                                     rc <- RENDER_ERR_BAD_BIND
                                 else outWords.[p + i + 2] <- deviceResIds.[res]
                             i <- i + 3
@@ -1308,15 +1391,18 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                         if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
                         // Float targets are never uploaded, inline or otherwise.
                         elif renderResIsFloat resources res then rc <- RENDER_ERR_BAD_FORMAT
-                        elif renderResIsLease resources res then rc <- RENDER_ERR_BAD_BIND
+                        elif renderResIsRestricted resources res then rc <- RENDER_ERR_BAD_BIND
                         else outWords.[p] <- deviceResIds.[res]
                 elif ccmd = VIRGL_CCMD_SET_SAMPLER_VIEWS then
                     if len < 2 then rc <- RENDER_ERR_BAD_STREAM
                     else
                         let mutable i = 2
                         while i < len && rc = RENDER_OK do
-                            if not (renderCheckObj objHandles objTypes words.[p + i] VIRGL_OBJ_SAMPLER_VIEW) then
+                            let handle = words.[p + i]
+                            if not (renderCheckObj objHandles objTypes handle VIRGL_OBJ_SAMPLER_VIEW) then
                                 rc <- RENDER_ERR_BAD_OBJECT
+                            elif words.[p] <> 1 && handle <> 0 && objStages.[renderFindObj objHandles handle] = 1 then
+                                rc <- RENDER_ERR_BAD_BIND // a cube outside the fragment stage
                             i <- i + 1
                 elif ccmd = VIRGL_CCMD_SET_INDEX_BUFFER then
                     if len <> 1 && len <> 3 then rc <- RENDER_ERR_BAD_STREAM
@@ -1327,7 +1413,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                             if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
                             // Leased vertices and indices may share one buffer.
                             elif renderResIsFloat resources res ||
-                                 not (renderLeaseAllows resources res (RENDER_BIND_VERTEX_BUFFER ||| RENDER_BIND_INDEX_BUFFER)) then
+                                 not (renderBufferAllows resources res (RENDER_BIND_VERTEX_BUFFER ||| RENDER_BIND_INDEX_BUFFER)) then
                                 rc <- RENDER_ERR_BAD_BIND
                             else outWords.[p] <- deviceResIds.[res]
                 elif ccmd = VIRGL_CCMD_SET_CONSTANT_BUFFER then
@@ -1356,7 +1442,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                         let dst = renderFindRes resources deviceResIds words.[p + 3]
                         let src = renderFindRes resources deviceResIds words.[p + 12]
                         if dst < 0 || src < 0 then rc <- RENDER_ERR_BAD_HANDLE
-                        elif renderResIsLease resources dst || renderResIsLease resources src then rc <- RENDER_ERR_BAD_BIND
+                        elif renderResIsRestricted resources dst || renderResIsRestricted resources src then rc <- RENDER_ERR_BAD_BIND
                         elif not (renderValidateVirglFormat words.[p + 5]) || not (renderValidateVirglFormat words.[p + 14]) then
                             rc <- RENDER_ERR_BAD_FORMAT
                         elif renderResIsFloat resources dst || renderResIsFloat resources src then rc <- RENDER_ERR_BAD_FORMAT
@@ -1396,7 +1482,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                         if resId <> 0 then
                             let res = renderFindRes resources deviceResIds resId
                             if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
-                            elif renderResIsFloat resources res || renderResIsLease resources res then
+                            elif renderResIsFloat resources res || renderResIsRestricted resources res then
                                 rc <- RENDER_ERR_BAD_BIND
                             else outWords.[p + 4] <- deviceResIds.[res]
                 elif ccmd = VIRGL_CCMD_BIND_SHADER then
@@ -1597,10 +1683,10 @@ let private renderScanSlots (scan: RenderReplayScan) (words: int[]) (p: int) (le
         rc
 
 // Check a RESOURCE_COPY_REGION payload of `len` words at p. The validator knows the
-// resources, and has checked the rectangles.
+// resources, and has checked the rectangles, and that only a cube has a layer but 0.
 let private renderScanCopy (words: int[]) (p: int) (len: int) =
     if len <> 13 then RENDER_ERR_BAD_STREAM
-    elif words.[p + 1] <> 0 || words.[p + 4] <> 0 || words.[p + 6] <> 0 || words.[p + 9] <> 0 ||
+    elif words.[p + 1] <> 0 || words.[p + 4] < 0 || words.[p + 4] > 5 || words.[p + 6] <> 0 || words.[p + 9] <> 0 ||
          words.[p + 10] < 1 || words.[p + 11] < 1 || words.[p + 12] <> 1 then RENDER_ERR_BAD_ARG
     else RENDER_OK
 

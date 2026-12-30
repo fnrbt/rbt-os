@@ -1803,4 +1803,229 @@ do
     check (backing [| upload 201 side side; upload 202 1 1 |] = RENDER_ERR_BAD_BOUNDS) "backing limit"
     printfn "PASS: 28. scoped budget lifetime and unchanged quotas"
 
+// Cubes: six packed faces, sampled only.
+let cube id fmt side off up = res id RENDER_TARGET_CUBE fmt RENDER_BIND_SAMPLER_VIEW side side (6 * side * side * 4) off up
+let keptCube id key side = cube id RENDER_FMT_RGBA8_UNORM side -key 0
+let sentCube id side off = cube id RENDER_FMT_BGRA8_UNORM side off (6 * side * side * 4)
+
+// 29. Shapes, uploads and persistence of cubes.
+do
+    check (RENDER_TARGET_CUBE = 4) "PIPE_TEXTURE_CUBE"
+    let reqOf (r: RenderUser3dResource) : RenderCreateReq =
+        { Target = r.Target; Format = r.Format; Bind = r.Bind; Width = r.Width; Height = r.Height; ByteSize = r.ByteSize }
+    let create r = renderValidateGpu1Create (reqOf r)
+    let a = sentCube 1 40 0
+    let bytes = 38400
+    check (a.ByteSize = bytes && create a = RENDER_OK && create (keptCube 1 5 1) = RENDER_OK) "both formats"
+    check (renderValidateCreate (reqOf a) = RENDER_ERR_BAD_ARG) "no cubes on the desktop path"
+    for fmt in [0; RENDER_FMT_R8_UNORM; RENDER_FMT_DEPTH32F; RENDER_FMT_DEPTH24_STENCIL8; RENDER_FMT_RGBA16_FLOAT; 7] do
+        check (create { a with Format = fmt } = RENDER_ERR_BAD_FORMAT) "cube format"
+    for bindFlag in [0; RENDER_BIND_RENDER_TARGET; RENDER_BIND_OFFSCREEN_MASK; RENDER_BIND_SAMPLER_VIEW ||| RENDER_BIND_SCANOUT; RENDER_BIND_VERTEX_BUFFER] do
+        check (create { a with Bind = bindFlag } = RENDER_ERR_BAD_BIND) "cube bind"
+    for w, h in [40, 39; 39, 40; 0, 0; -40, -40; 4097, 4097; 65536, 65536; Int32.MaxValue, Int32.MaxValue] do
+        check (create { a with Width = w; Height = h } = RENDER_ERR_BAD_DIMS) "cube dimensions"
+    for size in [bytes - 1; bytes + 1; bytes / 6; 0; Int32.MaxValue] do
+        check (create { a with ByteSize = size } = RENDER_ERR_BAD_BOUNDS) "cube size is exact"
+    // 6 * 1672 * 1672 * 4 is just below 64 MiB.
+    check (create (keptCube 1 5 1672) = RENDER_OK && create (keptCube 1 5 1673) = RENDER_ERR_BAD_DIMS) "largest cube"
+    check (create (keptCube 1 5 4096) = RENDER_ERR_BAD_DIMS) "allowed side, but too many bytes"
+
+    // A transient cube is uploaded in full, into one slice of whole pages.
+    let t = granted 1
+    let rcOf rs length readback output =
+        let rc, _, _ = planFull t 0 rs length readback output
+        rc
+    let rc, backed, slices = planFull t 0 [| tex 2 RENDER_FMT_BGRA8_UNORM RENDER_BIND_SAMPLER_VIEW 4 4 0 64; sentCube 1 40 64 |] 38464L -1 -1
+    check (rc = RENDER_OK && backed = 45056L && slices = [| 0; 4096 |]) "one page-rounded slice"
+    let length = int64 bytes
+    check (rcOf [| a |] length -1 -1 = RENDER_OK && rcOf [| a |] (length - 1L) -1 -1 = RENDER_ERR_BAD_BOUNDS) "within the grant"
+    check (rcOf [| a |] 0L -1 -1 = RENDER_ERR_BAD_ARG) "upload without a grant"
+    for r in [ { a with UploadBytes = bytes - 4 }; { a with UploadBytes = bytes / 6 }; { a with UploadBytes = bytes + 4 }; { a with UploadBytes = -1 }
+               { a with UploadOffset = -5 }; { a with UploadOffset = 1 }; { a with UploadOffset = Int32.MaxValue } ] do
+        check (rcOf [| r |] length -1 -1 = RENDER_ERR_BAD_BOUNDS) "partial or misplaced upload"
+    check (rcOf [| { a with UploadBytes = 0 } |] length -1 -1 = RENDER_ERR_BAD_ARG) "unnamed empty cube"
+    check (rcOf [| a |] length 0 -1 = RENDER_ERR_BAD_FORMAT && rcOf [| a |] length -1 0 = RENDER_ERR_BAD_ARG) "no readback or export"
+    // The largest cube takes 16381 of 16384 pages.
+    let large = sentCube 1 1672 0
+    let besides h = rcOf [| large; tex 2 RENDER_FMT_BGRA8_UNORM RENDER_BIND_SAMPLER_VIEW 64 h 0 (64 * h * 4) |] (int64 RENDER_GPU1_MAX_BACKED_BYTES) -1 -1
+    check (besides 48 = RENDER_OK && besides 49 = RENDER_ERR_BAD_BOUNDS) "aggregate backing"
+
+    // The upload names one face's dimensions and all six faces' bytes.
+    let struct (crc, h) = renderCreateGpu1 t 0 (reqOf a) 0
+    check (crc = RENDER_OK && t.LiveResources = 1) "one slot"
+    let good = uploadReq h 0 bytes bytes 160 40 40
+    check (renderBeginUpload t 0 good = RENDER_OK && renderEndUpload t 0 h = RENDER_OK) "full upload"
+    for w, height in [39, 40; 40, 39; 40, 240] do
+        check (renderBeginUpload t 0 { good with Width = w; Height = height } = RENDER_ERR_BAD_DIMS) "upload dimensions"
+    for bad in [ { good with RowStride = 164 }; { good with RowStride = 156 }; { good with Length = bytes - 4 }; { good with Length = bytes / 6 }
+                 { good with Offset = 4 }; { good with Offset = 4; Length = bytes - 4 }; { good with SrcBytes = bytes - 1 } ] do
+        check (renderBeginUpload t 0 bad = RENDER_ERR_BAD_BOUNDS) "upload layout"
+    check (renderAcquirePresent t 0 (presentReq h 0 bytes 160 RENDER_FMT_BGRA8_UNORM) = struct (RENDER_ERR_BAD_BIND, 0L)) "never presented"
+    check (renderDestroy t 0 h ignore = RENDER_OK && t.PendingOps = 0 && t.LiveResources = 0) "released"
+
+    // Persistence: one cache slot, the exact shape, and one namespace with all other keys.
+    let kept = keptCube 1 5 8
+    check (renderIsPersistentTexture kept && not (renderIsPersistentTexture a)) "persistent form"
+    check (plan (renderTableCreate 1) 0 [| kept |] = RENDER_ERR_BAD_ARG) "ungranted"
+    let t = leasing 2
+    check (renderNeedsHandle (granted 1) 0 kept && not (renderNeedsHandle t 0 kept) && renderNeedsHandle t 0 a) "handles"
+    let rc, backed, slices = planFull t 0 [| kept |] 0L -1 -1
+    check (rc = RENDER_OK && backed = 0L && slices = [| -1 |]) "no backing"
+    check (renderCacheCommit t 0 { kept with Bind = RENDER_BIND_OFFSCREEN_MASK } 900 = RENDER_ERR_BAD_BIND) "the driver's bind stays out of the table"
+    commit t 0 kept 900
+    check (renderCacheLive t 0 = 1 && renderCacheBytes t 0 = 1536L && renderCacheDevice t 0 5 = 900 && renderCacheDevice t 1 5 = 0) "all six faces are charged"
+    check (plan t 0 [| { kept with ClientResId = 77 } |] = RENDER_OK) "reuse"
+    check (plan t 0 [| { kept with Format = RENDER_FMT_BGRA8_UNORM } |] = RENDER_ERR_BAD_FORMAT) "other format"
+    check (plan t 0 [| keptCube 1 5 4 |] = RENDER_ERR_BAD_DIMS) "other side"
+    check (plan t 0 [| color 1 5 8 8 |] = RENDER_ERR_BAD_BIND) "cube key as a 2D texture"
+    commit t 0 (color 1 6 8 8) 901
+    commitLease t 0 (cold 1 7 64) 902
+    for key in [6; 7] do
+        check (plan t 0 [| keptCube 1 key 8 |] = RENDER_ERR_BAD_BIND) "key of something else"
+    check (plan t 0 [| kept; color 2 5 8 8 |] = RENDER_ERR_BAD_HANDLE) "key named twice"
+    check (renderCacheCommit t 0 kept 903 = RENDER_ERR_BAD_HANDLE && renderCacheDevice t 0 5 = 900) "never replaced"
+    // The target is compared even where every other field agrees.
+    let slot = t.Clients.[0].Cache |> Array.find (fun s -> s.CacheKey = 5)
+    slot.CacheTarget <- RENDER_TARGET_TEX2D
+    check (plan t 0 [| kept |] = RENDER_ERR_BAD_BIND) "other target"
+    slot.CacheTarget <- RENDER_TARGET_CUBE
+    for readback, output in [0, -1; -1, 0] do
+        let rc, _, _ = planFull t 0 [| kept |] 0L readback output
+        check (rc = RENDER_ERR_BAD_ARG) "neither read back nor exported"
+    let released = ResizeArray<int>()
+    check (renderCacheRelease t 0 5 released.Add = RENDER_OK && Seq.toList released = [900] && slot.CacheTarget = 0) "release"
+
+    // Quotas count whole cubes.
+    for key = 1 to 4 do commit t 1 (keptCube 1 key 1672) (910 + key)
+    check (plan t 1 [| keptCube 1 5 48 |] = RENDER_OK && plan t 1 [| keptCube 1 5 64 |] = RENDER_ERR_TABLE_FULL) "byte quota"
+    check (plan (leasing 1) 0 [| for i in 1 .. 24 -> keptCube i i 4 |] = RENDER_OK) "scoped descriptor budget"
+    renderRetireClient t 1 ignore |> ignore
+    check (renderCacheDevice t 1 1 = 0 && renderCacheDrop t 1 ignore = 4) "expiry"
+    printfn "PASS: 29. cube shapes, uploads, persistence and quotas"
+
+// 30. Commands on cubes: clears by the driver, one sampler view, and copies to faces.
+do
+    // The driver clears each face through its own surface.
+    let kept = keptCube 1 5 8
+    let clear = renderInitialResourceClear 42 kept
+    let one = renderInitialClear 42 kept.Format
+    check (clear.Length = 6 * one.Length) "six clears"
+    for face = 0 to 5 do
+        let expected = Array.copy one
+        expected.[5] <- face ||| (face <<< 16)
+        check (Array.sub clear (face * one.Length) one.Length = expected) "clear of one face"
+    let context = newContext ()
+    check ((execute context clear).Length = 6 && context.Objects.Count = 0) "every surface is destroyed"
+    checkIdle context
+    for r in [color 1 5 8 8; depth 1 5 8 8] do
+        check (renderInitialResourceClear 42 r = renderInitialClear 42 r.Format) "other clears are unchanged"
+
+    let sampled id w h = tex id RENDER_FMT_RGBA8_UNORM RENDER_BIND_SAMPLER_VIEW w h 0 (w * h * 4)
+    let resources =
+        [| kept
+           sentCube 2 8 0
+           sampled 3 4 2
+           tex 4 RENDER_FMT_RGBA8_UNORM RENDER_BIND_OFFSCREEN_MASK 8 8 0 0
+           buffer 5 RENDER_BIND_VERTEX_BUFFER 64 0 0
+           tex 6 RENDER_FMT_DEPTH32F RENDER_BIND_DEPTH_STENCIL 8 8 0 0
+           tex 7 RENDER_FMT_DEPTH32F RENDER_BIND_DEPTH_STENCIL 8 8 0 0 |]
+    let runWith (rs: RenderUser3dResource[]) words =
+        let out = Array.zeroCreate<int> (Array.length words)
+        renderValidateAndRewriteStream words rs (rs |> Array.map (fun r -> 900 + r.ClientResId)) out, out
+    let run words = runWith resources words
+    let rcOf words = fst (run words)
+
+    // Exactly one form of view.
+    let cubeView handle id fmt = create VIRGL_OBJ_SAMPLER_VIEW [| handle; id; (4 <<< 24) ||| fmt; 5 <<< 16; 0; 0x688 |]
+    check (run (cubeView 1 1 67) = (RENDER_OK, cubeView 1 901 67)) "view of a persistent cube"
+    check (run (cubeView 1 2 1) = (RENDER_OK, cubeView 1 902 1)) "view of a transient cube"
+    let patched at value =
+        let words = cubeView 1 1 67
+        words.[at] <- value
+        rcOf words
+    for fmt in [1; 2; 104; 94; 0] do
+        check (patched 3 ((4 <<< 24) ||| fmt) = RENDER_ERR_BAD_FORMAT) "view in another format"
+    for target in [0; 2; 5; 8; 0x84] do
+        check (patched 3 ((target <<< 24) ||| 67) = RENDER_ERR_BAD_ARG) "cube viewed as another target"
+    for at, value in [4, 0; 4, 5; 4, (4 <<< 16); 4, (6 <<< 16); 4, (5 <<< 16) ||| 1; 5, 1; 5, 256; 6, 0; 6, 0x689] do
+        check (patched at value = RENDER_ERR_BAD_ARG) "layers, levels and swizzle"
+    let payload = (cubeView 1 1 67).[1 ..]
+    for words in [payload.[.. 4]; Array.append payload [| 0 |]] do
+        check (rcOf (create VIRGL_OBJ_SAMPLER_VIEW words) = RENDER_ERR_BAD_STREAM) "view length"
+    check (rcOf (create VIRGL_OBJ_SAMPLER_VIEW payload.[.. 1]) = RENDER_ERR_BAD_ARG) "view without a target"
+    for id in [3; 4; 5] do
+        check (rcOf (cubeView 1 id 67) = RENDER_ERR_BAD_ARG) "another resource viewed as a cube"
+    check (rcOf (viewOf 1 4) = RENDER_OK && rcOf (create VIRGL_OBJ_SAMPLER_VIEW [| 1; 4; 67; 0; 0; 0 |]) = RENDER_OK) "2D views are unchanged"
+
+    // Only the fragment stage samples cubes.
+    let views stage handles = set VIRGL_CCMD_SET_SAMPLER_VIEWS (Array.append [| stage; 0 |] handles)
+    let both = Array.append (cubeView 1 1 67) (viewOf 2 4)
+    check (rcOf (Array.append both (views 1 [| 2; 0; 1 |])) = RENDER_OK) "fragment views"
+    check (rcOf (Array.append both (views 0 [| 2; 0 |])) = RENDER_OK) "2D vertex view"
+    for stage in [0; 2] do
+        for handles in [[| 1 |]; [| 2; 0; 1 |]] do
+            check (rcOf (Array.append both (views stage handles)) = RENDER_ERR_BAD_BIND) "cube in another stage"
+    let destroyView = pkt VIRGL_CCMD_DESTROY_OBJECT VIRGL_OBJ_SAMPLER_VIEW [| 1 |]
+    check (rcOf (Array.concat [cubeView 1 1 67; destroyView; viewOf 1 4; views 0 [| 1 |]]) = RENDER_OK) "handle reused for a 2D view"
+
+    // Copies to single faces.
+    let faceCopy dst src x y face w h = set VIRGL_CCMD_RESOURCE_COPY_REGION [| dst; 0; x; y; face; src; 0; 0; 0; 0; w; h; 1 |]
+    for face = 0 to 5 do
+        check (run (faceCopy 1 3 4 6 face 4 2) = (RENDER_OK, faceCopy 901 903 4 6 face 4 2)) "copy to a face"
+    for face in [-1; 6; Int32.MaxValue; Int32.MinValue] do
+        check (rcOf (faceCopy 1 3 0 0 face 4 2) = RENDER_ERR_BAD_ARG) "invalid face"
+    for x, y, w, h in [5, 0, 4, 2; 0, 7, 4, 2; -1, 0, 4, 2; 0, -1, 4, 2; Int32.MaxValue, 0, 4, 2; 0, 0, 3, 2; 0, 0, 4, 1; 0, 0, 8, 2; 0, 0, 0, 0] do
+        check (rcOf (faceCopy 1 3 x y 0 w h) = RENDER_ERR_BAD_BOUNDS) "copy out of bounds, or of part of the source"
+    for at, value in [2, 1; 7, 1; 8, 1; 9, 1; 10, 1; 13, 0; 13, 2] do
+        let words = faceCopy 1 3 0 0 0 4 2
+        words.[at] <- value
+        check (rcOf words = RENDER_ERR_BAD_ARG) "level, source origin or depth"
+    let from staging = fst (runWith [| kept; staging |] (faceCopy 1 3 0 0 0 4 2))
+    let staging = sampled 3 4 2
+    check (from staging = RENDER_OK) "staging texture"
+    check (from { staging with Format = RENDER_FMT_BGRA8_UNORM } = RENDER_ERR_BAD_FORMAT) "staging format"
+    for r in [ { staging with Bind = RENDER_BIND_OFFSCREEN_MASK }; { staging with UploadOffset = -9 }; { staging with UploadOffset = -9; UploadBytes = 0 }
+               buffer 3 RENDER_BIND_VERTEX_BUFFER 32 0 32 ] do
+        check (from r = RENDER_ERR_BAD_BIND) "not a staging texture"
+    for r in [{ staging with UploadBytes = 0 }; { staging with ByteSize = 36 }; { staging with ByteSize = 36; UploadBytes = 36 }] do
+        check (from r = RENDER_ERR_BAD_BOUNDS) "staging not tightly uploaded"
+    check (fst (runWith [| kept; sampled 3 9 1 |] (faceCopy 1 3 0 0 0 9 1)) = RENDER_ERR_BAD_BOUNDS) "staging wider than a face"
+    for dst, src in [2, 3; 4, 1; 3, 2; 1, 1; 1, 2; 5, 1] do
+        check (rcOf (faceCopy dst src 0 0 0 4 2) = RENDER_ERR_BAD_BIND) "transient destination, or a cube as the source"
+
+    // Nothing else may use a cube.
+    for id in [1; 2] do
+        for words in [ surfaceOf 1 id
+                       set VIRGL_CCMD_SET_VERTEX_BUFFERS [| 16; 0; id |]
+                       set VIRGL_CCMD_SET_INDEX_BUFFER [| id; 2; 0 |]
+                       set VIRGL_CCMD_SET_UNIFORM_BUFFER [| 1; 0; 0; 16; id |]
+                       set VIRGL_CCMD_RESOURCE_INLINE_WRITE [| id; 0; 0; 0; 0; 0; 0; 0; 1; 1; 1; 0 |]
+                       renderImageBlit 4 67 id 67 0 0 0 0 8 8
+                       renderImageBlit id 67 4 67 0 0 0 0 8 8 ] do
+            check (rcOf words = RENDER_ERR_BAD_BIND) "illegal use of a cube"
+
+    // The replay sees no resources, so a layer of anything else must stop here.
+    for dst, src in [4, 3; 6, 7; 5, 5; 5, 4; 6, 4] do
+        for layer in [1; 5; 6; -1] do
+            check (rcOf (faceCopy dst src 0 0 layer 4 2) = RENDER_ERR_BAD_ARG) "layer of another target"
+    check (rcOf (faceCopy 6 7 0 0 0 4 2) = RENDER_OK && rcOf (faceCopy 5 5 0 0 0 4 1) = RENDER_OK) "layer 0 keeps its policy"
+
+    let empty = renderEmptyReplay ()
+    let faces = Array.concat [ for face in 0 .. 5 -> faceCopy 1 3 0 0 face 4 2 ]
+    let _, rewritten = run faces
+    let struct (rc, out, next) = renderPrepareReplay empty rewritten
+    check (rc = RENDER_OK && obj.ReferenceEquals(out, rewritten) && same next empty) "face copies pass through"
+    let words = Array.concat [faces; cubeView 1 1 67; views 1 [| 1 |]]
+    let rcMixed, rewritten = run words
+    let struct (rc, out, next) = renderPrepareReplay empty rewritten
+    check (rcMixed = RENDER_OK && rc = RENDER_OK && out.[.. rewritten.Length - 1] = rewritten && next.ReplayWords.Length = 0) "copies before a view"
+    let context = newContext ()
+    execute context out |> ignore
+    checkIdle context
+    for face in [-1; 6] do
+        for tail in [[||]; blendOf 1 0] do
+            let struct (rc, out, _) = renderPrepareReplay empty (Array.append (faceCopy 901 903 0 0 face 4 2) tail)
+            check (rc = RENDER_ERR_BAD_ARG && out.Length = 0) "invalid face in a replay"
+    printfn "PASS: 30. cube clears, views, face copies and refused uses"
+
 printfn "ALL GPU RENDER SEAM CHECKS PASS"

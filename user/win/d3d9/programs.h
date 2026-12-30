@@ -64,7 +64,9 @@ struct ProgramPacket {
     // instances, which follow the vertices.
     uint64_t vertices, vertexBytes, vertexCount;
     uint64_t inputCount, inputLocations; // uint32_t[inputCount]: ascending v registers, of all inputs
-    uint64_t samplerMask; // Declared samplers: s0-s15 of the pixel shader, then s0-s3 of the vertex shader in bits 16-19
+    // Declared samplers: s0-s15 of the pixel shader in bits 0-15, then s0-s3 of the vertex shader in
+    // bits 16-19. Bits 32-47 are the subset of bits 0-15 that samples cube textures. The rest are 0.
+    uint64_t samplerMask;
     // Counts: one more than the highest c register that the shader reads but does not define, or 0
     // if there is none. 256 if a vertex shader addresses c registers relatively. The coefficients
     // of a shader model 2 SINCOS are not included.
@@ -100,9 +102,13 @@ UINT ProgramActive(void);
 UINT ProgramVertexOutputs(void);
 // The shader part of ValidateDevice, for when ProgramActive: can the bound shaders draw together?
 // D3DERR_INVALIDCALL if there are two that do not match, D3DERR_NOTAVAILABLE if there is only one
-// and it is not of shader model 2. The masks are those of struct ProgramPacket. With only one
-// shader, the caller has to check that the fixed-function stage links with it, and to add the
-// samplers of a fixed-function pixel stage, whose color mask is 1.
+// and it is not of shader model 2. The masks are those of struct ProgramPacket, but samplerMask has
+// neither the cube samplers nor their bits 32-47: it is what TexValidate takes. If the shader
+// samples cubes, this checks them itself, after the targets and any 2D textures at lower stages, and
+// fails as TexValidate does: D3DERR_CONFLICTINGRENDERSTATE for a conflicting use or a locked face,
+// D3DERR_WRONGTEXTUREFORMAT for a texture or sampler states that a cube lookup does not support.
+// With only one shader, the caller has to check that the fixed-function stage links with it, and to
+// add the samplers of a fixed-function pixel stage, whose color mask is 1.
 // Both pointers must be valid; they are only written on success.
 HRESULT ProgramValidate(UINT *samplerMask, UINT *colorMask);
 // What the bound ps_2_0 shader declares, in the bits of ProgramVertexOutputs: t0-t7 in bits 0-7, v0

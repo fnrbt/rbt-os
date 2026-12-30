@@ -46,6 +46,40 @@ check "upload names the retained context" (context uploadHeader = firstContext &
 let readbackHeader = request readback [| 7; 2; 160; 120; 76800; legacyContext |]
 check "readback names the one-shot context" (context readbackHeader = legacyContext && permits readback readbackHeader legacyContext)
 check "texture readback uses pixels" (opcode readbackHeader = 0x206 && payload 3 = 160 && payload 4 = 120 && payload 8 = 7 && payload 10 = 640)
+
+// Cubes: six layers at creation, then one fenced transfer for each packed face.
+// Payloads are compared whole, so a field left over from another command fails.
+let expectPayload name (fields: int[]) =
+    let got = Array.init 12 payload
+    if got <> fields then failwithf "%s: %A, not %A" name got fields
+let cube = 4
+let checkCreate name target width height layers =
+    let hdr = request createResource [| 11; target; 67; 8; width; height |]
+    check (name + " header") (hdr = header 0x204 72 0 0 && permits createResource hdr 0)
+    expectPayload name [| 11; target; 67; 8; width; height; 1; layers; 0; 0; 0; 0 |]
+let checkFace side face offsetLow offsetHigh =
+    let bytes = side * side * 4
+    let hdr = request upload [| 11; cube; side; face; bytes; firstContext |]
+    let name = sprintf "cube face %d of side %d" face side
+    check (name + " header") (hdr = header 0x205 72 1 firstContext && permits upload hdr firstContext)
+    check (name + " descriptor") (call descriptor 0 = D.submit 72 24 && call complete ok = 1)
+    expectPayload name [| 0; 0; face; side; side; 1; offsetLow; offsetHigh; 11; 0; side * 4; bytes |]
+let checkFlatUpload () =
+    let hdr = request upload [| 12; 2; 16; 8; 512; firstContext |]
+    check "2D upload header" (hdr = header 0x205 72 1 firstContext)
+    expectPayload "2D upload" [| 0; 0; 0; 16; 8; 1; 0; 0; 12; 0; 64; 512 |]
+checkCreate "cube creation" cube 16 16 6
+checkCreate "2D creation after a cube" 2 16 8 1
+checkCreate "buffer creation after a cube" 0 64 1 1
+for face in 0 .. 5 do checkFace 16 face (face * 1024) 0
+checkFlatUpload ()
+checkFace 16384 5 0x40000000 1 // 5 GiB: the offset needs its high word
+checkFlatUpload ()
+request upload [| 13; 0; 0; 1; 48; firstContext |] |> ignore
+expectPayload "buffer upload after a cube" [| 0; 0; 0; 48; 1; 1; 0; 0; 13; 0; 48; 48 |]
+let cubeReadback = request readback [| 11; cube; 16; 0; 1024; firstContext |]
+check "cubes are never read back" (not (permits readback cubeReadback firstContext))
+
 let attachHeader = request attach [| 9; 16384 |]
 check "backing address reserved for host" (opcode attachHeader = 0x106 && payload 1 = 1 && payload 2 = 0 && payload 3 = 0 && payload 4 = 16384)
 // The scratch still holds the attachment's entry count where detach has padding.

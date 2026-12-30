@@ -83,6 +83,50 @@ struct TexResource {
 _Static_assert(offsetof(struct TexSurface, com) == 0 && offsetof(struct TexResource, com) == 0,
                "COM objects come first");
 
+// The offsets and values that Programs.fs and Engine.fs rely on.
+_Static_assert(offsetof(struct TexSurface, parent) == 8 && offsetof(struct TexSurface, data) == 16 &&
+               offsetof(struct TexSurface, pitch) == 24 && offsetof(struct TexSurface, texture) == 40 &&
+               offsetof(struct TexSurface, view) == 48 && offsetof(struct TexSurface, srgbView) == 56 &&
+               offsetof(struct TexSurface, frame) == 64 && offsetof(struct TexSurface, pending) == 88 &&
+               offsetof(struct TexSurface, width) == 104 && offsetof(struct TexSurface, height) == 108 &&
+               offsetof(struct TexSurface, lockFlags) == 112 && offsetof(struct TexSurface, locked) == 116 &&
+               offsetof(struct TexSurface, stale) == 120 && offsetof(struct TexSurface, complete) == 124 &&
+               sizeof(struct TexSurface) == 128, "TexSurface layout");
+_Static_assert(offsetof(RECT, left) == 0 && offsetof(RECT, top) == 4 && offsetof(RECT, right) == 8 &&
+               offsetof(RECT, bottom) == 12 && sizeof(RECT) == 16, "RECT layout");
+_Static_assert(offsetof(struct TexResource, type) == 32 && offsetof(struct TexResource, format) == 36 &&
+               offsetof(struct TexResource, usage) == 40 && offsetof(struct TexResource, pool) == 44 &&
+               offsetof(struct TexResource, levels) == 48 && offsetof(struct TexResource, faces) == 52 &&
+               offsetof(struct TexResource, unit) == 56 && offsetof(struct TexResource, surfaces) == 80,
+               "TexResource layout");
+_Static_assert(D3DRTYPE_CUBETEXTURE == 5 && D3DUSAGE_RENDERTARGET == 1 && D3DUSAGE_DEPTHSTENCIL == 2 &&
+               D3DUSAGE_DYNAMIC == 0x200 && D3DLOCK_READONLY == 0x10, "resource values");
+_Static_assert(D3DCUBEMAP_FACE_POSITIVE_X == 0 && D3DCUBEMAP_FACE_NEGATIVE_X == 1 &&
+               D3DCUBEMAP_FACE_POSITIVE_Y == 2 && D3DCUBEMAP_FACE_NEGATIVE_Y == 3 &&
+               D3DCUBEMAP_FACE_POSITIVE_Z == 4 && D3DCUBEMAP_FACE_NEGATIVE_Z == 5, "face order");
+_Static_assert(D3DSAMP_ADDRESSU == 1 && D3DSAMP_ADDRESSV == 2 && D3DSAMP_ADDRESSW == 3 &&
+               D3DSAMP_MAGFILTER == 5 && D3DSAMP_MINFILTER == 6 && D3DSAMP_MIPFILTER == 7 &&
+               D3DSAMP_SRGBTEXTURE == 11 && D3DTADDRESS_CLAMP == 3 && D3DTEXF_NONE == 0 && D3DTEXF_POINT == 1,
+               "sampler values");
+_Static_assert(D3DFMT_R8G8B8 == 20 && D3DFMT_A8R8G8B8 == 21 && D3DFMT_X8R8G8B8 == 22 && D3DFMT_R5G6B5 == 23 &&
+               D3DFMT_X1R5G5B5 == 24 && D3DFMT_A1R5G5B5 == 25 && D3DFMT_A4R4G4B4 == 26 && D3DFMT_A8 == 28 &&
+               D3DFMT_X4R4G4B4 == 30 && D3DFMT_A2B10G10R10 == 31 && D3DFMT_A8B8G8R8 == 32 &&
+               D3DFMT_X8B8G8R8 == 33 && D3DFMT_G16R16 == 34 && D3DFMT_A2R10G10B10 == 35 && D3DFMT_L8 == 50 &&
+               D3DFMT_A8L8 == 51 && D3DFMT_A4L4 == 52 && D3DFMT_L16 == 81 && D3DFMT_DXT1 == 0x31545844 &&
+               D3DFMT_DXT3 == 0x33545844 && D3DFMT_DXT5 == 0x35545844, "format values");
+
+// Shared with Programs.fs and Engine.fs, which are linked into the same image. Not DLL exports.
+HRESULT texFindSubresource(UINT stage, UINT face, UINT mip, struct TexSurface **out);
+HRESULT texSampler(UINT stage, UINT64 *out);
+HRESULT texUse(struct TexSurface *s);
+#ifdef D3D9_ENGINE
+// Make the renderer's copy current: of the whole cube if it can be sampled as one, or else of this
+// surface alone, by texRefresh2D. In Engine.fs.
+HRESULT texRefresh(struct TexSurface *s);
+// The same for one subresource as a D2 texture, whatever the type of its parent.
+HRESULT texRefresh2D(struct TexSurface *s);
+#endif
+
 static const IDirect3DTexture9Vtbl texTextureMethods;
 static const IDirect3DCubeTexture9Vtbl texCubeMethods;
 static const IDirect3DSurface9Vtbl texSurfaceMethods;
@@ -165,7 +209,8 @@ BOOL TexFormat(D3DRESOURCETYPE type, D3DFORMAT format, DWORD usage)
             return format == D3DFMT_D16 || format == D3DFMT_D24X8 || format == D3DFMT_D24S8;
         return usage == 0 && texIsPlain(format);
     }
-    // Cube textures can be created, but not sampled by a cube lookup.
+    // Cube textures can be created, but are not advertised: only the engine samples them, and only
+    // those that Programs.cubeSurface accepts.
     if (type != D3DRTYPE_TEXTURE) return FALSE;
     const DWORD known = D3DUSAGE_RENDERTARGET | D3DUSAGE_DYNAMIC | D3DUSAGE_QUERY_FILTER |
                         D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING | D3DUSAGE_QUERY_SRGBREAD;
@@ -265,7 +310,15 @@ static HRESULT texUpdate(const struct TexSurface *s)
 // Make the renderer's copy current. Unless texUpdate can do it, changed data goes to a new
 // texture, so that draws already queued keep what they were issued with. After a failure the
 // data is still stale.
+//
+// This makes a D2 texture of the one subresource. In the engine, texRefresh is in Engine.fs: it
+// gives a cube texture that can be sampled as one a single renderer texture with a cube view, and
+// calls texRefresh2D for everything else.
+#ifdef D3D9_ENGINE
+HRESULT texRefresh2D(struct TexSurface *s)
+#else
 static HRESULT texRefresh(struct TexSurface *s)
+#endif
 {
     const struct TexResource *r = s->parent;
     if (s->view && (!s->stale || (r->usage & TEX_TARGET))) return S_OK;
@@ -289,7 +342,7 @@ static HRESULT texRefresh(struct TexSurface *s)
 }
 
 // Keep the current handles until TexFrameDone.
-static HRESULT texUse(struct TexSurface *s)
+HRESULT texUse(struct TexSurface *s)
 {
     if (s->frame == texFrame) return S_OK;
     if (tex.retained >= TexMaxRetained) return D3DERR_OUTOFVIDEOMEMORY;
@@ -1306,7 +1359,7 @@ HRESULT WINAPI TexDeviceGetSamplerState(IDirect3DDevice9 *, DWORD stage, D3DSAMP
 }
 
 // There are few enough distinct samplers to keep each until shutdown.
-static HRESULT texSampler(UINT stage, UINT64 *out)
+HRESULT texSampler(UINT stage, UINT64 *out)
 {
     const DWORD *state = tex.states[stage];
     const DWORD u = state[D3DSAMP_ADDRESSU], v = state[D3DSAMP_ADDRESSV], w = state[D3DSAMP_ADDRESSW];
@@ -1329,7 +1382,8 @@ static BOOL texReadsSrgb(UINT stage) { return tex.states[stage][D3DSAMP_SRGBTEXT
 
 // The surface that a draw would sample, NULL if nothing is bound, or why it cannot. This and
 // texFindSampled have no side effects: TexValidate relies on that.
-static HRESULT texFindSubresource(UINT stage, UINT face, UINT mip, struct TexSurface **out)
+// Programs.fs calls this for each face of a cube texture.
+HRESULT texFindSubresource(UINT stage, UINT face, UINT mip, struct TexSurface **out)
 {
     *out = NULL;
     if (stage >= TexStages) return D3DERR_INVALIDCALL;

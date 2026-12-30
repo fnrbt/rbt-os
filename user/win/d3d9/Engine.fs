@@ -77,6 +77,23 @@ let boundVertexOutputs () : int64 = 0L
 /// How many whole `size`s fit in `total`, which must be small enough to multiply by 3
 let countWhole (total: int64) (size: int64) : int64 = countTriangles (3L * total) size
 
+// In d3d9.c and textures.c. All but the first return an HRESULT, with undefined upper 32 bits.
+/// Address of struct State in d3d9.c
+[<CompilerIntrinsic("win64:D3d9State")>]
+let deviceState () : int64 = 0L
+/// Send whatever is pending. Fails if the device is lost.
+[<CompilerIntrinsic("win64:D3d9FlushDraws")>]
+let flushDraws () : int64 = 0L
+/// Writes the sampler for the states of a compact stage. Creating one flushes first.
+[<CompilerIntrinsic("win64:texSampler")>]
+let getSampler (stage: int64) (sampler: int64) : int64 = 0L
+/// Keep the handles of a TexSurface until the current operation ends.
+[<CompilerIntrinsic("win64:texUse")>]
+let retainSurface (surface: int64) : int64 = 0L
+/// Make the D2 texture of one TexSurface current.
+[<CompilerIntrinsic("win64:texRefresh2D")>]
+let refreshPlanar (surface: int64) : int64 = 0L
+
 // --- struct Engine -------------------------------------------------------------
 
 [<Literal>]
@@ -450,6 +467,7 @@ let PVertexCount = 64L
 let PInputCount = 72L
 [<Literal>]
 let PInputLocations = 80L
+/// Bits 0 to 19 are the samplers. Bits 32 to 47 tell which of the pixel samplers 0 to 15 are cubes.
 [<Literal>]
 let PSamplerMask = 88L
 /// Number of float4 registers that the shader needs from c0 on, or 0: up to MaxVertexRegisters
@@ -486,6 +504,33 @@ let PacketBytes = 160L
 let GeometryHandle = 0L
 [<Literal>]
 let GeometryAge = 8L
+
+// struct TexSurface and struct TexResource, besides what Programs.fs has (textures.c asserts them)
+[<Literal>]
+let SurfaceData = 16L
+[<Literal>]
+let SurfacePitch = 24L
+[<Literal>]
+let SurfaceTexture = 40L
+[<Literal>]
+let SurfaceView = 48L
+/// RECT
+[<Literal>]
+let SurfacePending = 88L
+/// u32 width, height
+[<Literal>]
+let SurfaceExtent = 104L
+[<Literal>]
+let SurfaceLockFlags = 112L
+[<Literal>]
+let SurfaceLocked = 116L
+[<Literal>]
+let SurfaceStale = 120L
+[<Literal>]
+let SurfaceComplete = 124L
+/// Bytes per pixel or block
+[<Literal>]
+let ResourceUnit = 56L
 
 // --- limits --------------------------------------------------------------------
 
@@ -756,17 +801,18 @@ let destroyField (e: int64) (opcode: int) (field: int64) : unit =
         handleCommand e opcode handle
         put e field 0L
 
-/// Create a single-level 2D texture and a view of it, stored in two fields.
-let createTexture (e: int64) (field: int64) (viewField: int64) (width: int64) (height: int64)
-                  (format: int64) (usage: int64) : unit =
+/// Create a single-level texture and a view of all of it, stored in two fields: a 2D texture if
+/// `layers` is 1, or a cube if it is 6.
+let createLayers (e: int64) (field: int64) (viewField: int64) (width: int64) (height: int64) (layers: int64)
+                 (format: int64) (usage: int64) : unit =
     let texture = newHandle e
     put e field texture
     handleCommand e 0x0005 texture // CreateTexture
     emit32 e width
     emit32 e height
+    emit32 e layers
     emit32 e 1L
-    emit32 e 1L
-    emit8 e 1L // D2
+    emit8 e (if layers = 1L then 1L else 3L) // D2, Cube
     emit8 e format
     emit32 e usage
     emit32 e 0L
@@ -778,7 +824,12 @@ let createTexture (e: int64) (field: int64) (viewField: int64) (width: int64) (h
     emit32 e 0L
     emit32 e 1L
     emit32 e 0L
-    emit32 e 1L
+    emit32 e layers
+
+/// Create a single-level 2D texture and a view of it, stored in two fields.
+let createTexture (e: int64) (field: int64) (viewField: int64) (width: int64) (height: int64)
+                  (format: int64) (usage: int64) : unit =
+    createLayers e field viewField width height 1L format usage
 
 /// Does the format in EDepthFormat have stencil?
 let hasStencil (e: int64) : bool = read32 (e + EDepthFormat) = FormatD24S8
@@ -1973,7 +2024,8 @@ let splitPacket (e: int64) (p: int64) (inputs: int64) (depth: int64) (resources:
 /// If it cannot join them, send them first. `alpha` is an alphaKey, or 0 for a clear. A packet
 /// that Gpu/1 has no memory for is rejected before anything changes. That, and whether to split it,
 /// depends on its own resources only; those of the pending draws just decide whether it joins.
-let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs: int64) : int =
+/// `cubeBudget` is what cubesBudget returned for a draw that samples cubes, or 0 for all others.
+let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs: int64) (cubeBudget: int64) : int =
     // The pass and the pipeline must agree on whether there is depth.
     let usesDepth = ((renderState >>> 2) &&& 15L) <> 0L
     let depth = if usesDepth then get e ETargetDepth else 0L
@@ -1981,7 +2033,10 @@ let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs
     let samplers = samplersOf inputs
     let resources = samplers ||| (attachments <<< int SamplerSlots)
     let same = sameResources e resources
-    let budget = if same then get e BLimit else drawBudget samplers attachments
+    let budget =
+        if cubeBudget <> 0L then cubeBudget
+        elif same then get e BLimit
+        else drawBudget samplers attachments
     let limit = least GrantCapacity budget
     let whole = projectBytes 0L inputs (streamBytes p) (get p PIndexCount * 4L) <= limit
     let room = if whole then 0L else limit - projectBytes 0L inputs 0L 0L
@@ -2003,13 +2058,17 @@ let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs
 let packetInputs (p: int64) (alpha: int64) : int64 =
     let count = get p PInputCount
     let locations = get p PInputLocations
-    let samplers = get p PSamplerMask
+    let packedSamplers = get p PSamplerMask
+    let samplers = packedSamplers &&& SamplerBits
+    // Not part of the key: the shader's tokens, which identify it, declare them.
+    let cubes = packedSamplers >>> 32
     let vertexRegisters = get p PVertexConstantUsed
     let fogged = fogSelector alpha <> 0L
     let table = fogSelector alpha >= SelectTable
     let used = get p PPixelConstantUsed
     let pixelRegisters = if table then TablePixelRegisters elif fogged then FogPixelRegisters else used
-    if count < 1L || count > 16L || locations = 0L || (samplers &&& SamplerBits) <> samplers ||
+    if count < 1L || count > 16L || locations = 0L ||
+       (packedSamplers &&& 0xFFFFFFFFL) <> samplers || (cubes &&& samplers &&& 0xFFFFL) <> cubes ||
        vertexRegisters < 0L || vertexRegisters > MaxVertexRegisters ||
        used < 0L || used > (if fogged then Model2PixelRegisters else MaxPixelRegisters) ||
        (vertexRegisters <> 0L && get p PVertexConstants = 0L) ||
@@ -2034,13 +2093,296 @@ let packetInputs (p: int64) (alpha: int64) : int64 =
             mask ||| (samplers <<< 16) ||| (flag (vertexRegisters <> 0L) <<< 36) ||| (flag (pixelRegisters <> 0L) <<< 37) |||
             (vertexRegisters <<< 38) ||| (pixelRegisters <<< 47)
 
+// --- cube textures -----------------------------------------------------------------
+// A cube that Programs.isSampledCube accepts is one texture with six layers and one cube view. The first
+// face's TexSurface owns both handles, so textures.c retains, retires and destroys them like those of a
+// 2D texture; the other faces never have any. Each face has its own data, pending area, stale and
+// complete. Without a texture, whether new or evicted, these flags mean nothing: all data is uploaded.
+//
+// An upload is built in scratch memory that the caller provides: a stream with the fields of struct
+// Engine from EFrame to ELimit, so that the functions above can write to it, then its commands, and right
+// after them the grants. It does not touch the engine's own streams. There are two such memories:
+// - A draw uses the grant at EGrant. Pending draws have their data there, so uploadCube is only called
+//   after flushDraws has sent them, and the draw itself adds nothing before its textures are ready.
+// - PreLoad uses the frame of D3d9.fs. That only has vertices during a fixed-function draw or a
+//   clear, and PreLoad is a call of its own between those.
+// The transport copies an envelope before it returns, so the next one can use the same memory.
+
+/// D3DCUBEMAP_FACES and the layers of a cube have the same order: +X, -X, +Y, -Y, +Z, -Z.
+[<Literal>]
+let CubeFaces = 6L
+// Fields of the stream after those of struct Engine
+/// The texture to write, and the view if it is new
+[<Literal>]
+let UTexture = 592L
+[<Literal>]
+let UView = 600L
+/// What to write next: a face, and a row of its area
+[<Literal>]
+let UFace = 608L
+[<Literal>]
+let URow = 616L
+/// Offset of the envelope's memory in the scratch memory
+[<Literal>]
+let UploadFrameAt = 640L
+/// Room for the headers and commands: at most 52 bytes, 71 to create a cube and 6 writes
+[<Literal>]
+let UploadFrameBytes = 512L
+/// UploadFrameAt + UploadFrameBytes
+[<Literal>]
+let UploadOverhead = 1152L
+/// Largest payload of an envelope, as in texture-upload.inc
+[<Literal>]
+let MaxUploadPayload = 262144L
+/// Offset of the RGCS header: after four words and the lengths of up to CubeFaces grants. With fewer
+/// grants the envelope starts later.
+[<Literal>]
+let UploadStreamAt = 40L
+[<Literal>]
+let UploadCommandsAt = 52L
+/// WriteTextureLayer, and the offsets of some of its fields, all u32
+[<Literal>]
+let WriteBytes = 46L
+[<Literal>]
+let WriteLayer = 10L
+[<Literal>]
+let WritePitch = 26L
+[<Literal>]
+let WriteX = 30L
+[<Literal>]
+let WriteY = 34L
+[<Literal>]
+let WriteWidth = 38L
+[<Literal>]
+let WriteRows = 42L
+// Edges of an area, by their offsets in a RECT
+[<Literal>]
+let EdgeLeft = 0L
+[<Literal>]
+let EdgeTop = 4L
+[<Literal>]
+let EdgeRight = 8L
+[<Literal>]
+let EdgeBottom = 12L
+
+let faceAt (first: int64) (face: int64) : int64 = first + face * Programs.SurfaceStride
+
+/// Bytes that Gpu/1 backs for this many square layers
+let layerPages (edge: int64) (layers: int64) : int64 = alignUp (layers * edge * edge * 4L) PageBytes
+
+let cubePages (first: int64) : int64 = layerPages (read32 (first + SurfaceExtent)) CubeFaces
+
+/// An edge of the area of a face that an upload writes: the pending one, or the whole face if the
+/// texture does not have the rest of it. It stays the same until commitWrites completes the face.
+let areaEdge (s: int64) (edge: int64) : int64 =
+    if read32 (s + SurfaceComplete) <> 0L && read32 (s + SurfacePending + EdgeRight) <> 0L then
+        read32 (s + SurfacePending + edge)
+    elif edge < EdgeRight then 0L
+    else read32 (s + SurfaceExtent + edge - EdgeRight)
+
+/// Is any face locked for writing?
+let cubeBeingWritten (first: int64) : bool =
+    let mutable found = false
+    let mutable face = 0L
+    while face < CubeFaces do
+        let s = faceAt first face
+        // D3DLOCK_READONLY
+        if read32 (s + SurfaceLocked) <> 0L && (read32 (s + SurfaceLockFlags) &&& 0x10L) = 0L then found <- true
+        face <- face + 1L
+    found
+
+/// Bring the flags of all faces up to date, and tell whether any has to be written. A face without data
+/// never has: its texels are zero from the start. For a new texture, all others are. This marks them
+/// before anything is sent, which is safe since the marks only ask for more.
+let markFaces (first: int64) (creates: bool) : bool =
+    let mutable any = false
+    let mutable face = 0L
+    while face < CubeFaces do
+        let s = faceAt first face
+        if get s SurfaceData = 0L then
+            write32 (s + SurfaceStale) 0L
+            write32 (s + SurfaceComplete) 0L
+            write32 (s + SurfacePending + EdgeRight) 0L
+        elif creates then
+            write32 (s + SurfaceStale) 1L
+            write32 (s + SurfaceComplete) 0L
+        if read32 (s + SurfaceStale) <> 0L then any <- true
+        face <- face + 1L
+    any
+
+/// Encode writes of stale faces from UFace and URow on, as many as have `room` for their pixels, and
+/// return their number. Each has the next grant. Only the last one can end in the middle of a face, so
+/// there is at most one for each face.
+let planWrites (u: int64) (first: int64) (room: int64) : int64 =
+    let mutable used = 0L
+    let mutable count = 0L
+    let mutable full = false
+    while not full && get u UFace < CubeFaces do
+        let face = get u UFace
+        let s = faceAt first face
+        let x = areaEdge s EdgeLeft
+        let y = areaEdge s EdgeTop + get u URow
+        let width = areaEdge s EdgeRight - x
+        let rowBytes = width * 4L
+        let remaining = if read32 (s + SurfaceStale) = 0L then 0L else areaEdge s EdgeBottom - y
+        let rows = least remaining (countWhole (room - used) rowBytes)
+        if rows > 0L then
+            handleCommand u 0x0017 (get u UTexture) // WriteTextureLayer
+            emit32 u face
+            emit32 u count
+            emit64 u 0L // Offset in the grant
+            emit32 u rowBytes
+            emit32 u x
+            emit32 u y
+            emit32 u width
+            emit32 u rows
+            used <- used + rows * rowBytes
+            count <- count + 1L
+        if rows = remaining then
+            put u UFace (face + 1L)
+            put u URow 0L
+        else
+            put u URow (get u URow + rows)
+            full <- true
+    count
+
+/// Address of one of the `count` writes that end the commands
+let writeAt (u: int64) (count: int64) (index: int64) : int64 =
+    get u EFrame + get u EUsed - (count - index) * WriteBytes
+
+/// Put the pixels of a write at `target`, tightly packed: as they are for A8R8G8B8, and as RGBA8 for all
+/// other formats. The area of a compressed face is always all of it, so `x` is then 0.
+let packWrite (first: int64) (write: int64) (target: int64) : unit =
+    let s = faceAt first (read32 (write + WriteLayer))
+    let r = get s Programs.SurfaceParent
+    let format = read32 (r + Programs.ResourceFormat)
+    let pitch = get s SurfacePitch
+    let source = get s SurfaceData + read32 (write + WriteX) * get r ResourceUnit
+    let y = read32 (write + WriteY)
+    let rows = read32 (write + WriteRows)
+    if format = Textures.A8R8G8B8 then
+        let rowBytes = read32 (write + WritePitch)
+        Textures.texCopyRows target rowBytes (source + y * pitch) pitch rowBytes rows
+    else Textures.texConvert format source pitch (read32 (write + WriteWidth)) y rows target
+
+/// Complete the envelope with the pixels of its `count` writes and send it. Creating a texture waits,
+/// so that its handles are known to exist. Later writes only have to be in order.
+let sendWrites (u: int64) (first: int64) (count: int64) (creates: bool) : int64 =
+    let frame = get u EFrame
+    let header = frame + UploadStreamAt - 16L - count * 4L
+    write32 header EnvelopeMagic
+    write32 (header + 4L) (get u EUsed - UploadStreamAt)
+    write32 (header + 8L) count
+    write32 (header + 12L) 0L // Nothing to present
+    writeStreamHeader u (frame + UploadStreamAt)
+    let mutable finish = frame + get u EUsed
+    let mutable i = 0L
+    while i < count do
+        let write = writeAt u count i
+        let bytes = read32 (write + WritePitch) * read32 (write + WriteRows)
+        write32 (header + 16L + i * 4L) bytes
+        packWrite first write finish
+        finish <- finish + bytes
+        i <- i + 1L
+    while ((finish - header) &&& 3L) <> 0L do
+        ptrWrite8 finish 0
+        finish <- finish + 1L
+    if creates then sendFrame header (finish - header) else sendDraws header (finish - header)
+
+/// Record the faces whose last rows were among the `count` writes just sent.
+let commitWrites (u: int64) (first: int64) (count: int64) : unit =
+    let mutable i = 0L
+    while i < count do
+        let write = writeAt u count i
+        let s = faceAt first (read32 (write + WriteLayer))
+        if read32 (write + WriteY) + read32 (write + WriteRows) = areaEdge s EdgeBottom then
+            write32 (s + SurfaceStale) 0L
+            write32 (s + SurfaceComplete) 1L
+            write32 (s + SurfacePending + EdgeRight) 0L
+        i <- i + 1L
+
+/// Create the texture if there is none, and write the stale faces, in as few envelopes as `capacity`
+/// bytes of scratch memory allow. Nothing may be pending. The first face gets the handles as soon as they
+/// are known to exist. If a later write fails, the faces that lack something are still stale.
+let uploadCube (first: int64) (scratch: int64) (capacity: int64) : int =
+    let u = scratch
+    let edge = read32 (first + SurfaceExtent)
+    let bgra = read32 (get first Programs.SurfaceParent + Programs.ResourceFormat) = Textures.A8R8G8B8
+    // Holds at least one row of the largest cube that passes refreshCube, 6684 bytes
+    let room = least MaxUploadPayload (capacity - UploadOverhead)
+    put u EFrame (scratch + UploadFrameAt)
+    put u ELimit UploadFrameBytes
+    put u UFace 0L
+    put u URow 0L
+    let mutable result = Ok
+    let mutable more = true
+    while result >= 0 && more do
+        start u
+        put u EUsed UploadCommandsAt
+        let creates = get first SurfaceTexture = 0L
+        if creates then
+            // BGRA8Unorm or RGBA8Unorm; CopyDst ||| TextureBinding
+            createLayers u UTexture UView edge edge CubeFaces (if bgra then 2L else 0L) 6L
+        else put u UTexture (get first SurfaceTexture)
+        let count = planWrites u first room
+        let sent = sendWrites u first count creates
+        if sent < 0L then
+            // The provider may not have what a failed batch creates, so forget the handles.
+            result <- int sent
+        else
+            if creates then
+                put first SurfaceTexture (get u UTexture)
+                put first SurfaceView (get u UView)
+            commitWrites u first count
+            more <- get u UFace < CubeFaces
+    result
+
+/// Make the texture of a cube current. `scratch` is as described above, and only used once nothing
+/// is pending. No face may be locked for writing. A cube that is current sends nothing, not even pending
+/// draws. Changes go to the texture in place: draws before them have been sent, and the current
+/// operation cannot use the cube already, since only its first use can find it stale.
+let refreshCube (first: int64) (scratch: int64) (capacity: int64) : int =
+    let creates = get first SurfaceTexture = 0L
+    let stale = markFaces first creates
+    if not creates && not stale then Ok
+    elif cubePages first >= UploadCapacity then OutOfVideoMemory
+    else
+        let flushed = int (flushDraws ())
+        if flushed < 0 then flushed else uploadCube first scratch capacity
+
+/// For textures.c: make what the renderer has of a TexSurface current. For a face of a cube that can be
+/// sampled this is the whole cube, unless some face is half-written. Draws do not come here for
+/// cubes, only PreLoad does.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="texRefresh")>]
+let refreshSurface (s: int64) : int =
+    let r = get s Programs.SurfaceParent
+    if not (Programs.isSampledCube r) then int (refreshPlanar s)
+    else
+        let first = r + Programs.ResourceSurfaces
+        if cubeBeingWritten first then InvalidCall
+        else refreshCube first (get (deviceState ()) Frame) Capacity
+
+/// Make the cube whose first face is `first` ready for a draw, and write its view and sampler.
+let prepareCube (e: int64) (stage: int64) (first: int64) (view: int64) (sampler: int64) : int =
+    let sampled = int (getSampler stage sampler)
+    let current =
+        if sampled < 0 then sampled else refreshCube first (get e EGrant) (UploadOverhead + MaxUploadPayload)
+    let retained = if current < 0 then current else int (retainSurface first)
+    if retained >= 0 then ptrWrite64 view (get first SurfaceView)
+    retained
+
 /// Fill EViews and ESamplers. Zeros remain where the opaque black texture or the default
-/// sampler must stand in; the result tells whether any do, or is a negative HRESULT.
-let prepareTextures (e: int64) (samplers: int64) : int =
+/// sampler must stand in; the result tells whether any do, or is a negative HRESULT. For the samplers in
+/// `cubes`, cubesBudget has left the first face in EViews; nothing stands in for them.
+let prepareTextures (e: int64) (samplers: int64) (cubes: int64) : int =
     let mutable result = 0
     let mutable i = 0L
     while result >= 0 && i < SamplerSlots do
-        if bit samplers i <> 0L then
+        if bit cubes i <> 0L then
+            let at = e + EViews + i * 8L
+            let status = prepareCube e i (get at 0L) at (e + ESamplers + i * 8L)
+            if status < 0 then result <- status
+        elif bit samplers i <> 0L then
             let view = EViews + i * 8L
             let sampler = ESamplers + i * 8L
             put e view 0L
@@ -2111,12 +2453,53 @@ let clearSecond (e: int64) (p: int64) (state: int64) (inputs: int64) (first: int
     if first <> Ok || get e ETargetSecond = 0L || ((state >>> 7) &&& 15L) = 0L then first
     else
         put e ETargetColor (get e ETargetSecond)
-        drawPacket e p state 0L inputs
+        drawPacket e p state 0L inputs 0L
 
 /// Send the draws of a partial clear, which ended with `result`: they do not stay pending.
 let finishClear (e: int64) (result: int) : int =
     let flushed = flushBatch e
     if result < 0 then result else flushed
+
+/// Can a draw sample the 2D texture at a compact stage, if any? Has no side effects.
+let planarStatus (stage: int64) : int64 =
+    let status = int (Programs.validateTextures (1L <<< int stage))
+    if status >= 0 then 0L
+    elif status = WrongTextureFormat then int64 NotAvailable
+    else int64 InvalidCall
+
+/// Is this the first face of a cube at a sampler before `stage`?
+let cubeSeen (e: int64) (cubes: int64) (stage: int64) (first: int64) : bool =
+    let mutable seen = false
+    let mutable i = 0L
+    while i < stage do
+        if bit cubes i <> 0L && get e (EViews + i * 8L) = first then seen <- true
+        i <- i + 1L
+    seen
+
+/// The drawBudget of a draw that samples `cubes`, which is positive, or a negative HRESULT. It comes before
+/// any upload, so that a cube too large for the draw changes nothing. All textures are checked first, in
+/// the order of their stages: an invalid one counts more than a lack of memory. Leaves the first
+/// face of each cube in EViews.
+let cubesBudget (e: int64) (samplers: int64) (cubes: int64) (attachments: int64) : int64 =
+    let mutable status = 0L
+    let mutable extra = 0L
+    let mutable i = 0L
+    while status >= 0L && i < SamplerSlots do
+        if bit cubes i <> 0L then
+            let at = e + EViews + i * 8L
+            let first = Programs.cubeSurface i at
+            if first < 0L then status <- first
+            else
+                put at 0L first
+                // drawBudget counts each cube once, but with the bytes of one face.
+                if not (cubeSeen e cubes i first) then
+                    extra <- extra + cubePages first - layerPages (read32 (first + SurfaceExtent)) 1L
+        elif bit samplers i <> 0L then status <- planarStatus i
+        i <- i + 1L
+    if status < 0L then status
+    else
+        let budget = drawBudget samplers attachments - extra
+        if budget > 0L then budget else int64 OutOfVideoMemory
 
 /// Check and render a packet of a draw or of a clear: the scissor test applies to both, but the
 /// alpha test only to draws. `alpha` is as in drawPacket. A draw without a depth test still
@@ -2166,7 +2549,12 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
                     elif not (prepareClip e (get e ETargetWidth) (get e ETargetHeight)) then Ok
                     else
                         let samplers = samplersOf inputs
-                        let textures = prepareTextures e samplers
+                        let cubes = get p PSamplerMask >>> 32
+                        let both = (get p PColorMask &&& 2L) <> 0L
+                        // As drawPacket counts them: a draw always attaches a depth target if there is one.
+                        let attachments = 1L + flag (get e ETargetDepth <> 0L) + flag both
+                        let cubeBudget = if cubes = 0L then 0L else cubesBudget e samplers cubes attachments
+                        let textures = if cubeBudget < 0L then int cubeBudget else prepareTextures e samplers cubes
                         let filled = if textures > 0 then fillNull e samplers else textures
                         // The draws of a clear do not take over a pending one.
                         let ready = if filled >= 0 && clearing then flushClear e false 0L else filled
@@ -2178,7 +2566,6 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
                             let transformed = processed && get d Transformed <> 0L
                             setView e d (if processed then 0L else Half32)
                                 (if transformed then 0L else get d MinZ) (if transformed then One32 else get d MaxZ)
-                            let both = (get p PColorMask &&& 2L) <> 0L
                             if both then put e EPassSecond (get e ETargetSecond)
                             // Two targets share their factors. Destination alpha is one for both or neither,
                             // depending on the format, whichever of them is the default target.
@@ -2187,7 +2574,8 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
                                 else get e ETargetColor = get e EColorView
                             let state = stateKey d depth opaque
                             let retained = not clearing && not depth && get e ETargetDepth <> 0L
-                            let drawn = drawPacket e p (if retained then state ||| RetainDepth else state) alpha inputs
+                            let drawn =
+                                drawPacket e p (if retained then state ||| RetainDepth else state) alpha inputs cubeBudget
                             if clearing then finishClear e (clearSecond e p (stateKey d false opaque) inputs drawn)
                             else drawn
 
@@ -2911,7 +3299,7 @@ let clearView (e: int64) (d: int64) (flags: int64) (fill: int64) (z: int64) : in
     // No culling or blending; depth is ALWAYS with writes.
     let color = if (flags &&& 1L) <> 0L then 15L <<< 7 else 0L
     let state = if (flags &&& 2L) <> 0L then color ||| (8L <<< 2) ||| (1L <<< 6) else color
-    finishClear e (clearSecond e p color 3L (drawPacket e p state 0L 3L))
+    finishClear e (clearSecond e p color 3L (drawPacket e p state 0L 3L 0L))
 
 /// Is D24S8 bound?
 let stencilBound (e: int64) : bool = getDepthFormat (e + EDepthFormat) >= 0L && hasStencil e

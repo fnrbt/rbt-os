@@ -58,6 +58,19 @@ let transfer write context id width height (data: byte[]) =
             virgl_renderer_transfer_read_iov(id, context, 0, stride, data.Length, box, 0L, iov, 1) |> check "readback"
     finally pin.Free()
 
+// Upload a cube's six packed faces. A cube is never read back.
+let uploadCube context id side (data: byte[]) =
+    let stride = side * 4
+    let layerStride = side * stride
+    if int64 data.Length <> 6L * int64 layerStride then failwith "invalid cube upload length"
+    let pin = GCHandle.Alloc(data, GCHandleType.Pinned)
+    try
+        let iov = [|pin.AddrOfPinnedObject(); nativeint data.Length|]
+        for face = 0 to 5 do
+            let box = [|0;0;face;side;side;1|]
+            virgl_renderer_transfer_write_iov(id, context, 0, stride, layerStride, box, int64 face * int64 layerStride, iov, 1) |> check "cube upload"
+    finally pin.Free()
+
 // Device resource IDs are never reused. The presentation test's desktop is 100.
 let mutable lastDeviceId = 100
 let newDeviceId () =
@@ -126,20 +139,27 @@ let submitNative (desc: uint32[]) (stream: uint32[]) (uploads: byte[][]) index (
             let id = deviceIds.[i]
             if known.[i] = 0 then
                 // As in the driver, the compositor can sample an image output.
-                let bind = if retains && i = index then r.Bind ||| RENDER_BIND_SAMPLER_VIEW else r.Bind
-                let args = [| id; r.Target; renderVirglFormat r.Format; bind; r.Width; r.Height; 1;1;0;0;0 |]
+                // It also clears a new persistent cube's faces as render targets.
+                let cube = r.Target = RENDER_TARGET_CUBE
+                let bind =
+                    if retains && i = index then r.Bind ||| RENDER_BIND_SAMPLER_VIEW
+                    elif cube && fresh.[i] then r.Bind ||| RENDER_BIND_RENDER_TARGET
+                    else r.Bind
+                let layers = if cube then 6 else 1
+                let args = [| id; r.Target; renderVirglFormat r.Format; bind; r.Width; r.Height; 1;layers;0;0;0 |]
                 virgl_renderer_resource_create(args, 0n, 0) |> check "create resource"
                 created.Add id
             virgl_renderer_ctx_attach_resource(1, id)
             if uploads.[i].Length > 0 then
-                transfer true i uploads.[i]
+                if r.Target = RENDER_TARGET_CUBE then uploadCube 1 id r.Width uploads.[i]
+                else transfer true i uploads.[i]
                 if r.Target = RENDER_TARGET_BUFFER && (r.Bind &&& RENDER_BIND_VERTEX_BUFFER) <> 0 then
                     vertexUploadBytes <- vertexUploadBytes + int64 uploads.[i].Length
                     vertexUploadWrites <- vertexUploadWrites + 1
         // The driver zeroes every new texture that outlives this submission.
         for i = 0 to count-1 do
             if (fresh.[i] && resources.[i].Target <> RENDER_TARGET_BUFFER) || (retains && i = index) then
-                let clear = renderInitialClear deviceIds.[i] resources.[i].Format
+                let clear = renderInitialResourceClear deviceIds.[i] resources.[i]
                 virgl_renderer_submit_cmd(clear, 1, clear.Length) |> check "initial clear"
         virgl_renderer_submit_cmd(commands, 1, commands.Length) |> check "submit"
         // Report the renderer of virglrenderer's current context, not the

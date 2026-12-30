@@ -192,7 +192,17 @@ let private vgpuPrepare operation a b c d e f =
             elif op = 0x204 then
                 valid <- valid && id = a && second = b && kRd32 cmd 32<bytes> = c && kRd32 cmd 36<bytes> = d &&
                          kRd32 cmd 40<bytes> = e && kRd32 cmd 44<bytes> = f && kRd32 cmd 48<bytes> = 1 &&
-                         kRd32 cmd 52<bytes> = 1 && kRd64 cmd 56<bytes> = 0L && kRd32 cmd 64<bytes> = 0
+                         kRd32 cmd 52<bytes> = (if b = RENDER_TARGET_CUBE then 6 else 1) &&
+                         (b <> RENDER_TARGET_CUBE || e = f) &&
+                         kRd64 cmd 56<bytes> = 0L && kRd32 cmd 64<bytes> = 0
+            elif operation = V.readback && b = RENDER_TARGET_CUBE then valid <- false
+            elif operation = V.upload && b = RENDER_TARGET_CUBE then
+                // One face of a packed cube: c = side, d = face, e = bytes of one face.
+                valid <- valid && c > 0 && d >= 0 && d < 6 && int64 e = int64 c * int64 c * 4L &&
+                         id = 0 && second = 0 && kRd32 cmd 32<bytes> = d &&
+                         kRd32 cmd 36<bytes> = c && kRd32 cmd 40<bytes> = c && kRd32 cmd 44<bytes> = 1 &&
+                         kRd64 cmd 48<bytes> = int64 d * int64 e && kRd32 cmd 56<bytes> = a &&
+                         kRd32 cmd 60<bytes> = 0 && kRd32 cmd 64<bytes> = c * 4 && kRd32 cmd 68<bytes> = e
             elif op = 0x205 || op = 0x206 then
                 let buffer = b = RENDER_TARGET_BUFFER
                 valid <- valid && id = 0 && second = 0 && kRd32 cmd 32<bytes> = 0 &&
@@ -701,6 +711,17 @@ let private vgpuDiscover features window =
 
 let private vgpu3dTransferBox op context id target w h byteSize =
     vgpu3dFinish (vgpuPrepare op id target w h byteSize context)
+
+// All six faces, packed in order in the attached backing. Each has its own fence, and
+// none follows a failed one.
+let private vgpu3dUploadCube context id side (byteSize: int) =
+    let faceBytes = byteSize / 6
+    let mutable face = 0
+    let mutable good = side > 0 && int64 byteSize = int64 side * int64 side * 24L
+    while good && face < 6 do
+        good <- vgpu3dTransferBox V.upload context id RENDER_TARGET_CUBE side face faceBytes
+        face <- face + 1
+    good
 
 let private vgpuCopyGrant upload buf start staging (bytes: int<bytes>) =
     let mutable pos = 0
@@ -1476,8 +1497,12 @@ let private vgpuSubmitUser3dForUnlocked
                             elif not context || failed || idx >= nRes then vgpuFault () |> ignore
                             elif op = V.createResource && idx = created && idx = ready && not submitted then
                                 let r = resources.[idx]
-                                // The compositor samples a retained target.
-                                let bind = if idx = outputIdx then r.Bind ||| RENDER_BIND_SAMPLER_VIEW else r.Bind
+                                // The compositor samples a retained target, and the driver
+                                // clears a persistent cube, which clients may only sample.
+                                let bind =
+                                    if idx = outputIdx then r.Bind ||| RENDER_BIND_SAMPLER_VIEW
+                                    elif cached.[idx] && r.Target = RENDER_TARGET_CUBE then r.Bind ||| RENDER_BIND_RENDER_TARGET
+                                    else r.Bind
                                 success <-
                                     (cached.[idx] && not fresh.[idx]) || (reused && idx = slotted) ||
                                     vgpu3dResource deviceIds.[idx] r.Target (renderVirglFormat r.Format) bind r.Width r.Height
@@ -1532,7 +1557,11 @@ let private vgpuSubmitUser3dForUnlocked
                                 if source >= 0 && renderBeginUpload seam client upReq = RENDER_OK then
                                     let ptr = kAdd backing (sliceOff.[idx] * 1<bytes>)
                                     vgpuCopyGrant true uploadBuf source ptr (r.UploadBytes * 1<bytes>)
-                                    success <- vgpu3dTransferBox V.upload contextId deviceIds.[idx] r.Target r.Width r.Height r.UploadBytes
+                                    success <-
+                                        if r.Target = RENDER_TARGET_CUBE then
+                                            r.Height = r.Width && r.UploadBytes = r.ByteSize &&
+                                            vgpu3dUploadCube contextId deviceIds.[idx] r.Width r.UploadBytes
+                                        else vgpu3dTransferBox V.upload contextId deviceIds.[idx] r.Target r.Width r.Height r.UploadBytes
                                     renderEndUpload seam client handles.[idx] |> ignore
                                     if success && idx = leaseBacked then
                                         success <- vgpuDetachBacking deviceIds.[idx]
@@ -1549,7 +1578,7 @@ let private vgpuSubmitUser3dForUnlocked
                                 let mutable cleared = true
                                 for n = 0 to nRes - 1 do
                                     if cleared && (n = outputIdx || (fresh.[n] && not (vgpuIsLease resources.[n]))) then
-                                        let clear = renderInitialClear deviceIds.[n] resources.[n].Format
+                                        let clear = renderInitialResourceClear deviceIds.[n] resources.[n]
                                         if retained && clear.Length + stream.Length <= RENDER_MAX_SUBMIT_BYTES / 4 then
                                             stream <- vgpuPrepend clear stream
                                         else cleared <- vgpu3dSubmit contextId clear

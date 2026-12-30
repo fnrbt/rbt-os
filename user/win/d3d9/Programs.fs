@@ -257,7 +257,9 @@ let OInputs = 48L
 /// bits, or 0 if the slot is not declared.
 [<Literal>]
 let OOutputs = 56L
-/// Shader: declared s registers of its own stage
+/// Shader: declared s registers of its own stage in bits 0..15. A pixel shader has those that are
+/// cubes again from bit CubeSamplers. While it is validated, the cubes that a lookup so far has
+/// sampled are from bit CubeUses, which is 0 afterwards.
 [<Literal>]
 let OSamplers = 64L
 /// One more than the highest c register that the shader reads but does not define, or 0 if there
@@ -270,7 +272,8 @@ let OCount = 80L
 /// Pixel shader: written oC registers
 [<Literal>]
 let OColors = 88L
-/// u32[16]: usage | usage index << 8 of each v register of a vertex shader
+/// u32[16]: usage | usage index << 8 of each v register of a vertex shader. ps_2_0: the component mask
+/// of each declared register, by its bit in OInputs.
 [<Literal>]
 let OSemantics = 96L
 /// Shader: bit set of the i and b registers that it reads but does not define. Bit n is i#n,
@@ -280,6 +283,10 @@ let OExternals = 160L
 [<Literal>]
 let ODefinitions = 168L
 
+[<Literal>]
+let CubeUses = 16L
+[<Literal>]
+let CubeSamplers = 32L
 [<Literal>]
 let ColorVaryings = 8L
 /// Only for vs_2_0: in shader model 3 this bit of OOutputs is o10.
@@ -923,6 +930,7 @@ let checkDeclaration (o: int64) (version: int64) (at: int64) (length: int64) : i
                hasBit (o + OInputs) (inputBit version kind n) then InvalidCall
             else
                 setBit (o + OInputs) (inputBit version kind n)
+                write32 (o + OSemantics + inputBit version kind n * 4L) ((token >>> 16) &&& 15L)
                 Ok
         elif not model2 && kind = (if pixel then 1L else 6L) then checkVarying o version info token
         elif kind = 1L then
@@ -936,15 +944,20 @@ let checkDeclaration (o: int64) (version: int64) (at: int64) (length: int64) : i
                 Ok
         elif kind = 10L then
             let texture = (info >>> 27) &&& 15L // 2D, CUBE or VOLUME
+            let cube = texture = 3L
             // The other bits of the info token are reserved, and a sampler has no partial write mask.
             if n >= samplerLimit version || texture < 2L || texture > 4L || (info &&& 0x7FFFFFFL) <> 0L ||
                (token &&& 0xF0000L) <> 0xF0000L ||
                ((model2 || not pixel) && hasBit (o + OSamplers) n) ||
                (not pixel && (hasReserved token || (token &&& 0xFF00000L) <> 0L)) then InvalidCall
-            // The renderer samples only 2D textures.
-            elif texture <> 2L then NotAvailable
+            // A cube has no modifiers either, and shares its register with no other declaration.
+            elif pixel && (hasBit (o + OSamplers) (CubeSamplers + n) ||
+                           (cube && (token <> (0xA00F0800L ||| n) || hasBit (o + OSamplers) n))) then InvalidCall
+            // The renderer samples no volumes, and cubes only in the pixel stage.
+            elif texture = 4L || (cube && not pixel) then NotAvailable
             else
                 setBit (o + OSamplers) n
+                if cube then setBit (o + OSamplers) (CubeSamplers + n)
                 Ok
         elif kind = 17L && pixel && not model2 && n < 2L then
             setBit (o + OOutputs) n
@@ -987,6 +1000,35 @@ let checkSubroutine (p: int64) (o: int64) (version: int64) (at: int64) (op: int6
                 accept (not (isModel2 version) && validPredicate p condition 0L)
             else checkBoolean p o condition
 
+/// The declared components of an input register of a pixel shader
+let inputComponents (o: int64) (version: int64) (kind: int64) (n: int64) : int64 =
+    if isModel2 version then read32 (o + OSemantics + inputBit version kind n * 4L) else usedComponents o n
+
+/// A TEXLD, TEXLDD or TEXLDL whose operands are valid: if it samples a cube, does it do so with a
+/// whole direction, and is it a plain TEXLD? Records the use of the cube. `token` is the instruction's.
+let checkCubeLookup (o: int64) (version: int64) (at: int64) (token: int64) : int =
+    // The direction follows the destination and the predicate, and the sampler follows the direction.
+    let destination = at + 4L
+    let predicate = destination + (if isRelative (read32 destination) then 8L else 4L)
+    let source = predicate + (if (token &&& 0x10000000L) <> 0L then 4L else 0L)
+    let direction = read32 source
+    let sampler = registerNumber (read32 (source + (if isRelative direction then 8L else 4L)))
+    if not (hasBit (o + OSamplers) (CubeSamplers + sampler)) then Ok
+    else
+        let kind = registerType direction
+        let swizzle = (direction >>> 16) &&& 255L
+        // What the swizzle selects for x, y and z
+        let needed =
+            (1L <<< int (swizzle &&& 3L)) ||| (1L <<< int ((swizzle >>> 2) &&& 3L)) |||
+            (1L <<< int ((swizzle >>> 4) &&& 3L))
+        if (kind = 1L || kind = 3L) && not (isRelative direction) &&
+           (inputComponents o version kind (registerNumber direction) &&& needed) <> needed then InvalidCall
+        // Projection, an LOD bias, gradients or an explicit LOD
+        elif (token &&& 0xFFFFFFL) <> 66L then NotAvailable
+        else
+            setBit (o + OSamplers) (CubeUses + sampler)
+            Ok
+
 /// One instruction whose tokens are within bounds.
 let checkInstruction (p: int64) (o: int64) (version: int64) (at: int64) : int =
     let token = read32 at
@@ -1010,9 +1052,12 @@ let checkInstruction (p: int64) (o: int64) (version: int64) (at: int64) : int =
             let nesting = checkNesting p version op
             let operands =
                 if nesting <> Ok then nesting else checkOperands p o version at op length predicated shape
+            let lookup =
+                if operands = Ok && (op = 66L || op = 93L || op = 95L) then checkCubeLookup o version at token
+                else operands
             // A TEXLD of shader model 2 with an LOD bias, if it is well-formed
-            if operands = Ok && isModel2 version && op = 66L && ((token >>> 16) &&& 255L) = 2L then NotAvailable
-            else operands
+            if lookup = Ok && isModel2 version && op = 66L && ((token >>> 16) &&& 255L) = 2L then NotAvailable
+            else lookup
 
 /// Has a complete shader written what its shader model requires? Shader model 3 is not checked.
 let writesOutputs (o: int64) (version: int64) : bool =
@@ -1113,7 +1158,12 @@ let checkShader (p: int64) (o: int64) (kind: int64) (code: int64) : int =
                                                      ((calls &&& 0xFFFFFFFFL) + invocations))
                         at <- at + size
         put o OLength at
+        let samplers = get o OSamplers
+        let cubes = samplers >>> 32
+        put o OSamplers (samplers &&& 0xFFFF0000FFFFL) // Without the uses
         if result = Ok && not (writesOutputs o version) then InvalidCall
+        // The renderer infers a sampler's dimension from its lookups, so a cube needs one.
+        elif result = Ok && ((samplers >>> int CubeUses) &&& cubes) <> cubes then NotAvailable
         // Without inputs there would be no vertices to submit.
         elif result = Ok && not pixel && get o OCount = 0L then NotAvailable
         // Both targets are attached for oC1, and target 0 must not become undefined.
@@ -1791,8 +1841,9 @@ let packInstances (p: int64) : int =
         i <- i + 1L
     accept valid
 
-/// The samplers of the shaders, either of which may be 0, as in ProgramPacket.samplerMask. Those of
-/// a fixed-function stage are not included.
+/// The samplers of the shaders, either of which may be 0, as in ProgramPacket.samplerMask: the pixel
+/// shader's in bits 0..15, the vertex shader's in bits 16..19, and those of the pixel shader that are
+/// cubes again in bits 32..47. Those of a fixed-function stage are not included.
 let packSamplers (vertexShader: int64) (pixelShader: int64) : int64 =
     (if pixelShader = 0L then 0L else get pixelShader OSamplers) |||
     (if vertexShader = 0L then 0L else get vertexShader OSamplers <<< 16)
@@ -1880,15 +1931,113 @@ let validateShaders (p: int64) (vertexShader: int64) (pixelShader: int64) : int 
         let shader = vertexShader ||| pixelShader
         if shader <> 0L && isModel2 (read32 (get p PArena + get shader OOffset)) then Ok else NotAvailable
 
-/// The shader part of ValidateDevice. The masks are u32, as in struct ProgramPacket, and only
-/// written on success. They leave out the samplers of a fixed-function pixel stage, which writes oC0.
+// --- cube textures -----------------------------------------------------------------
+
+// In textures.c. Each returns an HRESULT, so the upper 32 bits of the result are undefined.
+/// Writes the TexSurface* of a face and level of the texture at a compact stage, or 0 if none is bound.
+[<CompilerIntrinsic("win64:texFindSubresource")>]
+let findSubresource (stage: int64) (face: int64) (level: int64) (out: int64) : int64 = 0L
+/// Writes a u32. `stage` is Direct3D's number, which for a pixel sampler is also the compact one.
+[<CompilerIntrinsic("win64:TexReadSampler")>]
+let readSampler (stage: int64) (key: int64) (out: int64) : int64 = 0L
+/// Checks the targets, and then the 2D textures at the compact stages in the mask.
+[<CompilerIntrinsic("win64:TexValidate")>]
+let validateTextures (samplerMask: int64) : int64 = 0L
+
+// struct TexSurface and struct TexResource (textures.c asserts every offset)
+[<Literal>]
+let SurfaceParent = 8L
+/// The fields of a TexResource are u32, but for the surfaces: SurfaceStride bytes for each level of
+/// each face, by face first.
+[<Literal>]
+let ResourceType = 32L
+[<Literal>]
+let ResourceFormat = 36L
+[<Literal>]
+let ResourceUsage = 40L
+[<Literal>]
+let ResourceLevels = 48L
+[<Literal>]
+let ResourceSurfaces = 80L
+[<Literal>]
+let SurfaceStride = 128L
+
+// What ValidateDevice reports for a texture
+[<Literal>]
+let WrongTextureFormat = 0x88760818
+[<Literal>]
+let ConflictingRenderState = 0x88760821
+
+/// Can this TexResource be sampled as a cube: a D3DRTYPE_CUBETEXTURE with a single level that is not
+/// a render target or depth buffer?
+let isSampledCube (r: int64) : bool =
+    read32 (r + ResourceType) = 5L && read32 (r + ResourceLevels) = 1L && (read32 (r + ResourceUsage) &&& 3L) = 0L
+
+/// The value that a cube lookup needs of a D3DSAMPLERSTATETYPE, or -1 if any will do: ADDRESSU, V and
+/// W are CLAMP, MAGFILTER and MINFILTER are POINT, MIPFILTER is NONE and SRGBTEXTURE is off. The
+/// others have no effect with these.
+let cubeSamplerState (key: int64) : int64 =
+    if key <= 3L then 3L
+    elif key = 5L || key = 6L then 1L
+    elif key = 7L || key = 11L then 0L
+    else -1L
+
+/// The TexSurface* of the first face of the cube texture that a draw would sample at a pixel stage,
+/// or else a negative HRESULT: InvalidCall if a face is locked for writing, NotAvailable if there
+/// is no such texture or the sampler states are not supported. Writes nothing but the 8 bytes at
+/// `scratch`. The caller has to check that the texture fits the draw's budget.
+let cubeSurface (stage: int64) (scratch: int64) : int64 =
+    if stage < 0L || stage > 15L then int64 InvalidCall
+    else
+        let mutable result = int64 (int (findSubresource stage 0L 0L scratch))
+        let first = if result < 0L then 0L else get scratch 0L
+        if result >= 0L && (first = 0L || not (isSampledCube (get first SurfaceParent))) then
+            result <- int64 NotAvailable
+        let mutable face = 1L
+        while result >= 0L && face < 6L do
+            result <- int64 (int (findSubresource stage face 0L scratch))
+            face <- face + 1L
+        let mutable key = 1L
+        while result >= 0L && key <= 11L do
+            let wanted = cubeSamplerState key
+            if wanted >= 0L then
+                result <- int64 (int (readSampler stage key scratch))
+                if result >= 0L && read32 scratch <> wanted then result <- int64 NotAvailable
+            key <- key + 1L
+        if result < 0L then result else first
+
+/// The cube part of ValidateDevice, for samplers as in ProgramPacket.samplerMask. The first failure
+/// counts, in the order of TexValidate: the targets, then all stages in ascending order. So the 2D
+/// textures before a cube are checked here, and those after the last one are left to the caller.
+let validateCubes (p: int64) (samplers: int64) : int =
+    let cubes = samplers >>> 32
+    let planar = (samplers &&& 0xFFFFFL) - cubes
+    // As in checkShader, the packing buffer is only live during a draw.
+    let scratch = get p PVertices
+    let mutable result = Ok
+    let mutable stage = 0L
+    while result = Ok && (cubes >>> int stage) <> 0L do
+        if ((cubes >>> int stage) &&& 1L) <> 0L then
+            result <- int (validateTextures (planar &&& ((1L <<< int stage) - 1L)))
+            if result = Ok then
+                let surface = cubeSurface stage scratch
+                if surface < 0L then
+                    result <- (if int surface = InvalidCall then ConflictingRenderState else WrongTextureFormat)
+        stage <- stage + 1L
+    result
+
+/// The shader part of ValidateDevice, and the textures of cube samplers. The masks are u32, as in
+/// struct ProgramPacket, and only written on success. They leave out the samplers of a fixed-function
+/// pixel stage, which writes oC0, and the cube samplers, which TexValidate would refuse.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramValidate")>]
 let programValidate (p: int64) (samplerMask: int64) (colorMask: int64) : int =
     let vertexShader = get p PVertexShader
     let pixelShader = get p PPixelShader
-    let result = validateShaders p vertexShader pixelShader
+    let samplers = packSamplers vertexShader pixelShader
+    let linked = validateShaders p vertexShader pixelShader
+    let result = if linked <> Ok then linked else validateCubes p samplers
     if result = Ok then
-        write32 samplerMask (packSamplers vertexShader pixelShader)
+        write32 samplerMask ((samplers &&& 0xFFFFFL) - (samplers >>> 32))
         write32 colorMask (packColors pixelShader)
     result
 

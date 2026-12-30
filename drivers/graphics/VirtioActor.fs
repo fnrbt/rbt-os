@@ -9,6 +9,7 @@ module D = DriverDevice
 let private encode op (a: int[]) (p: int[]) =
     for i = 0 to p.Length - 1 do p.[i] <- 0
     let id = a.[0]
+    let cubeTarget = 4 // PIPE_TEXTURE_CUBE, the seam's RENDER_TARGET_CUBE
     if op = displayInfo then header 0x100 24 0 0
     elif op = createSurface then
         p.[0] <- id
@@ -59,11 +60,25 @@ let private encode op (a: int[]) (p: int[]) =
     elif op = createResource then
         for i = 0 to 5 do p.[i] <- a.[i]
         p.[6] <- 1
-        p.[7] <- 1
+        p.[7] <- if a.[1] = cubeTarget then 6 else 1 // array_size
         header 0x204 72 0 0
     elif op = bind || op = unbind then
         p.[0] <- id
         header (if op = bind then 0x202 else 0x203) 32 0 a.[1]
+    elif op = readback && a.[1] = cubeTarget then 0 // cubes are never read back
+    elif op = upload && a.[1] = cubeTarget then
+        // One face: a.[2] is the side, a.[3] the face and a.[4] the bytes of one face.
+        let offset = int64 a.[3] * int64 a.[4]
+        p.[2] <- a.[3]
+        p.[3] <- a.[2]
+        p.[4] <- a.[2]
+        p.[5] <- 1
+        p.[6] <- int offset
+        p.[7] <- int (offset >>> 32)
+        p.[8] <- id
+        p.[10] <- a.[2] * 4
+        p.[11] <- a.[4]
+        header 0x205 72 1 a.[5]
     elif op = upload || op = readback then
         let buffer = a.[1] = 0
         p.[3] <- if buffer then a.[4] else a.[2]

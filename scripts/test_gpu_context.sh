@@ -4,6 +4,7 @@
 # actor, the wire encoding and the split ring are the real ones. Only the kernel's
 # memory, lock and buffer primitives are host adapters. No VM or rbt-gpu build.
 # The renderer may be a CPU one, and fences are glFinish, not VirtIO interrupts.
+# GPU_CONTEXT_CUBE_ONLY=1 runs only the cube map test, with the setup and leak checks.
 set -eu
 cd "$(dirname "$0")/.."
 host=drivers/graphics/VirtioHost.fs
@@ -14,6 +15,10 @@ if ! grep -q '^let renderGrantContext ' "$seam"; then
 fi
 if ! grep -q '^let renderLeaseLive ' "$seam"; then
     echo "FAIL: $seam has no renderLeaseLive, so there are no buffer leases to test" >&2
+    exit 1
+fi
+if ! grep -q '^let RENDER_TARGET_CUBE ' "$seam"; then
+    echo "FAIL: $seam has no RENDER_TARGET_CUBE, so there are no cube maps to test" >&2
     exit 1
 fi
 testfile=$(mktemp --suffix=.fsx)
@@ -332,6 +337,8 @@ let execute(cmd: KPtr) (reqLen: int) =
     | 0x203 ->
         known ()
         check ((attachedTo ctx).Remove id) "detached a resource that was not attached"
+        for KeyValue(struct (owner, handle), struct (_, named)) in objects do
+            if owner = ctx && named = id then failwithf "detached resource %x while surface or view %d names it" id handle
         virgl_renderer_ctx_detach_resource(ctx, id)
     | 0x205 | 0x206 ->
         let target = word 56
@@ -463,7 +470,8 @@ let shader handle stage (text: string) =
 let vertexText = "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nDCL CONST[0]\n  0: MUL OUT[0], IN[0], CONST[0]\n  1: END\n"
 let fragmentText (c: float32[]) =
     sprintf "FRAG\nDCL OUT[0], COLOR\nIMM[0] FLT32 {%.4f, %.4f, %.4f, %.4f}\n  0: MOV OUT[0], IMM[0]\n  1: END\n" c.[0] c.[1] c.[2] c.[3]
-let frame (clear: float32[]) (ink: float32[]) =
+// The frame with any fragment shader, and with more packets just before its draw.
+let frameWith (clear: float32[]) (fragment: string) (extra: int[]) =
     let create kind body = packet VIRGL_CCMD_CREATE_OBJECT kind body
     let bind kind handle = packet VIRGL_CCMD_BIND_OBJECT kind [| handle |]
     let scissor width = packet VIRGL_CCMD_SET_SCISSOR_STATE 0 [| 0; 0; width ||| (side <<< 16) |]
@@ -486,9 +494,11 @@ let frame (clear: float32[]) (ink: float32[]) =
           bind VIRGL_OBJ_VERTEX_ELEMENTS 5
           packet VIRGL_CCMD_SET_VERTEX_BUFFERS 0 [| 16; 0; 2 |]
           shader 6 0 vertexText
-          shader 7 1 (fragmentText ink)
+          shader 7 1 fragment
           packet VIRGL_CCMD_SET_CONSTANT_BUFFER 0 (Array.append [| 0; 0 |] (Array.map f32 [| 1.0f; -1.0f; 1.0f; 1.0f |]))
+          extra
           packet VIRGL_CCMD_DRAW_VBO 0 [| 0; 3; 4; 0; 1; 0; 0; 0; 0; 0; 2; 0 |] ]
+let frame (clear: float32[]) (ink: float32[]) = frameWith clear (fragmentText ink) [||]
 let copyTarget = packet VIRGL_CCMD_RESOURCE_COPY_REGION 0 [| 3; 0; 0; 0; 0; 1; 0; 0; 0; 0; side; side; 1 |]
 let clearOnly (color: float32[]) = // names no resource but the target
     Array.concat
@@ -516,7 +526,7 @@ let magenta, nothing = [| 1.0f; 0.0f; 1.0f; 1.0f |], [| 0.0f; 0.0f; 0.0f; 0.0f |
 let expectSplit name split (left: float32[]) (right: float32[]) (pixels: byte[]) =
     for i = 0 to side * side - 1 do
         let color = if i % side < split then left else right
-        let want = [| color.[2]; color.[1]; color.[0]; color.[3] |] |> Array.map (fun v -> byte (v * 255.0f))
+        let want = [| color.[2]; color.[1]; color.[0]; color.[3] |] |> Array.map (fun v -> byte (v * 255.0f + 0.5f))
         let got = Array.sub pixels (i * 4) 4
         if got <> want then failwithf "%s: pixel (%d,%d) is %A, not %A" name (i % side) (i / side) got want
 let expect name left right pixels = expectSplit name (side / 2) left right pixels
@@ -960,7 +970,159 @@ let quarantine () =
     releases "second reset" [| freshPages |]
     printfn "buffer leases: an unconfirmed detachment stopped the driver and kept its pages until the renderer was gone"
 
-let test () =
+// Cube maps, sampled by a shader whose direction is an immediate. The texel that each
+// direction must reach is worked out by hand from OpenGL's table of cube faces, where
+// column and row count from the first uploaded texel of a face. The side is odd, so an
+// axis meets the middle of a texel. Uploads follow the vertices in buffer 3.
+let cubeSide, cubeKey, cubeAt = 5, 61, 64
+let cubeBytes = 6 * cubeSide * cubeSide * 4
+let packedCube format : RenderUser3dResource =
+    { ClientResId = 3; Target = RENDER_TARGET_CUBE; Format = format; Bind = RENDER_BIND_SAMPLER_VIEW
+      Width = cubeSide; Height = cubeSide; ByteSize = cubeBytes; UploadOffset = cubeAt; UploadBytes = cubeBytes }
+let cubeRegion format width height : RenderUser3dResource =
+    { ClientResId = 4; Target = RENDER_TARGET_TEX2D; Format = format; Bind = RENDER_BIND_SAMPLER_VIEW
+      Width = width; Height = height; ByteSize = width * height * 4; UploadOffset = cubeAt; UploadBytes = width * height * 4 }
+let copyToCube face left top width height =
+    packet VIRGL_CCMD_RESOURCE_COPY_REGION 0 [| 3; 0; left; top; face; 4; 0; 0; 0; 0; width; height; 1 |]
+// Red, green, blue and alpha, different for every texel and version.
+let cubeTexel version face col row = [| face * 40 + 10; col * 40 + version; row * 40 + 30; 255 |]
+let cubeColor version face col row = cubeTexel version face col row |> Array.map (fun v -> float32 v / 255.0f)
+let stageTexels format (texels: seq<int[]>) =
+    let struct (start, _) = buffers.[3]
+    let order = if format = RENDER_FMT_BGRA8_UNORM then [| 2; 1; 0; 3 |] else [| 0; 1; 2; 3 |]
+    texels |> Seq.iteri (fun i color ->
+        order |> Array.iteri (fun n channel -> memory.[start + cubeAt + i * 4 + n] <- byte color.[channel]))
+let cubeText (x: float32, y: float32, z: float32) =
+    sprintf "FRAG\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], CUBE, FLOAT\nDCL TEMP[0]\nIMM[0] FLT32 {%.4f, %.4f, %.4f, 0.0000}\n  0: MOV TEMP[0], IMM[0]\n  1: TEX TEMP[0], TEMP[0], SAMP[0], CUBE\n  2: MOV OUT[0], TEMP[0]\n  3: END\n" x y z
+let sampleCube name seam (cube: RenderUser3dResource) direction color =
+    let sampling =
+        Array.concat
+            [ // Clamp to edge on all axes, nearest, no mipmaps.
+              packet VIRGL_CCMD_CREATE_OBJECT VIRGL_OBJ_SAMPLER_STATE [| 8; 0x1092; 0; 0; 0; 0; 0; 0; 0 |]
+              packet VIRGL_CCMD_BIND_SAMPLER_STATES 0 [| 1; 0; 8 |]
+              // Type cube, layers 0 to 5, level 0, identity swizzle.
+              packet VIRGL_CCMD_CREATE_OBJECT VIRGL_OBJ_SAMPLER_VIEW
+                  [| 9; 3; (4 <<< 24) ||| renderVirglFormat cube.Format; 5 <<< 16; 0; 0x688 |]
+              packet VIRGL_CCMD_SET_SAMPLER_VIEWS 0 [| 1; 0; 9 |] ]
+    let struct (commands, _) = submitFrom 3 name seam [| target; vertices; cube |] (frameWith red (cubeText direction) sampling)
+    pixelsOf seam |> expect name color red
+    commands
+// Faces +X, -X, +Y, -Y, +Z, -Z: the axis, which meets texel (2, 2), and a direction to
+// texel (0, 1), which no flip or transposition of a face leaves in place.
+let cubeFaces =
+    [ (1.0f, 0.0f, 0.0f), (1.0f, 0.4f, 0.8f)
+      (-1.0f, 0.0f, 0.0f), (-1.0f, 0.4f, -0.8f)
+      (0.0f, 1.0f, 0.0f), (-0.8f, 1.0f, -0.4f)
+      (0.0f, -1.0f, 0.0f), (-0.8f, -1.0f, 0.4f)
+      (0.0f, 0.0f, 1.0f), (-0.8f, 0.4f, 1.0f)
+      (0.0f, 0.0f, -1.0f), (0.8f, 0.4f, -1.0f) ]
+
+let cubeMaps () =
+    // Six packed faces that live for one submission, in both kinds of context.
+    for scoped, format in [ false, RENDER_FMT_BGRA8_UNORM; true, RENDER_FMT_RGBA8_UNORM ] do
+        let seam = session scoped
+        stageTexels format (seq {
+            for face in 0 .. 5 do
+                for row in 0 .. cubeSide - 1 do
+                    for col in 0 .. cubeSide - 1 do
+                        yield cubeTexel 5 face col row })
+        for face, (axis, offAxis) in List.indexed cubeFaces do
+            for direction, col, row in [ axis, 2, 2; offAxis, 0, 1 ] do
+                let name = sprintf "packed cube, format %d, face %d, texel (%d,%d)" format face col row
+                let commands = sampleCube name seam (packedCube format) direction (cubeColor 5 face col row)
+                let ids = createdBy commands |> Array.filter (fun id -> shapes.[id].[1] = RENDER_TARGET_CUBE)
+                check (ids.Length = 1 && not (hostResources.ContainsKey ids.[0])) (name + ": the cube outlived its submission")
+                let uploads = commands |> Seq.filter (fun c -> c.Opcode = 0x205 && c.Resource = ids.[0]) |> Seq.toArray
+                check (uploads.Length = 6 && uploads |> Array.forall (fun c -> c.Fenced)) (name + ": not six fenced uploads")
+        drop seam
+
+    // A first use that fails leaves neither the key nor a resource, and the key stays usable.
+    let seam = session true
+    let format = RENDER_FMT_BGRA8_UNORM
+    let cube = { packedCube format with UploadOffset = -cubeKey; UploadBytes = 0 }
+    let deviceOfCube () = renderCacheDevice seam 0 cubeKey
+    let first = [| cube; cubeRegion format 3 2 |]
+    for name, opcode, after, resources, words in
+        [ "refused region upload", 0x205, 0, first, copyToCube 3 1 3 3 2
+          "refused third face", 0x205, 2, [| cube; { packedCube format with ClientResId = 4 } |], stateOnly
+          "refused first submission", 0x207, 0, first, copyToCube 3 1 3 3 2 ] do
+        refuse <- opcode
+        refuseAfter <- after
+        let struct (rc, commands, _) = measure (fun () -> vgpuSubmitUser3dFor seam 0 resources words 3 0 -1)
+        check (refuse = 0 && refuseAfter = 0 && rc <> RENDER_OK) (name + ": did not fail the submission")
+        check (deviceOfCube () = 0 && renderCacheLive seam 0 = 0) (name + ": published the key")
+        let made = createdBy commands
+        check (made.Length = 2 && made |> Array.forall (fun id -> not (hostResources.ContainsKey id))) (name + ": left a resource")
+        check (contexts.Count = 0) (name + ": left the context")
+
+    // One region of one face at a time. Only the region's own bytes are uploaded.
+    let update name face left top width height version =
+        stageTexels format (seq {
+            for row in top .. top + height - 1 do
+                for col in left .. left + width - 1 do
+                    yield cubeTexel version face col row })
+        let struct (commands, _) =
+            submitFrom 3 name seam [| cube; cubeRegion format width height |] (copyToCube face left top width height)
+        let device = deviceOfCube ()
+        check (device <> 0 && uploaded commands = width * height * 4) (name + ": uploaded more or less than the region")
+        check (commands |> Seq.forall (fun c -> c.Resource <> device || (c.Opcode <> 0x106 && c.Opcode <> 0x205)))
+              (name + ": the cube has guest pages or an upload of its own")
+        commands
+    let context = update "first region" 3 1 3 3 2 5 |> contextOf
+    let device = deviceOfCube ()
+    let corner = (-0.4f, -1.0f, -0.4f)
+    let slot = sampleCube "first region" seam cube corner (cubeColor 5 3 1 3) |> kept "first region" vertices context
+    // From here on a sample is one vertex upload and one submission, so nothing reaches the
+    // cube but the stream. A second clear in there would show, as nothing writes again.
+    let look name direction color =
+        let commands = sampleCube name seam cube direction color
+        warmDraw name vertices context slot commands
+        check (deviceOfCube () = device) (name + ": the cube was replaced")
+        commands
+    let firstRegion name =
+        look (name + ", first corner") corner (cubeColor 5 3 1 3) |> ignore
+        look (name + ", last corner") (0.4f, -1.0f, -0.8f) (cubeColor 5 3 3 4) |> ignore
+        for outside in [ (-0.8f, -1.0f, -0.4f); (0.8f, -1.0f, -0.8f); (-0.4f, -1.0f, 0.0f) ] do
+            look (name + ", beside the region") outside nothing |> ignore
+    firstRegion "first region"
+    for face, (axis, _) in List.indexed cubeFaces do
+        look (sprintf "first region, untouched texel of face %d" face) axis nothing |> ignore
+    look "sample" corner (cubeColor 5 3 1 3) |> ignore
+    check (shaders (look "repeated sample" corner (cubeColor 5 3 1 3)) = 0) "a repeated sample created a shader"
+
+    let second = update "second region" 4 0 1 1 1 25
+    warm "second region" context second
+    check ((createdBy second).Length = 1 && deviceOfCube () = device) "second region: created more than its source"
+    let bothRegions name =
+        firstRegion name
+        look (name + ", second region") (snd cubeFaces.[4]) (cubeColor 25 4 0 1) |> ignore
+        look (name + ", beside the second region") (fst cubeFaces.[4]) nothing |> ignore
+    bothRegions "after the second region"
+
+    // White texels, which would show if any of these reached the cube.
+    stageTexels format (Seq.replicate (6 * cubeSide * cubeSide) [| 255; 255; 255; 255 |])
+    for name, resources, words in
+        [ "region past the edge", first, copyToCube 3 3 3 3 2
+          "region of a seventh face", first, copyToCube 6 1 3 3 2
+          "region of another format", [| cube; cubeRegion RENDER_FMT_RGBA8_UNORM 3 2 |], copyToCube 3 1 3 3 2
+          "part of a larger source", [| cube; cubeRegion format 4 2 |], copyToCube 3 1 3 3 2
+          "upload to the key", [| { cube with UploadBytes = cubeBytes } |], stateOnly ] do
+        deny name seam 3 resources words |> ignore
+    bothRegions "after rejections"
+
+    // A released key is a new, zeroed cube, which then goes with its session.
+    let struct (rc, _, _) = measure (fun () -> vgpuReleaseTexture seam cubeKey)
+    check (rc = RENDER_OK && deviceOfCube () = 0 && not (hostResources.ContainsKey device)) "the cube outlived its key"
+    sampleCube "reused cube key" seam cube corner nothing |> ignore
+    let last = deviceOfCube ()
+    check (last <> 0 && last <> device) "the reused key names the released cube"
+    let renderer = Marshal.PtrToStringAnsi(glGetString 0x1F01u)
+    drop seam
+    check (not (hostResources.ContainsKey last) && not (contexts.ContainsKey context)) "dropped session left its cube or context"
+    printfn "cube maps on %s: faces, regions, reuse, rejections, refusals and teardown passed" renderer
+
+// Returns the upload and readback pages, and the check that nothing else is left.
+let setup () : struct (KPtr * KPtr * (unit -> unit)) =
     vqCtxInit ()
     check (vqSetupRing vgpuQI 8 <> kptrNull) "no ring"
     vgpuCmdBuf <- vqAllocPages vgpuCmdBufPages
@@ -981,7 +1143,13 @@ let test () =
         positions |> Array.iteri (fun i v -> kWr32 start (i * 4<bytes>) (f32 v))
     fixedBlocks.UnionWith allocations.Keys
     let pagesBefore = Array.copy pageUsed
+    let checkLeaks () =
+        check (contexts.Count = 0 && hostResources.Count = 0 && objects.Count = 0) "contexts or resources leaked"
+        check (pageUsed = pagesBefore) "backing pages leaked"
+        check (Seq.forall (fun i -> memory.[guard + i] = 0xA5uy) (seq { 0 .. 4095 })) "records outgrew the command buffer"
+    struct (upload, readback, checkLeaks)
 
+let test (upload: KPtr) (readback: KPtr) (checkLeaks: unit -> unit) =
     // Two sessions of one owner, alike in everything but color.
     let a, b, legacy = session true, session true, session false
     let coldA = draw "first session" a red cyan
@@ -1267,17 +1435,21 @@ let test () =
     pixelsOf b |> expect "sibling of leases" yellow blue
 
     for seam in [ b; again; legacy ] do drop seam
-    check (contexts.Count = 0 && hostResources.Count = 0 && objects.Count = 0) "contexts or resources leaked"
-    check (pageUsed = pagesBefore) "backing pages leaked"
-    check (Seq.forall (fun i -> memory.[guard + i] = 0xA5uy) (seq { 0 .. 4095 })) "records outgrew the command buffer"
+    checkLeaks ()
 
 let callbacks = GCHandle.Alloc([| 1n; 0n; 0n; 0n; 0n |], GCHandleType.Pinned)
 virgl_renderer_init(1n, 9, callbacks.AddrOfPinnedObject()) |> succeeded "init" // EGL, surfaceless
 rendererLive <- true
-try test ()
-    quarantine () // stops the driver, so nothing can follow it
+let cubeOnly = System.Environment.GetEnvironmentVariable "GPU_CONTEXT_CUBE_ONLY" = "1"
+try
+    let struct (upload, readback, checkLeaks) = setup ()
+    if not cubeOnly then test upload readback checkLeaks
+    cubeMaps ()
+    checkLeaks ()
+    if not cubeOnly then quarantine () // stops the driver, so nothing can follow it
 finally stopRenderer ()
-printfn "PASS: scoped contexts and kept vertex buffers: isolation, warm reuse, rejection, shader, vertex and shape change, failure, bounds, export, expiry and owner death"
+if cubeOnly then printfn "PASS: cube maps only"
+else printfn "PASS: cube maps, scoped contexts and kept vertex buffers: isolation, warm reuse, rejection, shader, vertex and shape change, failure, bounds, export, expiry and owner death"
 FS
 } > "$testfile"
 status=0
