@@ -1,3 +1,4 @@
+using System;
 using System.Runtime.InteropServices;
 
 namespace Avalonia.RbtOs;
@@ -408,41 +409,153 @@ public static unsafe class RbtGl2Native
 }
 
 /// <summary>
-/// Safe runtime probe verifying that the rbt-os VirGL3D <c>libEGL.so.1</c> and
-/// <c>libGLESv2.so.2</c> shared libraries are loaded (distinct from host Mesa libraries).
+/// Runtime probe for the rbt-os <c>libEGL.so.1</c> and <c>libGLESv2.so.2</c> (as distinct from
+/// host Mesa libraries). By default it looks for the VirGL3D libraries by name; a trusted loader
+/// can instead bind the POSIX environment's images with <see cref="BindPosixEnvironment"/>.
 /// </summary>
 public static class RbtGlProbe
 {
     public const string RbtGlesExportMarker = "rbt_gles_set_surface";
 
+    private const string PosixStartExport = "rbt_env_start";
+
+    private static readonly string[] s_eglExports =
+    {
+        "eglGetDisplay", "eglInitialize", "eglCreatePbufferSurface", "eglMakeCurrent",
+    };
+
+    private static readonly string[] s_glesExports =
+    {
+        "glClearColor", "glClear", "glReadPixels", "glGetError",
+    };
+
+    private static readonly object s_bindLock = new object();
+    private static volatile bool s_posixBound;
+
+    /// <summary>
+    /// Routes this assembly's EGL and GLES imports to already loaded POSIX environment images.
+    /// Call once, before any EGL or GLES P/Invoke. The handles are borrowed: the caller keeps
+    /// them loaded for the process lifetime and has verified that they form one closure.
+    /// </summary>
+    /// <exception cref="ArgumentException">The handles are not a root and its two facades.</exception>
+    /// <exception cref="InvalidOperationException">The assembly's imports are already bound.</exception>
+    public static void BindPosixEnvironment(nint root, nint egl, nint gles)
+    {
+        lock (s_bindLock)
+        {
+            if (s_posixBound)
+                throw new InvalidOperationException("The POSIX environment is already bound.");
+
+            RequireHandle(root, nameof(root));
+            RequireHandle(egl, nameof(egl));
+            RequireHandle(gles, nameof(gles));
+            if (root == egl || root == gles || egl == gles)
+                throw new ArgumentException("The root, EGL and GLES handles must be distinct.");
+
+            // Symbol lookup also searches a library's dependencies, so both facades must
+            // reach the root's own entry point.
+            nint start = RequireExport(root, PosixStartExport, nameof(root));
+            RequireSameStart(egl, start, nameof(egl));
+            RequireSameStart(gles, start, nameof(gles));
+
+            // For the same reason, a root exporting these names would hide a wrong facade.
+            RejectExports(root, s_eglExports, nameof(root));
+            RejectExports(root, s_glesExports, nameof(root));
+            foreach (string name in s_eglExports)
+                RequireExport(egl, name, nameof(egl));
+            foreach (string name in s_glesExports)
+                RequireExport(gles, name, nameof(gles));
+
+            // Throws InvalidOperationException if the assembly already has a resolver.
+            NativeLibrary.SetDllImportResolver(
+                typeof(RbtGlProbe).Assembly,
+                (name, _, _) => name switch
+                {
+                    RbtEglNative.LibraryName => egl,
+                    RbtGl2Native.LibraryName => gles,
+                    _ => 0,
+                });
+            s_posixBound = true;
+        }
+    }
+
+    /// <summary>
+    /// Detects the provider only; the caller still has to initialize EGL and create a context.
+    /// </summary>
     public static bool TryDetectRbtGles2(out string reason)
     {
-        if (!NativeLibrary.TryLoad(RbtGl2Native.LibraryName, out var glesHandle))
+        if (s_posixBound)
         {
-            reason = $"{RbtGl2Native.LibraryName} not found";
-            return false;
+            reason = "rbt-os POSIX environment EGL + GLES bound by loader (rendering not probed)";
+            return true;
         }
 
-        // Distinguish rbt-os's VirGL3D libGLESv2.so.2 from any host system Mesa library.
-        if (!NativeLibrary.TryGetExport(glesHandle, RbtGlesExportMarker, out _))
+        nint glesHandle = 0;
+        nint eglHandle = 0;
+        try
         {
-            reason = $"{RbtGl2Native.LibraryName} lacks rbt-os export '{RbtGlesExportMarker}'";
-            return false;
-        }
+            if (!NativeLibrary.TryLoad(RbtGl2Native.LibraryName, out glesHandle))
+            {
+                reason = $"{RbtGl2Native.LibraryName} not found";
+                return false;
+            }
 
-        if (!NativeLibrary.TryLoad(RbtEglNative.LibraryName, out var eglHandle))
+            // Distinguish rbt-os's VirGL3D libGLESv2.so.2 from any host system Mesa library.
+            if (!NativeLibrary.TryGetExport(glesHandle, RbtGlesExportMarker, out _))
+            {
+                reason = $"{RbtGl2Native.LibraryName} lacks rbt-os export '{RbtGlesExportMarker}'";
+                return false;
+            }
+
+            if (!NativeLibrary.TryLoad(RbtEglNative.LibraryName, out eglHandle))
+            {
+                reason = $"{RbtEglNative.LibraryName} not found";
+                return false;
+            }
+
+            if (!NativeLibrary.TryGetExport(eglHandle, "eglCreatePbufferSurface", out _))
+            {
+                reason = $"{RbtEglNative.LibraryName} lacks eglCreatePbufferSurface";
+                return false;
+            }
+
+            reason = "rbt-os libEGL.so.1 + libGLESv2.so.2 available";
+            return true;
+        }
+        finally
         {
-            reason = $"{RbtEglNative.LibraryName} not found";
-            return false;
+            // P/Invoke takes its own references. Free ignores a null handle.
+            NativeLibrary.Free(eglHandle);
+            NativeLibrary.Free(glesHandle);
         }
+    }
 
-        if (!NativeLibrary.TryGetExport(eglHandle, "eglCreatePbufferSurface", out _))
+    private static void RequireHandle(nint handle, string parameter)
+    {
+        if (handle == 0)
+            throw new ArgumentException("The library handle is null.", parameter);
+    }
+
+    private static nint RequireExport(nint library, string name, string parameter)
+    {
+        if (!NativeLibrary.TryGetExport(library, name, out nint address) || address == 0)
+            throw new ArgumentException($"The library lacks export '{name}'.", parameter);
+        return address;
+    }
+
+    private static void RequireSameStart(nint library, nint start, string parameter)
+    {
+        if (RequireExport(library, PosixStartExport, parameter) != start)
+            throw new ArgumentException(
+                $"The library resolves a different '{PosixStartExport}' than the root.", parameter);
+    }
+
+    private static void RejectExports(nint library, string[] names, string parameter)
+    {
+        foreach (string name in names)
         {
-            reason = $"{RbtEglNative.LibraryName} lacks eglCreatePbufferSurface";
-            return false;
+            if (NativeLibrary.TryGetExport(library, name, out _))
+                throw new ArgumentException($"The root must not export '{name}'.", parameter);
         }
-
-        reason = "rbt-os libEGL.so.1 + libGLESv2.so.2 available";
-        return true;
     }
 }

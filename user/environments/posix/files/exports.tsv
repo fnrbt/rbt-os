@@ -1,0 +1,4 @@
+libc.musl-x86_64.so.1	read	rbt_posix_read	RBT_POSIX_1.0	-
+libc.musl-x86_64.so.1	write	rbt_posix_write	RBT_POSIX_1.0	-
+libc.musl-x86_64.so.1	close	rbt_posix_close	RBT_POSIX_1.0	-
+libc.musl-x86_64.so.1	__errno_location	rbt_posix_errno_location	RBT_POSIX_1.0	-

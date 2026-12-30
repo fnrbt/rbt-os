@@ -1,0 +1,5 @@
+libc.musl-x86_64.so.1	memcpy	rbt_posix_memcpy	RBT_POSIX_1.0	-
+libc.musl-x86_64.so.1	memmove	rbt_posix_memmove	RBT_POSIX_1.0	-
+libc.musl-x86_64.so.1	memcmp	rbt_posix_memcmp	RBT_POSIX_1.0	-
+libc.musl-x86_64.so.1	memset	rbt_posix_memset	RBT_POSIX_1.0	-
+libc.musl-x86_64.so.1	strlen	rbt_posix_strlen	RBT_POSIX_1.0	-

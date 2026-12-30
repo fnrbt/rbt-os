@@ -1,0 +1,6 @@
+ntdll.dll	NtClose	rbt_nt_NtClose	-	145
+ntdll.dll	NtReadFile	rbt_nt_NtReadFile	-	314
+ntdll.dll	NtWriteFile	rbt_nt_NtWriteFile	-	410
+kernel32.dll	CloseHandle	rbt_nt_CloseHandle	-	53
+kernel32.dll	ReadFile	rbt_nt_ReadFile	-	716
+kernel32.dll	WriteFile	rbt_nt_WriteFile	-	968
