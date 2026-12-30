@@ -1528,16 +1528,17 @@ let private commitAttachment (srv: WaylandServer) (s: SurfaceEntry) : Result<uni
                     else
                         commitPixels srv s b.Width b.Height b.Stride b.Format poolBytes b.Offset
 
-// False if any done event could not be queued.
-let private completeSurfaceFrameCallbacks (srv: WaylandServer) (s: SurfaceEntry) : bool =
+// Retires every pending frame callback, after a done event if the surface was
+// committed. False if any done event could not be queued.
+let private retireSurfaceFrameCallbacks (srv: WaylandServer) (s: SurfaceEntry) (committed: bool) : bool =
     let mutable sent = true
     if s.PendingFrameCbCount > 0 then
-        srv.TimestampMs <- srv.TimestampMs + 16u
+        if committed then srv.TimestampMs <- srv.TimestampMs + 16u
         let ts = srv.TimestampMs
         let mutable i = 0
         while i < s.PendingFrameCbCount do
             let cbId = s.PendingFrameCbs.[i]
-            if not (srv.TrySendEvent (encodeCallbackDone cbId ts)) then sent <- false
+            if committed && not (srv.TrySendEvent (encodeCallbackDone cbId ts)) then sent <- false
             freeObj srv cbId true
             s.PendingFrameCbs.[i] <- 0u
             i <- i + 1
@@ -1553,6 +1554,7 @@ let private handleSurface (srv: WaylandServer) (objId: uint32) (opcode: uint16) 
         if opcode = WL_SURFACE_OP_DESTROY && size = 8 then
             if s.PopupId <> 0u then
                 freePopup srv s.PopupId
+            retireSurfaceFrameCallbacks srv s false |> ignore
             freeSurface srv objId
             freeObj srv objId true
             Ok ()
@@ -1609,6 +1611,7 @@ let private handleSurface (srv: WaylandServer) (objId: uint32) (opcode: uint16) 
                 s.BufferScale <- scale
                 Ok ()
         elif opcode = WL_SURFACE_OP_COMMIT && size = 8 then
+            let wasMapped = s.RawFrame.IsSome
             match commitAttachment srv s with
             | Error e -> Error e
             | Ok () ->
@@ -1621,11 +1624,14 @@ let private handleSurface (srv: WaylandServer) (objId: uint32) (opcode: uint16) 
                 s.PendingDmaSerial <- 0L
                 s.MappingChanged <- false
                 match s.RawFrame with
+                | None when wasMapped ->
+                    // This commit unmapped it; the next empty one asks for a configure.
+                    s.EmptyCommitConfigured <- false
                 | None when not s.EmptyCommitConfigured && s.ToplevelId <> 0u ->
                     s.EmptyCommitConfigured <- true
                     emitToplevelConfigure srv s
                 | _ -> ()
-                let completed = completeSurfaceFrameCallbacks srv s
+                let completed = retireSurfaceFrameCallbacks srv s true
                 // A lost release would strand the client's image for good.
                 if imported && not (released && completed) then
                     failProtocol srv objId WL_DISPLAY_ERR_NO_MEMORY "dmabuf_event_backpressure"
@@ -1744,6 +1750,7 @@ let private handleXdgSurface (srv: WaylandServer) (objId: uint32) (opcode: uint1
                     s.ToplevelId <- tlId
                     // Content committed before the role never maps the toplevel.
                     s.RawFrame <- None
+                    s.EmptyCommitConfigured <- false
                     emitToplevelConfigure srv s
                     s.FirstConfigureSerial <- s.LastConfigureSerial
                     Ok ()

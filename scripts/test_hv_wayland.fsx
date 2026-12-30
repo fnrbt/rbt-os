@@ -1376,5 +1376,100 @@ dmaRegistry dmaPressureBind
 dmaFillOutbox dmaPressureBind
 checkEq "undeliverable formats" (Error "dmabuf_advert_backpressure") (sendWire dmaPressureBind.Session (dmaBind 3u))
 
+// ============================================================================
+// 6. Unmap, remap and close, as ordinary clients do them. Surface 12 is the
+//    configured toplevel (xdg_surface 16, xdg_toplevel 17) of sections 4 and 5.
+// ============================================================================
+
+let lifeOk name (s: HvWayland.Session) id op args = expectOk name (sendWire s (mkMsg id op (mkU32Args args)))
+let lifeEvents (s: HvWayland.Session) =
+    decodeAllOutEvents s |> Array.map (fun (o, op, d) -> o, op, (if o = WL_DISPLAY_ID then rdU32 d 8 else 0u))
+let lifeDeleted id = WL_DISPLAY_ID, WL_DISPLAY_EV_DELETE_ID, id
+
+// 6a. Unmapping returns a toplevel to its initial state: the next empty commit
+//     asks for a configure, once. One buffer and one callback id serve throughout.
+let remapCycles what (s: HvWayland.Session) buffer (paint: int64 -> unit) (shown: int64 -> unit) =
+    let name step = sprintf "remap %s: %s" what step
+    let surface = s.Protocol.Surfaces |> Array.find (fun e -> e.InUse && e.SurfaceId = 12u)
+    let show generation =
+        paint generation
+        lifeOk (name "attach") s 12u WL_SURFACE_OP_ATTACH [| buffer; 0u; 0u |]
+        lifeOk (name "frame") s 12u WL_SURFACE_OP_FRAME [| 30u |]
+        lifeOk (name "commit") s 12u WL_SURFACE_OP_COMMIT [||]
+        checkEq (name (sprintf "mapping %d releases and completes once" generation))
+            [| (buffer, WL_BUFFER_EV_RELEASE, 0u); (30u, WL_CALLBACK_EV_DONE, 0u); lifeDeleted 30u |] (lifeEvents s)
+        shown generation
+    drainOutFrames s |> ignore
+    show 1L
+    for generation in [| 2L; 3L |] do
+        let acked = surface.LastAckedSerial
+        lifeOk (name "detach") s 12u WL_SURFACE_OP_ATTACH [| 0u; 0u; 0u |]
+        lifeOk (name "detach commit") s 12u WL_SURFACE_OP_COMMIT [||]
+        checkEq (name "detach alone sends nothing") [||] (lifeEvents s)
+        checkEq (name "detach unmaps") true surface.RawFrame.IsNone
+        lifeOk (name "empty remap commit") s 12u WL_SURFACE_OP_COMMIT [||]
+        let configured = decodeAllOutEvents s
+        checkEq (name (sprintf "empty commit configures mapping %d" generation))
+            [| (17u, XDG_TOPLEVEL_EV_CONFIGURE); (16u, XDG_SURFACE_EV_CONFIGURE) |]
+            (configured |> Array.map (fun (o, op, _) -> o, op))
+        let serial =
+            configured |> Array.tryPick (fun (o, op, d) ->
+                if o = 16u && op = XDG_SURFACE_EV_CONFIGURE then Some (rdU32 d 8) else None)
+        check (name "configure serial is fresh") (serial |> Option.exists (fun fresh -> fresh > acked))
+        lifeOk (name "further empty commit") s 12u WL_SURFACE_OP_COMMIT [||]
+        checkEq (name "further empty commit is silent") [||] (lifeEvents s)
+        serial |> Option.iter (fun fresh -> lifeOk (name "ack") s 16u XDG_SURFACE_OP_ACK_CONFIGURE [| fresh |])
+        show generation
+
+let lifeShmServer () =
+    let s = hwcServer ()
+    // Everything in hwcPublish up to the buffer; the attach and commit are the test's.
+    expectOk "life SHM buffer" (hwcFeed s (Array.concat (Array.take 4 (hwcPublish pixels))) 4096)
+    s
+
+let remapShm = lifeShmServer ()
+let remapPixels generation = if generation % 2L = 1L then pixels else pixels2
+remapCycles "SHM" remapShm 11u
+    (fun generation -> expectOk "remap SHM paint" (feedRwl1Frame remapShm (Rwl1ShmData (10u, 0u, remapPixels generation))))
+    (fun generation ->
+        checkEq (sprintf "remap SHM: mapping %d content" generation) [| (12u, generation, remapPixels generation) |]
+            (drainCommittedFrames remapShm.Protocol |> Array.map (fun f -> f.SurfaceId, f.Generation, f.Pixels)))
+
+let remapDma = dmaConnect 3u
+dmaImport remapDma 21u 7u
+remapCycles "DMA" remapDma.Session 21u ignore (fun generation ->
+    checkEq (sprintf "remap DMA: mappings up to %d" generation)
+        [| for g in 1L .. generation -> 12u, g, dmaApp, dmaImage 7u 41u |] (dmaPresents remapDma))
+
+// 6b. Destroying a surface drops its uncommitted frame callbacks: no done, but
+//     one delete_id each, and another surface's callback stays pending.
+let closing = lifeShmServer ()
+let closingShow surface =
+    lifeOk "closing attach" closing surface WL_SURFACE_OP_ATTACH [| 11u; 0u; 0u |]
+    lifeOk "closing commit" closing surface WL_SURFACE_OP_COMMIT [||]
+let closingOpen () = lifeOk "closing surface" closing 3u WL_COMPOSITOR_OP_CREATE_SURFACE [| 13u |]
+let closingFrames () =
+    for callback in [| 31u; 32u |] do
+        lifeOk "closing frame" closing 13u WL_SURFACE_OP_FRAME [| callback |]
+closingShow 12u
+closingOpen ()
+closingShow 13u
+lifeOk "surviving frame" closing 12u WL_SURFACE_OP_FRAME [| 33u |]
+drainOutFrames closing |> ignore
+closingFrames ()
+checkEq "uncommitted callbacks are silent" [||] (lifeEvents closing)
+lifeOk "close with a pending redraw" closing 13u WL_SURFACE_OP_DESTROY [||]
+// The protocol does not order these three.
+checkEq "close deletes the surface and both callbacks once" [| lifeDeleted 13u; lifeDeleted 31u; lifeDeleted 32u |]
+    (lifeEvents closing |> Array.sort)
+lifeOk "surviving commit" closing 12u WL_SURFACE_OP_COMMIT [||]
+checkEq "surviving callback completes alone" [| (33u, WL_CALLBACK_EV_DONE, 0u); lifeDeleted 33u |] (lifeEvents closing)
+closingOpen ()
+closingFrames ()
+lifeOk "reused callbacks commit" closing 13u WL_SURFACE_OP_COMMIT [||]
+checkEq "reused callback ids complete once"
+    [| (31u, WL_CALLBACK_EV_DONE, 0u); lifeDeleted 31u; (32u, WL_CALLBACK_EV_DONE, 0u); lifeDeleted 32u |]
+    (lifeEvents closing)
+
 printfn "HvWayland tests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
