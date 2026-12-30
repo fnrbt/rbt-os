@@ -253,9 +253,9 @@ let Lost = 1160L
 [<Literal>]
 let Saved = 1168L
 /// u32[210]: the render states of inertDefault, by D3DRENDERSTATETYPE. Engine.fs reads ALPHAREF,
-/// ALPHAFUNC, FOGENABLE, FOGCOLOR, SPECULARENABLE and COLORWRITEENABLE1, and for table fog FOGTABLEMODE,
-/// FOGSTART, FOGEND and FOGDENSITY. FOGVERTEXMODE only decides whether fog without a table mode can be
-/// on. The others have no effect.
+/// ALPHAFUNC, FOGENABLE, FOGCOLOR, SPECULARENABLE and COLORWRITEENABLE1, and for fog with a mode
+/// FOGTABLEMODE, FOGVERTEXMODE, RANGEFOGENABLE, FOGSTART, FOGEND and FOGDENSITY: see tableFog and
+/// vertexFog. The others have no effect.
 [<Literal>]
 let InertStates = 1296L
 /// What the vertices of the current fixed-function draw have besides position and color: 0 for
@@ -1070,6 +1070,9 @@ let FogEnd = 37L
 let FogDensity = 38L
 [<Literal>]
 let FogVertexMode = 140L
+/// Only for vertexFog. Any value but 0 is TRUE.
+[<Literal>]
+let RangeFogEnable = 48L
 /// D3DFOG_LINEAR. D3DFOG_EXP is 1 and D3DFOG_EXP2 is 2.
 [<Literal>]
 let FogLinear = 3L
@@ -1089,9 +1092,37 @@ let affineProjection (s: int64) : bool =
     ((read32 column ||| read32 (column + 16L) ||| read32 (column + 32L)) &&& 0x7FFFFFFFL) = 0L &&
     read32 (column + 48L) = One32
 
-/// Does table fog read the eye-space z of untransformed vertices? Pixel shaders of model 3 ignore fog,
-/// but never come with vertices that this module processes.
-let fogReadsEyeZ (s: int64) : bool = tableFog s <> 0L && not (affineProjection s)
+/// Does the GPU transform the vertices of the current draw? Only for draws without a vertex shader: it
+/// goes by the FVF.
+let gpuTransforms (s: int64) : bool = isFull s && get s Transformed = 0L
+
+/// The D3DFOGMODE of the vertex fog in effect, or 0 if there is none. Only untransformed vertices of
+/// draws without a vertex shader have it, and only without table fog. A draw with a vertex shader must
+/// not ask, since this goes by the FVF.
+let vertexFog (s: int64) : int64 =
+    if gpuTransforms s && fogEnabled s && inertState s FogTableMode = 0L then inertState s FogVertexMode else 0L
+
+/// Does vertex fog take the distance from the eye, rather than the depth?
+let rangeFog (s: int64) : bool = vertexFog s <> 0L && inertState s RangeFogEnable <> 0L
+
+/// The D3DFOGMODE of table or vertex fog for a draw without a vertex shader, or 0 if there is neither. Both
+/// blend alike. They differ only in the depth: see fogEyeAxes.
+let fixedFog (s: int64) : int64 =
+    let table = tableFog s
+    if table <> 0L then table else vertexFog s
+
+[<Literal>]
+let EyeZ = 4L
+[<Literal>]
+let EyeXYZ = 7L
+
+/// Which eye-space coordinates of untransformed vertices the fog reads, as a mask: none, EyeZ or EyeXYZ.
+/// Vertex fog takes them whatever the projection. Pixel shaders of model 3 ignore fog, but never come with
+/// vertices that this module processes.
+let fogEyeAxes (s: int64) : int64 =
+    if rangeFog s then EyeXYZ
+    elif vertexFog s <> 0L || (tableFog s <> 0L && not (affineProjection s)) then EyeZ
+    else 0L
 
 /// Pack the constants of the engine's transforming vertex shaders at Args: the columns of
 /// world * view, then those of the projection with the half-pixel offset. The shaders transform
@@ -1104,7 +1135,7 @@ let fogReadsEyeZ (s: int64) : bool = tableFog s <> 0L && not (affineProjection s
 let packTransforms (s: int64) : bool =
     let stepX = round32 (1.0 / float (get s ViewW))
     let stepY = round32 (1.0 / float (get s ViewH))
-    let fogAxis = if fogReadsEyeZ s then 2L else -1L
+    let fogAxes = fogEyeAxes s
     let mutable finite = true
     let mutable axes = 0L
     let mutable eye = 0L
@@ -1121,7 +1152,7 @@ let packTransforms (s: int64) : bool =
         write32 (projection + 32L) zBits
         write32 (projection + 48L) wBits
         if not (finite32 xBits && finite32 yBits && finite32 zBits && finite32 wBits) then finite <- false
-        let live = eye = fogAxis || ((xBits ||| yBits ||| zBits ||| wBits) &&& 0x7FFFFFFFL) <> 0L
+        let live = ((fogAxes >>> int eye) &&& 1L) <> 0L || ((xBits ||| yBits ||| zBits ||| wBits) &&& 0x7FFFFFFFL) <> 0L
         // Its column of world * view
         let mutable row = 0L
         while row < 4L do
@@ -1171,21 +1202,28 @@ let writeDiffuse (s: int64) (src: int64) (dst: int64) : unit =
     let offset = get s DiffuseOffset
     expandVertexColor (if offset < 0L then 0xFFFFFFFFL else read32 (src + offset)) (dst + 16L)
 
-/// Does the GPU transform the vertices of the current draw?
-let gpuTransforms (s: int64) : bool = isFull s && get s Transformed = 0L
-
 /// Are the coordinates that the GPU will use finite?
 let usableVertex (s: int64) (src: int64) : bool =
     finite32 (usedCoordinate s src 0L) && finite32 (usedCoordinate s src 1L) && finite32 (usedCoordinate s src 2L)
 
-/// Is the eye-space z of a usableVertex finite, each step rounded to binary32? An overflow would spoil the
-/// fog, and even a position whose projection drops this coordinate: the GPU multiplies it by zero.
-let finiteEyeZ (s: int64) (src: int64) : bool =
-    let column = s + Args + 32L // c2 of packTransforms
+/// An eye-space coordinate of a usableVertex, each step rounded to binary32. Overflow gives an infinity.
+let eyeCoordinate (s: int64) (src: int64) (axis: int64) : float =
+    let column = s + Args + axis * 16L // c0 to c2 of packTransforms
     let x = round32 (toDouble (usedCoordinate s src 0L) * readSingle column)
     let y = round32 (toDouble (usedCoordinate s src 1L) * readSingle (column + 4L))
     let z = round32 (toDouble (usedCoordinate s src 2L) * readSingle (column + 8L))
-    finite32 (toSingle (round32 (round32 (x + y) + z) + readSingle (column + 12L)))
+    round32 (round32 (round32 (x + y) + z) + readSingle (column + 12L))
+
+/// Is what the fog reads of a usableVertex finite? `axes` is EyeZ, or EyeXYZ for the squared distance, in
+/// the order of the shader's DP3, which is finite only if all three coordinates are. An overflow would
+/// spoil the fog, and even a position whose projection drops the coordinate: the GPU multiplies it by zero.
+let finiteFogDepth (s: int64) (src: int64) (axes: int64) : bool =
+    let z = eyeCoordinate s src 2L
+    if axes = EyeZ then finite32 (toSingle z)
+    else
+        let x = eyeCoordinate s src 0L
+        let y = eyeCoordinate s src 1L
+        finite32 (toSingle (round32 (round32 (x * x) + round32 (y * y)) + round32 (z * z)))
 
 /// Copy one untransformed vertex for the GPU: position with w = 1, and color.
 let copyVertex (s: int64) (src: int64) (dst: int64) : unit =
@@ -1401,7 +1439,7 @@ let beginDraw (s: int64) (kind: int64) (primitives: int64) (vertices: int64) (li
     let elements = elementCount kind primitives
     let size = get s VertexSize
     let mutable valid = not untransformed || packTransforms s
-    let eyeFog = untransformed && fogReadsEyeZ s
+    let fogAxes = if untransformed then fogEyeAxes s else 0L
     let mutable i = 0L
     while valid && i < elements do
         let vertex = vertexNumber s i
@@ -1411,7 +1449,7 @@ let beginDraw (s: int64) (kind: int64) (primitives: int64) (vertices: int64) (li
         else
             let src = vertices + vertex * stride
             valid <-
-                if untransformed then usableVertex s src && (not eyeFog || finiteEyeZ s src)
+                if untransformed then usableVertex s src && (fogAxes = 0L || finiteFogDepth s src fogAxes)
                 else processVertex s src (s + Scratch)
         i <- i + 1L
     if not valid then InvalidCall
@@ -1858,8 +1896,8 @@ let fixedState (key: int64) : int64 =
 /// off, or lighting, which no draw can use. The desktop DLL stores them, since applications set
 /// them regardless. SPECULARENABLE is another exception: while it is on, Engine.fs adds the specular
 /// RGB after the fixed-function pixel stage's combine. It does not affect application pixel shaders.
-/// So is FOGENABLE: Engine.fs then blends that RGB with FOGCOLOR. fogSupported limits it to table fog,
-/// which reads FOGSTART and FOGEND or FOGDENSITY, and fog without a mode. RANGEFOGENABLE affects neither.
+/// So is FOGENABLE: Engine.fs then blends that RGB with FOGCOLOR. Table and vertex fog read FOGSTART and
+/// FOGEND or FOGDENSITY, which fogSupported checks. RANGEFOGENABLE affects only vertex fog.
 let inertDefault (key: int64) : int64 =
     if key = 24L             // ALPHAREF
        || key = 28L          // FOGENABLE
@@ -1895,7 +1933,8 @@ let inertDefault (key: int64) : int64 =
          || key = 193L then 0xFFFFFFFFL // BLENDFACTOR
     else -1L
 
-/// Is it a state of inertDefault with a valid value? Those without effect take any.
+/// Is it a state of inertDefault with a valid value? Those without effect take any, and so does
+/// RANGEFOGENABLE. For the fog modes and parameters see fogSupported.
 let validInert (key: int64) (value: int64) : bool =
     if key = 24L then value <= 255L                 // ALPHAREF: 8 bits
     elif key = 25L then value >= 1L && value <= 8L  // ALPHAFUNC: NEVER .. ALWAYS
@@ -1905,15 +1944,17 @@ let validInert (key: int64) (value: int64) : bool =
 [<Literal>]
 let InertCount = 210L
 
-/// Can these values be in effect together? Table fog overrides the vertex mode, which only has to exist,
-/// and needs finite parameters: `first` and `last`, in any order, or `density`. It ignores those of the
-/// other modes. Without table fog, fog works only while the vertex mode is D3DFOG_NONE too.
+/// Can these values be in effect together? Both modes have to exist. The table mode, or without one the
+/// vertex mode, needs finite parameters: `first` and `last`, in any order, or `density`. Those of the
+/// other modes do not matter. This holds even if the draws to come ignore the mode: a vertex shader or
+/// pretransformed vertices have no vertex fog.
 let fogSupported (enabled: int64) (tableMode: int64) (vertexMode: int64) (first: int64) (last: int64)
                  (density: int64) : bool =
+    let mode = if tableMode <> 0L then tableMode else vertexMode
     if enabled = 0L then true
-    elif tableMode = 0L then vertexMode = 0L
     elif tableMode > FogLinear || vertexMode > FogLinear then false
-    elif tableMode = FogLinear then finite32 first && finite32 last
+    elif mode = 0L then true
+    elif mode = FogLinear then finite32 first && finite32 last
     else finite32 density
 
 /// The value of a state of inertDefault once `key` has been set to `value`

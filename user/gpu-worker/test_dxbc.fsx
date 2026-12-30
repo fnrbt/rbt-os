@@ -333,18 +333,41 @@ let testAlphaTest () =
     let writeFog = [ 0x02000001u; 0xE001000Bu; 0x90FF0000u ] // mov o11.x, v0.w
     let fogVertex3 = vertex3 dclFog writeFog
     let fogVertex = fogged 0x33474F46u 8u 0u
-    for name, source, depth in [ "vs_2_0 fog depth", d3d9Vertex, (fun (p: Vector4) -> p.Z)
-                                 "vs_3_0 fog depth", fogVertex3, (fun (p: Vector4) -> p.W) ] do
+    // Fixed-function eye distance, with r0 standing in for the transformed position.
+    let eye body = vertex3 dclFog ([ 0x02000001u; 0x800F0000u; 0x90E40000u ] @ body) // mov r0, v0
+    let rangeVertex3 =
+        eye [ 0x03000008u; 0x80010000u; 0x80E40000u; 0x80E40000u    // dp3 r0.x, r0, r0
+              0x02000007u; 0x80020000u; 0x80000000u                 // rsq r0.y, r0.x
+              0x03000005u; 0xE001000Bu; 0x80000000u; 0x80550000u ]  // mul o11.x, r0.x, r0.y
+    let absZVertex3 = eye [ 0x02000023u; 0xE001000Bu; 0x80AA0000u ] // abs o11.x, r0.z
+    let points = [ Vector4(1f, 2f, 3f, 4f); Vector4(0f, -5f, -6f, 7f) ]
+    let large, small = MathF.ScaleB(1f, 63), MathF.ScaleB(1f, -60) // Their squares are normal.
+    // Position, range, |z|, range tolerance. w is always unrelated to xyz. Only 1/13 is
+    // inexact: 169 * rsq(169) rounds to the float32 just above 13.
+    let eyePoints =
+        [ Vector4(0f, 0f, 0f, 0f), 0f, 0f, 0f
+          Vector4(0f, 0f, 0f, 7f), 0f, 0f, 0f
+          Vector4(-3f, 4f, -12f, 99f), 13f, 12f, MathF.BitIncrement 13f - 13f
+          Vector4(large, 0f, 0f, 2f), large, 0f, 0f
+          Vector4(0f, 0f, -large, 2f), large, large, 0f
+          Vector4(0f, -small, 0f, 2f), small, 0f, 0f
+          Vector4(0f, 0f, -small, 2f), small, small, 0f ]
+    for name, source, cases in
+        [ "vs_2_0 fog depth", d3d9Vertex, [ for p in points -> p, p.Z, 0f ]
+          "vs_3_0 fog depth", fogVertex3, [ for p in points -> p, p.W, 0f ]
+          "vs_3_0 fog range", rangeVertex3, [ for p, range, _, tolerance in eyePoints -> p, range, tolerance ]
+          "vs_3_0 fog abs z", absZVertex3, [ for p, _, z, _ in eyePoints -> p, z, 0f ] ] do
         let kernel = fogVertex source |> load name
         equal (name + " stage") true (kernel.Stage = Stage.Vertex)
         equal (name + " outputs") [ 11 ] (kernel.Outputs |> List.map (fun output -> output.Index))
         let shader = Shader.compile kernel
-        for p in [ Vector4(1f, 2f, 3f, 4f); Vector4(0f, -5f, -6f, 7f) ] do
+        for p, depth, tolerance in cases do
             let lane = Lane shader
             lane.Inputs[0] <- p
             run shader (Bindings()) Unchecked.defaultof<Slice> [| lane |]
             equal (name + " position") (Vector4(p.X, -p.Y, p.Z, p.W)) lane.Position
-            equal name (depth p) lane.Outputs[11].X
+            let actual = lane.Outputs[11].X
+            if not (abs (actual - depth) <= tolerance) then equal (sprintf "%s at %A" name p) depth actual
     // The same prefix before ps_2_0 is still pixel fog.
     equal "FOG3 ALWAYS 0 pixel" true ((fogVertex passColor2 |> load "FOG3 ALWAYS 0 pixel").Stage = Stage.Fragment)
 

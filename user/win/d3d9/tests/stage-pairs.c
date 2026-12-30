@@ -27,17 +27,15 @@
 // The next grid adds the specular color of fixed-function vertices and of vs_2_0 to several texture
 // stage results, and once with fog.
 //
-// Two grids of 64 cells then test fog, with the fixed pixel stage and with ps_2_0. Ours has table fog,
-// which overrides any vertex mode, and the fog without a mode, whose factor comes with the vertices. It
-// has no vertex fog, so while FOGTABLEMODE is NONE:
-//                                          builtin   ours
-//   FOGENABLE while a vertex mode is set   D3D_OK    D3DERR_INVALIDCALL, and stays off
-//   a vertex mode while FOGENABLE is on    D3D_OK    D3DERR_INVALIDCALL, and stays NONE
-// Nor can FOGTABLEMODE become NONE while that would leave fog with a vertex mode. Ours also refuses
-// fog with an infinite or NaN parameter that its table mode reads; Wine is not asked.
+// Two grids of 64 cells then test fog, with the fixed pixel stage and with ps_2_0: table fog, which
+// overrides any vertex mode, vertex fog, and the fog without a mode, whose factor comes with the
+// vertices. The modes and FOGENABLE can be set in any order. Ours refuses fog with an unknown mode, or
+// with an infinite or NaN parameter that the mode in effect reads; Wine is not asked.
 // Depth varies across the quad in the cells with a mode. A small third grid varies the oFog of
-// vs_2_0 beyond 0 and 1: it must be clamped at the vertices, before interpolation. Another 64 cells
-// test which depth table fog reads, over all kinds of vertices, and its unusual parameters. The next
+// vs_2_0 beyond 0 and 1: it must be clamped at the vertices, before interpolation. It also has the
+// cells in which ps_2_0 reads a specular color with an alpha of its own under vertex fog. Another 64
+// cells test which depth table fog reads, over all kinds of vertices, and its unusual parameters. Four
+// grids do the same for vertex fog alone, for both pixel stages, by depth and by range. The next
 // changes the fog color and c31 of ps_2_0 between draws with fog, and has the cases with two targets. Fog
 // applies only to the first, whose alpha decides the alpha test for both. While ps_2_0 writes oC1:
 //                                          builtin   ours
@@ -253,13 +251,18 @@ static void runCase(const VertexStage *v, const PixelStage *p, enum AlphaTest al
             wantedPasses(wanted), (DWORD)end, (DWORD)read, (DWORD)present, center, drawn, exterior, outside, wrongInside, wrongOutside);
 }
 
-static void setFixedState(void)
+static void resetTransforms(void)
 {
     D3DMATRIX identity = {0};
     for (int i = 0; i < 4; ++i) identity.m[i][i] = 1.f;
     OK(IDirect3DDevice9_SetTransform(device, D3DTS_WORLD, &identity));
     OK(IDirect3DDevice9_SetTransform(device, D3DTS_VIEW, &identity));
     OK(IDirect3DDevice9_SetTransform(device, D3DTS_PROJECTION, &identity));
+}
+
+static void setFixedState(void)
+{
+    resetTransforms();
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE));
@@ -712,16 +715,18 @@ static PixelStage varyingStages[] = {
     {"PS3 v0*c3", 3, pixel3, NULL}, {"FF", 0, NULL, NULL}
 };
 
-// Values of specular. Gradient: its alpha runs from 0 at the left edge to 0xfc at the right one.
-// SpecularOnly: the vertices have no diffuse color, and specularOnly everywhere.
-enum { Gradient = 2, SpecularOnly = 3 };
+// Values of specular. Gradient: its alpha runs from 0 at the left edge to 0xfc at the right one, and
+// for FullGradient to 0xff. SpecularOnly and PayloadOnly: the vertices have no diffuse color, and
+// specularOnly or payload everywhere.
+enum { Gradient = 2, FullGradient, SpecularOnly, PayloadOnly };
 static const D3DCOLOR specularOnly = 0x550f365a; // As a fog factor, 1/3
+static const D3DCOLOR payload = 0x90103450;
 
 // What the vertices lack reads as 0, except w of a set that has fewer than four components: 1.
 static const struct Varying {
     int stage;
     const char *sizes; // The number of components of each texture coordinate set, from set 0
-    int specular; // Do the vertices have that color? FALSE, TRUE, Gradient or SpecularOnly
+    int specular; // Do the vertices have that color? FALSE, TRUE or a value above
     D3DCOLOR want;
 } varyings[] = {
     {V1,     "",         TRUE,  0x4d123456},
@@ -769,8 +774,8 @@ static D3DCOLOR sampledColor(int x, int y)
 }
 
 // What else varies from the left edge to the right one: z from 0 to 1, not .5 everywhere, or all
-// texture coordinates from -.5 to 1.5
-enum Ramp { NoRamp, DepthRamp, TexcoordRamp };
+// texture coordinates from -.5 to 1.5. NearDepth: nothing varies, but z is .25.
+enum Ramp { NoRamp, DepthRamp, TexcoordRamp, NearDepth };
 
 // The corners of the quad in a cell, on the screen
 static float cellX(int cell, int corner)
@@ -797,20 +802,21 @@ static HRESULT drawVarying(const struct Varying *row, BOOL onScreen, enum Ramp r
     };
     D3DCOLOR colors[2] = {row->stage == All ? 0xffff00ff : diffuse, row->stage == All ? 0xff00ffff : 0x4d123456};
     const int sets = (int)strlen(row->sizes);
-    const int firstColor = row->specular == SpecularOnly;
+    const int firstColor = row->specular >= SpecularOnly;
     float vertices[4 * (4 + 2 + 8 * 4)] = {0}, *out = vertices;
     DWORD fvf = (onScreen ? D3DFVF_XYZRHW : D3DFVF_XYZ) | (firstColor ? 0 : D3DFVF_DIFFUSE) |
                 (row->specular ? D3DFVF_SPECULAR : 0) | (DWORD)sets << D3DFVF_TEXCOUNT_SHIFT;
-    if (row->specular == SpecularOnly) colors[1] = specularOnly;
+    if (firstColor) colors[1] = row->specular == PayloadOnly ? payload : specularOnly;
     for (int i = 0; i < sets; ++i) fvf |= formats[row->sizes[i] - '0'] << (16 + 2 * i);
 
     for (int corner = 0; corner < 4; ++corner) {
         const float x = cellX(cell, corner), y = cellY(cell, corner);
         *out++ = onScreen ? x : CLIP(x);
         *out++ = onScreen ? y : -CLIP(y);
-        *out++ = ramp == DepthRamp ? (float)(corner & 1) : .5f;
+        *out++ = ramp == DepthRamp ? (float)(corner & 1) : ramp == NearDepth ? .25f : .5f;
         if (onScreen) *out++ = 1.f;
         if (row->specular == Gradient) colors[1] = corner & 1 ? 0xfc123456 : 0x00123456;
+        if (row->specular == FullGradient) colors[1] = corner & 1 ? 0xff123456 : 0x00123456;
         for (int i = firstColor; i < 1 + !!row->specular; ++i) memcpy(out++, &colors[i], sizeof *colors);
         for (int i = 0; i < sets; ++i)
             for (int k = 0; k < row->sizes[i] - '0'; ++k)
@@ -1240,44 +1246,42 @@ static const struct FogRow {
 enum { PlainFog = 1, SpecularFog = 2 }; // The rows that rampSources are drawn with
 _Static_assert(COUNT(fogSources) * COUNT(fogRows) == Cells, "each fog case has a cell");
 
+static const D3DRENDERSTATETYPE modes[2] = {D3DRS_FOGTABLEMODE, D3DRS_FOGVERTEXMODE};
+
 static void drawFog(const struct FogSource *source, const struct FogRow *row, int stage)
 {
-    static const D3DRENDERSTATETYPE modes[2] = {D3DRS_FOGTABLEMODE, D3DRS_FOGVERTEXMODE};
     const DWORD values[2] = {row->table, row->vertex};
     const BOOL moded = row->table || row->vertex;
-    const BOOL supported = builtin || row->table || !row->vertex;
-    const BOOL fogged = row->fog && supported;
     // The vertex mode only applies to vertices that are transformed here.
     const BOOL byDepth = row->table || (row->vertex && !source->code && !source->onScreen);
     const BOOL added = row->specular && stage == NoShader;
     D3DCOLOR want[4];
     for (int x = 0; x < 4; ++x)
         if (row->tested) want[x] = background;
-        else if (!fogged) want[x] = added && source->specular ? specularSum : diffuse;
+        else if (!row->fog) want[x] = added && source->specular ? specularSum : diffuse;
         else if (byDepth) want[x] = row->byDepth[x];
         else want[x] = added ? source->sum[x] : source->fogged[x];
 
     setSpecular(row->specular);
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, row->tested));
     for (int i = 0; i < 2; ++i) setSwitch(modes[i], values[i], TRUE);
-    setSwitch(D3DRS_FOGENABLE, row->fog, supported);
-    if (fogged) {
+    setFog(row->fog);
+    if (row->fog) {
         // The other order: the modes change while fog is on, and end as the row has them.
         setSwitch(D3DRS_FOGVERTEXMODE, D3DFOG_NONE, TRUE);
         setSwitch(D3DRS_FOGTABLEMODE, D3DFOG_NONE, TRUE);
-        setSwitch(D3DRS_FOGVERTEXMODE, D3DFOG_LINEAR, builtin);
+        setSwitch(D3DRS_FOGVERTEXMODE, D3DFOG_LINEAR, TRUE);
         setSwitch(D3DRS_FOGVERTEXMODE, D3DFOG_NONE, TRUE);
         setSwitch(D3DRS_FOGTABLEMODE, D3DFOG_LINEAR, TRUE);
         setSwitch(D3DRS_FOGVERTEXMODE, D3DFOG_EXP, TRUE);
-        if (builtin) setSwitch(D3DRS_FOGTABLEMODE, D3DFOG_NONE, TRUE);
-        else refuseState(D3DRS_FOGTABLEMODE, D3DFOG_NONE);
+        setSwitch(D3DRS_FOGTABLEMODE, D3DFOG_NONE, TRUE); // Leaves fog with the vertex mode
         checkState(D3DRS_FOGVERTEXMODE, D3DFOG_EXP);
         setSwitch(D3DRS_FOGVERTEXMODE, D3DFOG_NONE, TRUE);
         setSwitch(D3DRS_FOGTABLEMODE, D3DFOG_NONE, TRUE);
         for (int i = 0; i < 2; ++i) setSwitch(modes[i], values[i], TRUE);
     }
-    // Whatever was refused must not have changed the other states.
-    checkState(D3DRS_FOGENABLE, fogged);
+    // None of this may have changed another state.
+    checkState(D3DRS_FOGENABLE, row->fog);
     for (int i = 0; i < 2; ++i) checkState(modes[i], values[i]);
 
     drawCell(source->name, row->name, (struct Varying){stage, "2", source->specular, background}, source->onScreen,
@@ -1286,6 +1290,38 @@ static void drawFog(const struct FogSource *source, const struct FogRow *row, in
 
     setFog(FALSE);
     for (int i = 0; i < 2; ++i) setSwitch(modes[i], D3DFOG_NONE, TRUE);
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, FALSE));
+}
+
+// ps_2_0 returns the specular color while the vertex mode computes a factor of 3/4 from z, .25. That
+// must not replace the alpha of the color, which is the factor itself only for XYZRHW vertices.
+#define VERTEX_FOG_COLOR 0x00880040
+static void drawPayloads(void)
+{
+    static const struct {
+        const char *name;
+        BOOL onScreen, specular;
+        DWORD reference; // Of the alpha test, or 0 if it is off
+        D3DCOLOR want;
+    } rows[] = {
+        {"vertex LINEAR",                              FALSE, FALSE, 0,   0x902e274c},
+        {"vertex LINEAR, specular on, alpha passes",   FALSE, TRUE,  128, 0x902e274c},
+        {"vertex LINEAR, alpha fails",                 FALSE, FALSE, 224, 0xff102030}, // background
+        {"vertex LINEAR",                              TRUE,  FALSE, 0,   0x90441d49}
+    };
+    OK(IDirect3DDevice9_SetVertexShader(device, NULL));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGCOLOR, VERTEX_FOG_COLOR));
+    setSwitch(D3DRS_FOGVERTEXMODE, D3DFOG_LINEAR, TRUE);
+    setFog(TRUE);
+    for (size_t i = 0; i < COUNT(rows); ++i) {
+        setSpecular(rows[i].specular);
+        OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, rows[i].reference != 0));
+        OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, rows[i].reference));
+        drawCell(rows[i].onScreen ? "XYZRHW, specular only" : "XYZ, specular only", rows[i].name,
+                 (struct Varying){V1, "", PayloadOnly, rows[i].want}, rows[i].onScreen, NearDepth);
+    }
+    setFog(FALSE);
+    setSwitch(D3DRS_FOGVERTEXMODE, D3DFOG_NONE, TRUE);
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, FALSE));
 }
 
@@ -1331,8 +1367,9 @@ static BOOL runFog(void)
         for (size_t k = 0; k < COUNT(grids); ++k)
             for (int j = PlainFog; j <= SpecularFog; ++j) drawFog(&rampSources[i], &fogRows[j], grids[k].stage);
     }
+    drawPayloads();
     setSpecular(FALSE);
-    exact &= endGrid("fog, oFog ramp");
+    exact &= endGrid("fog, oFog ramp and COLOR1");
 
     for (size_t i = 0; i < COUNT(fogSources); ++i)
         if (shaders[i]) IDirect3DVertexShader9_Release(shaders[i]);
@@ -1387,22 +1424,51 @@ static DWORD floatBits(float value)
     return bits;
 }
 
-// diffuse with table fog at a depth. Ties round up, as measured with Wine.
-static D3DCOLOR tableFogged(const struct TableRow *row, double depth)
+// The fog factor at a depth, by the table mode or else by the vertex mode
+static double fogFactor(const struct TableRow *row, double depth)
 {
+    const DWORD mode = row->table ? row->table : row->vertex;
     const double power = row->density * depth;
     double factor;
-    if (row->table == D3DFOG_EXP) factor = exp(-power);
-    else if (row->table == D3DFOG_EXP2) factor = exp(-power * power);
+    if (mode == D3DFOG_EXP) factor = exp(-power);
+    else if (mode == D3DFOG_EXP2) factor = exp(-power * power);
     else factor = row->start == row->end ? 0. : (row->end - depth) / (row->end - row->start);
-    factor = factor < 0. ? 0. : factor > 1. ? 1. : factor;
+    return factor < 0. ? 0. : factor > 1. ? 1. : factor;
+}
 
+// diffuse with fog. Ties round up, as measured with Wine.
+static D3DCOLOR foggedDiffuse(double factor, D3DCOLOR fogColor)
+{
     D3DCOLOR color = diffuse & 0xff000000;
     for (int shift = 0; shift < 24; shift += 8) {
-        const double own = diffuse >> shift & 0xff, fog = FOG_COLOR >> shift & 0xff;
+        const double own = diffuse >> shift & 0xff, fog = fogColor >> shift & 0xff;
         color |= (DWORD)(fog + (own - fog) * factor + .5) << shift;
     }
     return color;
+}
+
+static void setFogRow(const struct TableRow *row, BOOL range, BOOL fog)
+{
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGSTART, floatBits(row->start)));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGEND, floatBits(row->end)));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGDENSITY, floatBits(row->density)));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_RANGEFOGENABLE, range));
+    setSwitch(D3DRS_FOGVERTEXMODE, row->vertex, TRUE);
+    setSwitch(D3DRS_FOGTABLEMODE, row->table, TRUE);
+    setFog(fog);
+}
+static void clearFogModes(void)
+{
+    setFog(FALSE);
+    setSwitch(D3DRS_FOGTABLEMODE, D3DFOG_NONE, TRUE);
+    setSwitch(D3DRS_FOGVERTEXMODE, D3DFOG_NONE, TRUE);
+}
+static void resetFogParameters(void)
+{
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGSTART, floatBits(0.f)));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGEND, floatBits(1.f)));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGDENSITY, floatBits(1.f)));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_RANGEFOGENABLE, FALSE));
 }
 
 static void drawTableFog(const struct Route *route, const struct TableRow *row)
@@ -1411,15 +1477,9 @@ static void drawTableFog(const struct Route *route, const struct TableRow *row)
     const D3DCOLOR color = diffuse;
     float vertices[4 * 5] = {0}, *out = vertices;
     D3DCOLOR want[4];
-    for (int x = 0; x < 4; ++x) want[x] = route->stage == Masked3 ? diffuse : tableFogged(row, route->depth[x]);
-
-    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGSTART, floatBits(row->start)));
-    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGEND, floatBits(row->end)));
-    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGDENSITY, floatBits(row->density)));
-    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_RANGEFOGENABLE, row->range));
-    setSwitch(D3DRS_FOGVERTEXMODE, row->vertex, TRUE);
-    setSwitch(D3DRS_FOGTABLEMODE, row->table, TRUE);
-    setFog(TRUE);
+    for (int x = 0; x < 4; ++x)
+        want[x] = route->stage == Masked3 ? diffuse : foggedDiffuse(fogFactor(row, route->depth[x]), FOG_COLOR);
+    setFogRow(row, row->range, TRUE);
 
     const int cell = addCell(route->name, row->name, (struct Varying){route->stage, "", FALSE, background});
     expectCell(0, want);
@@ -1433,16 +1493,14 @@ static void drawTableFog(const struct Route *route, const struct TableRow *row)
     }
     grid.cells[cell].draw = drawQuad(vertices, (UINT)((out - vertices) / 4 * sizeof *vertices),
                                      &grid.cells[cell].validate, &grid.cells[cell].passes);
-
-    setFog(FALSE);
-    setSwitch(D3DRS_FOGTABLEMODE, D3DFOG_NONE, TRUE);
-    setSwitch(D3DRS_FOGVERTEXMODE, D3DFOG_NONE, TRUE);
+    clearFogModes();
 }
 
 // Only for ours. While fog is off any parameter can be stored, but then fog cannot be enabled with it.
-static void refuseNonfinite(void)
+// modeKey is one of `modes`.
+static void refuseNonfinite(D3DRENDERSTATETYPE modeKey)
 {
-    static const struct { DWORD table; D3DRENDERSTATETYPE key; } uses[] = {
+    static const struct { DWORD mode; D3DRENDERSTATETYPE key; } uses[] = {
         {D3DFOG_LINEAR, D3DRS_FOGSTART}, {D3DFOG_LINEAR, D3DRS_FOGEND},
         {D3DFOG_EXP, D3DRS_FOGDENSITY}, {D3DFOG_EXP2, D3DRS_FOGDENSITY}
     };
@@ -1452,7 +1510,7 @@ static void refuseNonfinite(void)
             const D3DRENDERSTATETYPE key = uses[i].key;
             DWORD kept = PASS_POISON;
             OK(IDirect3DDevice9_GetRenderState(device, key, &kept));
-            setSwitch(D3DRS_FOGTABLEMODE, uses[i].table, TRUE);
+            setSwitch(modeKey, uses[i].mode, TRUE);
             setFog(TRUE);
             refuseState(key, nonfinite[j]);
             checkState(D3DRS_FOGENABLE, TRUE);
@@ -1461,12 +1519,24 @@ static void refuseNonfinite(void)
             setSwitch(key, nonfinite[j], TRUE);
             refuseState(D3DRS_FOGENABLE, TRUE);
             checkState(key, nonfinite[j]);
-            checkState(D3DRS_FOGTABLEMODE, uses[i].table);
+            checkState(modeKey, uses[i].mode);
+            if (modeKey == D3DRS_FOGVERTEXMODE) {
+                // A table mode that does not read the parameter allows fog, but then has to stay.
+                setSwitch(D3DRS_FOGTABLEMODE, uses[i].mode == D3DFOG_LINEAR ? D3DFOG_EXP : D3DFOG_LINEAR, TRUE);
+                setFog(TRUE);
+                refuseState(D3DRS_FOGTABLEMODE, D3DFOG_NONE);
+                setFog(FALSE);
+                setSwitch(D3DRS_FOGTABLEMODE, D3DFOG_NONE, TRUE);
+            }
             setSwitch(key, kept, TRUE);
             setFog(TRUE);
             setFog(FALSE);
-            setSwitch(D3DRS_FOGTABLEMODE, D3DFOG_NONE, TRUE);
+            setSwitch(modeKey, D3DFOG_NONE, TRUE);
         }
+    // Nor can fog have a mode that does not exist.
+    setFog(TRUE);
+    setSwitch(modeKey, D3DFOG_LINEAR + 1, FALSE);
+    setFog(FALSE);
 }
 
 static BOOL runTableFog(void)
@@ -1479,7 +1549,8 @@ static BOOL runTableFog(void)
     OK(IDirect3DDevice9_CreateVertexDeclaration(device, vertex4Elements, &declaration));
     for (size_t i = 0; i < COUNT(routes); ++i)
         if (routes[i].code) OK(IDirect3DDevice9_CreateVertexShader(device, routes[i].code, &shaders[i]));
-    if (!builtin) refuseNonfinite();
+    if (!builtin)
+        for (int i = 0; i < 2; ++i) refuseNonfinite(modes[i]);
 
     beginGrid(1);
     OK(IDirect3DDevice9_SetViewport(device, &narrow));
@@ -1509,16 +1580,142 @@ static BOOL runTableFog(void)
     }
 
     // Back to the defaults. The last route left the matrices at identity.
-    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGSTART, floatBits(0.f)));
-    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGEND, floatBits(1.f)));
-    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGDENSITY, floatBits(1.f)));
-    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_RANGEFOGENABLE, FALSE));
+    resetFogParameters();
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ZWRITEENABLE, TRUE));
     OK(IDirect3DDevice9_SetViewport(device, &whole));
     const BOOL exact = endGrid("table fog");
     for (size_t i = 0; i < COUNT(routes); ++i)
         if (shaders[i]) IDirect3DVertexShader9_Release(shaders[i]);
     IDirect3DVertexDeclaration9_Release(declaration);
+    return exact;
+}
+
+// Vertex fog without a table mode, for XYZ vertices: it reads |z| in eye space or, with RANGEFOGENABLE,
+// the distance from the eye, taken at the vertices. In the model x is -.375 or .375, y is -.5 or .5, and
+// z runs from 0 at the left edge to 1 at the right one. The projection moves the quad into its cell.
+#define BY_DEPTH {0xc04970cc, 0xc05b50a4, 0xc06d307c, 0xc07f1054}
+#define BY_RANGE {0xc0722771, 0xc07c155b, 0xc0860445, 0xc0880040}
+static const struct EyeRoute {
+    const char *name;
+    float w;                    // Of all vertices
+    float worldZ, viewZ;        // Eye z is (z + worldZ) * viewZ,
+    float clipScale, clipShift; // and clip z that * clipScale + clipShift.
+    D3DCOLOR linear[2][4]; // The columns with LINEAR 0 to 1 as measured with Wine, by depth and by range
+} eyeRoutes[] = {
+    {"XYZ, w 1",             1.f, 0.f,  1.f,  .5f,  .25f, {BY_DEPTH, BY_RANGE}},
+    {"XYZ, w 2",             2.f, 0.f,  1.f,  .5f,  .25f, {BY_DEPTH, BY_RANGE}},
+    {"XYZ, eye z -.5 to .5", 2.f, -.5f, 1.f,  1.f,  .5f,  {SAME(0xc0644090), SAME(0xc07a1a60)}},
+    {"XYZ, eye z 0 to -1",   1.f, 0.f,  -1.f, -1.f, 0.f,  {BY_DEPTH, BY_RANGE}}
+};
+
+// The factor of these comes with the vertices, whatever the vertex mode, its parameters and the range.
+// The specular color itself is never added here, so there is no sum.
+static const struct FogSource factorRoutes[] = {
+    {"XYZRHW, full gradient", NULL, FALSE, TRUE, FullGradient, {0xc07f1054, 0xc06d307c, 0xc05b50a4, 0xc04970cc}, {0}},
+    {"XYZRHW",                NULL, FALSE, TRUE, FALSE, SAME(0xc0880040), {0}},
+    {"VS2 oD0 oD1", specularVertexCode, FALSE, FALSE, TRUE, SAME(0xc0880040), {0}},
+    {"VS2 oD0 oD1 oFog ramp", specularRampVertexCode, TRUE, FALSE, TRUE,
+     {0xc07f1054, 0xc06d307c, 0xc05b50a4, 0xc04970cc}, {0}}
+};
+
+enum { FogOff, FullLinear }; // The first rows
+static const struct TableRow vertexRows[] = { // The grid decides about range.
+    {"fog off, vertex LINEAR",  D3DFOG_NONE, D3DFOG_LINEAR, 0.f,  1.f,  1.f,  FALSE},
+    {"vertex LINEAR 0 to 1",    D3DFOG_NONE, D3DFOG_LINEAR, 0.f,  1.f,  1.f,  FALSE},
+    {"vertex LINEAR .25 to .75", D3DFOG_NONE, D3DFOG_LINEAR, .25f, .75f, 1.f, FALSE},
+    {"vertex LINEAR 1 to 0",    D3DFOG_NONE, D3DFOG_LINEAR, 1.f,  0.f,  1.f,  FALSE},
+    {"vertex LINEAR .5 to .5",  D3DFOG_NONE, D3DFOG_LINEAR, .5f,  .5f,  1.f,  FALSE}, // All fog
+    {"vertex EXP 1",            D3DFOG_NONE, D3DFOG_EXP,    0.f,  1.f,  1.f,  FALSE},
+    {"vertex EXP2 2",           D3DFOG_NONE, D3DFOG_EXP2,   0.f,  1.f,  2.f,  FALSE},
+    {"vertex EXP -1",           D3DFOG_NONE, D3DFOG_EXP,    0.f,  1.f,  -1.f, FALSE}
+};
+_Static_assert((COUNT(eyeRoutes) + COUNT(factorRoutes)) * COUNT(vertexRows) == Cells, "each vertex fog case has a cell");
+
+static void drawEyeFog(const struct EyeRoute *route, size_t rowIndex, int stage, BOOL range)
+{
+    const struct TableRow *row = &vertexRows[rowIndex];
+    const int cell = addCell(route->name, row->name, (struct Varying){stage, "", FALSE, diffuse});
+    const float centerX = (cellX(cell, 0) + cellX(cell, 1)) / 2.f, centerY = (cellY(cell, 0) + cellY(cell, 2)) / 2.f;
+    D3DMATRIX world = {0}, view = {0}, projection = {0};
+    Vertex3 vertices[4];
+    double edges[2]; // What fog reads there
+
+    for (int k = 0; k < 4; ++k) world.m[k][k] = view.m[k][k] = 1.f;
+    world.m[3][2] = route->worldZ;
+    view.m[2][2] = route->viewZ;
+    projection.m[0][0] = route->w * .0625f / .375f; // Half a quad is two of 64 pixels.
+    projection.m[1][1] = route->w * .0625f / .5f;
+    projection.m[2][2] = route->clipScale;
+    projection.m[3][0] = route->w * CLIP(centerX);
+    projection.m[3][1] = route->w * -CLIP(centerY);
+    projection.m[3][2] = route->clipShift;
+    projection.m[3][3] = route->w;
+    OK(IDirect3DDevice9_SetTransform(device, D3DTS_WORLD, &world));
+    OK(IDirect3DDevice9_SetTransform(device, D3DTS_VIEW, &view));
+    OK(IDirect3DDevice9_SetTransform(device, D3DTS_PROJECTION, &projection));
+
+    for (int side = 0; side < 2; ++side) {
+        const double z = ((double)side + route->worldZ) * route->viewZ;
+        edges[side] = range ? sqrt(.375 * .375 + .5 * .5 + z * z) : fabs(z);
+    }
+    if (rowIndex != FogOff) {
+        D3DCOLOR want[4];
+        for (int x = 0; x < 4; ++x) {
+            const double distance = edges[0] + (edges[1] - edges[0]) * (2 * x + 1) / 8.;
+            want[x] = foggedDiffuse(fogFactor(row, distance), VERTEX_FOG_COLOR);
+        }
+        if (rowIndex == FullLinear) CHECK(!memcmp(want, route->linear[range], sizeof want));
+        expectCell(0, want);
+    }
+
+    for (int corner = 0; corner < 4; ++corner)
+        vertices[corner] = (Vertex3){
+            {corner & 1 ? .375f : -.375f, corner & 2 ? -.5f : .5f, (float)(corner & 1)}, diffuse
+        };
+    OK(IDirect3DDevice9_SetFVF(device, D3DFVF_XYZ | D3DFVF_DIFFUSE));
+    OK(IDirect3DDevice9_SetPixelShader(device, varyingStages[stage].shader));
+    setFogRow(row, range, rowIndex != FogOff);
+    grid.cells[cell].draw = drawQuad(vertices, sizeof *vertices, &grid.cells[cell].validate, &grid.cells[cell].passes);
+    clearFogModes();
+}
+
+static BOOL runVertexFog(void)
+{
+    static const float ones[4] = {1.f, 1.f, 1.f, 1.f};
+    static const struct { int stage; BOOL range; const char *name; } grids[] = {
+        {NoShader, FALSE, "vertex fog, FF"}, {NoShader, TRUE, "vertex fog, FF, range"},
+        {Masked, FALSE, "vertex fog, PS2"}, {Masked, TRUE, "vertex fog, PS2, range"}
+    };
+    IDirect3DVertexShader9 *shaders[COUNT(factorRoutes)] = {0};
+    BOOL exact = TRUE;
+    for (size_t i = 0; i < COUNT(factorRoutes); ++i)
+        if (factorRoutes[i].code) OK(IDirect3DDevice9_CreateVertexShader(device, factorRoutes[i].code, &shaders[i]));
+
+    for (size_t k = 0; k < COUNT(grids); ++k) {
+        beginGrid(1);
+        OK(IDirect3DDevice9_SetPixelShaderConstantF(device, 3, ones, 1));
+        OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGCOLOR, VERTEX_FOG_COLOR));
+        setSpecular(FALSE);
+        for (size_t i = 0; i < COUNT(eyeRoutes); ++i)
+            for (size_t j = 0; j < COUNT(vertexRows); ++j) drawEyeFog(&eyeRoutes[i], j, grids[k].stage, grids[k].range);
+        resetTransforms();
+        for (size_t i = 0; i < COUNT(factorRoutes); ++i) {
+            const struct FogSource *source = &factorRoutes[i];
+            OK(IDirect3DDevice9_SetVertexShader(device, shaders[i]));
+            for (size_t j = 0; j < COUNT(vertexRows); ++j) {
+                setFogRow(&vertexRows[j], grids[k].range, j != FogOff);
+                drawCell(source->name, vertexRows[j].name,
+                         (struct Varying){grids[k].stage, "2", source->specular, diffuse}, source->onScreen,
+                         source->ramped ? TexcoordRamp : DepthRamp);
+                if (j != FogOff) expectCell(0, source->fogged);
+                clearFogModes();
+            }
+        }
+        resetFogParameters();
+        exact &= endGrid(grids[k].name);
+    }
+    for (size_t i = 0; i < COUNT(factorRoutes); ++i)
+        if (shaders[i]) IDirect3DVertexShader9_Release(shaders[i]);
     return exact;
 }
 
@@ -1842,6 +2039,7 @@ int main(void)
     const BOOL additionsExact = runAdditions();
     const BOOL fog = runFog();
     const BOOL tableFog = runTableFog();
+    const BOOL vertexFog = runVertexFog();
     const BOOL tintsExact = runTints();
     const BOOL hdr = runHdr();
     const BOOL hdrFog = runHdrFog();
@@ -1854,6 +2052,6 @@ int main(void)
             dll(), tally.drawn, tally.invalid, tally.unavailable, tally.failed);
     const int cases = tally.drawn + tally.invalid + tally.unavailable + tally.failed;
     fprintf(stderr, "stage-pairs.c: %s: ValidateDevice as wanted in %d of %d cases\n", dll(), tally.validated, cases);
-    return tally.failed || !scene || !varyingsExact || !additionsExact || !fog || !tableFog || !tintsExact ||
-           !hdr || !hdrFog;
+    return tally.failed || !scene || !varyingsExact || !additionsExact || !fog || !tableFog || !vertexFog ||
+           !tintsExact || !hdr || !hdrFog;
 }

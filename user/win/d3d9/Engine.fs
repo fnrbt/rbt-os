@@ -204,7 +204,7 @@ let EQuad = 696L
 /// it.
 [<Literal>]
 let EProgramFogColor = 696L
-/// f32[4]: start, end, density and 0 for table fog, right after the color, as in the grant. Those that the
+/// f32[4]: start, end, density and 0 for table or vertex fog, right after the color, as in the grant. Those that the
 /// mode does not use are 0.
 [<Literal>]
 let EProgramFogParameters = 712L
@@ -360,20 +360,20 @@ let CStencil = 3840L
 /// which replaces the RGB. It ignores bit 10 without fog and with table fog.
 [<Literal>]
 let ELinkedInputs = 3848L
-/// u32[116]: tokens of the engine's own stage, written once for each draw. The templates stay as they
+/// u32[120]: tokens of the engine's own stage, written once for each draw. The templates stay as they
 /// are. This is one of:
-/// - for an application's pixel shader, a vertex shader of at most 106 tokens, and 10 more for table fog.
-///   That may leave no room for EFogColor: the fog color of such draws is at EProgramFogColor.
+/// - for an application's pixel shader, a vertex shader of at most 106 tokens, and 14 more for table or
+///   vertex fog. That may leave no room for EFogColor: the fog color of such draws is at EProgramFogColor.
 /// - for an application's vertex shader, a pixel shader of at most 33, or with fog, 45 if the vertex
 ///   shader writes oFog and 29 if not.
 /// - for a fixed-function draw that adds the specular color or has fog, a vertex shader of at most 43
 ///   and right after it a pixel shader of at most 33, or with fog, 42: 85 in all.
-/// So with fog, words 102 to 105 are free for EFogColor in the other two cases. With table fog, the pixel
-/// shader is one without fog, and the vertex shader of the last case has at most 53: 86 in all. Then the
-/// worker adds the fog, and EFogColor is not used.
+/// So with fog, words 102 to 105 are free for EFogColor in the other two cases. With table or vertex fog,
+/// the pixel shader is one without fog, and the vertex shader of the last case has at most 57: 90 in all.
+/// Then the worker adds the fog, and EFogColor is not used.
 [<Literal>]
 let EStageCode = 3856L
-/// f32[4]: c0 of the engine's pixel shader for a draw with fog but no table mode, in words 102 to 105 of
+/// f32[4]: c0 of the engine's pixel shader for a draw with fog but no mode in effect, in words 102 to 105 of
 /// EStageCode
 [<Literal>]
 let EFogColor = 4264L
@@ -382,19 +382,19 @@ let EFogColor = 4264L
 /// A fixed-function draw with shaders in EStageCode only keeps the size of its pixel shader here, in
 /// PPixelShaderBytes, from enginePrepareFixed until its last packet.
 [<Literal>]
-let ELinkedPacket = 4320L
+let ELinkedPacket = 4336L
 /// u32[LinkedLocationCount]: the vertex locations 0 to 10, written by engineReset
 [<Literal>]
-let ELinkedLocations = 4480L
+let ELinkedLocations = 4496L
 /// Position, diffuse color, specular color and eight coordinate sets
 [<Literal>]
 let LinkedLocationCount = 11L
 /// Size of the vertex shader at EStageCode
 [<Literal>]
-let ELinkedCodeBytes = 4528L
+let ELinkedCodeBytes = 4544L
 /// The attribute table for D3d9.fs, with room for the specular color and eight coordinate sets
 [<Literal>]
-let EAttributes = 4536L
+let EAttributes = 4552L
 
 // struct Shader: i64[4]
 [<Literal>]
@@ -560,8 +560,8 @@ let ShaderOverhead = 32L
 [<Literal>]
 let AlphaPrefixBytes = 12L
 /// The same for a ps_2_0 shader with fog that the worker also compiles in: after the reference value comes
-/// FogMagic, plus 1 in the high byte for each step of the selector. With table fog, the vertex shader has
-/// such a prefix too: see TableVertexKey.
+/// FogMagic, plus 1 in the high byte for each step of the selector. With table or vertex fog,
+/// the vertex shader has such a prefix too: see TableVertexKey.
 [<Literal>]
 let FogPrefixBytes = 16L
 /// "FOG0"
@@ -586,7 +586,7 @@ let Model2PixelRegisters = 32L
 /// application's own c32 is never used.
 [<Literal>]
 let FogPixelRegisters = 33L
-/// Those, and in c33 the parameters of table fog
+/// Those, and in c33 the parameters of table or vertex fog
 [<Literal>]
 let TablePixelRegisters = 34L
 /// The version token of ps_2_0
@@ -1100,11 +1100,12 @@ let alphaKey (d: int64) : int64 =
 /// The fog selector of an alpha key: 0 without fog from the worker, or 1 to 6 for FOG0 to FOG5
 let fogSelector (alpha: int64) : int64 = alpha >>> 12
 
-/// FOG3, the first of the three selectors for table fog: LINEAR, then EXP and EXP2
+/// FOG3, the first of the three selectors for table fog: LINEAR, then EXP and EXP2. Vertex fog has the same
+/// ones: the worker interpolates the depth of either, and then computes the factor.
 [<Literal>]
 let SelectTable = 4L
 
-/// The alpha key of the vertex shader of every draw with table fog, whatever the mode: ALWAYS and FOG3. It
+/// The alpha key of the vertex shader of every draw with these, whatever the mode: ALWAYS and FOG3. It
 /// lets the worker pass on the fog depth.
 [<Literal>]
 let TableVertexKey = 0x4008L
@@ -1997,7 +1998,7 @@ let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs
 
 /// The inputs key of a programmable packet, or -1 if the packet is invalid. If `alpha`, an alpha key, has
 /// a fog selector, the pixel constants are FogPixelRegisters or TablePixelRegisters, whatever the shader
-/// reads, and so every size computed from the key includes those for fog. Only with table fog may a shader
+/// reads, and so every size computed from the key includes those for fog. Only from FOG3 on may a shader
 /// that reads no constants, one of the engine's own, come without a bank: see uploadFogBank.
 let packetInputs (p: int64) (alpha: int64) : int64 =
     let count = get p PInputCount
@@ -2464,7 +2465,7 @@ let writeDeclaration (at: int64) (info: int64) (register: int64) : int64 =
 // Fog without a mode, as writeLinkedPixel takes it. The factor is the alpha of the specular color of
 // fixed-function vertices, whether or not SPECULARENABLE is on, and 0 if they have none. With a vs_2_0
 // shader it is oFog, or 0 if the shader does not write that; the alpha of oD1 is no factor.
-/// Also with table fog, which the worker adds to the shader
+/// Also with table or vertex fog, which the worker adds to the shader
 [<Literal>]
 let NoFog = 0L
 /// The factor is v1.w.
@@ -2482,10 +2483,10 @@ let OutputFog = 3L
 let writeFogColor (e: int64) (d: int64) (field: int64) : unit =
     expandColor (inertState d FogColor &&& 0xFFFFFFL) (e + field)
 
-/// Write the constants for a draw that the worker adds fog to: the color, and with table fog its parameters.
-let writeProgramFog (e: int64) (d: int64) : unit =
+/// Write the constants for a draw that the worker adds fog to: the color, and with a `mode` its parameters.
+/// The mode is fixedFog for fixed-function vertices, but tableFog with a vertex shader, or 0.
+let writeProgramFog (e: int64) (d: int64) (mode: int64) : unit =
     writeFogColor e d EProgramFogColor
-    let mode = tableFog d
     if mode <> 0L then
         let linear = mode = FogLinear
         let parameters = e + EProgramFogParameters
@@ -2495,7 +2496,7 @@ let writeProgramFog (e: int64) (d: int64) : unit =
         write32 (parameters + 12L) 0L
 
 // Fog in an application's ps_2_0 shader is up to the worker, which gets the original tokens after a prefix
-// with one of these selectors, and the fog color as c32. So is table fog, for which the shaders of
+// with one of these selectors, and the fog color as c32. So is table or vertex fog, for which the shaders of
 // writeLinkedPixel have a selector of tableFogKey. These are ps_2_0 too, but blend other fog themselves,
 // and then must never have one.
 /// FOG0: the factor is 0, for vertices or a vertex shader without one.
@@ -2518,9 +2519,9 @@ let programFogKey (d: int64) (selector: int64) : int64 =
     let test = alphaKey d
     (if test = 0L then 8L else test) ||| (selector <<< 12)
 
-/// The same for table fog, which must be on: FOG3 for LINEAR, FOG4 for EXP and FOG5 for EXP2
-let tableFogKey (d: int64) : int64 =
-    let mode = tableFog d
+/// The same for the `mode` of writeProgramFog, which must not be 0: FOG3 for LINEAR, FOG4 for EXP and FOG5
+/// for EXP2
+let tableFogKey (d: int64) (mode: int64) : int64 =
     programFogKey d (if mode = FogLinear then SelectTable else SelectTable + mode)
 
 /// Do the vertices of the current FVF have a specular color?
@@ -2639,13 +2640,14 @@ let writeLinkedDeclarations (start: int64) (inputs: int64) (first: int64) : int6
         set <- set + 1L
     at
 
-/// o11.x, the fog depth that the worker reads for table fog. The other registers are at most o0 to o10.
+/// o11.x, the fog depth that the worker reads for table and vertex fog. The other registers are at most o0 to o10.
 [<Literal>]
 let FogDepthOutput = 0xE001000BL
 
 /// Write the instructions for the fog depth, unclamped and before the viewport's depth range, and return
 /// the address after them. They follow those for the position, whose r0 has the eye-space position if the
-/// GPU `transforms`. They take at most 7 tokens.
+/// GPU `transforms`, and is free after that. Vertex fog, which only those vertices have, takes the depth or
+/// distance in eye space whatever the projection: fogEyeAxes has to agree. They take at most 11 tokens.
 let writeFogDepth (at: int64) (d: int64) (transforms: bool) : int64 =
     if not transforms then
         // Pretransformed: the z of the application, which processVertex has multiplied by w
@@ -2657,7 +2659,21 @@ let writeFogDepth (at: int64) (d: int64) (transforms: bool) : int64 =
         write32 (at + 20L) 0x90AA0000L
         write32 (at + 24L) 0x80000000L
         at + 28L
-    elif affineProjection d then
+    elif rangeFog d then
+        // The length as x * rsq(x), not rcp(rsq(x)), so that zero stays zero
+        write32 at 0x03000008L               // dp3 r0.x, r0, r0
+        write32 (at + 4L) 0x80010000L
+        write32 (at + 8L) 0x80E40000L
+        write32 (at + 12L) 0x80E40000L
+        write32 (at + 16L) 0x02000007L       // rsq r0.y, r0.x
+        write32 (at + 20L) 0x80020000L
+        write32 (at + 24L) 0x80000000L
+        write32 (at + 28L) 0x03000005L       // mul o11.x, r0.x, r0.y
+        write32 (at + 32L) FogDepthOutput
+        write32 (at + 36L) 0x80000000L
+        write32 (at + 40L) 0x80550000L
+        at + 44L
+    elif vertexFog d = 0L && affineProjection d then
         write32 at 0x03000009L               // dp4 o11.x, r0, c6
         write32 (at + 4L) FogDepthOutput
         write32 (at + 8L) 0x80E40000L
@@ -2673,12 +2689,12 @@ let writeFogDepth (at: int64) (d: int64) (transforms: bool) : int64 =
 /// Its instructions for the position are those of ETransformCode, or of EVertexCode if the GPU does not
 /// transform, so that positions agree with other fixed-function draws to the last bit. With all 11
 /// registers it has 106 tokens: the version, 22 declarations, 8 for the position, 10 MOVs and the end.
-/// With 4, the most that enginePrepareFixed asks for, it has 43. Table fog adds at most 10, for the
-/// declaration and the instructions of its depth.
+/// With 4, the most that enginePrepareFixed asks for, it has 43. Table or vertex fog adds at most 14, for
+/// the declaration and the instructions of its depth: 120 or 57.
 let writeLinkedVertex (e: int64) (d: int64) (inputs: int64) (count: int64) : int64 =
     let code = e + EStageCode
     let transforms = gpuTransforms d
-    let fogDepth = tableFog d <> 0L
+    let fogDepth = fixedFog d <> 0L
     write32 code 0xFFFE0300L
     let outputsAt = writeLinkedDeclarations (code + 4L) inputs 0x900F0000L
     let declared = writeLinkedDeclarations outputsAt inputs 0xE00F0000L
@@ -2716,17 +2732,18 @@ let useLinkedVertices (e: int64) (d: int64) (p: int64) : unit =
     put p PInputCount (get d PacketStride >>> 4) // All are float4.
     put p PInputLocations (e + ELinkedLocations)
 
-/// Prepare what the application's pixel shader reads, whatever the texture stages say. With fog but no table
-/// mode, the vertices also pass on any specular color, whose alpha is the factor, even if the shader does not
-/// declare it. Only ps_2_0 shaders come here, so fog applies to all of them.
+/// Prepare what the application's pixel shader reads, whatever the texture stages say. With fog but no
+/// mode in effect, the vertices also pass on any specular color, whose alpha is the factor, even if the
+/// shader does not declare it. Only ps_2_0 shaders come here, so fog applies to all of them.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCorePrepareFixedVertex")>]
 let enginePrepareFixedVertex (e: int64) (d: int64) (inputs: int64) : int =
     let status = engineValidateFixedVertex inputs
     if status >= 0 then
         let fog = fogEnabled d
-        let needsAlpha = fog && tableFog d = 0L && hasSpecularColor d
+        let mode = fixedFog d
+        let needsAlpha = fog && mode = 0L && hasSpecularColor d
         linkVertices e d (if needsAlpha then inputs ||| SpecularInput else inputs)
-        if fog then writeProgramFog e d
+        if fog then writeProgramFog e d mode
     status
 
 /// Draw the packet that D3d9.fs left at Frame with the vertex shader of enginePrepareFixedVertex and the
@@ -2745,22 +2762,25 @@ let engineDrawFixedPixelShader (e: int64) (d: int64) (source: int64) : int =
         put p PPixelConstantUsed (get source PPixelConstantUsed)
         put p PColorMask (get source PColorMask)
         put p PSamplerMask (get source PSamplerMask)
+        let mode = fixedFog d
         let key =
             if not (fogsProgram d (get source PPixelShader)) then alphaKey d
-            elif tableFog d <> 0L then tableFogKey d
+            elif mode <> 0L then tableFogKey d mode
             else programFogKey d (if hasSpecularColor d then SelectSpecular else SelectNoFactor)
         renderPacket e d p key false
 
 /// Draw an application's packet. Without a pixel shader, it gets the one for the texture stages that
 /// enginePrepareFixedPixel has accepted, which needs a vs_2_0 shader. The packet itself stays as it is.
+/// Only table fog has a mode here: a vertex shader makes FOGVERTEXMODE irrelevant.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreDraw")>]
 let engineDraw (e: int64) (d: int64) (p: int64) : int =
     if p = 0L || get p PVertexShader = 0L then renderPacket e d p (alphaKey d) false
     elif get p PPixelShader <> 0L then
         if fogsProgram d (get p PPixelShader) then
-            writeProgramFog e d
+            let mode = tableFog d
+            writeProgramFog e d mode
             let key =
-                if tableFog d <> 0L then tableFogKey d
+                if mode <> 0L then tableFogKey d mode
                 elif (boundVertexOutputs () &&& FogInput) <> 0L then programFogKey d SelectOutput
                 else programFogKey d SelectNoFactor
             renderPacket e d p key false
@@ -2770,7 +2790,8 @@ let engineDraw (e: int64) (d: int64) (p: int64) : int =
         let linked = e + ELinkedPacket
         let code = e + EStageCode
         let available = get e ELinkedInputs
-        let table = tableFog d <> 0L
+        let mode = tableFog d
+        let table = mode <> 0L
         let fog =
             if table || not (fogEnabled d) then NoFog
             elif (available &&& FogInput) <> 0L then OutputFog
@@ -2780,12 +2801,12 @@ let engineDraw (e: int64) (d: int64) (p: int64) : int =
         move linked p PacketBytes
         put linked PPixelShader code
         put linked PPixelShaderBytes (writeLinkedPixel e code inputs fog)
-        if table then writeProgramFog e d
+        if table then writeProgramFog e d mode
         elif fog <> NoFog then
             writeFogColor e d EFogColor
             useFogColor e linked
         if coordinateSet inputs < 8L then put linked PSamplerMask (get p PSamplerMask ||| 1L)
-        renderPacket e d linked (if table then tableFogKey d else alphaKey d) false
+        renderPacket e d linked (if table then tableFogKey d mode else alphaKey d) false
 
 // --- no application shader -------------------------------------------------------
 
@@ -2801,17 +2822,18 @@ let enginePrepareFixed (e: int64) (d: int64) (bound: int64) : int =
     elif adds || fog then
         put e ECombine (int64 combine)
         let inputs = combineInputs e (int64 combine)
-        let table = tableFog d <> 0L
-        // With fog but no table mode the vertices always have a specular color, zero if the FVF lacks it.
-        // So there is at least one attribute, without which the draw would not be one of LinkedVertices.
-        // engineDrawFixed knows draws with table fog without that.
-        linkVertices e d (if adds || not table then inputs ||| SpecularInput else inputs)
-        let kind = if table || not fog then NoFog elif (get d Fvf &&& 0x80L) <> 0L then VertexFog else FullFog
+        let mode = fixedFog d
+        let distance = mode <> 0L
+        // With fog but no mode in effect the vertices always have a specular color, zero if the FVF lacks
+        // it. So there is at least one attribute, without which the draw would not be one of
+        // LinkedVertices. engineDrawFixed knows draws with table or vertex fog without that.
+        linkVertices e d (if adds || not distance then inputs ||| SpecularInput else inputs)
+        let kind = if distance || not fog then NoFog elif (get d Fvf &&& 0x80L) <> 0L then VertexFog else FullFog
         // At most 4 registers, so both shaders fit: see EStageCode.
         let code = e + EStageCode + get e ELinkedCodeBytes
         put e (ELinkedPacket + PPixelShaderBytes)
             (writeLinkedPixel e code (if adds then inputs ||| SpecularInput else inputs) kind)
-        if table then writeProgramFog e d
+        if distance then writeProgramFog e d mode
         elif fog then writeFogColor e d EFogColor
         Ok
     elif combine = 0 then
@@ -2832,15 +2854,15 @@ let engineDrawFixed (e: int64) (d: int64) (clearing: int64) : int =
     let transforms = clearing = 0L && gpuTransforms d
     beginFixedPacket e d transforms
     // Textured is that of the last draw, so it says nothing about a clear. The stride does not tell the
-    // kinds of vertices apart: with only the specular color it is TexturedBytes too. Table fog always has
-    // the shaders of enginePrepareFixed, even if the vertices are untextured ones.
-    let table = clearing = 0L && tableFog d <> 0L
-    if table || (clearing = 0L && get d Textured = LinkedVertices) then
+    // kinds of vertices apart: with only the specular color it is TexturedBytes too. Table and vertex
+    // fog always have the shaders of enginePrepareFixed, even if the vertices are untextured ones.
+    let mode = if clearing <> 0L then 0L else fixedFog d
+    if mode <> 0L || (clearing = 0L && get d Textured = LinkedVertices) then
         useLinkedVertices e d p
         put p PPixelShader (e + EStageCode + get e ELinkedCodeBytes)
         put p PPixelShaderBytes (get e (ELinkedPacket + PPixelShaderBytes))
         put p PSamplerMask (flag (get e ECombine <> 0L))
-        if fogEnabled d && not table then useFogColor e p
+        if fogEnabled d && mode = 0L then useFogColor e p
     elif get d PacketStride = TexturedBytes then
         put p PVertexShader (e + (if transforms then ETransformCode else EVertexCode))
         put p PVertexShaderBytes (if transforms then TransformCodeBytes else VertexCodeBytes)
@@ -2856,7 +2878,7 @@ let engineDrawFixed (e: int64) (d: int64) (clearing: int64) : int =
         put p PPixelShaderBytes PlainCodeBytes
         put p PInputCount 2L
         put p PInputLocations (e + ELocations)
-    let key = if clearing <> 0L then 0L elif table then tableFogKey d else alphaKey d
+    let key = if clearing <> 0L then 0L elif mode <> 0L then tableFogKey d mode else alphaKey d
     renderPacket e d p key (clearing <> 0L)
 
 // --- clears --------------------------------------------------------------------

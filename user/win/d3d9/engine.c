@@ -85,7 +85,7 @@ static struct Engine {
     // For draws with one application shader: what a fixed-function pixel stage reads, the tokens of
     // the engine's own stage, and the packet of a draw whose pixel stage is fixed-function
     int64_t linkedInputs;
-    uint32_t stageCode[116];
+    uint32_t stageCode[120];
     struct ProgramPacket linkedPacket;
     // For fixed-function vertices with a pixel shader: their locations, the size of the vertex shader
     // in stageCode, and where D3d9.fs finds what follows position and diffuse color
@@ -242,17 +242,17 @@ AT(struct Engine, clearZ, 3832);
 AT(struct Engine, clearStencil, 3840);
 AT(struct Engine, linkedInputs, 3848);
 AT(struct Engine, stageCode, 3856);
-AT(struct Engine, linkedPacket, 4320);
-AT(struct Engine, linkedLocations, 4480);
-AT(struct Engine, linkedCodeBytes, 4528);
-AT(struct Engine, attributes, 4536);
+AT(struct Engine, linkedPacket, 4336);
+AT(struct Engine, linkedLocations, 4496);
+AT(struct Engine, linkedCodeBytes, 4544);
+AT(struct Engine, attributes, 4552);
 AT(struct Attributes, entries, 8);
 _Static_assert(sizeof engine.attributes.entries == 9 * 16, "attribute entries");
-_Static_assert(sizeof(struct Engine) == 4688, "struct Engine");
+_Static_assert(sizeof(struct Engine) == 4704, "struct Engine");
 // Version, input and output declarations, two M4X4, a MOV for all but the position, end, and for table
-// fog a declaration and at most an RCP and a MUL
+// or vertex fog a declaration and at most a DP3, an RSQ and a MUL
 _Static_assert(COUNT(engine.stageCode) == 1 + 2 * 3 * COUNT(engine.linkedLocations) + 2 * 4 +
-                                              3 * (COUNT(engine.linkedLocations) - 1) + 1 + 3 + 3 + 4,
+                                              3 * (COUNT(engine.linkedLocations) - 1) + 1 + 3 + 4 + 3 + 4,
                "the largest vertex shader for a pixel shader fits");
 _Static_assert(COUNT(engine.linkedLocations) == 2 + COUNT(engine.attributes.entries),
                "position, diffuse color and all attributes have locations");
