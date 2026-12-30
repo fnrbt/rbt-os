@@ -158,10 +158,11 @@ let push (s: int64) (offset: int64) (value: int64) (time: int64) (sequence: int6
         ptrWrite64 (event + 16L) (if appData = 0L then -1L else ptrRead64 (appData + offset * 8L))
         put s Count (count + 1L)
 
-/// Set a key or button. Autorepeat, and buttons the data format lacks, change nothing.
+/// Only keyboards suppress repeats. Every mouse button message is an event: after
+/// reacquiring, an up can match the cleared image but complete a buffered down.
 let press (s: int64) (offset: int64) (down: bool) (time: int64) (sequence: int64) : bool =
     let value = if down then 0x80 else 0
-    if offset >= get s Size || ptrRead8 (s + Image + offset) = value then false
+    if offset >= get s Size || (get s Mouse = 0L && ptrRead8 (s + Image + offset) = value) then false
     else
         ptrWrite8 (s + Image + offset) value
         push s offset (int64 value) time sequence
@@ -225,7 +226,7 @@ let mouseMessage (s: int64) (message: int64) (wParam: int64) (time: int64) (sequ
         (button = 1L || button = 2L) && press s (Buttons + 2L + button) (message <> 0x20CL) time sequence
     else false
 
-/// Apply a message that the device's window received. Returns whether anything changed.
+/// Apply a message that the device's window received. Returns whether it produced an event.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="DinputMessage")>]
 let inputMessage (s: int64) (message: int64) (wParam: int64) (lParam: int64) (time: int64) (sequence: int64) : int =
     let changed =
