@@ -54,6 +54,28 @@ KEYPAD = (0, 320, 400, 640)
 MIN_INK = 80
 # White text, but neither the gray result preview nor the editing highlight.
 BRIGHT = 170
+# The centers of the keys whose labels are the reference glyphs for reading the
+# display, and the reach of a label around its center.
+KEYS = {'7': (53, 287), '8': (140, 287), '9': (226, 287),
+        '4': (53, 373), '5': (140, 373), '6': (226, 373),
+        '1': (53, 459), '2': (140, 459), '3': (226, 459),
+        '0': (140, 546), '+': (325, 556)}
+KEY_REACH = (22, 21)
+# Glyphs are compared at this size. The distance is the share of ink that is not
+# within one pixel of the other glyph: the most for a match, and the least by which
+# every other key must be farther away.
+GLYPH = (24, 32)
+MAX_DISTANCE, MIN_GAP = .2, .05
+# Each sum: (capture name, left, right). STEPS are the three captures of each.
+SUMS = (('reference-5+0', '5', '0'), ('negative-5+1', '5', '1'), ('actual-2+3', '2', '3'))
+STEPS = ('blank', 'expression', 'result')
+CAPTURES = ('before', 'typed-5', *(f'{name}-{step}' for name, _, _ in SUMS for step in STEPS))
+# Outer boxes for the desktop without the window: Home's toolbar at its Apps menu,
+# all of the window below the toolbar, and a point of the desktop beside the window.
+TOOLBAR = (0, 0, 64, 36)
+VACATED = (ORIGIN[0], TOOLBAR[3], ORIGIN[0] + GUEST[0], 44 + GUEST[1])
+DESKTOP = (250, 110)
+LABEL_INK = 40
 
 CALCULATOR = ('Android Calculator', 'com.android.calculator2', 'com.android.calculator2/.Calculator')
 PROBE = ('Android ABI', 'org.rbt.abi', 'org.rbt.abi/.MainActivity')
@@ -69,12 +91,57 @@ STAMP = r'(?:<\d+>)?(?:\[ *\d+\.\d+\](?:\[ *[CT]\d+\])? )?'
 # The adapter writes to the tty, so a kernel message can land between its
 # complete marker and the newline. Only a timestamped printk may follow.
 PRINTK = r'(?:(?:<\d+>)?\[ *\d+\.\d{6}\](?:\[ *[CT]\d+\])? [^\n]+)?'
+HOME_READY = rf'\[HOME\] ready {OUTER[0]} {OUTER[1]}'
+BRIDGE = r'\[HV\] wayland bridge published \(port 5000\) Component Linux'
+GUEST_START = r'\[HV\] guest start, RAM .* boot 1 free pages=\d+'
+FRAME = r'\[WAYLAND-WIN\] frame seq=\d+'
+# What Android reports after GATES, in this order. RENDERER is SurfaceFlinger's
+# claim of its GL driver, and is required only of the calculator.
+FRAMEWORK = 'RBT-ANDROID framework boot_completed=1 unlocked=1'
+SYSTEM = ('RBT-ANDROID system init=/system/bin/init gralloc=default egl=angle vulkan=pastel '
+          f'display={GUEST[0]}x{GUEST[1]}')
+RENDERER = r'RBT-ANDROID renderer (GLES: .+)'
+ISOLATION = ('RBT-ANDROID isolated adbd=(?:absent|stopped) adbd_pid=none '
+             'console=(?:absent|stopped) debuggable=0')
+RESUMED = r'RBT-ANDROID resumed package=(\S+) uid=(\d+) pid=(\d+) activity=(\S+)'
+# The device name goes on to mention LLVM, but never another driver.
+SWIFTSHADER = re.compile(r'GLES: Google Inc\. \(Google\), ANGLE \(Google, Vulkan \d+\.\d+\.\d+ \(SwiftShader Device\b')
+NOT_SWIFTSHADER = re.compile(r'virgl|mesa|swrast|softpipe|llvmpipe', re.I)
 DENIED = re.compile(
     r'^\[(?:HOME|LINUX)\] .*(?:FAIL|failed|refused|rejected|denied|unavailable|unsupported).*|'
     r'^\[LINUX\] (?:clipboard|document) .*|^\[HV-AGENT\].*|'
     r'^\[HV\] (?:virtio-(?:net|fs)\b|guest (?:reboot|halted)|.*(?:refused|rejected)).*|'
     r'^\[WAYLAND-WIN\] FAIL.*|\bRBT-ANDROID fail stage=.*|\brbt-android: FATAL:.*', re.M)
 SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGALRM)
+
+
+def gate_pattern(gate):
+    return re.escape(gate) + (PRINTK if gate.startswith('rbt-android: ') else '')
+
+
+def retirement(title):
+    """The lines that end the VM of title, by marker. Independent processes log
+    these, so their order is not fixed."""
+    title = re.escape(title)
+    return {'[HOME] stopping ': rf'\[HOME\] stopping {title}',
+            '[HV] teardown: free pages': r'\[HV\] teardown: free pages before=\d+ after=\d+ .*RETIRED',
+            '[LINUX] retired': r'\[LINUX\] retired',
+            '[WAYLAND-WIN] closed': r'\[WAYLAND-WIN\] closed',
+            '[HOME] retired ': rf'\[HOME\] retired {title}'}
+
+
+def require_swiftshader(renderer):
+    if not SWIFTSHADER.match(renderer) or NOT_SWIFTSHADER.search(renderer):
+        raise RuntimeError(f'the guest does not render with ANGLE on SwiftShader: {renderer}')
+
+
+def require_app(app, resumed):
+    """Require the RESUMED match to be app, and return its UID."""
+    _, package, activity = APPS[app]
+    uid, pid = int(resumed[2]), int(resumed[3])
+    if (resumed[1], resumed[4]) != (package, activity) or not 10000 <= uid <= 19999 or pid <= 1:
+        raise RuntimeError(f'unexpected Android app: {resumed[0]}')
+    return uid
 
 
 def ink(mask):
@@ -149,6 +216,11 @@ def text_line(blank, image):
     return len(glyphs), (left, top), line.crop((left, 0, right, line.height))
 
 
+def covered(outer, inner):
+    """How much ink of inner is within one pixel of the ink of outer."""
+    return ink(ImageChops.darker(outer.filter(ImageFilter.MaxFilter(3)), inner))
+
+
 def same_digit(first, second):
     """Whether both lines are one glyph of the same shape, size and place.
 
@@ -170,11 +242,127 @@ def same_digit(first, second):
         return canvas
 
     def covers(outer, inner):
-        return ink(ImageChops.darker(outer.filter(ImageFilter.MaxFilter(3)), inner)) >= .97 * ink(inner)
+        return covered(outer, inner) >= .97 * ink(inner)
 
     fixed = place(a, 0, 0)
     return any(covers(fixed, moved) and covers(moved, fixed)
                for moved in (place(b, dx, dy) for dx, dy in product(range(-2, 3), repeat=2)))
+
+
+def cleared(before, image):
+    """Whether the formula is empty again, as it was before."""
+    return not ink(foreground(image, FORMULA)) and ink(added(before, image)) < MIN_INK
+
+
+def one_digit(before, image):
+    """Whether one glyph was typed. The display may be highlighted or a dark preview."""
+    line = text_line(before, image)
+    return line and line[0] == 1
+
+
+def expression_shown(blank, image):
+    """Whether three glyphs are being edited."""
+    line = text_line(blank, image)
+    return line and line[0] == 3 and editing(image)
+
+
+def result_shown(blank, image):
+    return one_result(image) and text_line(blank, image)
+
+
+def normalized(mask):
+    """The one glyph in mask, trimmed and scaled to GLYPH."""
+    if not (box := mask.getbbox()):
+        raise RuntimeError('there is no glyph to read')
+    scaled = mask.crop(box).resize(GLYPH, Image.Resampling.BILINEAR)
+    return scaled.point([255 if value >= 128 else 0 for value in range(256)])
+
+
+def keypad_glyphs(image):
+    """The labels that Android itself drew on the keys, by character."""
+    dx, dy = KEY_REACH
+    return {char: normalized(foreground(image, (x - dx, y - dy, x + dx, y + dy)))
+            for char, (x, y) in KEYS.items()}
+
+
+def distance(first, second):
+    """The larger share of either glyph's ink that is not near the other's."""
+    return 1 - min(covered(first, second) / max(1, ink(second)),
+                   covered(second, first) / max(1, ink(first)))
+
+
+def read_formula(keys, image):
+    """Read the bright formula or result by its likeness to the key labels."""
+    mask, text = foreground(image, FORMULA), ''
+    for left, right in runs(mask.getprojection()[0]):
+        glyph = normalized(mask.crop((left, 0, right, mask.height)))
+        (best, char), (second, other) = sorted(
+            (distance(glyph, key), char) for char, key in keys.items())[:2]
+        if best > MAX_DISTANCE or second - best < MIN_GAP:
+            raise RuntimeError(f'unreadable glyph {len(text) + 1} after {text!r}: '
+                               f'{char!r} at {best:.3f}, {other!r} at {second:.3f}')
+        text += char
+    return text
+
+
+def calculator_proof(shown):
+    """Judge the guest screens of CAPTURES, by name, and describe what they prove.
+
+    The sums are judged twice: by comparing results with each other and with a typed
+    5, and by reading every expression and result with the glyphs of the keypad.
+    """
+    before, five = shown['before'], shown['typed-5']
+    trials = {name: [shown[f'{name}-{step}'] for step in STEPS] for name, _, _ in SUMS}
+    states = {'before': calculator_ready(before), 'typed-5': one_digit(before, five)}
+    for name, (blank, expression, result) in trials.items():
+        states |= {f'{name}-blank': cleared(before, blank),
+                   f'{name}-expression': expression_shown(blank, expression),
+                   f'{name}-result': result_shown(blank, result)}
+    for name, valid in states.items():
+        if not valid:
+            raise RuntimeError(f'the screen "{name}" is not in that state')
+
+    reference, negative, actual = trials.values()
+    if len({foreground(typed).tobytes() for _, typed, _ in trials.values()}) != 3:
+        raise RuntimeError('the three typed expressions do not look different')
+    for name, (blank, _, result), expected in (
+            ('5+0', reference, True), ('5+1', negative, False), ('2+3', actual, True)):
+        if same_digit(text_line(blank, five), text_line(blank, result)) != expected:
+            raise RuntimeError(f'the {name} result {"differs from" if expected else "looks like"} a typed 5')
+    if actual[2].crop(DISPLAY).tobytes() != reference[2].crop(DISPLAY).tobytes():
+        raise RuntimeError('the 2+3 and 5+0 results are not pixel-identical')
+    if same_digit(text_line(reference[0], reference[2]), text_line(negative[0], negative[2])):
+        raise RuntimeError('the 5+1 result has the same shape as 5+0')
+
+    keys = keypad_glyphs(before)
+
+    def require_text(name, expected):
+        if (text := read_formula(keys, shown[name])) != expected:
+            raise RuntimeError(f'the screen "{name}" reads {text!r}, expected {expected!r}')
+
+    require_text('typed-5', '5')
+    sums = []
+    for name, left, right in SUMS:
+        total = str(int(left) + int(right))
+        require_text(f'{name}-expression', f'{left}+{right}')
+        require_text(f'{name}-result', total)
+        sums.append(f'{left}+{right}={total}')
+    return ('2+3 shown and evaluated; the result display is pixel-identical to 5+0, has the shape of '
+            f'a typed 5, and differs from 5+1; read with the keypad glyphs: {", ".join(sums)}')
+
+
+def retired_scanout(image):
+    """Require the outer screen to show Home and its desktop where the window was."""
+    toolbar = image.crop(TOOLBAR)
+    shade = max(toolbar.getcolors(toolbar.width * toolbar.height))[1]
+    if ink(changed(Image.new('RGB', toolbar.size, shade), toolbar)) < LABEL_INK:
+        raise RuntimeError("Home's toolbar is blank after the retirement")
+    desktop = image.getpixel(DESKTOP)
+    if max(desktop) <= SAME_SHADE:
+        raise RuntimeError('the desktop is black after the retirement')
+    for (low, high), level in zip(image.crop(VACATED).getextrema(), desktop):
+        if low < level - SAME_SHADE or high > level + SAME_SHADE:
+            raise RuntimeError('the window is still on the desktop after the retirement')
 
 
 class Waydroid(Desktop):
@@ -247,8 +435,7 @@ class Waydroid(Desktop):
 
     def boot(self, start=0):
         for gate in GATES:
-            suffix = PRINTK if gate.startswith('rbt-android: ') else ''
-            start = self.guest(re.escape(gate) + suffix, start).end()
+            start = self.guest(gate_pattern(gate), start).end()
         return start
 
     def expect_vms(self, count):
@@ -257,53 +444,32 @@ class Waydroid(Desktop):
             if (seen := self.log.count(marker)) != count:
                 raise RuntimeError(f'expected {count} of "{marker}", saw {seen}')
 
-    def evaluate(self, before, name, left, right, symbols=3):
-        """Erase the previous symbols, then add two digits: (blank, expression, result) screens."""
-        def typed(now):
-            line = text_line(blank, now)
-            return line and line[0] == 3 and editing(now)
-
+    def evaluate(self, before, name, left, right, symbols):
+        """Erase the previous symbols, then add two digits: the screens of STEPS."""
         # Measured: Backspace after Enter restores the expression minus its last
         # symbol (5+0 shows 5+), not a clear. Send one per previous symbol.
         self.press(*['backspace'] * symbols)
-        blank, _ = self.settle(f'{name}-blank', lambda now: not ink(foreground(now, FORMULA))
-                               and ink(added(before, now)) < MIN_INK)
+        blank, _ = self.settle(f'{name}-blank', lambda now: cleared(before, now))
         self.press(left)
         self.key('shift', True)
         self.press('equal')
         self.key('shift', False)
         self.press(right)
-        expression, _ = self.settle(f'{name}-expression', typed)
+        expression, _ = self.settle(f'{name}-expression', lambda now: expression_shown(blank, now))
         self.press('ret')
-        result, _ = self.settle(f'{name}-result', lambda now: one_result(now) and text_line(blank, now))
+        result, _ = self.settle(f'{name}-result', lambda now: result_shown(blank, now))
         return blank, expression, result
 
     def calculate(self):
         before, _ = self.settle('before', calculator_ready)
         self.press('5')
-
-        # Wait on the glyph alone: the display may be highlighted or a dark preview.
-        def one_digit(now):
-            line = text_line(before, now)
-            return line and line[0] == 1
-
-        five, _ = self.settle('typed-5', one_digit)
-        reference = self.evaluate(before, 'reference-5+0', '5', '0', symbols=1)  # Only the typed 5.
-        negative = self.evaluate(before, 'negative-5+1', '5', '1')
-        actual = self.evaluate(before, 'actual-2+3', '2', '3')
-
-        if len({foreground(typed).tobytes() for _, typed, _ in (reference, negative, actual)}) != 3:
-            raise RuntimeError('the three typed expressions do not look different')
-        for name, (blank, _, result), expected in (
-                ('5+0', reference, True), ('5+1', negative, False), ('2+3', actual, True)):
-            if same_digit(text_line(blank, five), text_line(blank, result)) != expected:
-                raise RuntimeError(f'the {name} result {"differs from" if expected else "looks like"} a typed 5')
-        if actual[2].crop(DISPLAY).tobytes() != reference[2].crop(DISPLAY).tobytes():
-            raise RuntimeError('the 2+3 and 5+0 results are not pixel-identical')
-        if same_digit(text_line(reference[0], reference[2]), text_line(negative[0], negative[2])):
-            raise RuntimeError('the 5+1 result has the same shape as 5+0')
-        return ('typed 2+3 Enter; the result display is pixel-identical to 5+0, has the shape of '
-                'a typed 5, and differs from 5+1')
+        five, _ = self.settle('typed-5', lambda now: one_digit(before, now))
+        screens = [before, five]
+        symbols = 1  # Only the typed 5.
+        for name, left, right in SUMS:
+            screens += self.evaluate(before, name, left, right, symbols)
+            symbols = 3
+        return calculator_proof(dict(zip(CAPTURES, screens, strict=True)))
 
     def probe(self, abi, taps):
         self.move_guest(GUEST, GUEST[0] // 2, GUEST[1] // 2)
@@ -323,16 +489,11 @@ class Waydroid(Desktop):
         return f'{len(taps)} taps ran {abi} JNI code: {ran}'
 
     def revoke(self, title):
+        """Stop the running app from Home for good, and return the final screen."""
         start = self.choose()
         if '[HV] teardown:' in self.log[:start] or '[LINUX] retired' in self.log[:start]:
             raise RuntimeError('the VM retired before it was revoked')
-        # Independent processes log these, so their order is not fixed.
-        for pattern in (
-                rf'\[HOME\] stopping {re.escape(title)}',
-                r'\[HV\] teardown: free pages before=\d+ after=\d+ .*RETIRED',
-                r'\[LINUX\] retired',
-                r'\[WAYLAND-WIN\] closed',
-                rf'\[HOME\] retired {re.escape(title)}'):
+        for pattern in retirement(title).values():
             self.host(pattern, start, 60)
         # The same menu entry must not start another VM.
         end = min(self.deadline, time.monotonic() + 3)
@@ -340,7 +501,9 @@ class Waydroid(Desktop):
             self.update()
             time.sleep(.1)
         self.expect_vms(1)
-        self.save('final', self.shot())
+        final = self.shot()
+        self.save('final', final)
+        return final
 
     def preflight(self):
         self.guest_prefix = ''
@@ -349,32 +512,32 @@ class Waydroid(Desktop):
 
     def desktop(self, app):
         self.guest_prefix = r'\[G\d\] '
-        title, package, activity = APPS[app]
-        self.host(r'\[HOME\] ready 1024 768')
+        title, _, activity = APPS[app]
+        self.host(HOME_READY)
         self.expect_vms(0)
         start = self.choose()
         self.host(rf'\[HOME\] launch {title}', start, 20)
-        self.host(r'\[HV\] wayland bridge published \(port 5000\) Component Linux', start, 30)
-        self.host(r'\[HV\] guest start, RAM .* boot 1 free pages=\d+', start, 60)
+        self.host(BRIDGE, start, 30)
+        self.host(GUEST_START, start, 60)
         at = self.boot(start)
-        for pattern in (
-                'framework boot_completed=1 unlocked=1',
-                'system init=/system/bin/init gralloc=default egl=angle vulkan=pastel '
-                f'display={GUEST[0]}x{GUEST[1]}',
-                'isolated adbd=(?:absent|stopped) adbd_pid=none console=(?:absent|stopped) debuggable=0'):
-            at = self.guest(f'RBT-ANDROID {pattern}', at).end()
-        found = self.guest(
-            r'RBT-ANDROID resumed package=(\S+) uid=(\d+) pid=(\d+) activity=(\S+)', at)
-        uid, pid = int(found[2]), int(found[3])
-        if (found[1], found[4]) != (package, activity) or not 10000 <= uid <= 19999 or pid <= 1:
-            raise RuntimeError(f'unexpected Android app: {found[0]}')
+        for pattern in (FRAMEWORK, SYSTEM):
+            at = self.guest(pattern, at).end()
+        if app == 'calculator':
+            renderer = self.guest(RENDERER, at)
+            require_swiftshader(renderer[1])
+            at = renderer.end()
+        at = self.guest(ISOLATION, at).end()
+        uid = require_app(app, self.guest(RESUMED, at))
         self.wait(ATTACHED.pattern, start, 30)
         self.viewport()
         # The window process may log its first frame before Home logs the attachment.
-        self.host(r'\[WAYLAND-WIN\] frame seq=\d+', start, 30)
+        self.host(FRAME, start, 30)
         self.expect_vms(1)
         proof = self.calculate() if app == 'calculator' else self.probe(*JNI[app])
-        self.revoke(title)
+        final = self.revoke(title)
+        if app == 'calculator':
+            retired_scanout(final)
+            proof += f'; {renderer[1]}'
         return f'desktop: {activity} (uid {uid}) in one Component Linux VM; {proof}; revoked from Home'
 
 
