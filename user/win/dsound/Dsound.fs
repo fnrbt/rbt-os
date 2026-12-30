@@ -45,7 +45,7 @@ let [<Literal>] Mix = 80L
 let [<Literal>] MixFraction = 88L
 let [<Literal>] Looping = 96L
 let [<Literal>] Ended = 104L // The end of a one-shot is rendered but not consumed yet.
-let [<Literal>] Fresh = 112L // Play was set, not reached, so a notification exactly there is due.
+let [<Literal>] Fresh = 112L // First span after starting, seeking or resuming includes its start.
 let [<Literal>] Playing = 120L
 let [<Literal>] Spans = 128L // One for each period.
 
@@ -154,6 +154,7 @@ let hold (v: int64) : unit =
     forget v
     put v Mix (get v Play)
     put v MixFraction (get v PlayFraction)
+    put v Fresh 1L
 
 [<UnmanagedCallersOnly(EntryPoint = "RbtDsSeek")>]
 let seek (v: int64) (frame: int64) : unit =
