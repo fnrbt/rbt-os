@@ -12,6 +12,10 @@
 #load "../lib/protocols/Powerbox.fs"
 #load "../lib/protocols/Paste.fs"
 #load "../services/storage/PasteService.fs"
+#load "../lib/wayland/wire.fs"
+#load "../services/virtualization/hv_vsock.fs"
+#load "../user/linux/LinuxPaste.fs"
+#load "../user/win/apps/WinClipboard.fs"
 #load "../user/apps/PastePanel.fs"
 #load "../services/input/PasteDesktop.fs"
 #load "../../rbt-wisp/editor/Rope.fs"
@@ -464,6 +468,14 @@ let oldAcknowledgements () =
     openChooser rig
     render rig
     submit rig
+    check "H before first acknowledgement is swallowed" (tap rig keyH 0 = Modal)
+    tap rig keyDown 0 |> ignore
+    render rig
+    check "unseen prompt does not expose history"
+        (drawn (tile rig) "Latest item" && not (drawn (tile rig) "first item"))
+    reply rig true
+    render rig
+    submit rig
     check "H changes the contents" (tap rig keyH 0 = Modal && active rig)
     reply rig true
     denied rig dest "acknowledged before the change"
@@ -589,6 +601,68 @@ let sensitive () =
     check "expired text is not offered" (not (drawn (tile rig) "size hidden"))
     tap rig keyEscape 0 |> ignore
     passed "sensitive text"
+
+// Feed the real portal fields and NT mailbox hint to the same seat that
+// presents the native editor's chooser. No platform grants in this fixture.
+let importedSensitive () =
+    let rig = makeRig ()
+    let plain = addWindow rig "Notes" 0 "prior entry"
+    let linux = addWindow rig "Component Linux" 1 ""
+    let nt = addWindow rig "Windows" 2 ""
+    let dest = addWindow rig "Editor" 3 ""
+    let first, second = "T4S7-8QR2-AF9", "X5C9-3ZG6-BJ2"
+    let concealed source =
+        let image = tile rig
+        check "trusted origin of imported offer" (field image "Source" source)
+        check "imported sensitive metadata visible"
+            (drawn image "Concealed: marked as sensitive" && drawn image "size hidden"
+             && drawn image "Single use. Not kept in history.")
+        check "no imported preview" (conceals image first && conceals image second)
+    copyAll rig plain false
+    focusTo rig linux
+    let set, disconnect = LinuxPaste.openStream linux.Client
+    let hex = System.Convert.ToHexString(utf8 first).ToLowerInvariant()
+    let ok, _ = set HvVsock.RCT1_PORTAL_CLIPBOARD_SET
+                    [| "mime", "text/plain;charset=utf-8"; "sensitive", "1"; "hex", hex |]
+    disconnect ()
+    check "Linux offer" ok
+    focusTo rig dest
+    openChooser rig
+    present rig
+    concealed "Component Linux"
+    tap rig keyH 0 |> ignore
+    present rig
+    concealed "Component Linux"
+    let struct (px, py) = button rig "Enter Paste"
+    check "armed on the Linux offer" (point rig px py true = Modal)
+    focusTo rig nt
+    closed rig dest "" "switch during click"
+    let mailbox = System.Text.Encoding.Unicode.GetBytes second
+    let accepted =
+        WinClipboard.dispatch nt.Client (fun () -> mailbox.Length > 0) (fun i -> int mailbox.[i])
+            10 mailbox.Length 1 0 0 0 0
+    check "Windows offer" (accepted = 1L)
+    focusTo rig dest
+    openChooser rig
+    present rig
+    check "old release cannot approve the new offer" (point rig px py false = Modal && active rig)
+    concealed "Windows"
+    tap rig keyH 0 |> ignore
+    present rig
+    check "replaced sensitive item is absent" (drawn (tile rig) "Latest, 1 of 2")
+    tap rig keyDown 0 |> ignore
+    present rig
+    check "only ordinary history survived" (shows (tile rig) "\"prior entry\"")
+    tap rig keyUp 0 |> ignore
+    present rig
+    concealed "Windows"
+    approve rig
+    check "exact imported item once" (dest.Text () = second)
+    openChooser rig
+    present rig
+    check "sensitive import consumed" (shows (tile rig) "\"prior entry\"")
+    tap rig keyEscape 0 |> ignore
+    passed "Linux and Windows sensitive offers, history and focus change"
 
 let history () =
     let rig = makeRig ()
@@ -914,6 +988,33 @@ let timeout () =
     tap rig keyEscape 0 |> ignore
     passed "timeouts"
 
+let timeoutInput () =
+    let rig = makeRig ()
+    let dest = addWindow rig "Editor" 1 "text"
+    copyAll rig dest false
+    tap rig keyRight 0 |> ignore
+    openChooser rig
+    present rig
+    // No intervening timer wake: the press itself discovers the expiry.
+    rig.Clock.Value <- rig.Clock.Value + 30000L
+    check "expired chooser absorbs Enter" (send rig keyEnter 1 0 = Modal)
+    check "expired Enter repeat" (send rig keyEnter 2 0 = Modal)
+    check "expired Enter release" (send rig keyEnter 0 0 = Modal)
+    closed rig dest "text" "expired Enter"
+    openChooser rig
+    present rig
+    let struct (x, y) = button rig "Enter Paste"
+    rig.Clock.Value <- rig.Clock.Value + 30000L
+    check "expired chooser absorbs pointer press" (point rig x y true = Modal)
+    check "expired pointer release" (point rig x y false = Modal)
+    closed rig dest "text" "expired click"
+    PasteDesktop.blur rig.Desk
+    PasteView.blur dest.Host
+    check "late Ctrl+V cannot paste private text" (chord rig keyV false = Clipboard && dest.Text () = "text")
+    focusTo rig dest
+    check "focused private paste still works" (chord rig keyV true = Native && dest.Text () = "texttext")
+    passed "expiry event ownership and blurred shortcut"
+
 let staleSelection () =
     let rig = makeRig ()
     let source = addWindow rig "Fixture source" 1 "item"
@@ -1010,6 +1111,7 @@ let scenarios =
       "oldAcknowledgements", oldAcknowledgements
       "privateClipboard", privateClipboard
       "sensitive", sensitive
+      "importedSensitive", importedSensitive
       "history", history
       "hostile", hostile
       "pointer", pointer
@@ -1018,6 +1120,7 @@ let scenarios =
       "replacement", replacement
       "seats", seats
       "timeout", timeout
+      "timeoutInput", timeoutInput
       "staleSelection", staleSelection
       "resizing", resizing
       "standalone", standalone ]

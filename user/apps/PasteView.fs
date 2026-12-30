@@ -108,8 +108,13 @@ let key (host: Host) (code: int) (value: int) (mods: int) : bool =
             if code = escape then drop host
         true
     elif taken && value <> 1 then true
-    elif not host.Focused || value = 0 then false
-    elif (mods &&& 0x11) = 0 || (mods &&& 0xCC) <> 0 then false
+    elif value = 0 || (mods &&& 0x11) = 0 || (mods &&& 0xCC) <> 0 then false
+    // A late chord after blur must not fall through to the editor's private
+    // clipboard, especially a paste or a copy marked as sensitive.
+    elif not host.Focused then
+        let clipboard = code = keyC || code = keyX || code = keyV
+        if clipboard && value = 1 then take host code
+        clipboard
     else
         let shift = (mods &&& 0x22) <> 0
         // Ctrl+Shift+V falls through to the editor's private paste.

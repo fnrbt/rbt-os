@@ -215,20 +215,25 @@ let private move (s: State) delta =
 let private press (s: State) code mods =
     let plain = (mods &&& 0xFF) = 0
     if code = 1 then cancel s
-    elif usable s then
+    // Queued keys are not consent to reveal history. Only Escape works
+    // before the user has seen this particular destination.
+    elif s.Seen && usable s then
         if (code = 28 || code = 96) && plain then approve s
         elif code = 35 && (mods &&& 0xDD) = 0 then toggleHistory s
         elif (code = 103 || code = 105) && plain then move s (-1)
         elif (code = 108 || code = 106) && plain then move s 1
 
 let key (s: State) code value mods =
-    if active s then sync s
+    // The event that discovers a timeout still belongs to the visible
+    // chooser, never to the application underneath it.
+    let modal = active s
+    if modal then sync s
     let known = code >= 0 && code < s.Keys.Length
     let owner = if known then s.Keys.[code] else up
     if value = 0 then
         if known then s.Keys.[code] <- up
         owner = captured
-    elif not (active s) then
+    elif not modal then
         // A new press belongs to the application, a repeat to its press.
         if value = 1 && known then s.Keys.[code] <- foreign
         value <> 1 && owner = captured
@@ -248,10 +253,11 @@ let private activate (s: State) button =
     elif button = olderButton then move s 1
 
 let pointer (s: State) x y leftDown =
-    if active s then sync s
+    let modal = active s
+    if modal then sync s
     let owner = s.Left
     if leftDown then
-        if active s then
+        if modal then
             if owner = up then
                 s.Left <- captured
                 // A press before the panel was on screen was not meant for it.
@@ -317,7 +323,9 @@ let private paintItem (s: State) (l: Layout) (c: AppCanvas.Canvas) =
         let format = if kind = "text/plain;charset=utf-8" then "Plain text (UTF-8)" else kind
         let size = if concealed then "size hidden" else string (PasteService.byteCount row) + " bytes"
         field (top + 24 + line) "Format" (format + ", " + size)
-        if concealed then c.Text x (previewY + 1) amber "Concealed: marked as sensitive"
+        if concealed then
+            c.Text x (previewY + 1) amber "Concealed: marked as sensitive"
+            c.Text x (previewY + line + 1) bright "Single use. Not kept in history."
         else
             let text = "\"" + PasteService.preview row + "\""
             if lineCount columns text <= l.Preview then paintLines c x previewY columns l.Preview quoted text
