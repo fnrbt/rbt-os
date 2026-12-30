@@ -254,8 +254,9 @@ let OLength = 40L
 [<Literal>]
 let OInputs = 48L
 /// Vertex shader: declared o registers. Pixel shader: declared vPos and vFace.
-/// vs_2_0: written oT registers, oD registers from bit ColorVaryings, and the components of
-/// oPos from bit PositionComponents. The first two match OInputs of a ps_2_0 shader.
+/// vs_2_0: written oT registers, oD registers from bit ColorVaryings, oFog in bit FogVarying, and the
+/// components of oPos from bit PositionComponents. The first two match OInputs of a ps_2_0 shader,
+/// which cannot read oFog.
 /// Shader model 3, both stages: bits 16..55 have the component mask of each varying slot, in four
 /// bits, or 0 if the slot is not declared.
 [<Literal>]
@@ -285,6 +286,9 @@ let ODefinitions = 168L
 
 [<Literal>]
 let ColorVaryings = 8L
+/// Only for vs_2_0: in shader model 3 this bit of OOutputs is o10.
+[<Literal>]
+let FogVarying = 10L
 [<Literal>]
 let PositionComponents = 16L
 /// In PDefinedBools, above the 16 b registers
@@ -449,13 +453,6 @@ let programGetBinding (p: int64) (kind: int64) (out: int64) : int =
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramActive")>]
 let programActive (p: int64) : int =
     (if get p PVertexShader <> 0L then 1 else 0) ||| (if get p PPixelShader <> 0L then 2 else 0)
-
-/// The oT registers, and oD registers from bit ColorVaryings, that the bound vs_2_0 shader writes,
-/// or 0 without a vertex shader. The bits mean something else in shader model 3.
-[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramVertexOutputs")>]
-let programVertexOutputs (p: int64) : int =
-    let vertexShader = get p PVertexShader
-    if vertexShader = 0L then 0 else int (get vertexShader OOutputs &&& 0x3FFL)
 
 // --- shader validation -----------------------------------------------------------
 // The tokens are checked for structure, register use and nesting, so that whoever
@@ -685,7 +682,11 @@ let checkVertexOutput2 (o: int64) (kind: int64) (n: int64) (mask: int64) : int =
     if kind = 4L && n = 0L then
         put o OOutputs (get o OOutputs ||| (mask <<< int PositionComponents))
         Ok
-    elif kind = 4L && n < 3L then NotAvailable // oFog and oPts
+    // The factor is the x component, alone or as part of a full write.
+    elif kind = 4L && n = 1L && (mask = 1L || mask = 15L) then
+        setBit (o + OOutputs) FogVarying
+        Ok
+    elif kind = 4L && n < 3L then NotAvailable // oPts, and oFog with any other mask
     elif kind = 5L && n < 2L then
         setBit (o + OOutputs) (ColorVaryings + n)
         Ok
@@ -1903,8 +1904,19 @@ let programValidate (p: int64) (samplerMask: int64) (colorMask: int64) : int =
         write32 colorMask (packColors pixelShader)
     result
 
+/// The oT registers, oD registers from bit ColorVaryings, and oFog in bit FogVarying, that the bound
+/// vs_2_0 shader writes, or 0 without a vertex shader. In shader model 3 the bits mean something else,
+/// and leave out FogVarying.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramVertexOutputs")>]
+let programVertexOutputs (p: int64) : int =
+    let vertexShader = get p PVertexShader
+    if vertexShader = 0L then 0
+    else
+        let model2 = isModel2 (read32 (get p PArena + get vertexShader OOffset))
+        int (get vertexShader OOutputs &&& (if model2 then 0x7FFL else 0x3FFL))
+
 /// The t registers, and v registers from bit ColorVaryings, that the bound ps_2_0 shader declares,
-/// or 0 without one. The bits match those of programVertexOutputs.
+/// or 0 without one. The bits match those of programVertexOutputs, but there is none for fog.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramPixelInputs")>]
 let programPixelInputs (p: int64) : int =
     let pixelShader = get p PPixelShader

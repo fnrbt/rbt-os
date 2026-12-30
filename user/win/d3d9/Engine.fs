@@ -341,14 +341,16 @@ let CStencil = 3840L
 // Draws with one application shader of model 2 and one fixed-function stage, and fixed-function draws
 // that add the specular color or have fog
 /// What the fixed-function pixel stage can read from the vertex shader: TEXCOORD0..7 in bits 0 to 7, of
-/// which at most one is set, COLOR0 in bit 8, and COLOR1 in bit 9 if the shader writes it. engineDraw
-/// ignores the last unless SPECULARENABLE is on, and also with fog, which replaces the RGB.
+/// which at most one is set, COLOR0 in bit 8, and if the shader writes them, COLOR1 in bit 9 and oFog in
+/// bit 10. engineDraw ignores bit 9 unless SPECULARENABLE is on, and also with fog but no oFog, which
+/// replaces the RGB. It ignores bit 10 without fog.
 [<Literal>]
 let ELinkedInputs = 3848L
 /// u32[106]: tokens of the engine's own stage, written once for each draw. The templates stay as they
 /// are. This is one of:
 /// - for an application's pixel shader, a vertex shader of at most 106 tokens. Such draws have no fog.
-/// - for an application's vertex shader, a pixel shader of at most 33, or with fog, 29.
+/// - for an application's vertex shader, a pixel shader of at most 33, or with fog, 45 if the vertex
+///   shader writes oFog and 29 if not.
 /// - for a fixed-function draw that adds the specular color or has fog, a vertex shader of at most 43
 ///   and right after it a pixel shader of at most 33, or with fog, 42: 85 in all.
 /// So with fog, the last 4 words are free for EFogColor.
@@ -2284,12 +2286,16 @@ let beginFixedPacket (e: int64) (d: int64) (transforms: bool) : unit =
 // --- one application shader ------------------------------------------------------
 // A vs_2_0 or ps_2_0 shader of the application draws with the fixed-function stage in place of the
 // other. The worker links stages by semantic: oTn and tn are TEXCOORDn, oDn and vn are COLORn. Masks
-// of them have TEXCOORD0..7 in bits 0 to 7 and COLOR0..1 in bits 8 and 9, as in programs.h.
+// of them have TEXCOORD0..7 in bits 0 to 7 and COLOR0..1 in bits 8 and 9, as in programs.h. Those of a
+// vertex shader also have oFog, which is FOG0, in bit 10.
 
 [<Literal>]
 let DiffuseInput = 0x100L
 [<Literal>]
 let SpecularInput = 0x200L
+/// Only from a vs_2_0 shader. No ps_2_0 shader can read it.
+[<Literal>]
+let FogInput = 0x400L
 
 /// SPECULARENABLE: does the fixed-function pixel stage add the specular color? Pixel shaders of the
 /// application ignore this state.
@@ -2335,7 +2341,7 @@ let enginePrepareFixedPixel (e: int64) (bound: int64) (outputs: int64) : int =
     if inputs < 0 then NotAvailable
     else
         put e ECombine (int64 (fixedStatus e bound))
-        put e ELinkedInputs (int64 inputs ||| (outputs &&& SpecularInput))
+        put e ELinkedInputs (int64 inputs ||| (outputs &&& (SpecularInput ||| FogInput)))
         Ok
 
 /// Can fixed-function vertices supply these pixel shader inputs? They can supply all ten that ps_2_0
@@ -2351,8 +2357,8 @@ let writeDeclaration (at: int64) (info: int64) (register: int64) : int64 =
     at + 12L
 
 // Fog without a mode, as writeLinkedPixel takes it. The factor is the alpha of the specular color of
-// fixed-function vertices, whether or not SPECULARENABLE is on, and 0 if they have none. It is also 0
-// with a vs_2_0 shader, since Programs.fs refuses those that write oFog; the alpha of oD1 is no factor.
+// fixed-function vertices, whether or not SPECULARENABLE is on, and 0 if they have none. With a vs_2_0
+// shader it is oFog, or 0 if the shader does not write that; the alpha of oD1 is no factor.
 [<Literal>]
 let NoFog = 0L
 /// The factor is v1.w.
@@ -2361,6 +2367,10 @@ let VertexFog = 1L
 /// The factor is 0, so that only the fog color is left.
 [<Literal>]
 let FullFog = 2L
+/// The factor is oFog of a vs_2_0 shader, which the worker clamps before interpolation. Only ps_3_0 can
+/// declare it.
+[<Literal>]
+let OutputFog = 3L
 
 /// Write FOGCOLOR to EFogColor for a draw with fog. Its high byte does not count.
 let writeFogColor (e: int64) (d: int64) : unit = expandColor (inertState d FogColor &&& 0xFFFFFFL) (e + EFogColor)
@@ -2370,30 +2380,39 @@ let useFogColor (e: int64) (p: int64) : unit =
     put p PPixelConstants (e + EFogColor)
     put p PPixelConstantUsed 1L
 
-/// Write the ps_2_0 shader for ECombine at `code` and return its size. `inputs` has combineInputs, and
-/// SpecularInput to add the specular color. At most 33 tokens without fog: the version, 12 for
-/// declarations, 4 to sample, 8 to combine, 4 to add, 3 for the output and the end. VertexFog takes 9
-/// more. FullFog takes 3, but is not used with SpecularInput, which saves 7.
+/// Write the pixel shader for ECombine at `code` and return its size. It is ps_2_0, or with OutputFog
+/// ps_3_0, where the colors stay in v0 and v1, the factor is in v2 and the coordinates are in v3.
+/// `inputs` has combineInputs, and SpecularInput to add the specular color; FogInput does not matter.
+/// At most 33 tokens without fog: the version, 12 for declarations, 4 to sample, 8 to combine, 4 to add,
+/// 3 for the output and the end. VertexFog takes 9 more, and OutputFog 12, with its declaration. FullFog
+/// takes 3, but is not used with SpecularInput, which saves 7.
 let writeLinkedPixel (e: int64) (code: int64) (inputs: int64) (fog: int64) : int64 =
     let combination = wholeCombine (get e ECombine)
     let specular = (inputs &&& SpecularInput) <> 0L
     let secondMask = (if specular then 7L else 0L) ||| (if fog = VertexFog then 8L else 0L)
     let set = coordinateSet inputs
+    let model3 = fog = OutputFog
+    // tn or v3, without a mask or swizzle. ps_2_0 declarations have no semantics.
+    let coordinates = if model3 then 0x90000003L else 0xB0000000L ||| set
+    let coordinatesInfo = if model3 then 0x80000005L ||| (set <<< 16) else 0x80000000L
+    let diffuseInfo = if model3 then 0x8000000AL else 0x80000000L
+    let specularInfo = if model3 then 0x8001000AL else 0x80000000L
     let mutable at = code + 4L
-    write32 code 0xFFFF0200L
+    write32 code (if model3 then 0xFFFF0300L else 0xFFFF0200L)
     // Two components: a vertex shader need not write the others.
-    if set < 8L then at <- writeDeclaration at 0x80000000L (0xB0030000L ||| set)               // dcl tn.xy
-    if (inputs &&& DiffuseInput) <> 0L then at <- writeDeclaration at 0x80000000L 0x900F0000L // dcl v0
+    if set < 8L then at <- writeDeclaration at coordinatesInfo (coordinates ||| 0x30000L)    // dcl tn.xy or v3.xy
+    if (inputs &&& DiffuseInput) <> 0L then at <- writeDeclaration at diffuseInfo 0x900F0000L // dcl v0
     // Nor need it write the alpha of the specular color, which only fog reads: dcl v1.xyz, .w or .xyzw
-    if secondMask <> 0L then at <- writeDeclaration at 0x80000000L (0x90000001L ||| (secondMask <<< 16))
+    if secondMask <> 0L then at <- writeDeclaration at specularInfo (0x90000001L ||| (secondMask <<< 16))
+    if model3 then at <- writeDeclaration at 0x8000000BL 0x90010002L // dcl_fog v2.x
     if set < 8L then
         at <- writeDeclaration at 0x90000000L 0xA00F0800L // dcl_2d s0
-        write32 at 0x03000042L                            // texld r0, tn, s0
+        write32 at 0x03000042L                            // texld r0, tn or v3, s0
         write32 (at + 4L) 0x800F0000L
-        write32 (at + 8L) (0xB0E40000L ||| set)
+        write32 (at + 8L) (coordinates ||| 0xE40000L)
         write32 (at + 12L) 0xA0E40800L
         at <- at + 16L
-    // Unlike ps_3_0, this has to write all of oC0 at once.
+    // Unlike ps_3_0, ps_2_0 has to write all of oC0 at once.
     at <- writeCombine at 0x80070001L (combination &&& 15L) // r1.xyz
     at <- writeCombine at 0x80080001L (combination >>> 4)   // r1.w
     if specular then
@@ -2404,15 +2423,15 @@ let writeLinkedPixel (e: int64) (code: int64) (inputs: int64) (fog: int64) : int
         write32 (at + 12L) 0x90E40001L
         at <- at + 16L
     // Fog leaves alpha alone, and does not saturate either.
-    if fog = VertexFog then
+    if fog = VertexFog || model3 then
         write32 at 0x03000002L                              // add r1.xyz, r1, -c0
         write32 (at + 4L) 0x80070001L
         write32 (at + 8L) 0x80E40001L
         write32 (at + 12L) 0xA1E40000L
-        write32 (at + 16L) 0x04000004L                      // mad r1.xyz, r1, v1.w, c0
+        write32 (at + 16L) 0x04000004L                      // mad r1.xyz, r1, v1.w or v2.x, c0
         write32 (at + 20L) 0x80070001L
         write32 (at + 24L) 0x80E40001L
-        write32 (at + 28L) 0x90FF0001L
+        write32 (at + 28L) (if model3 then 0x90000002L else 0x90FF0001L)
         write32 (at + 32L) 0xA0E40000L
         at <- at + 36L
     elif fog = FullFog then
@@ -2545,13 +2564,16 @@ let engineDraw (e: int64) (d: int64) (p: int64) : int =
         let linked = e + ELinkedPacket
         let code = e + EStageCode
         let available = get e ELinkedInputs
-        let fog = fogEnabled d
+        let fog =
+            if not (fogEnabled d) then NoFog
+            elif (available &&& FogInput) <> 0L then OutputFog
+            else FullFog
         let inputs =
-            if specularEnabled d && not fog then available else available - (available &&& SpecularInput)
+            if specularEnabled d && fog <> FullFog then available else available - (available &&& SpecularInput)
         move linked p PacketBytes
         put linked PPixelShader code
-        put linked PPixelShaderBytes (writeLinkedPixel e code inputs (if fog then FullFog else NoFog))
-        if fog then
+        put linked PPixelShaderBytes (writeLinkedPixel e code inputs fog)
+        if fog <> NoFog then
             writeFogColor e d
             useFogColor e linked
         if coordinateSet inputs < 8L then put linked PSamplerMask (get p PSamplerMask ||| 1L)

@@ -32,8 +32,9 @@
 //                                          builtin   ours
 //   FOGENABLE while a fog mode is set      D3D_OK    D3DERR_INVALIDCALL, and stays off
 //   a fog mode while FOGENABLE is on       D3D_OK    D3DERR_INVALIDCALL, and stays NONE
-//   creating a vs_2_0 that writes oFog     D3D_OK    D3DERR_NOTAVAILABLE
 //   drawing with ps_2_0 and fog            D3D_OK    D3DERR_NOTAVAILABLE
+// Depth varies across the quad in the cells with a mode. A small third grid varies the oFog of
+// vs_2_0 beyond 0 and 1: it must be clamped at the vertices, before interpolation.
 //
 // Last, a sum above 1 must reach a floating-point target unclamped.
 //
@@ -719,7 +720,12 @@ static D3DCOLOR sampledColor(int x, int y)
     return (panelTexels[texel] & 0x00ff00ff) | (sampledTexels[3 - texel] & 0xff00ff00);
 }
 
-static HRESULT drawVarying(const struct Varying *row, BOOL onScreen, int cell, HRESULT *validate, DWORD *passes)
+// What else varies from the left edge to the right one: z from 0 to 1, not .5 everywhere, or all
+// texture coordinates from -.5 to 1.5
+enum Ramp { NoRamp, DepthRamp, TexcoordRamp };
+
+static HRESULT drawVarying(const struct Varying *row, BOOL onScreen, enum Ramp ramp, int cell, HRESULT *validate,
+                           DWORD *passes)
 {
     static const DWORD formats[] = {
         0, D3DFVF_TEXTUREFORMAT1, D3DFVF_TEXTUREFORMAT2, D3DFVF_TEXTUREFORMAT3, D3DFVF_TEXTUREFORMAT4
@@ -736,13 +742,15 @@ static HRESULT drawVarying(const struct Varying *row, BOOL onScreen, int cell, H
         const float y = (float)(cell / CellColumns * CellPitch + (corner & 2 ? CellHigh : CellLow)) - .5f;
         *out++ = onScreen ? x : CLIP(x);
         *out++ = onScreen ? y : -CLIP(y);
-        *out++ = .5f;
+        *out++ = ramp == DepthRamp ? (float)(corner & 1) : .5f;
         if (onScreen) *out++ = 1.f;
         if (row->specular == Gradient) colors[1] = corner & 1 ? 0xfc123456 : 0x00123456;
         for (int i = 0; i < 1 + !!row->specular; ++i) memcpy(out++, &colors[i], sizeof *colors);
         for (int i = 0; i < sets; ++i)
             for (int k = 0; k < row->sizes[i] - '0'; ++k)
-                if (row->stage == Sampled && (i == 0 || i == 7))
+                if (ramp == TexcoordRamp)
+                    *out++ = corner & 1 ? 1.5f : -.5f;
+                else if (row->stage == Sampled && (i == 0 || i == 7))
                     *out++ = (float)((corner >> k & 1) ^ (i == 7));
                 else
                     *out++ = (float)(row->stage >= Sum ? sumTexcoords[i][k] : 0x10 * (i + 1) + k + 1) / 255.f;
@@ -811,7 +819,7 @@ static void beginGrid(void)
 }
 
 // Draws the row in the next cell, with the vertex shader that is set.
-static void drawCell(const char *vertex, const char *state, struct Varying row, BOOL onScreen)
+static void drawCell(const char *vertex, const char *state, struct Varying row, BOOL onScreen, enum Ramp ramp)
 {
     const int cell = grid.count++;
     const int left = cell % CellColumns * CellPitch, top = cell / CellColumns * CellPitch;
@@ -820,7 +828,8 @@ static void drawCell(const char *vertex, const char *state, struct Varying row, 
     grid.cells[cell].state = state;
     grid.cells[cell].row = row;
     grid.cells[cell].wanted = D3D_OK;
-    grid.cells[cell].draw = drawVarying(&row, onScreen, cell, &grid.cells[cell].validate, &grid.cells[cell].passes);
+    grid.cells[cell].draw = drawVarying(&row, onScreen, ramp, cell, &grid.cells[cell].validate,
+                                        &grid.cells[cell].passes);
     for (int y = CellLow; y < CellHigh; ++y)
         for (int x = CellLow; x < CellHigh; ++x)
             grid.want[top + y][left + x] = row.stage == Sampled ? sampledColor(x, y) : row.want;
@@ -908,7 +917,7 @@ static BOOL runVaryings(void)
                 struct Varying row = varyings[i];
                 if (fixed && specular) row.want = specularSum;
                 setSpecular(specular);
-                drawCell(onScreen ? "XYZRHW" : "XYZ", specular ? "specular on" : "specular off", row, onScreen);
+                drawCell(onScreen ? "XYZRHW" : "XYZ", specular ? "specular on" : "specular off", row, onScreen, NoRamp);
             }
     setSpecular(FALSE);
     const BOOL exact = endGrid("varyings");
@@ -1016,7 +1025,8 @@ static BOOL runAdditions(void)
             OK(IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_ALPHAARG1, a->alphaArg));
             setSpecular(a->enable);
             setFog(a->fog);
-            drawCell(source->name, a->name, (struct Varying){a->stage, "2", source->specular, want}, source->onScreen);
+            drawCell(source->name, a->name, (struct Varying){a->stage, "2", source->specular, want}, source->onScreen,
+                     NoRamp);
             setFog(FALSE);
         }
     }
@@ -1059,11 +1069,35 @@ static const DWORD specularFogVertexCode[] = {
     0x0000ffff                                                              // end
 };
 
+// The fog factor is the first texture coordinate, once with only oFog.x written and once with all of oFog.
+static const DWORD diffuseRampVertexCode[] = {
+    0xfffe0200,                         // vs_2_0
+    0x0200001f, 0x80000000, 0x900f0000, // dcl_position v0
+    0x0200001f, 0x8000000a, 0x900f0001, // dcl_color v1
+    0x0200001f, 0x80000005, 0x900f0002, // dcl_texcoord v2
+    0x02000001, 0xc00f0000, 0x90e40000, // mov oPos, v0
+    0x02000001, 0xd00f0000, 0x90e40001, // mov oD0, v1
+    0x02000001, 0xc0010001, 0x90000002, // mov oFog.x, v2.x
+    0x0000ffff                          // end
+};
+static const DWORD specularRampVertexCode[] = {
+    0xfffe0200,                         // vs_2_0
+    0x0200001f, 0x80000000, 0x900f0000, // dcl_position v0
+    0x0200001f, 0x8000000a, 0x900f0001, // dcl_color v1
+    0x0200001f, 0x80000005, 0x900f0002, // dcl_texcoord v2
+    0x0200001f, 0x8001000a, 0x900f0003, // dcl_color1 v3
+    0x02000001, 0xc00f0000, 0x90e40000, // mov oPos, v0
+    0x02000001, 0xd00f0000, 0x90e40001, // mov oD0, v1
+    0x02000001, 0xd00f0001, 0x90e40003, // mov oD1, v3
+    0x02000001, 0xc00f0001, 0x90000002, // mov oFog, v2.x
+    0x0000ffff                          // end
+};
+
 #define SAME(color) {color, color, color, color}
 static const struct FogSource {
     const char *name;
     const DWORD *code; // NULL: fixed function
-    BOOL writesFog;    // Ours must refuse to create the shader. These come last, and leave their cells unused.
+    BOOL ramped;       // Draw with TexcoordRamp
     BOOL onScreen;
     int specular;
     D3DCOLOR fogged[4], sum[4]; // The columns with fog but no mode, without and with the specular color added
@@ -1076,28 +1110,45 @@ static const struct FogSource {
     {"XYZRHW",        NULL, FALSE, TRUE,  FALSE, SAME(0xc0880044), SAME(0xc0880044)},
     {"VS2 oD0",           diffuseVertexCode,     FALSE, FALSE, FALSE, SAME(0xc0880044), SAME(0xc0880044)},
     {"VS2 oD0 oD1",       specularVertexCode,    FALSE, FALSE, TRUE,  SAME(0xc0880044), SAME(0xc0880044)},
-    {"VS2 oD0 oFog",      diffuseFogVertexCode,  TRUE,  FALSE, FALSE, SAME(0xc05658af), SAME(0xc05658af)},
-    {"VS2 oD0 oD1 oFog",  specularFogVertexCode, TRUE,  FALSE, TRUE,  SAME(0xc05658af), SAME(0xc0637cea)}
+    {"VS2 oD0 oFog",      diffuseFogVertexCode,  FALSE, FALSE, FALSE, SAME(0xc05658af), SAME(0xc05658af)},
+    {"VS2 oD0 oD1 oFog",  specularFogVertexCode, FALSE, FALSE, TRUE,  SAME(0xc05658af), SAME(0xc0637cea)}
 };
 
+// These have their own grid and fog color, with which no channel is near a rounding tie. The factors
+// are 1/8, 3/8, 5/8 and 7/8. Clamping only after interpolation would give 0, 1/4, 3/4 and 1.
+#define RAMP_FOG_COLOR 0x00880240
+static const struct FogSource rampSources[] = {
+    {"VS2 oD0 oFog.x ramp", diffuseRampVertexCode, TRUE, FALSE, FALSE,
+     {0xc07f1254, 0xc06d317c, 0xc05b51a4, 0xc04970cc}, {0xc07f1254, 0xc06d317c, 0xc05b51a4, 0xc04970cc}},
+    {"VS2 oD0 oD1 oFog ramp", specularRampVertexCode, TRUE, FALSE, TRUE,
+     {0xc07f1254, 0xc06d317c, 0xc05b51a4, 0xc04970cc}, {0xc081185f, 0xc074459c, 0xc06671da, 0xc0599eff}}
+};
+
+// From depths of 1/8, 3/8, 5/8 and 7/8, with these bits of .25f, .75f and 2.f
+#define FOG_START 0x3e800000
+#define FOG_END 0x3f400000
+#define FOG_DENSITY 0x40000000
+#define LINEAR_COLUMNS {0xc04080e0, 0xc05260b9, 0xc076206b, 0xc0880044}
+#define EXP2_COLUMNS {0xc04478d7, 0xc05f499d, 0xc0791b65, 0xc085064b}
 static const struct FogRow {
     const char *name;
     BOOL fog;
     DWORD table, vertex; // The modes, set before FOGENABLE
     BOOL specular;
     BOOL tested; // The alpha test then rejects every pixel.
-    D3DCOLOR byDepth; // The color if a mode computes the factor, from a depth of .5
+    D3DCOLOR byDepth[4]; // The columns if a mode computes the factor
 } fogRows[] = {
     // name                       fog    table          vertex         specular tested
-    {"fog off, specular on",      FALSE, D3DFOG_NONE,   D3DFOG_NONE,   TRUE,  FALSE, 0},
-    {"fog, specular off",         TRUE,  D3DFOG_NONE,   D3DFOG_NONE,   FALSE, FALSE, 0},
-    {"fog, specular on",          TRUE,  D3DFOG_NONE,   D3DFOG_NONE,   TRUE,  FALSE, 0},
-    {"fog, alpha test fails",     TRUE,  D3DFOG_NONE,   D3DFOG_NONE,   TRUE,  TRUE,  0},
-    {"vertex LINEAR",             TRUE,  D3DFOG_NONE,   D3DFOG_LINEAR, FALSE, FALSE, 0xc0644092},
-    {"table LINEAR",              TRUE,  D3DFOG_LINEAR, D3DFOG_NONE,   FALSE, FALSE, 0xc0644092},
-    {"table LINEAR, vertex EXP",  TRUE,  D3DFOG_LINEAR, D3DFOG_EXP,    FALSE, FALSE, 0xc0644092},
-    {"table EXP2",                TRUE,  D3DFOG_EXP2,   D3DFOG_NONE,   FALSE, FALSE, 0xc05064bd}
+    {"fog off, specular on",      FALSE, D3DFOG_NONE,   D3DFOG_NONE,   TRUE,  FALSE, {0}},
+    {"fog, specular off",         TRUE,  D3DFOG_NONE,   D3DFOG_NONE,   FALSE, FALSE, {0}}, // PlainFog
+    {"fog, specular on",          TRUE,  D3DFOG_NONE,   D3DFOG_NONE,   TRUE,  FALSE, {0}}, // SpecularFog
+    {"fog, alpha test fails",     TRUE,  D3DFOG_NONE,   D3DFOG_NONE,   TRUE,  TRUE,  {0}},
+    {"vertex LINEAR",             TRUE,  D3DFOG_NONE,   D3DFOG_LINEAR, FALSE, FALSE, LINEAR_COLUMNS},
+    {"table LINEAR",              TRUE,  D3DFOG_LINEAR, D3DFOG_NONE,   FALSE, FALSE, LINEAR_COLUMNS},
+    {"table LINEAR, vertex EXP",  TRUE,  D3DFOG_LINEAR, D3DFOG_EXP,    FALSE, FALSE, LINEAR_COLUMNS},
+    {"table EXP2",                TRUE,  D3DFOG_EXP2,   D3DFOG_NONE,   FALSE, FALSE, EXP2_COLUMNS}
 };
+enum { PlainFog = 1, SpecularFog = 2 }; // The rows that rampSources are drawn with
 _Static_assert(COUNT(fogSources) * COUNT(fogRows) == Cells, "each fog case has a cell");
 
 static void drawFog(const struct FogSource *source, const struct FogRow *row, int stage)
@@ -1114,7 +1165,7 @@ static void drawFog(const struct FogSource *source, const struct FogRow *row, in
     for (int x = 0; x < 4; ++x)
         if (FAILED(wanted) || row->tested) want[x] = background;
         else if (!fogged) want[x] = added && source->specular ? specularSum : diffuse;
-        else if (byDepth) want[x] = row->byDepth;
+        else if (byDepth) want[x] = row->byDepth[x];
         else want[x] = added ? source->sum[x] : source->fogged[x];
 
     setSpecular(row->specular);
@@ -1130,7 +1181,8 @@ static void drawFog(const struct FogSource *source, const struct FogRow *row, in
     checkState(D3DRS_FOGENABLE, fogged);
     for (int i = 0; i < 2; ++i) checkState(modes[i], values[i]);
 
-    drawCell(source->name, row->name, (struct Varying){stage, "2", source->specular, background}, source->onScreen);
+    drawCell(source->name, row->name, (struct Varying){stage, "2", source->specular, background}, source->onScreen,
+             moded ? DepthRamp : source->ramped ? TexcoordRamp : NoRamp);
     expectCell(wanted, want);
 
     setFog(FALSE);
@@ -1143,15 +1195,12 @@ static BOOL runFog(void)
     static const float ones[4] = {1.f, 1.f, 1.f, 1.f};
     static const DWORD oneBits = 0x3f800000;
     static const struct { int stage; const char *name; } grids[2] = {{NoShader, "fog, FF"}, {Masked, "fog, PS2"}};
-    IDirect3DVertexShader9 *shaders[COUNT(fogSources)] = {0};
+    IDirect3DVertexShader9 *shaders[COUNT(fogSources)] = {0}, *rampShaders[COUNT(rampSources)] = {0};
     BOOL exact = TRUE;
-    for (size_t i = 0; i < COUNT(fogSources); ++i) {
-        if (!fogSources[i].code) continue;
-        shaders[i] = (IDirect3DVertexShader9 *)(UINT_PTR)PASS_POISON;
-        const HRESULT created = IDirect3DDevice9_CreateVertexShader(device, fogSources[i].code, &shaders[i]);
-        if (fogSources[i].writesFog && !builtin) CHECK(created == D3DERR_NOTAVAILABLE && !shaders[i]);
-        else OK(created);
-    }
+    for (size_t i = 0; i < COUNT(fogSources); ++i)
+        if (fogSources[i].code) OK(IDirect3DDevice9_CreateVertexShader(device, fogSources[i].code, &shaders[i]));
+    for (size_t i = 0; i < COUNT(rampSources); ++i)
+        OK(IDirect3DDevice9_CreateVertexShader(device, rampSources[i].code, &rampShaders[i]));
 
     for (size_t k = 0; k < COUNT(grids); ++k) {
         beginGrid();
@@ -1159,20 +1208,36 @@ static BOOL runFog(void)
         OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL));
         OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 224));
         OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGCOLOR, FOG_COLOR));
-        OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGSTART, 0)); // 0.f
-        OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGEND, oneBits));
-        OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGDENSITY, oneBits));
+        OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGSTART, FOG_START));
+        OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGEND, FOG_END));
+        OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGDENSITY, FOG_DENSITY));
         OK(IDirect3DDevice9_SetRenderState(device, D3DRS_RANGEFOGENABLE, FALSE));
         for (size_t i = 0; i < COUNT(fogSources); ++i) {
-            if (fogSources[i].code && !shaders[i]) continue; // Never draw with the shader of another source.
             OK(IDirect3DDevice9_SetVertexShader(device, shaders[i]));
             for (size_t j = 0; j < COUNT(fogRows); ++j) drawFog(&fogSources[i], &fogRows[j], grids[k].stage);
         }
         setSpecular(FALSE);
         exact &= endGrid(grids[k].name);
     }
+    // Back to the defaults
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGSTART, 0)); // 0.f
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGEND, oneBits));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGDENSITY, oneBits));
+
+    beginGrid();
+    OK(IDirect3DDevice9_SetPixelShaderConstantF(device, 3, ones, 1));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGCOLOR, RAMP_FOG_COLOR));
+    for (size_t i = 0; i < COUNT(rampSources); ++i) {
+        OK(IDirect3DDevice9_SetVertexShader(device, rampShaders[i]));
+        for (size_t k = 0; k < COUNT(grids); ++k)
+            for (int j = PlainFog; j <= SpecularFog; ++j) drawFog(&rampSources[i], &fogRows[j], grids[k].stage);
+    }
+    setSpecular(FALSE);
+    exact &= endGrid("fog, oFog ramp");
+
     for (size_t i = 0; i < COUNT(fogSources); ++i)
         if (shaders[i]) IDirect3DVertexShader9_Release(shaders[i]);
+    for (size_t i = 0; i < COUNT(rampSources); ++i) IDirect3DVertexShader9_Release(rampShaders[i]);
     return exact;
 }
 
