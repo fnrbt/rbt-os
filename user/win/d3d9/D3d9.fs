@@ -253,7 +253,8 @@ let Lost = 1160L
 [<Literal>]
 let Saved = 1168L
 /// u32[210]: the render states of inertDefault, by D3DRENDERSTATETYPE. Engine.fs reads ALPHAREF,
-/// ALPHAFUNC, SPECULARENABLE and COLORWRITEENABLE1; the others have no effect.
+/// ALPHAFUNC, FOGENABLE, FOGCOLOR, SPECULARENABLE and COLORWRITEENABLE1, and Programs.fs FOGENABLE.
+/// The fog modes only decide whether fog can be on. The others have no effect.
 [<Literal>]
 let InertStates = 1296L
 /// What the vertices of the current fixed-function draw have besides position and color: 0 for
@@ -1764,7 +1765,7 @@ let stateField (key: int64) : int64 =
     else 0L
 
 /// The only value supported for a render state whose behavior is fixed, or -1 if unknown. The
-/// desktop DLL stores SPECULARENABLE instead: see inertDefault.
+/// desktop DLL stores FOGENABLE and SPECULARENABLE instead: see inertDefault.
 let fixedState (key: int64) : int64 =
     if key = 8L then 3L      // FILLMODE: SOLID
     elif key = 9L then 2L    // SHADEMODE: GOURAUD
@@ -1790,8 +1791,11 @@ let fixedState (key: int64) : int64 =
 /// off, or lighting, which no draw can use. The desktop DLL stores them, since applications set
 /// them regardless. SPECULARENABLE is another exception: while it is on, Engine.fs adds the specular
 /// RGB after the fixed-function pixel stage's combine. It does not affect application pixel shaders.
+/// So is FOGENABLE: Engine.fs then blends that RGB with FOGCOLOR. fogSupported limits it to fog
+/// without a mode, which FOGSTART, FOGEND, FOGDENSITY and RANGEFOGENABLE do not affect.
 let inertDefault (key: int64) : int64 =
     if key = 24L             // ALPHAREF
+       || key = 28L          // FOGENABLE
        || key = 29L          // SPECULARENABLE
        || key = 34L          // FOGCOLOR
        || key = 35L          // FOGTABLEMODE
@@ -1828,11 +1832,39 @@ let inertDefault (key: int64) : int64 =
 let validInert (key: int64) (value: int64) : bool =
     if key = 24L then value <= 255L                 // ALPHAREF: 8 bits
     elif key = 25L then value >= 1L && value <= 8L  // ALPHAFUNC: NEVER .. ALWAYS
-    elif key = 29L then value <= 1L                 // SPECULARENABLE
+    elif key = 28L || key = 29L then value <= 1L    // FOGENABLE, SPECULARENABLE
     else inertDefault key >= 0L
 
 [<Literal>]
 let InertCount = 210L
+
+[<Literal>]
+let FogEnable = 28L
+[<Literal>]
+let FogColor = 34L
+[<Literal>]
+let FogTableMode = 35L
+[<Literal>]
+let FogVertexMode = 140L
+
+/// The stored value of a state of inertDefault. Desktop DLL only.
+let inertState (s: int64) (key: int64) : int64 = read32 (s + InertStates + key * 4L)
+
+let fogEnabled (s: int64) : bool = inertState s FogEnable <> 0L
+
+/// Can these values be in effect together? Fog works only while both modes are D3DFOG_NONE.
+let fogSupported (enabled: int64) (tableMode: int64) (vertexMode: int64) : bool =
+    enabled = 0L || (tableMode = 0L && vertexMode = 0L)
+
+/// The value of a state of inertDefault once `key` has been set to `value`
+let inertAfter (s: int64) (key: int64) (value: int64) (state: int64) : int64 =
+    if state = key then value else inertState s state
+
+/// Would setting this render state enable fog with a mode? Other states never do.
+let breaksFog (s: int64) (key: int64) (value: int64) : bool =
+    isFull s && (key = FogEnable || key = FogTableMode || key = FogVertexMode) &&
+    not (fogSupported (inertAfter s key value FogEnable) (inertAfter s key value FogTableMode)
+             (inertAfter s key value FogVertexMode))
 
 let validState (s: int64) (field: int64) (value: int64) : bool =
     if field = Cull then value >= 1L && value <= 3L
@@ -1845,20 +1877,25 @@ let validState (s: int64) (field: int64) (value: int64) : bool =
     elif field = ScissorTest || field = AlphaTest then value = 0L || (value = 1L && isFull s)
     else value <= 1L
 
-[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9SetRenderState")>]
-let setRenderState (s: int64) (key: int64) (value: int64) : int =
+/// Set a render state if the value is valid by itself. The caller has to see to breaksFog.
+let storeRenderState (s: int64) (key: int64) (value: int64) : int =
     let field = stateField key
     if field <> 0L then
         if validState s field value then
             put s field value
             Ok
         else InvalidCall
-    // Before fixedState, which also has SPECULARENABLE: turning that off must be stored too.
+    // Before fixedState, which also has FOGENABLE and SPECULARENABLE: turning those off must be
+    // stored too.
     elif isFull s && validInert key value then
         write32 (s + InertStates + key * 4L) value
         Ok
     elif fixedState key = value then Ok
     else InvalidCall
+
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9SetRenderState")>]
+let setRenderState (s: int64) (key: int64) (value: int64) : int =
+    if breaksFog s key value then InvalidCall else storeRenderState s key value
 
 /// The current value of a render state, or -1 if it is unknown.
 let stateValue (s: int64) (key: int64) : int64 =
@@ -2079,16 +2116,24 @@ let recordTransform (s: int64) (state: int64) (matrix: int64) : int =
         recordCells s (CellTransforms + ((target - (s + Transforms)) >>> 2)) matrix 64L
         Ok
 
-/// Apply the states that belong to this module. The recorded values are valid, except that the
-/// viewport may not fit the render target. Then nothing changes.
+/// The value of a state of inertDefault once the block has been applied
+let inertAfterBlock (s: int64) (block: int64) (key: int64) : int64 =
+    if isMarked block key then read32 (cellAt block key) else inertState s key
+
+/// Apply the states that belong to this module. The recorded values are valid by themselves, but the
+/// viewport may not fit the render target, and the fog states may not go together, or not with those
+/// of the device that the block leaves alone. Then nothing changes.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ApplyBlock")>]
 let applyBlock (s: int64) (block: int64) : int =
     let viewport = isMarked block CellViewport
-    if get s Recording <> 0L || (viewport && not (viewportFits s (cellAt block CellViewport))) then InvalidCall
+    if get s Recording <> 0L || (viewport && not (viewportFits s (cellAt block CellViewport))) ||
+       not (fogSupported (inertAfterBlock s block FogEnable) (inertAfterBlock s block FogTableMode)
+                (inertAfterBlock s block FogVertexMode)) then InvalidCall
     else
         let mutable key = 0L
         while key < InertCount do
-            if isMarked block key then setRenderState s key (read32 (cellAt block key)) |> ignore
+            // Not setRenderState: only the final fog states have to go together, not those on the way.
+            if isMarked block key then storeRenderState s key (read32 (cellAt block key)) |> ignore
             key <- key + 1L
         if viewport then setViewport s (cellAt block CellViewport) |> ignore
         if isMarked block CellScissor then setScissorRect s (cellAt block CellScissor) |> ignore
