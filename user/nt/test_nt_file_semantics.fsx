@@ -62,7 +62,7 @@ let directoryFile, openReparsePoint = 0x1u, 0x200000u
 let attrHidden, attrSparse, attrReparse = 0x2u, 0x200u, 0x400u
 
 let opOpen, opQuery, opRead, opWrite, opFlush, opSetEof, opSetBasic, opDisposition = 1, 2, 3, 4, 5, 6, 7, 8
-let opRename, opEnumerate, opCleanup, opClose, opDuplicate = 9, 11, 12, 13, 14
+let opRename, opLink, opEnumerate, opCleanup, opClose, opDuplicate = 9, 10, 11, 12, 13, 14
 let opLock, opUnlock, opNotify, opOplock, opAck, opPoll, opCancel = 19, 20, 21, 22, 23, 24, 25
 let opSetReparse, opGetReparse, opDeleteReparse, opSparse, opZero, opRanges = 26, 27, 28, 29, 30, 31
 let opAllocation = 32
@@ -648,6 +648,79 @@ let oplocks () =
     equal "level 2 breaks" (toNone, toNone) (broken "first" a h first, broken "second" b other second)
     drop b other
     drop a h
+
+// Liveness checks can retire a different client, including one already checked
+// in the same sweep. Its opens must be gone before deciding this request.
+let ownerExit () =
+    let _, volume = fresh ()
+    let owner, peer = full volume 1UL, full volume 1UL
+    let mutable retiring : Client option = None
+    let check () =
+        match retiring with
+        | None -> ()
+        | Some client ->
+            retiring <- None
+            NtFileService.revoke client
+        true
+    let observer = NtFileService.grant volume 2UL 1UL check (u16 "\\") all |> granted "observer"
+    put owner "file" (ascii "data")
+    using owner "file" all (fun h ->
+        send owner { req opLink with Handle = h; Name = u16 "alias" } |> ok "hard link")
+    let access = readData ||| writeData
+    let h = hold owner "file" access
+    let copy = (send owner { req opDuplicate with Handle = h } |> good "duplicate").Handle
+    let other = hold peer "alias" access
+    let take client handle user first =
+        send client { req opLock with Handle = handle; Related = user; Access = 9u
+                                      Options = exclusive; Offset = first; Creation = 2UL }
+    take owner h 11UL 0UL |> ok "first process"
+    take owner copy 12UL 2UL |> ok "second process"
+    close owner h
+    let id = take peer other 11UL 0UL |> ticket "same process number, different file object"
+    waiting "duplicate keeps the open alive" peer other id
+    retiring <- Some owner
+    completed "owner exit hands off on first poll" peer other id |> ok "handoff"
+    sameBytes "other process released too" (ascii "ta") (readAt peer other 2UL 2)
+    status "handoff is exclusive" fileLockConflict (readKey peer other 9u 0UL 2)
+    status "retired duplicate" 0xC000026Eu (send owner { req opQuery with Handle = copy })
+    drop peer other
+
+    let holder = hold peer "file" access
+    let dup = (send peer { req opDuplicate with Handle = holder } |> good "oplock duplicate").Handle
+    let loan = oplock peer holder batch |> ticket "batch"
+    close peer holder
+    status "alias breaks batch" oplockBreakInProgress (tryOpen observer "alias" readData)
+    equal "duplicate sees break" toLevel2 (broken "batch" peer dup loan)
+    acknowledge peer dup closePending |> ok "promised close"
+    // Have a third client ask, so the observer runs inside the sweep.
+    let reader = full volume 3UL
+    retiring <- Some peer
+    sameBytes "open after exit without an oplock retry" (ascii "data") (load reader "alias")
+    NtFileService.revoke observer
+    NtFileService.revoke reader
+    equal "exit released every reference" true (NtFileService.quiescent volume)
+
+let requesterExit () =
+    let _, volume = fresh ()
+    let owner, requester = full volume 1UL, full volume 2UL
+    put owner "file" (ascii "data")
+    let h = hold owner "file" readData
+    let id = oplock owner h batch |> ticket "batch"
+    let mutable retire = false
+    let check () =
+        if retire then NtFileService.revoke requester
+        true
+    let observer = NtFileService.grant volume 3UL 1UL check (u16 "\\") all |> granted "observer"
+    retire <- true
+    status "requester revoked during sweep" 0xC000026Eu (tryOpen requester "file" readData)
+    retire <- false
+    waiting "dead requester must not break an oplock" owner h id
+    status "live requester breaks it" oplockBreakInProgress (tryOpen observer "file" readData)
+    equal "live break" toLevel2 (broken "break" owner h id)
+    drop owner h
+    NtFileService.revoke owner
+    NtFileService.revoke observer
+    equal "no stale handles" true (NtFileService.quiescent volume)
 
 /// A filter oplock lets readers in, but no writer before its holder is out.
 let filterOplock () =
@@ -1366,6 +1439,8 @@ for name, test in
       "notification", notification
       "notification overflow", notifyOverflow
       "oplocks", oplocks
+      "owner exit during lock and oplock contention", ownerExit
+      "requester exit before oplock break", requesterExit
       "filter oplock", filterOplock
       "reparse traversal", traversal
       "malformed reparse data", badReparse

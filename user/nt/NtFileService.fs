@@ -2922,8 +2922,10 @@ let private reap (v: Volume) : bool =
     let mutable dead = false
     for i = 0 to v.Bindings.Count - 1 do
         if not (alive v.Bindings.[i]) then dead <- true
-    if dead then settle v
-    dead
+    // A later callback can explicitly revoke a client already found alive.
+    let retired = dead || v.Dirty
+    if retired then settle v
+    retired
 
 /// Whether a replaced or deleted entry could still be deleted or renamed through
 /// an active open. That goes by name, so it would hit whatever took the name since.
@@ -3064,8 +3066,6 @@ let quiescent (volume: Volume) : bool =
     else
         volume.Busy <- true
         reap volume |> ignore
-        // A callback can revoke a client which reap had already found alive.
-        settle volume
         let idle =
             volume.Bindings.Count = 0 && volume.Opens.Count = 0 &&
             (match CowFs.flush volume.Cow with
@@ -3074,8 +3074,11 @@ let quiescent (volume: Volume) : bool =
         volume.Busy <- false
         idle
 
-let private serve(v: Volume) (b: Binding) (r: Request) : Reply =
-    if r.Op < 1 || (r.Op > 32 && r.Op < 40) || r.Op > 43 then refuse InvalidParameter
+let private serve (v: Volume) (b: Binding) (r: Request) : Reply =
+    // The sweep before a request or retry can retire the requester itself.
+    // Even an open which cannot commit could otherwise break an oplock.
+    if b.Revoked then refuse VolumeDismounted
+    elif r.Op < 1 || (r.Op > 32 && r.Op < 40) || r.Op > 43 then refuse InvalidParameter
     elif r.Op = 1 then openFile v b r
     // The only other request without a handle.
     elif r.Op = 18 then volumeSpace v b
