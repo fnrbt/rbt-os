@@ -128,7 +128,14 @@ let openChecked (lanes: Lane[]) index (createDevice: unit -> VirglDevice * (unit
             try Ok(uint64 (device.ExportImage texture))
             with e -> Error e.Message
         let lane =
+#if RBT_VULKAN
+            { Session =
+                new Session(
+                    device, Some exportImage, decodeDxbc = Dxbc.decode, decodeSpirV = SpirV.decode,
+                    maxLiveBytes = MaxLiveBytes)
+#else
             { Session = new Session(device, Some exportImage, decodeDxbc = Dxbc.decode, maxLiveBytes = MaxLiveBytes)
+#endif
 #if RBT_GPU_QA
               Device = Some device
               DrawReported = false

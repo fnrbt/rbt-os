@@ -1,0 +1,9 @@
+Core.fs
+Properties.fs
+Memory.fs
+Pass.fs
+Descriptors.fs
+Pipeline.fs
+Commands.fs
+Record.fs
+$OUT/VulkanProcs.fs

@@ -18,6 +18,17 @@
     <IntermediateOutputPath>obj/qa/</IntermediateOutputPath>
     <OutputPath>bin/qa/</OutputPath>
   </PropertyGroup>
+  <!-- RBT_VULKAN=1 in the environment lets accelerated sessions decode SPIR-V. It has its own directories
+       too, and others again when combined with RBT_GPU_QA=1. -->
+  <PropertyGroup Condition="'$(RBT_VULKAN)' == '1'">
+    <DefineConstants>$(DefineConstants);RBT_VULKAN</DefineConstants>
+    <IntermediateOutputPath>obj/vulkan/</IntermediateOutputPath>
+    <OutputPath>bin/vulkan/</OutputPath>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(RBT_VULKAN)' == '1' and '$(RBT_GPU_QA)' == '1'">
+    <IntermediateOutputPath>obj/vulkan-qa/</IntermediateOutputPath>
+    <OutputPath>bin/vulkan-qa/</OutputPath>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Update="FSharp.Core" Version="10.1.402" />
     <ProjectReference Include="$(GpuSrc)/Software/Rbt.Gpu.Software.fsproj" />
@@ -32,6 +43,8 @@
     <Compile Include="$(GpuSrc)/Frontends/D3D9Alu.fs" />
     <Compile Include="$(GpuSrc)/Frontends/D3D9Reader.fs" />
     <Compile Include="Dxbc.fs" />
+    <Compile Include="$(GpuSrc)/Frontends/SpirVReader.fs" Condition="'$(RBT_VULKAN)' == '1'" />
+    <Compile Include="SpirV.fs" Condition="'$(RBT_VULKAN)' == '1'" />
     <Compile Include="Program.fs" />
     <DirectPInvoke Include="rbt_pal" />
     <DirectPInvoke Include="libc" />
