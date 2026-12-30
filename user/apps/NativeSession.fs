@@ -132,6 +132,7 @@ let rec private advance (s: State) (host: PowerboxService.Host) (editor: Powerbo
     | Sending view ->
         if OpenWithView.active view then false
         else
+            if s.Focused then PowerboxEditor.recheck editor |> ignore
             enter s editor Off
             true
     | Choosing _ -> settle s editor
@@ -316,7 +317,13 @@ let focus (s: State) (gained: bool) : bool =
             match s.Modal with
             | Off ->
                 focusPaste s
-                false
+                match s.Body with
+                | Delegated (_, editor) -> PowerboxEditor.recheck editor
+                | Plain _ -> false
+            | Asking ->
+                // A pre-blur frame cannot authorize discarding the old buffer.
+                s.Seen <- false
+                true
             // Blur may have invalidated its frame, so have it presented again.
             | Sending _ -> true
             | _ -> false

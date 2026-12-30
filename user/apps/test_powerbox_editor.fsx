@@ -13,6 +13,9 @@
 #load "EditorHistory.fs"
 #load "EditorApp.fs"
 #load "../../lib/storage/VfsScope.fs"
+#load "../../lib/storage/BlockClient.fs"
+#load "../../lib/storage/SparseRam.fs"
+#load "../../lib/storage/Jfs2.fs"
 #load "../../lib/protocols/Powerbox.fs"
 #load "../../services/storage/PowerboxService.fs"
 #load "../../lib/protocols/Paste.fs"
@@ -327,9 +330,11 @@ type Source =
 let write source file (text: string) =
     VfsScope.write source.Audit file (Encoding.ASCII.GetBytes text) |> expectOk ("write " + file)
 
-let expectBytes source file (expected: string) =
-    let actual = VfsScope.read source.Audit file |> expectOk ("read " + file) |> Encoding.ASCII.GetString
+let checkBytes grant file (expected: string) =
+    let actual = VfsScope.read grant file |> expectOk ("read " + file) |> Encoding.ASCII.GetString
     if actual <> expected then failwithf "%s holds %A, expected %A" file actual expected
+
+let expectBytes source file expected = checkBytes source.Audit file expected
 
 let expectFiles source (expected: string list) =
     let actual = VfsScope.list source.Audit "" |> expectOk "list" |> Array.map (fun e -> e.Name) |> Array.sort
@@ -878,4 +883,165 @@ donor.Close ()
 finish editor harbor
 PasteDesktop.shutdown desktop
 
-printfn "PASS: powerbox editor consent, isolation, save, conflict, replacement, revocation, Open With and clipboard"
+// ---- A read-only inbox and a JFS2 work folder, in the same chooser ------------
+
+let crossProvider () =
+    let device, wipe = SparseRam.create 4096L 512 |> Option.get
+    let volume =
+        match Jfs2.format device |> Result.bind (fun () -> Jfs2.openVolume device Jfs2.anyRoom) with
+        | Ok mounted -> mounted
+        | Error e -> failwithf "JFS2 work folder: %A" e
+    let location provider rights text =
+        let root holder =
+            VfsScope.issueRootGrant provider holder "" VfsScope.ReadWrite 65536L 16 |> expectOk "owner"
+        let audit = root 10L
+        VfsScope.mkdir audit "shared" |> expectOk "shared folder"
+        VfsScope.write audit "private.txt" "private"B |> expectOk "private file"
+        VfsScope.write audit "shared/memo.txt" (Encoding.ASCII.GetBytes (text: string)) |> expectOk "memo"
+        let parent = root 11L
+        let grant = VfsScope.narrow parent 12L "shared" rights 4096L 4 |> expectOk "chooser grant"
+        audit, parent, grant
+    let inbox, inboxOwner, incoming = location (VfsScope.createMemProvider ()) VfsScope.ReadOnly "original"
+    let work, workOwner, outgoing = location (Jfs2.provider volume) VfsScope.ReadWrite "unrelated"
+    let desk = PowerboxService.create [| "Inbox", incoming; "Work", outgoing |]
+    let host = PowerboxService.localHost desk "F# editor"
+    let w = start (Window ("two providers", NativeSession.create (Some host) None, 640, 400))
+    let workFolder () =
+        w.Click ">"
+        w.Expect "Source 2 of 2: Work"
+        w.Refuse "private.txt"
+    let editCopy () =
+        w.Tap keyE ctrl
+        workFolder ()
+        w.Grant "copy.txt"
+    let editReceiver () =
+        w.Tap keyO ctrlShift
+        w.Tap keyDown 0
+        w.Tap 106 0 // Right: request Edit in the receiver
+        w.Expect "Can read and change this document"
+        w.Tap keyEnter 0
+        w.Expect "Esc Back"
+
+    // A read grant cannot become an edit grant via either chooser.
+    w.Tap keyO ctrl
+    w.Refuse "private.txt"
+    w.Grant "memo.txt"
+    w.Tap keyO ctrlShift
+    w.Tap keyDown 0
+    w.Tap 106 0
+    w.Expect "Can only read this document"
+    w.Tap keyEnter 0
+    w.Expect "Read-only"
+    w.Type "x"
+    w.Tap keyS ctrl
+    w.Expect "original"
+    w.Tap keyEsc 0
+
+    // Copy the local edits to a different provider, with no implied reopen.
+    w.Type "a"
+    w.SaveAs "copy.txt"
+    w.Expect "Saving is not available here. Choose another location."
+    workFolder ()
+    w.Expect "/copy.txt"
+    picture "work-target" w
+    w.Tap keyEnter 0
+    w.Expect "No file"
+    checkBytes work "shared/copy.txt" "aoriginal"
+    checkBytes inbox "shared/memo.txt" "original"
+    w.Tap keyO ctrlShift
+    w.Refuse "Text viewer"
+
+    // A withdrawn application choice cannot be answered on refocus.
+    editCopy ()
+    w.Tap keyO ctrlShift
+    w.Expect "Text viewer"
+    w.Focus false
+    w.Focus true
+    w.Settle ()
+    w.Refuse "Text viewer"
+    w.Refuse "Esc Back"
+
+    // The receiver commits its own revision. Back must not present the
+    // sender's old snapshot as current or silently read the new revision.
+    editReceiver ()
+    w.Type "b"
+    w.Tap keyS ctrl
+    w.Expect "Saved"
+    checkBytes work "shared/copy.txt" "baoriginal"
+    w.Tap keyEsc 0
+    w.Expect "aoriginal"
+    w.Expect "Blocked"
+    w.Check "missing stale revision warning" (w.Mentions "File changed")
+    w.Tap keyO ctrlShift
+    w.Refuse "Text viewer"
+    picture "receiver-return" w
+
+    // A stale snapshot is still exportable, but replacing the same basename
+    // must require fresh consent. Blur withdraws the pinned destination.
+    w.Tap keyS ctrlShift
+    workFolder ()
+    w.Click "memo.txt"
+    w.Click "Save"
+    w.Expect "Replace the existing file?"
+    w.Focus false
+    w.Focus true
+    w.Settle ()
+    w.ExpectNoChooser ()
+    checkBytes work "shared/memo.txt" "unrelated"
+    checkBytes inbox "shared/memo.txt" "original"
+
+    // A fresh, explicit replacement exports only the sender's visible bytes,
+    // not the newer revision saved by the receiver or the Inbox namesake.
+    w.Tap keyS ctrlShift
+    workFolder ()
+    w.Click "memo.txt"
+    w.Click "Save"
+    w.Expect "Source 2 of 2: Work"
+    w.Expect "/memo.txt"
+    picture "work-replace" w
+    w.Click "Replace file"
+    w.Expect "No file"
+    checkBytes work "shared/memo.txt" "aoriginal"
+    checkBytes work "shared/copy.txt" "baoriginal"
+    checkBytes inbox "shared/memo.txt" "original"
+
+    // An unrelated source can go away without revoking the Work grant.
+    VfsScope.revoke inboxOwner
+    editCopy ()
+    w.Expect "baoriginal"
+    w.Type "c"
+    w.Tap keyE ctrl
+    workFolder ()
+    w.Grant "memo.txt"
+    w.Expect question
+    w.Focus false
+    w.Focus true
+    w.Strike keyEnter ctrl
+    w.Settle ()
+    w.Expect question
+    w.Expect "cbaoriginal"
+    w.Tap keyEsc 0
+    w.Tap keyS ctrl
+    w.Expect "Saved"
+    w.Focus false
+    VfsScope.revoke workOwner
+    w.Focus true
+    w.Settle ()
+    w.Refuse "Saved"
+    w.Expect "Blocked"
+    w.Check "revoked grant still appears usable" (w.Mentions "Access ended")
+    picture "work-revoked" w
+    w.Tap keyO ctrlShift
+    w.Refuse "Text viewer"
+    w.Type "d"
+    w.Tap keyS ctrl
+    w.Expect "Blocked*"
+    checkBytes work "shared/copy.txt" "cbaoriginal"
+    checkBytes work "private.txt" "private"
+    checkBytes inbox "private.txt" "private"
+    w.Close ()
+    PowerboxService.shutdown desk
+    wipe ()
+
+crossProvider ()
+printfn "PASS: powerbox editor consent, isolation, save, conflict, replacement, revocation, Open With, clipboard and cross-provider handoff"

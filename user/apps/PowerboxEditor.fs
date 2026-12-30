@@ -318,10 +318,27 @@ let private request (state: State) (kind: Powerbox.Kind) =
 let private save (state: State) =
     match state.Document with
     | None -> request state Powerbox.SaveAs
-    | Some _ when not state.Writable -> say state amber "File is read-only. Use Save as to keep a copy"
     | Some _ when state.Blocked.Length > 0 -> say state coral state.Blocked
+    | Some _ when not state.Writable -> say state amber "File is read-only. Use Save as to keep a copy"
     | Some _ when not (dirty state) -> say state muted "No changes to save"
     | Some document -> saveDocument state document
+
+// Returning from another app does not transfer its revision. Probe the pinned
+// document, never a name, and retain the local text for an explicit Save as.
+let recheck (state: State) =
+    match state.Document with
+    | Some document when state.Blocked.Length = 0 ->
+        let block message =
+            state.Blocked <- message
+            say state coral message
+            true
+        match VfsScope.documentSize document with
+        | VfsScope.Err (VfsScope.Changed | VfsScope.Conflict) ->
+            block "File changed. Reopen or Save as a copy"
+        | VfsScope.Err (VfsScope.Revoked | VfsScope.Closed) ->
+            block "Access ended. Reopen or Save as a copy"
+        | _ -> false
+    | _ -> false
 
 // Why the open document cannot be handed to another app, or empty.
 let private handoffProblem (state: State) =
@@ -539,8 +556,8 @@ let private mode (state: State) =
     let name =
         match state.Document with
         | None -> "No file"
-        | Some _ when not state.Writable -> "Read-only"
         | Some _ when state.Blocked.Length > 0 -> "Blocked"
+        | Some _ when not state.Writable -> "Read-only"
         | Some _ -> "Editing"
     if dirty state then name + "*" else name
 
