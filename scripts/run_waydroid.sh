@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # bash scripts/run_waydroid.sh {preflight|desktop} {x86_64|aarch64} STAGE [calculator|arm64|dual]
+# bash scripts/run_waydroid.sh prepare x86_64 STAGE virgl
+# prepare checks the real nine-module Calculator initrd and disposable desktop
+# disk offline. It saves the initrd, checksums and partition layout, not the disk.
+# This mode never starts a VM and does not qualify a renderer or host firmware.
 # One boot of the verified Android images on a disposable disk. preflight boots
 # the guest directly in QEMU; desktop runs it as Component Linux inside RBT-OS.
 # arm64 and dual replace the calculator with JNI ABI probes (x86_64 desktop only).
@@ -15,7 +19,8 @@ set -euo pipefail
 umask 077
 
 die() { echo "run_waydroid.sh: $1" >&2; exit "${2:-1}"; }
-usage() { die "usage: $0 {preflight|desktop} {x86_64|aarch64} STAGE [calculator|arm64|dual]" 2; }
+usage() { die "usage: $0 {preflight|desktop} {x86_64|aarch64} STAGE [calculator|arm64|dual]
+       $0 prepare x86_64 STAGE virgl" 2; }
 # regular NAME: the absolute path of the file that variable NAME gives.
 regular() {
     local path
@@ -31,6 +36,7 @@ escape() { printf '%s\n' "${1//,/,,}"; }
 mode=$1 arch=$2 app=${4:-calculator}
 case $mode:$arch:$app in
     preflight:x86_64:calculator | preflight:aarch64:calculator) ;;
+    prepare:x86_64:virgl) ;;
     desktop:x86_64:calculator | desktop:x86_64:arm64 | desktop:x86_64:dual) ;;
     desktop:aarch64:*) die 'desktop needs x86_64: RBT-OS has no ARM virtualization yet' 2 ;;
     *) usage ;;
@@ -52,10 +58,12 @@ if [[ $mode == desktop ]]; then
     source "$root/scripts/hostfiles.sh"
     ovmf=$(regular OVMF_CODE)
 fi
-qemu=${QEMU_BIN:-$qemu}
-found=$(type -P -- "$qemu") || die "QEMU not found: $qemu" 2
-qemu=$(realpath -e -- "$found")
-[[ ${qemu##*/} == "qemu-system-$arch" ]] || die "QEMU does not emulate $arch: $qemu" 2
+if [[ $mode != prepare ]]; then
+    qemu=${QEMU_BIN:-$qemu}
+    found=$(type -P -- "$qemu") || die "QEMU not found: $qemu" 2
+    qemu=$(realpath -e -- "$found")
+    [[ ${qemu##*/} == "qemu-system-$arch" ]] || die "QEMU does not emulate $arch: $qemu" 2
+fi
 cd "$root"
 [[ -f scripts/run_waydroid.py ]] || die 'scripts/run_waydroid.py is missing'
 
@@ -73,16 +81,18 @@ export TMPDIR=$work/disk-stage/tmp
 
 kernel=$stage/kernel/$arch/kernel
 media=$stage/media/$arch
-python3 -I scripts/waydroid_kernel.py check "$arch" "$stage/kernel/$arch"
-python3 -I scripts/waydroid_media.py --arch "$arch" --output "$media" --verify
-
 payload=(--app-dir "$root/user/android-guest/app")
 component=android-calculator
-if [[ $app != calculator ]]; then
-    payload=(--app-dir "$stage/jni/out/$app" --bridge-dir "$stage/bridge/verified")
-    component=android-abi
-fi
-bash scripts/waydroid_initrd.sh --arch "$arch" "${payload[@]}" \
+profile=()
+case $app in
+    virgl) profile=(--virgl) ;;
+    arm64 | dual)
+        payload=(--app-dir "$stage/jni/out/$app" --bridge-dir "$stage/bridge/verified")
+        component=android-abi ;;
+esac
+python3 -I scripts/waydroid_kernel.py check "$arch" "$stage/kernel/$arch" "${profile[@]}"
+python3 -I scripts/waydroid_media.py --arch "$arch" --output "$media" --verify
+bash scripts/waydroid_initrd.sh --arch "$arch" "${payload[@]}" "${profile[@]}" \
     --modules-dir "$stage/kernel/$arch/modules" --output "$work/initrd.gz"
 
 # Build ext4 from private copies of the verified images. mke2fs 1.47.0 takes only
@@ -99,6 +109,31 @@ cp --reflink=auto --dereference -- "$media/vendor.img" "$work/disk-stage/root/ve
 chmod 0444 -- "$work/disk-stage/root/system.img" "$work/disk-stage/root/vendor.img"
 fakeroot -- mke2fs -q -t ext4 -b 4096 -m 0 -d "$work/disk-stage/root" \
     -E "offset=$((start * 1048576)),root_owner=0:0" "$work/disk.raw" "$((mib * 256))"
+
+if [[ $mode != preflight ]]; then
+    python3 -I scripts/storage/gptmake.py "$work/disk.raw" "$((mib + 2))" 512 \
+        "FSCVM-android:linux:1:$mib"
+fi
+if [[ $mode == prepare ]]; then
+    # Read the on-disk tables and the filesystem at the actual guest offset.
+    # The successful receipt is published last; no VM or admission is involved.
+    sfdisk --verify "$work/disk.raw"
+    sfdisk --json "$work/disk.raw" > "$work/gpt.json"
+    fs=$(blkid -p -O "$((start * 1048576))" -s TYPE -o value "$work/disk.raw")
+    [[ $fs == ext4 ]] || die "expected ext4 at ${start}MiB, found $fs"
+    # Bind the copies passed to mke2fs to the pins, not just the source names.
+    python3 -I scripts/waydroid_media.py --arch "$arch" --output "$work/disk-stage/root" --verify
+    printf '%q ' bash scripts/run_waydroid.sh "$mode" "$arch" "$stage" "$app" > "$work/command"
+    printf '\n' >> "$work/command"
+    sha256sum -- "$work"/{command,gpt.json,initrd.gz} "$kernel" "$stage/kernel/$arch/config" \
+        "$stage/kernel/$arch/modules/"*.ko "$media"/{system,vendor}.img \
+        scripts/{run_waydroid.sh,waydroid_kernel.py,waydroid_media.py,waydroid_initrd.sh,storage/gptmake.py} \
+        user/android-guest/{init.c,boot.h,app/{app,rbt.rc,waydroid.prop,virgl.prop,virgl-check}} \
+        user/linux-guest/{rbt_wl_shim.c,rbt_vsock_proto.h} > "$work/.inputs"
+    mv -- "$work/.inputs" "$work/inputs.sha256"
+    printf 'Prepared %s %s guest media only (no VM): %s/inputs.sha256\n' "$component" "$app" "$work"
+    exit 0
+fi
 
 disk="if=none,id=android,format=raw,file=$(escape "$work/disk.raw")"
 cmdline='androidboot.hardware=waydroid selinux=0'
@@ -117,8 +152,6 @@ case $mode:$arch in
               -drive "$disk" -device virtio-blk-device,drive=android) ;;
     desktop:x86_64)
         smp=3 memory=6144 seconds=240
-        python3 -I scripts/storage/gptmake.py "$work/disk.raw" "$((mib + 2))" 512 \
-            "FSCVM-android:linux:1:$mib"
         install -Dm600 -- "$efi" "$work/esp/EFI/BOOT/BOOTX64.EFI"
         args=(-machine q35 -enable-kvm -cpu host
               -drive "if=pflash,format=raw,readonly=on,file=$(escape "$ovmf")"
