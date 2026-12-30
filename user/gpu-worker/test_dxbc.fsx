@@ -250,6 +250,54 @@ let testAlphaTest () =
         equal "quad derivative" 0.5f lanes[i].Outputs[0].X
         equal "quad alpha" 1f lanes[i].Outputs[0].W
 
+    // Fog blends towards c32.rgb. Every other constant and varying is a decoy, and
+    // all values are dyadic, so the expected colors are exact.
+    let fogged tag func reference shader = alphaTested func reference (Array.append (tokens [ tag ]) shader)
+    let fog = Vector3(1f, 0.25f, 0.5f)
+    let constants = Array.create 132 0.125f
+    [| fog.X; fog.Y; fog.Z; 99f |].CopyTo(constants, 128) // Byte offset 512; w is unused.
+    let bindings = Bindings()
+    bindings[struct (0, 153)] <-
+        Storage { Bytes = constants |> Array.collect (fun (x: float32) -> BitConverter.GetBytes x); Start = 0; Size = 528 }
+    let runFog shader (color: Vector4) (specular: Vector4) (vertexFog: Vector4) =
+        let lane = Lane shader
+        for d in shader.Kernel.Inputs do // Lane has no slots past the highest declared input.
+            lane.Inputs[d.Index] <-
+                match d.Index with
+                | 8 -> color
+                | 9 -> specular
+                | 10 -> vertexFog
+                | other -> failwithf "fog: unexpected input slot %d" other
+        run shader bindings Unchecked.defaultof<Slice> [| lane |]
+        lane.Helper, lane.Outputs[0]
+    let blend (color: Vector3) (factor: float32) (alpha: float32) = Vector4(color * factor + fog * (1f - factor), alpha)
+    let decoy = Vector4(0.5f)
+    for mode, tag, slots in [ "FOG0", 0x30474F46u, [ 8 ]; "FOG1", 0x31474F46u, [ 8; 9 ]; "FOG2", 0x32474F46u, [ 8; 10 ] ] do
+        for func, name, below, _, above, _ in functions do
+            let name = mode + " " + name
+            let kernel = fogged tag func 128u passColor2 |> load name
+            equal (name + " inputs") slots (kernel.Inputs |> List.map (fun input -> input.Index) |> List.sort)
+            let shader = Shader.compile kernel
+            for factor in [ 0f; 0.25f; 0.75f; 1f ] do
+                for alpha, passes in [ 0.25f, below; 1f, above ] do // The shader's alpha, not the fog factor.
+                    let specular = if mode = "FOG1" then Vector4(0.5f, 0.5f, 0.5f, factor) else decoy
+                    let vertexFog = if mode = "FOG2" then Vector4(factor, 0.5f, 0.5f, 0.5f) else decoy
+                    let discarded, output = runFog shader (Vector4(0.25f, 0.5f, 0.75f, alpha)) specular vertexFog
+                    let name = sprintf "%s factor %g alpha %g" name factor alpha
+                    equal (name + " discarded") (not passes) discarded
+                    let factor = if mode = "FOG0" then 0f else factor // Constant fog hides the shader's color.
+                    if passes then equal name (blend (Vector3(0.25f, 0.5f, 0.75f)) factor alpha) output
+
+    // The shader already reads both COLOR1 and the constant buffer: v1 + c0.
+    let specularPlusConstant =
+        tokens [ 0xFFFF0200u
+                 0x0200001Fu; 0x80000000u; 0x900F0001u               // dcl v1
+                 0x03000002u; 0x800F0000u; 0x90E40001u; 0xA0E40000u  // add r0, v1, c0
+                 0x02000001u; 0x800F0800u; 0x80E40000u               // mov oC0, r0
+                 0x0000FFFFu ]
+    let shader = fogged 0x31474F46u 5u 128u specularPlusConstant |> load "FOG1 shared inputs" |> Shader.compile
+    equal "FOG1 shared inputs" (false, blend (Vector3(0.625f)) 0.75f 0.875f) (runFog shader decoy (Vector4(0.5f, 0.5f, 0.5f, 0.75f)) decoy)
+
     // ALWAYS adds nothing, and an unprefixed shader is not affected.
     let plain = Gpu.D3D9Reader.decodeBytes passColor3 |> ok |> Gpu.IrBinary.encode
     equal "ALWAYS" plain (worker (alphaTested 8u 0u passColor3) |> Gpu.IrBinary.encode)
@@ -263,6 +311,13 @@ let testAlphaTest () =
                  0x0000FFFFu ]
     // The same shader is fine without the prefix, so only the missing oC0 is at fault.
     worker colorOne |> ignore
+    let writes targets = // ps_2_0: mov oCn, v0 for each target.
+        tokens ([ 0xFFFF0200u; 0x0200001Fu; 0x80000000u; 0x900F0000u ]
+                @ List.collect (fun n -> [ 0x02000001u; 0x800F0800u + n; 0x90E40000u ]) targets
+                @ [ 0x0000FFFFu ])
+    // Two outputs are only a problem with fog.
+    alphaTested 5u 128u (writes [ 0u; 1u ]) |> load "two outputs without fog" |> ignore
+    let validFog = fogged 0x31474F46u 5u 128u passColor2
     for name, blob in [ "magic only", Array.take 4 valid
                         "no reference", Array.take 8 valid
                         "cut inside the reference", Array.take 11 valid
@@ -281,7 +336,22 @@ let testAlphaTest () =
                         "DXBC", alphaTested 5u 128u DxbcFixtures.colorPixel
                         "RGIR", alphaTested 5u 128u plain
                         "no color 0", alphaTested 5u 128u colorOne
-                        "ALWAYS without color 0", alphaTested 8u 0u colorOne ] do
+                        "ALWAYS without color 0", alphaTested 8u 0u colorOne
+                        "unknown fog tag", fogged 0x33474F46u 5u 128u passColor2
+                        "bare fog tag", Array.skip 12 validFog
+                        "cut inside the fog tag", Array.take 14 validFog
+                        "fog without shader", Array.take 16 validFog
+                        "fog, cut inside the version", Array.take 18 validFog
+                        "fog, missing end token", Array.take (validFog.Length - 4) validFog
+                        "fog, nested prefix", fogged 0x31474F46u 5u 128u validFog
+                        "fog, repeated tag", fogged 0x31474F46u 5u 128u (Array.skip 12 validFog)
+                        "fog, ps_3_0", fogged 0x31474F46u 5u 128u passColor3
+                        "fog, vertex shader", fogged 0x31474F46u 5u 128u d3d9Vertex
+                        "fog, function 0", fogged 0x31474F46u 0u 128u passColor2
+                        "fog, function 9", fogged 0x31474F46u 9u 128u passColor2
+                        "fog, reference 256", fogged 0x31474F46u 8u 256u passColor2
+                        "fog, no color 0", fogged 0x30474F46u 8u 0u (writes [ 1u ])
+                        "fog, two outputs", fogged 0x30474F46u 8u 0u (writes [ 0u; 1u ]) ] do
         match decodeRaw blob with
         | Error _ -> ()
         | Ok _ -> failwithf "malformed RD9A shader was accepted (%s)" name

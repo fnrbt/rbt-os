@@ -70,6 +70,10 @@ let drawBudget (samplers: int64) (attachments: int64) : int64 = 0L
 /// Whole triangles of vertices with this stride that fit; 0 if `bytes` is negative.
 [<CompilerIntrinsic("win64:EngineTriangles")>]
 let countTriangles (bytes: int64) (stride: int64) : int64 = 0L
+/// In programs.c: Programs.programVertexOutputs for the bound shader. A UINT, so the upper 32 bits of the
+/// result are undefined.
+[<CompilerIntrinsic("win64:ProgramVertexOutputs")>]
+let boundVertexOutputs () : int64 = 0L
 /// How many whole `size`s fit in `total`, which must be small enough to multiply by 3
 let countWhole (total: int64) (size: int64) : int64 = countTriangles (3L * total) size
 
@@ -348,12 +352,13 @@ let CStencil = 3840L
 let ELinkedInputs = 3848L
 /// u32[106]: tokens of the engine's own stage, written once for each draw. The templates stay as they
 /// are. This is one of:
-/// - for an application's pixel shader, a vertex shader of at most 106 tokens. Such draws have no fog.
+/// - for an application's pixel shader, a vertex shader of at most 106 tokens. That leaves no room for
+///   EFogColor: the fog color of such draws is at EProgramFogColor.
 /// - for an application's vertex shader, a pixel shader of at most 33, or with fog, 45 if the vertex
 ///   shader writes oFog and 29 if not.
 /// - for a fixed-function draw that adds the specular color or has fog, a vertex shader of at most 43
 ///   and right after it a pixel shader of at most 33, or with fog, 42: 85 in all.
-/// So with fog, the last 4 words are free for EFogColor.
+/// So with fog, the last 4 words are free for EFogColor in the other two cases.
 [<Literal>]
 let EStageCode = 3856L
 /// f32[4]: c0 of the engine's pixel shader for a draw with fog, in words 102 to 105 of EStageCode
@@ -365,6 +370,11 @@ let EFogColor = 4264L
 /// PPixelShaderBytes, from enginePrepareFixed until its last packet.
 [<Literal>]
 let ELinkedPacket = 4280L
+/// f32[4]: the fog color of a draw with an application's ps_2_0 shader, written once for all of its
+/// packets. It shares the memory of ELinkedPacket, which only draws without an application pixel shader
+/// use. appendDraw copies it to the grant, so pending draws do not need it.
+[<Literal>]
+let EProgramFogColor = 4280L
 /// u32[LinkedLocationCount]: the vertex locations 0 to 10, written by engineReset
 [<Literal>]
 let ELinkedLocations = 4440L
@@ -541,6 +551,13 @@ let ShaderOverhead = 32L
 /// reference value, 32 bits each. The worker compiles the test into the module.
 [<Literal>]
 let AlphaPrefixBytes = 12L
+/// The same for an application's ps_2_0 shader with fog, which the worker also compiles in: after the
+/// reference value comes FogMagic, plus 1 in the high byte for each step of the selector.
+[<Literal>]
+let FogPrefixBytes = 16L
+/// "FOG0"
+[<Literal>]
+let FogMagic = 0x30474F46L
 /// "RD9A"
 [<Literal>]
 let AlphaMagic = 0x41394452L
@@ -553,6 +570,16 @@ let RegisterBytes = 16L
 let MaxVertexRegisters = 256L
 [<Literal>]
 let MaxPixelRegisters = 224L
+/// c0 to c31, all that a ps_2_0 shader can read
+[<Literal>]
+let Model2PixelRegisters = 32L
+/// Those, whether the shader reads them or not, and the fog color that the worker reads from c32. The
+/// application's own c32 is never used.
+[<Literal>]
+let FogPixelRegisters = 33L
+/// The version token of ps_2_0
+[<Literal>]
+let PixelShader2 = 0xFFFF0200L
 /// c0 to c7, all that the engine's own vertex shaders read
 [<Literal>]
 let TransformRegisters = 8L
@@ -1045,16 +1072,26 @@ let hashWords (data: int64) (bytes: int64) (seed: int64) (prime: int64) : int64 
         i <- i + 4L
     h
 
-/// Is this a complete shader for the stage whose version token starts with `kind`?
-let validTokens (data: int64) (bytes: int64) (kind: int64) : bool =
-    data <> 0L && bytes >= 8L && (bytes &&& 3L) = 0L && bytes <= FrameCapacity - CommandsAt - ShaderOverhead &&
+/// Is this a complete shader for the stage whose version token starts with `kind`, and does the command
+/// that creates it fit an empty frame with `prefix` bytes before the tokens?
+let validTokens (data: int64) (bytes: int64) (kind: int64) (prefix: int64) : bool =
+    data <> 0L && bytes >= 8L && (bytes &&& 3L) = 0L &&
+    bytes <= FrameCapacity - CommandsAt - ShaderOverhead - prefix &&
     (read32 data >>> 16) = kind && read32 (data + bytes - 4L) = 0xFFFFL
 
-/// The alpha test of draws: D3DCMPFUNC, then the reference value from bit 4. 0 means it is off,
-/// since no D3DCMPFUNC is 0.
+/// The alpha test of draws: D3DCMPFUNC, then the 8 bits of the reference value from bit 4. 0 means it is
+/// off, since no D3DCMPFUNC is 0. programFogKey adds a fog selector in bits 12 and 13.
 let alphaKey (d: int64) : int64 =
     if get d AlphaTest = 0L then 0L
-    else read32 (d + InertStates + 100L) ||| (read32 (d + InertStates + 96L) <<< 4) // ALPHAFUNC, ALPHAREF
+    else read32 (d + InertStates + 100L) ||| ((read32 (d + InertStates + 96L) &&& 255L) <<< 4) // ALPHAFUNC, ALPHAREF
+
+/// The fog selector of an alpha key: 0 without fog in the application's pixel shader, or 1 to 3 for FOG0
+/// to FOG2.
+let fogSelector (alpha: int64) : int64 = alpha >>> 12
+
+/// Bytes that an alpha key puts before the tokens
+let prefixBytes (alpha: int64) : int64 =
+    if alpha = 0L then 0L elif fogSelector alpha = 0L then AlphaPrefixBytes else FogPrefixBytes
 
 /// The provider's module for these tokens, or 0 with EStatus set. A new one is created in the
 /// batch being encoded, after sending pending draws. `alpha` is the alphaKey to
@@ -1075,7 +1112,7 @@ let prepareShader (e: int64) (data: int64) (bytes: int64) (alpha: int64) (keep: 
         i <- i + 1L
     if found <> 0L then found
     else
-        let payload = if alpha = 0L then bytes else AlphaPrefixBytes + bytes
+        let payload = prefixBytes alpha + bytes
         let flushed = flushBatch e
         let room = if flushed < 0 then flushed else ensureRoom e (payload + ShaderOverhead)
         if room < 0 then
@@ -1097,7 +1134,9 @@ let prepareShader (e: int64) (data: int64) (bytes: int64) (alpha: int64) (keep: 
             if alpha <> 0L then
                 emit32 e AlphaMagic
                 emit32 e (alpha &&& 15L)
-                emit32 e (alpha >>> 4)
+                emit32 e ((alpha >>> 4) &&& 255L)
+                let fog = fogSelector alpha
+                if fog <> 0L then emit32 e (FogMagic + ((fog - 1L) <<< 24))
             let target = reserve e bytes
             if target <> 0L then move target data bytes
             emit32 e 0L
@@ -1568,6 +1607,22 @@ let uploadBank (e: int64) (field: int64) (source: int64) (size: int64) : bool =
         put e field (upload e source size UniformAlignment)
         true
 
+/// The same for the pixel shader constants of a draw with fog in the application's shader, which come
+/// from two places: c0 to c31 from the application's bank at `source`, and c32 from EProgramFogColor.
+let uploadFogBank (e: int64) (source: int64) : bool =
+    let bankBytes = Model2PixelRegisters * RegisterBytes
+    let color = e + EProgramFogColor
+    let last = get e BPixelAt
+    let lastAt = get e EGrant + last
+    if last >= 0L && sameBytes (lastAt + bankBytes) color RegisterBytes && sameBytes lastAt source bankBytes then false
+    else
+        let at = takeGrant e (bankBytes + RegisterBytes) UniformAlignment
+        let target = get e EGrant + at
+        move target source bankBytes
+        move (target + bankBytes) color RegisterBytes
+        put e BPixelAt at
+        true
+
 let emitView (e: int64) : unit =
     if get e BDraws = 0L || not (sameBytes (e + BView) (e + EView) 24L) then
         move (e + BView) (e + EView) 24L
@@ -1613,7 +1668,11 @@ let appendDraw (e: int64) (p: int64) (inputs: int64) (first: int64) (corners: in
     let vertexSize = vertexConstantSize inputs
     let newVertex = vertexSize <> 0L && uploadBank e BVertexAt (get p PVertexConstants) vertexSize
     let pixelSize = pixelConstantSize inputs
-    let newPixel = pixelSize <> 0L && uploadBank e BPixelAt (get p PPixelConstants) pixelSize
+    // No ps_2_0 shader has this many registers unless packetInputs added the fog color. ps_3_0 may.
+    let fogged = pixelSize = FogPixelRegisters * RegisterBytes && read32 (get p PPixelShader) = PixelShader2
+    let newPixel =
+        if fogged then uploadFogBank e (get p PPixelConstants)
+        else pixelSize <> 0L && uploadBank e BPixelAt (get p PPixelConstants) pixelSize
     let regroup = get e ELayout <> 0L && (get e BGroup = 0L || newVertex || newPixel)
     if regroup then
         let group = createGroup e inputs
@@ -1896,20 +1955,24 @@ let drawPacket (e: int64) (p: int64) (renderState: int64) (alpha: int64) (inputs
         elif not whole then splitPacket e p inputs depth resources budget chunk group
         else placePacket e p inputs depth resources budget same
 
-/// The inputs key of a programmable packet, or -1 if the packet is invalid.
-let packetInputs (p: int64) : int64 =
+/// The inputs key of a programmable packet, or -1 if the packet is invalid. If `alpha`, an alpha key, has
+/// a fog selector, the pixel constants are FogPixelRegisters, whatever the shader reads, and so every
+/// size computed from the key includes the fog color.
+let packetInputs (p: int64) (alpha: int64) : int64 =
     let count = get p PInputCount
     let locations = get p PInputLocations
     let samplers = get p PSamplerMask
     let vertexRegisters = get p PVertexConstantUsed
-    let pixelRegisters = get p PPixelConstantUsed
+    let fogged = fogSelector alpha <> 0L
+    let used = get p PPixelConstantUsed
+    let pixelRegisters = if fogged then FogPixelRegisters else used
     if count < 1L || count > 16L || locations = 0L || (samplers &&& SamplerBits) <> samplers ||
        vertexRegisters < 0L || vertexRegisters > MaxVertexRegisters ||
-       pixelRegisters < 0L || pixelRegisters > MaxPixelRegisters ||
+       used < 0L || used > (if fogged then Model2PixelRegisters else MaxPixelRegisters) ||
        (vertexRegisters <> 0L && get p PVertexConstants = 0L) ||
        (pixelRegisters <> 0L && get p PPixelConstants = 0L) ||
-       not (validTokens (get p PVertexShader) (get p PVertexShaderBytes) 0xFFFEL) ||
-       not (validTokens (get p PPixelShader) (get p PPixelShaderBytes) 0xFFFFL) then -1L
+       not (validTokens (get p PVertexShader) (get p PVertexShaderBytes) 0xFFFEL 0L) ||
+       not (validTokens (get p PPixelShader) (get p PPixelShaderBytes) 0xFFFFL (prefixBytes alpha)) then -1L
     else
         let mutable mask = 0L
         let mutable last = -1L
@@ -2031,7 +2094,7 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
                                get p PPixelConstantUsed <> 0L) then NotAvailable
         else
             // Untextured fixed-function vertices are position and color, at locations 0 and 1.
-            let inputs = if fixedFunction then 3L else packetInputs p
+            let inputs = if fixedFunction then 3L else packetInputs p alpha
             let locations = inputs &&& 0xFFFFL
             let instanced = get p PInstanceMask
             let instances = get p PInstanceCount
@@ -2372,8 +2435,35 @@ let FullFog = 2L
 [<Literal>]
 let OutputFog = 3L
 
-/// Write FOGCOLOR to EFogColor for a draw with fog. Its high byte does not count.
-let writeFogColor (e: int64) (d: int64) : unit = expandColor (inertState d FogColor &&& 0xFFFFFFL) (e + EFogColor)
+/// Write FOGCOLOR for a draw with fog to EFogColor or EProgramFogColor. Its high byte does not count.
+let writeFogColor (e: int64) (d: int64) (field: int64) : unit =
+    expandColor (inertState d FogColor &&& 0xFFFFFFL) (e + field)
+
+// Fog in an application's ps_2_0 shader is up to the worker, which gets the original tokens after a prefix
+// with one of these selectors, and the fog color as c32. The shaders of writeLinkedPixel are ps_2_0 too,
+// but blend their fog themselves, and so must never have a selector.
+/// FOG0: the factor is 0, for vertices or a vertex shader without one.
+[<Literal>]
+let SelectNoFactor = 1L
+/// FOG1: the factor is the alpha of COLOR1, for fixed-function vertices with a specular color, whether or
+/// not SPECULARENABLE is on.
+[<Literal>]
+let SelectSpecular = 2L
+/// FOG2: the factor is oFog of a vs_2_0 shader.
+[<Literal>]
+let SelectOutput = 3L
+
+/// Does the current state add fog to this application pixel shader? ps_3_0 ignores it.
+let fogsProgram (d: int64) (pixelShader: int64) : bool =
+    pixelShader <> 0L && read32 pixelShader = PixelShader2 && fogEnabled d
+
+/// alphaKey with a fog selector. The prefix always has an alpha test, which is ALWAYS if it is off.
+let programFogKey (d: int64) (selector: int64) : int64 =
+    let test = alphaKey d
+    (if test = 0L then 8L else test) ||| (selector <<< 12)
+
+/// Do the vertices of the current FVF have a specular color?
+let hasSpecularColor (d: int64) : bool = (get d Fvf &&& 0x80L) <> 0L // D3DFVF_SPECULAR
 
 /// Give a packet of a draw with fog its pixel shader constant.
 let useFogColor (e: int64) (p: int64) : unit =
@@ -2529,11 +2619,16 @@ let useLinkedVertices (e: int64) (d: int64) (p: int64) : unit =
     put p PInputCount (get d PacketStride >>> 4) // All are float4.
     put p PInputLocations (e + ELinkedLocations)
 
-/// Prepare what the application's pixel shader reads, whatever the texture stages say.
+/// Prepare what the application's pixel shader reads, whatever the texture stages say. With fog, the
+/// vertices also pass on any specular color, whose alpha is the factor, even if the shader does not declare
+/// it. Only ps_2_0 shaders come here, so fog applies to all of them.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCorePrepareFixedVertex")>]
 let enginePrepareFixedVertex (e: int64) (d: int64) (inputs: int64) : int =
     let status = engineValidateFixedVertex inputs
-    if status >= 0 then linkVertices e d inputs
+    if status >= 0 then
+        let fog = fogEnabled d
+        linkVertices e d (if fog && hasSpecularColor d then inputs ||| SpecularInput else inputs)
+        if fog then writeFogColor e d EProgramFogColor
     status
 
 /// Draw the packet that D3d9.fs left at Frame with the vertex shader of enginePrepareFixedVertex and the
@@ -2552,13 +2647,22 @@ let engineDrawFixedPixelShader (e: int64) (d: int64) (source: int64) : int =
         put p PPixelConstantUsed (get source PPixelConstantUsed)
         put p PColorMask (get source PColorMask)
         put p PSamplerMask (get source PSamplerMask)
-        renderPacket e d p (alphaKey d) false
+        let key =
+            if not (fogsProgram d (get source PPixelShader)) then alphaKey d
+            else programFogKey d (if hasSpecularColor d then SelectSpecular else SelectNoFactor)
+        renderPacket e d p key false
 
 /// Draw an application's packet. Without a pixel shader, it gets the one for the texture stages that
 /// enginePrepareFixedPixel has accepted, which needs a vs_2_0 shader. The packet itself stays as it is.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="EngineCoreDraw")>]
 let engineDraw (e: int64) (d: int64) (p: int64) : int =
-    if p = 0L || get p PVertexShader = 0L || get p PPixelShader <> 0L then renderPacket e d p (alphaKey d) false
+    if p = 0L || get p PVertexShader = 0L then renderPacket e d p (alphaKey d) false
+    elif get p PPixelShader <> 0L then
+        if fogsProgram d (get p PPixelShader) then
+            writeFogColor e d EProgramFogColor
+            let selector = if (boundVertexOutputs () &&& FogInput) <> 0L then SelectOutput else SelectNoFactor
+            renderPacket e d p (programFogKey d selector) false
+        else renderPacket e d p (alphaKey d) false
     elif read32 (get p PVertexShader) <> 0xFFFE0200L then NotAvailable
     else
         let linked = e + ELinkedPacket
@@ -2574,7 +2678,7 @@ let engineDraw (e: int64) (d: int64) (p: int64) : int =
         put linked PPixelShader code
         put linked PPixelShaderBytes (writeLinkedPixel e code inputs fog)
         if fog <> NoFog then
-            writeFogColor e d
+            writeFogColor e d EFogColor
             useFogColor e linked
         if coordinateSet inputs < 8L then put linked PSamplerMask (get p PSamplerMask ||| 1L)
         renderPacket e d linked (alphaKey d) false
@@ -2601,7 +2705,7 @@ let enginePrepareFixed (e: int64) (d: int64) (bound: int64) : int =
         let code = e + EStageCode + get e ELinkedCodeBytes
         put e (ELinkedPacket + PPixelShaderBytes)
             (writeLinkedPixel e code (if adds then inputs ||| SpecularInput else inputs) kind)
-        if fog then writeFogColor e d
+        if fog then writeFogColor e d EFogColor
         Ok
     elif combine = 0 then
         put d Textured 0L

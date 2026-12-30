@@ -49,12 +49,24 @@ let private isD3D9 (bytes: byte[]) : bool =
        | _ -> false
 
 /// "RD9A" as a little-endian uint32. The private prefix is this magic, ALPHAFUNC
-/// (D3DCMPFUNC, 1..8) and ALPHAREF (0..255), followed by raw ps_2_0/ps_3_0 tokens.
+/// (D3DCMPFUNC, 1..8) and ALPHAREF (0..255), followed by either:
+///   - raw ps_2_0/ps_3_0 tokens at byte 12, or
+///   - one fog selector ("FOG0".."FOG2") at byte 12, then raw ps_2_0 tokens at byte 16.
+/// Fog without an alpha test uses ALPHAFUNC ALWAYS (8). A selector is never valid
+/// outside this prefix. The fog color defaults to c32.rgb, which the producer and
+/// the reader manage; the worker binds no constants for it.
 [<Literal>]
 let private AlphaTestMagic = 0x41394452u
 
 [<Literal>]
 let private AlphaTestBytes = 12
+
+let private fogSource (selector: uint32) : Gpu.D3D9Reader.PixelFog option =
+    match selector with
+    | 0x30474F46u -> Some Gpu.D3D9Reader.PixelFog.Zero // "FOG0"
+    | 0x31474F46u -> Some Gpu.D3D9Reader.PixelFog.SpecularAlpha // "FOG1"
+    | 0x32474F46u -> Some Gpu.D3D9Reader.PixelFog.VertexFog // "FOG2"
+    | _ -> None
 
 let private hasAlphaTest (bytes: byte[]) : bool =
     not (isNull bytes) && bytes.Length >= 4 && word bytes 0 = AlphaTestMagic
@@ -99,23 +111,33 @@ let private decodeAlphaTest (bytes: byte[]) : Result<Kernel, string> =
     else
         let func = word bytes 4
         let reference = word bytes 8
-        let version = word bytes AlphaTestBytes
-        if func < 1u || func > 8u then Error "RD9A: invalid alpha function"
-        elif reference > 255u then Error "RD9A: invalid alpha reference"
-        elif version <> 0xFFFF0200u && version <> 0xFFFF0300u then Error "RD9A: expected ps_2_0 or ps_3_0"
-        else
-            match Gpu.D3D9Reader.decodeBytes (Array.sub bytes AlphaTestBytes (bytes.Length - AlphaTestBytes)) with
-            | Error e -> Error e
-            | Ok kernel ->
-                if not (kernel.Outputs |> List.exists (fun o -> o.Index = 0 && o.Ty = Vec(F32, 4))) then
-                    Error "RD9A: pixel shader does not write color 0"
-                elif func = 8u then Ok kernel // ALWAYS
-                else
-                    let tested = testAlpha func reference kernel
-                    Validate.kernel tested |> Result.map (fun () -> tested)
+        let first = word bytes AlphaTestBytes
+        let shaderAt offset = Array.sub bytes offset (bytes.Length - offset)
+        let decoded =
+            if func < 1u || func > 8u then Error "RD9A: invalid alpha function"
+            elif reference > 255u then Error "RD9A: invalid alpha reference"
+            else
+                match fogSource first with
+                | Some source ->
+                    let offset = AlphaTestBytes + 4
+                    if bytes.Length < offset + 4 then Error "RD9A: truncated fog shader"
+                    elif word bytes offset <> 0xFFFF0200u then Error "RD9A: fog requires ps_2_0"
+                    else Gpu.D3D9Reader.decodeWithFog source (shaderAt offset)
+                | None when first = 0xFFFF0200u || first = 0xFFFF0300u ->
+                    Gpu.D3D9Reader.decodeBytes (shaderAt AlphaTestBytes)
+                | None -> Error "RD9A: expected ps_2_0, ps_3_0 or a fog selector"
+        match decoded with
+        | Error e -> Error e
+        | Ok kernel ->
+            if not (kernel.Outputs |> List.exists (fun o -> o.Index = 0 && o.Ty = Vec(F32, 4))) then
+                Error "RD9A: pixel shader does not write color 0"
+            elif func = 8u then Ok kernel // ALWAYS
+            else
+                let tested = testAlpha func reference kernel
+                Validate.kernel tested |> Result.map (fun () -> tested)
 
 /// Decodes a DXBC container or raw D3D9 bytecode, optionally with an RD9A alpha
-/// test prefix, for the worker's devices. Other pixel and compute shaders are
+/// test and fog prefix, for the worker's devices. Other pixel and compute shaders are
 /// returned exactly as the reader produced them.
 let decode (bytes: byte[]) : Result<Kernel, string> =
     if hasAlphaTest bytes then decodeAlphaTest bytes

@@ -1876,10 +1876,12 @@ let shadersMatch (p: int64) (vertexShader: int64) (pixelShader: int64) : bool =
     (if isModel2 vertexVersion then (inputs &&& get vertexShader OOutputs) = inputs
      else varyingsMatch vertexShader pixelShader)
 
-/// Would fog have to change the output of this pixel shader, which may be 0? It applies after ps_2_0,
-/// which nothing here can do yet. ps_3_0 ignores it, and Engine.fs adds it to the fixed-function stage.
-let needsShaderFog (p: int64) (pixelShader: int64) : bool =
-    pixelShader <> 0L && isModel2 (read32 (get p PArena + get pixelShader OOffset)) && fogEnabled (deviceState ())
+/// Would fog have to change the output of this pixel shader, which may be 0, in a way that cannot be
+/// drawn? It applies after ps_2_0, where Engine.fs has the worker add it, but only to a shader that writes
+/// oC0 and nothing else. ps_3_0 ignores it, and Engine.fs adds it to the fixed-function stage.
+let unsupportedShaderFog (p: int64) (pixelShader: int64) : bool =
+    pixelShader <> 0L && isModel2 (read32 (get p PArena + get pixelShader OOffset)) &&
+    packColors pixelShader <> 1L && fogEnabled (deviceState ())
 
 /// Can the bound shaders, either of which may be 0, draw together with the current fog state? A single
 /// one needs shader model 2 to work with the fixed-function stage; whether the two link is up to the
@@ -1890,7 +1892,7 @@ let validateShaders (p: int64) (vertexShader: int64) (pixelShader: int64) : int 
         else
             let shader = vertexShader ||| pixelShader
             if shader <> 0L && isModel2 (read32 (get p PArena + get shader OOffset)) then Ok else NotAvailable
-    if paired = Ok && needsShaderFog p pixelShader then NotAvailable else paired
+    if paired = Ok && unsupportedShaderFog p pixelShader then NotAvailable else paired
 
 /// The shader part of ValidateDevice. The masks are u32, as in struct ProgramPacket, and only
 /// written on success. They leave out the samplers of a fixed-function pixel stage, which writes oC0.

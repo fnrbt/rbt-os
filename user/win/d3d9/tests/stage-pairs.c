@@ -28,13 +28,14 @@
 // stage results, and once with fog.
 //
 // Two grids of 64 cells then test fog, with the fixed pixel stage and with ps_2_0. Ours has only the
-// fog without a mode, whose factor comes with the vertices, and only for the fixed pixel stage:
+// fog without a mode, whose factor comes with the vertices, and with ps_2_0 only for one target:
 //                                          builtin   ours
 //   FOGENABLE while a fog mode is set      D3D_OK    D3DERR_INVALIDCALL, and stays off
 //   a fog mode while FOGENABLE is on       D3D_OK    D3DERR_INVALIDCALL, and stays NONE
-//   drawing with ps_2_0 and fog            D3D_OK    D3DERR_NOTAVAILABLE
+//   ps_2_0 with fog and two targets        D3D_OK    D3DERR_NOTAVAILABLE
 // Depth varies across the quad in the cells with a mode. A small third grid varies the oFog of
-// vs_2_0 beyond 0 and 1: it must be clamped at the vertices, before interpolation.
+// vs_2_0 beyond 0 and 1: it must be clamped at the vertices, before interpolation. A fourth changes
+// the fog color and c31 of ps_2_0 between draws with fog, and has the cases with two targets.
 //
 // Last, a sum above 1 must reach a floating-point target unclamped.
 //
@@ -614,6 +615,25 @@ static const DWORD readSampled[] = {
     0x02000001, 0x800f0800, 0x80e40000,             // mov oC0, r0
     0x0000ffff                                      // end
 };
+static const DWORD readTinted[] = {
+    0xffff0200,                                     // ps_2_0
+    0x0200001f, 0x80000000, 0xb0030000,             // dcl t0.xy
+    0x0200001f, 0x90000000, 0xa00f0800,             // dcl_2d s0
+    0x03000042, 0x800f0000, 0xb0e40000, 0xa0e40800, // texld r0, t0, s0
+    0x03000005, 0x800f0000, 0x80e40000, 0xa0e4001f, // mul r0, r0, c31
+    0x02000001, 0x800f0800, 0x80e40000,             // mov oC0, r0
+    0x0000ffff                                      // end
+};
+static const DWORD readTintedTwice[] = {
+    0xffff0200,                                     // ps_2_0
+    0x0200001f, 0x80000000, 0xb0030000,             // dcl t0.xy
+    0x0200001f, 0x90000000, 0xa00f0800,             // dcl_2d s0
+    0x03000042, 0x800f0000, 0xb0e40000, 0xa0e40800, // texld r0, t0, s0
+    0x03000005, 0x800f0000, 0x80e40000, 0xa0e4001f, // mul r0, r0, c31
+    0x02000001, 0x800f0800, 0x80e40000,             // mov oC0, r0
+    0x02000001, 0x800f0801, 0x80e40000,             // mov oC1, r0
+    0x0000ffff                                      // end
+};
 static const DWORD readSum[] = {
     0xffff0200,                                                             // ps_2_0
     0x0200001f, 0x80000000, 0xb00f0000, 0x0200001f, 0x80000000, 0xb00f0001, // dcl t0, dcl t1
@@ -658,22 +678,25 @@ static const DWORD readConstant[] = {
     0x0000ffff                          // end
 };
 
-enum { V1, T0, T7, Sparse, Sampled, Sum, All, Constant, Masked, NoShader };
+enum { V1, T0, T7, Sparse, Sampled, Tinted, TintedTwice, Sum, All, Constant, Masked, NoShader };
 static PixelStage varyingStages[] = {
     {"v1", 2, readV1, NULL}, {"t0", 2, readT0, NULL}, {"t7", 2, readT7, NULL},
     {"t0.x t7.y t0.x t7.y", 2, readSparse, NULL}, {"s0(t0).rb s3(t7).ga", 2, readSampled, NULL},
+    {"s0(t0)*c31", 2, readTinted, NULL}, {"s0(t0)*c31 to oC0 and oC1", 2, readTintedTwice, NULL},
     {"t0+..+t7", 2, readSum, NULL}, {"(t0+..+t7)*v0*v1", 2, readAll, NULL},
     {"c0", 2, readConstant, NULL}, {"v0*c3", 2, pixel2, NULL}, {"FF", 0, NULL, NULL}
 };
 
-// A value of specular: its alpha runs from 0 at the left edge to 0xfc at the right one.
-enum { Gradient = 2 };
+// Values of specular. Gradient: its alpha runs from 0 at the left edge to 0xfc at the right one.
+// SpecularOnly: the vertices have no diffuse color, and specularOnly everywhere.
+enum { Gradient = 2, SpecularOnly = 3 };
+static const D3DCOLOR specularOnly = 0x550f365a; // As a fog factor, 1/3
 
 // What the vertices lack reads as 0, except w of a set that has fewer than four components: 1.
 static const struct Varying {
     int stage;
     const char *sizes; // The number of components of each texture coordinate set, from set 0
-    int specular; // Do the vertices have that color? FALSE, TRUE or Gradient
+    int specular; // Do the vertices have that color? FALSE, TRUE, Gradient or SpecularOnly
     D3DCOLOR want;
 } varyings[] = {
     {V1,     "",         TRUE,  0x4d123456},
@@ -732,9 +755,11 @@ static HRESULT drawVarying(const struct Varying *row, BOOL onScreen, enum Ramp r
     };
     D3DCOLOR colors[2] = {row->stage == All ? 0xffff00ff : diffuse, row->stage == All ? 0xff00ffff : 0x4d123456};
     const int sets = (int)strlen(row->sizes);
+    const int firstColor = row->specular == SpecularOnly;
     float vertices[4 * (4 + 2 + 8 * 4)] = {0}, *out = vertices;
-    DWORD fvf = (onScreen ? D3DFVF_XYZRHW : D3DFVF_XYZ) | D3DFVF_DIFFUSE | (row->specular ? D3DFVF_SPECULAR : 0) |
-                (DWORD)sets << D3DFVF_TEXCOUNT_SHIFT;
+    DWORD fvf = (onScreen ? D3DFVF_XYZRHW : D3DFVF_XYZ) | (firstColor ? 0 : D3DFVF_DIFFUSE) |
+                (row->specular ? D3DFVF_SPECULAR : 0) | (DWORD)sets << D3DFVF_TEXCOUNT_SHIFT;
+    if (row->specular == SpecularOnly) colors[1] = specularOnly;
     for (int i = 0; i < sets; ++i) fvf |= formats[row->sizes[i] - '0'] << (16 + 2 * i);
 
     for (int corner = 0; corner < 4; ++corner) {
@@ -745,12 +770,12 @@ static HRESULT drawVarying(const struct Varying *row, BOOL onScreen, enum Ramp r
         *out++ = ramp == DepthRamp ? (float)(corner & 1) : .5f;
         if (onScreen) *out++ = 1.f;
         if (row->specular == Gradient) colors[1] = corner & 1 ? 0xfc123456 : 0x00123456;
-        for (int i = 0; i < 1 + !!row->specular; ++i) memcpy(out++, &colors[i], sizeof *colors);
+        for (int i = firstColor; i < 1 + !!row->specular; ++i) memcpy(out++, &colors[i], sizeof *colors);
         for (int i = 0; i < sets; ++i)
             for (int k = 0; k < row->sizes[i] - '0'; ++k)
                 if (ramp == TexcoordRamp)
                     *out++ = corner & 1 ? 1.5f : -.5f;
-                else if (row->stage == Sampled && (i == 0 || i == 7))
+                else if (row->stage >= Sampled && row->stage <= TintedTwice && (i == 0 || i == 7))
                     *out++ = (float)((corner >> k & 1) ^ (i == 7));
                 else
                     *out++ = (float)(row->stage >= Sum ? sumTexcoords[i][k] : 0x10 * (i + 1) + k + 1) / 255.f;
@@ -771,8 +796,8 @@ static void checkState(D3DRENDERSTATETYPE key, DWORD want)
     CHECK(state == want);
 }
 
-// Sets a state that is now 0: FALSE or D3DFOG_NONE. If the value is unsupported, that must fail and
-// leave it 0. Setting 0 must always succeed, whatever the state is.
+// Sets a state. If the value is unsupported, the state must be 0 now, FALSE or D3DFOG_NONE; setting it
+// must fail and leave it 0. Setting 0 must always succeed, whatever the state is.
 static void setSwitch(D3DRENDERSTATETYPE key, DWORD value, BOOL supported)
 {
     CHECK(IDirect3DDevice9_SetRenderState(device, key, value) ==
@@ -782,10 +807,11 @@ static void setSwitch(D3DRENDERSTATETYPE key, DWORD value, BOOL supported)
 static void setSpecular(BOOL enable) { setSwitch(D3DRS_SPECULARENABLE, enable, TRUE); }
 static void setFog(BOOL enable) { setSwitch(D3DRS_FOGENABLE, enable, TRUE); }
 
-// One scene of draws, each in its own cell. All must succeed, unless expectCell says otherwise.
+// One scene of draws, each in its own cell. All must succeed, unless the cell's wanted is changed.
 static struct {
-    IDirect3DSurface9 *back, *target, *memory;
-    DWORD want[Size][Size];
+    IDirect3DSurface9 *back, *targets[2], *memory;
+    int targetCount;
+    DWORD want[2][Size][Size]; // By target
     struct {
         const char *vertex, *state; // For reports
         struct Varying row;
@@ -795,13 +821,13 @@ static struct {
     int count;
 } grid;
 
-static void beginGrid(void)
+// Only the first target is bound; a second one is cleared and compared too.
+static void beginGrid(int targetCount)
 {
     grid.count = 0;
+    grid.targetCount = targetCount;
     // Alpha shows the fourth component. The back buffer has none, so draw to a target that does.
     OK(IDirect3DDevice9_GetRenderTarget(device, 0, &grid.back));
-    OK(IDirect3DDevice9_CreateRenderTarget(device, Size, Size, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE,
-                                           &grid.target, NULL));
     OK(IDirect3DDevice9_CreateOffscreenPlainSurface(device, Size, Size, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM,
                                                     &grid.memory, NULL));
     for (size_t i = 0; i < COUNT(varyingStages); ++i)
@@ -811,10 +837,14 @@ static void beginGrid(void)
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, FALSE));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_SCISSORTESTENABLE, FALSE));
     OK(IDirect3DDevice9_SetVertexShader(device, NULL));
-    OK(IDirect3DDevice9_SetRenderTarget(device, 0, grid.target));
-    for (int y = 0; y < Size; ++y)
-        for (int x = 0; x < Size; ++x) grid.want[y][x] = background;
-    OK(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, background, 1.f, 0));
+    for (int target = targetCount - 1; target >= 0; --target) {
+        OK(IDirect3DDevice9_CreateRenderTarget(device, Size, Size, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE,
+                                               &grid.targets[target], NULL));
+        OK(IDirect3DDevice9_SetRenderTarget(device, 0, grid.targets[target]));
+        OK(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, background, 1.f, 0));
+        for (int y = 0; y < Size; ++y)
+            for (int x = 0; x < Size; ++x) grid.want[target][y][x] = background;
+    }
     OK(IDirect3DDevice9_BeginScene(device));
 }
 
@@ -832,26 +862,25 @@ static void drawCell(const char *vertex, const char *state, struct Varying row, 
                                         &grid.cells[cell].passes);
     for (int y = CellLow; y < CellHigh; ++y)
         for (int x = CellLow; x < CellHigh; ++x)
-            grid.want[top + y][left + x] = row.stage == Sampled ? sampledColor(x, y) : row.want;
+            grid.want[0][top + y][left + x] = row.stage == Sampled ? sampledColor(x, y) : row.want;
 }
 
-// Replaces what the last cell should have: the result of the draw, and the color of each column.
-static void expectCell(HRESULT wanted, const D3DCOLOR columns[CellHigh - CellLow])
+// Replaces what the last cell should have in a target: the color of each column.
+static void expectCell(int target, const D3DCOLOR columns[CellHigh - CellLow])
 {
     const int cell = grid.count - 1;
     const int left = cell % CellColumns * CellPitch, top = cell / CellColumns * CellPitch;
-    grid.cells[cell].wanted = wanted;
     for (int y = CellLow; y < CellHigh; ++y)
-        for (int x = CellLow; x < CellHigh; ++x) grid.want[top + y][left + x] = columns[x - CellLow];
+        for (int x = CellLow; x < CellHigh; ++x) grid.want[target][top + y][left + x] = columns[x - CellLow];
 }
 
-// Compares all results and the whole image, and reports each cell that is wrong.
-static BOOL endGrid(const char *name)
+// Compares one whole target, and with the first one all results. Reports and counts the wrong cells.
+static int compareTarget(const char *name, int target)
 {
+    DWORD (*const want)[Size] = grid.want[target];
     D3DLOCKED_RECT locked = {0};
     int failed = 0;
-    OK(IDirect3DDevice9_EndScene(device));
-    readBack(grid.target, grid.memory, grid.want);
+    readBack(grid.targets[target], grid.memory, want);
     OK(IDirect3DSurface9_LockRect(grid.memory, &locked, NULL, D3DLOCK_READONLY));
     for (int cell = 0; cell < Cells; ++cell) {
         int wrong = 0, wrongX = 0, wrongY = 0;
@@ -860,7 +889,7 @@ static BOOL endGrid(const char *name)
             const int x = cell % CellColumns * CellPitch + i % CellPitch;
             const int y = cell / CellColumns * CellPitch + i / CellPitch;
             const DWORD got = ((const DWORD *)((const BYTE *)locked.pBits + y * locked.Pitch))[x];
-            if (got == grid.want[y][x] || wrong++) continue;
+            if (got == want[y][x] || wrong++) continue;
             wrongX = x;
             wrongY = y;
             wrongPixel = got;
@@ -869,7 +898,7 @@ static BOOL endGrid(const char *name)
         const HRESULT wanted = grid.cells[cell].wanted;
         const HRESULT draw = grid.cells[cell].draw, validate = grid.cells[cell].validate;
         const DWORD passes = grid.cells[cell].passes;
-        if (!wrong && (!drawn || (draw == wanted && validatedAs(wanted, validate, passes)))) continue;
+        if (!wrong && (target || !drawn || (draw == wanted && validatedAs(wanted, validate, passes)))) continue;
         ++failed;
         if (drawn) {
             const struct Varying *row = &grid.cells[cell].row;
@@ -880,13 +909,20 @@ static BOOL endGrid(const char *name)
                     wantedPasses(wanted));
         } else
             fprintf(stderr, "FAIL %s %s, unused cell %d: ", dll(), name, cell);
-        fprintf(stderr, "%d wrong pixels", wrong);
+        fprintf(stderr, "%d wrong pixels in target %d", wrong, target);
         if (wrong)
-            fprintf(stderr, ", first %d,%d: got %08lx, want %08lx", wrongX, wrongY, wrongPixel,
-                    grid.want[wrongY][wrongX]);
+            fprintf(stderr, ", first %d,%d: got %08lx, want %08lx", wrongX, wrongY, wrongPixel, want[wrongY][wrongX]);
         fprintf(stderr, "\n");
     }
     OK(IDirect3DSurface9_UnlockRect(grid.memory));
+    return failed;
+}
+
+static BOOL endGrid(const char *name)
+{
+    int failed = 0;
+    OK(IDirect3DDevice9_EndScene(device));
+    for (int target = 0; target < grid.targetCount; ++target) failed += compareTarget(name, target);
     fprintf(stderr, "stage-pairs.c: %s: %s: %d draws tried, %d failed cells\n", dll(), name, grid.count, failed);
 
     OK(IDirect3DDevice9_SetVertexShader(device, NULL));
@@ -895,7 +931,7 @@ static BOOL endGrid(const char *name)
     for (size_t i = 0; i < COUNT(varyingStages); ++i)
         if (varyingStages[i].shader) IDirect3DPixelShader9_Release(varyingStages[i].shader);
     IDirect3DSurface9_Release(grid.memory);
-    IDirect3DSurface9_Release(grid.target);
+    for (int target = 0; target < grid.targetCount; ++target) IDirect3DSurface9_Release(grid.targets[target]);
     IDirect3DSurface9_Release(grid.back);
     return !failed;
 }
@@ -903,7 +939,7 @@ static BOOL endGrid(const char *name)
 static BOOL runVaryings(void)
 {
     IDirect3DTexture9 *const textures[2] = {createTexture(panelTexels), createTexture(sampledTexels)};
-    beginGrid();
+    beginGrid(1);
     for (DWORD i = 0; i < 2; ++i) {
         OK(IDirect3DDevice9_SetTexture(device, i * 3, (IDirect3DBaseTexture9 *)textures[i]));
         OK(IDirect3DDevice9_SetSamplerState(device, i * 3, D3DSAMP_MINFILTER, D3DTEXF_POINT));
@@ -1004,7 +1040,7 @@ static BOOL runAdditions(void)
     IDirect3DTexture9 *texture = createTexture(sumTexels);
     for (size_t i = 0; i < COUNT(sources); ++i)
         if (sources[i].code) OK(IDirect3DDevice9_CreateVertexShader(device, sources[i].code, &shaders[i]));
-    beginGrid();
+    beginGrid(1);
     OK(IDirect3DDevice9_SetPixelShaderConstantF(device, 0, guardConstant, 1));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGCOLOR, FOG_COLOR));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGTABLEMODE, D3DFOG_NONE));
@@ -1160,10 +1196,9 @@ static void drawFog(const struct FogSource *source, const struct FogRow *row, in
     // The vertex mode only applies to vertices that are transformed here.
     const BOOL byDepth = row->table || (row->vertex && !source->code && !source->onScreen);
     const BOOL added = row->specular && stage == NoShader;
-    const HRESULT wanted = fogged && !builtin && stage != NoShader ? D3DERR_NOTAVAILABLE : D3D_OK;
     D3DCOLOR want[4];
     for (int x = 0; x < 4; ++x)
-        if (FAILED(wanted) || row->tested) want[x] = background;
+        if (row->tested) want[x] = background;
         else if (!fogged) want[x] = added && source->specular ? specularSum : diffuse;
         else if (byDepth) want[x] = row->byDepth[x];
         else want[x] = added ? source->sum[x] : source->fogged[x];
@@ -1183,7 +1218,7 @@ static void drawFog(const struct FogSource *source, const struct FogRow *row, in
 
     drawCell(source->name, row->name, (struct Varying){stage, "2", source->specular, background}, source->onScreen,
              moded ? DepthRamp : source->ramped ? TexcoordRamp : NoRamp);
-    expectCell(wanted, want);
+    expectCell(0, want);
 
     setFog(FALSE);
     for (int i = 0; i < 2; ++i) setSwitch(modes[i], D3DFOG_NONE, TRUE);
@@ -1203,7 +1238,7 @@ static BOOL runFog(void)
         OK(IDirect3DDevice9_CreateVertexShader(device, rampSources[i].code, &rampShaders[i]));
 
     for (size_t k = 0; k < COUNT(grids); ++k) {
-        beginGrid();
+        beginGrid(1);
         OK(IDirect3DDevice9_SetPixelShaderConstantF(device, 3, ones, 1));
         OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL));
         OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, 224));
@@ -1224,7 +1259,7 @@ static BOOL runFog(void)
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGEND, oneBits));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGDENSITY, oneBits));
 
-    beginGrid();
+    beginGrid(1);
     OK(IDirect3DDevice9_SetPixelShaderConstantF(device, 3, ones, 1));
     OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGCOLOR, RAMP_FOG_COLOR));
     for (size_t i = 0; i < COUNT(rampSources); ++i) {
@@ -1238,6 +1273,95 @@ static BOOL runFog(void)
     for (size_t i = 0; i < COUNT(fogSources); ++i)
         if (shaders[i]) IDirect3DVertexShader9_Release(shaders[i]);
     for (size_t i = 0; i < COUNT(rampSources); ++i) IDirect3DVertexShader9_Release(rampShaders[i]);
+    return exact;
+}
+
+// ps_2_0 multiplies a texture by c31, the last constant it can read. The vertices have only a specular
+// color: its alpha is the fog factor, and the rest must never show, although SPECULARENABLE is on.
+#define BLUE_FOG 0x006030c0
+#define GOLD_FOG 0x00c09000
+static const D3DCOLOR tintedTexels[4] = {0xc0f06030, 0xc0f06030, 0xc0f06030, 0xc0f06030};
+enum { White, Magenta };
+static const struct { float constant[4]; D3DCOLOR plain; } tints[] = {
+    {{1.f, 1.f, 1.f, 1.f}, 0xc0f06030}, {{1.f, 0.f, 1.f, 1.f}, 0xc0f00030}
+};
+
+// Each row follows the state of the last, and sets the fog color and c31 only if they differ.
+static const struct TintRow {
+    const char *name;
+    BOOL fog, twice; // twice: with a second target, which must never have fog
+    enum AlphaTest alpha;
+    D3DCOLOR fogColor;
+    int tint;
+    D3DCOLOR want; // In the first target, if the draw succeeds and passes the alpha test
+} tintRows[] = {
+    // name                             fog    twice  alpha      fogColor  tint     want
+    {"fog off",                         FALSE, FALSE, AlphaOff,  BLUE_FOG, White,   0xc0f06030},
+    {"fog on",                          TRUE,  FALSE, AlphaOff,  BLUE_FOG, White,   0xc0904090},
+    {"new fog color",                   TRUE,  FALSE, AlphaOff,  GOLD_FOG, White,   0xc0d08010},
+    {"new c31",                         TRUE,  FALSE, AlphaOff,  GOLD_FOG, Magenta, 0xc0d06010},
+    {"first fog color again",           TRUE,  FALSE, AlphaOff,  BLUE_FOG, Magenta, 0xc0902090},
+    {"first c31 again",                 TRUE,  FALSE, AlphaOff,  BLUE_FOG, White,   0xc0904090},
+    {"fog, alpha test passes",          TRUE,  FALSE, AlphaPass, GOLD_FOG, White,   0xc0d08010},
+    {"fog, alpha test fails",           TRUE,  FALSE, AlphaFail, GOLD_FOG, White,   0xc0d08010},
+    {"two targets, fog off",            FALSE, TRUE,  AlphaOff,  GOLD_FOG, White,   0xc0f06030},
+    {"two targets, fog",                TRUE,  TRUE,  AlphaOff,  BLUE_FOG, White,   0xc0904090},
+    {"two targets, fog, new c31",       TRUE,  TRUE,  AlphaOff,  BLUE_FOG, Magenta, 0xc0902090},
+    {"two targets, fog, alpha fails",   TRUE,  TRUE,  AlphaFail, BLUE_FOG, Magenta, 0xc0902090},
+    {"two targets, fog off again",      FALSE, TRUE,  AlphaOff,  BLUE_FOG, Magenta, 0xc0f00030},
+    {"one target again, fog",           TRUE,  FALSE, AlphaOff,  BLUE_FOG, Magenta, 0xc0902090},
+    {"one target again, new fog color", TRUE,  FALSE, AlphaOff,  GOLD_FOG, Magenta, 0xc0d06010},
+    {"one target again, fog off",       FALSE, FALSE, AlphaOff,  GOLD_FOG, White,   0xc0f06030}
+};
+
+static BOOL runTints(void)
+{
+    // For c32, which ps_2_0 cannot read. It is set once, and no draw may change what the device returns.
+    static const float unread[4] = {.125f, -2.5f, 3.75f, .6875f};
+    IDirect3DTexture9 *texture = createTexture(tintedTexels);
+    beginGrid(2);
+    OK(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)texture));
+    OK(IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT));
+    OK(IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT));
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL));
+    OK(IDirect3DDevice9_SetPixelShaderConstantF(device, 32, unread, 1));
+    setSwitch(D3DRS_FOGTABLEMODE, D3DFOG_NONE, TRUE);
+    setSwitch(D3DRS_FOGVERTEXMODE, D3DFOG_NONE, TRUE);
+    setSpecular(TRUE);
+
+    for (size_t i = 0; i < COUNT(tintRows); ++i) {
+        const struct TintRow *row = &tintRows[i], *last = i ? row - 1 : NULL;
+        const BOOL refused = !builtin && row->fog && row->twice;
+        const BOOL drawn = !refused && row->alpha != AlphaFail;
+        const D3DCOLOR second = drawn && row->twice ? tints[row->tint].plain : background;
+        float constants[2][4] = {{0}};
+
+        if (!last || last->fogColor != row->fogColor)
+            OK(IDirect3DDevice9_SetRenderState(device, D3DRS_FOGCOLOR, row->fogColor));
+        if (!last || last->tint != row->tint)
+            OK(IDirect3DDevice9_SetPixelShaderConstantF(device, 31, tints[row->tint].constant, 1));
+        OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, row->alpha != AlphaOff));
+        OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHAREF, row->alpha == AlphaFail ? 224 : 128));
+        OK(IDirect3DDevice9_SetRenderTarget(device, 1, row->twice ? grid.targets[1] : NULL));
+        setFog(row->fog);
+        drawCell("XYZRHW, specular only", row->name,
+                 (struct Varying){row->twice ? TintedTwice : Tinted, "2", SpecularOnly, drawn ? row->want : background},
+                 TRUE, NoRamp);
+        expectCell(1, (const D3DCOLOR[])SAME(second));
+        if (refused) grid.cells[grid.count - 1].wanted = D3DERR_NOTAVAILABLE;
+
+        OK(IDirect3DDevice9_GetPixelShaderConstantF(device, 31, constants[0], 2));
+        CHECK(!memcmp(constants[0], tints[row->tint].constant, sizeof constants[0]));
+        CHECK(!memcmp(constants[1], unread, sizeof constants[1]));
+    }
+
+    setFog(FALSE);
+    setSpecular(FALSE);
+    OK(IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHATESTENABLE, FALSE));
+    OK(IDirect3DDevice9_SetRenderTarget(device, 1, NULL));
+    const BOOL exact = endGrid("fog, PS2 constants and targets");
+    OK(IDirect3DDevice9_SetTexture(device, 0, NULL));
+    IDirect3DTexture9_Release(texture);
     return exact;
 }
 
@@ -1335,6 +1459,7 @@ int main(void)
     const BOOL varyingsExact = runVaryings();
     const BOOL additionsExact = runAdditions();
     const BOOL fog = runFog();
+    const BOOL tintsExact = runTints();
     const BOOL hdr = runHdr();
     IDirect3DDevice9_Release(device);
     IDirect3D9_Release(d3d);
@@ -1345,5 +1470,5 @@ int main(void)
             dll(), tally.drawn, tally.invalid, tally.unavailable, tally.failed);
     const int cases = tally.drawn + tally.invalid + tally.unavailable + tally.failed;
     fprintf(stderr, "stage-pairs.c: %s: ValidateDevice as wanted in %d of %d cases\n", dll(), tally.validated, cases);
-    return tally.failed || !scene || !varyingsExact || !additionsExact || !fog || !hdr;
+    return tally.failed || !scene || !varyingsExact || !additionsExact || !fog || !tintsExact || !hdr;
 }
