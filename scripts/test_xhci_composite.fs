@@ -957,6 +957,53 @@ scenario "the same media after a controller reset" (fun hc -> hc.Attach 1 (mixed
         check "same media" [] (changes r)
     })
 
+/// A touchscreen beside two storage interfaces of the same geometry.
+let twoDisks () =
+    let d =
+        device (Array.append (Array.truncate 16 identity) [| 1uy; 1uy |])
+            (configuration [ storageOn 2 0x88 0x01; storageOn 6 0x87 0x02; reportAt 5 0x86 64 asus ]) [ 5, asus ]
+    { d with Special = serialNumber; Storage = storageAnswer; Status = statusAnswer }
+for what, change, pair, configured in
+    [ "another storage interface", (fun (hc: Controller) (_: Device) -> hc.Unavailable <- 1 <<< bulkIn), [ 4, 2; scr1, 7; 15, 6 ], [ 1; 1 ]
+      "another configuration value", (fun _ d -> d.Configuration.[5] <- 2uy), [ bulkOut, 2; scr1, 7; bulkIn, 6 ], [ 1; 2 ] ] do
+    let d = twoDisks ()
+    scenario (what + " after a controller reset is new media") (fun hc -> hc.Attach 1 d) (fun r control ->
+        let touch () = r.Send 1 scr1 (asusTouch (asusFinger true 0 0 0) (asusFinger true 1 3478 3478))
+        let contacts phase =
+            let first = 32 + r.Hc.SlotOf 1
+            [ Touch (first, phase, 0, 0, 0); Touch (first, phase, 1, 32767, 32767) ]
+        seq {
+            check "first storage interface" [ bulkOut, 2; scr1, 7; bulkIn, 6 ] (r.Hc.Endpoints 1)
+            check "announced" [ 1 ] (changes r)
+            touch ()
+            let handle = read r 1
+            yield ()
+            r.Expect "held" (contacts down)
+            check "read" fine (outcome r handle)
+            change r.Hc d
+            endpointTrySend control.Commands USB_CONTROLLER_RESET |> ignore
+            yield ()
+            r.Expect "cancelled once" (contacts cancel)
+            check "endpoints now" pair (r.Hc.Endpoints 1)
+            check "configured" configured [ for request, value in requests d do if request = "configuration" then yield value ]
+            // Judged after the stale read, so that a driver which announces nothing is seen to serve it.
+            let notices = changes r
+            let asked = (opcodes d).Length
+            read r 1 |> ignore
+            yield ()
+            check "a stale generation 1 read is refused and never reaches the device (answers, further commands)"
+                ([ 1 ], []) (answers r, List.skip asked (opcodes d))
+            check "removed, then new media" [ 0; 2 ] notices
+            check "no notices from the stale read" [] (changes r)
+            check "asked if ready again, nothing else" (readiness @ [ 0x28 ] @ readiness) (opcodes d)
+            touch ()
+            let handle = read r 2
+            yield ()
+            r.Expect "the screen is bound again" (contacts down)
+            check "read" fine (outcome r handle)
+            check "one more command" (readiness @ [ 0x28 ] @ readiness @ [ 0x28 ]) (opcodes d)
+        })
+
 let contested =
     device identity
         (configuration [ keyboardAt 0 0x83

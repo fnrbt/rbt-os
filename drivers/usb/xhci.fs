@@ -217,7 +217,10 @@ type UsbMscPort = {
 
 type UsbControlPort = { Commands: SendEndpoint; Results: RecvEndpoint }
 
-type private UsbMedia = { Root: int; Route: int; VidPid: int; Serial: int[] }
+// The storage function itself, not only its device: a composite device may bind
+// another of its storage interfaces after a reset.
+type private UsbMedia =
+    { Root: int; Route: int; VidPid: int; ConfigValue: int; MscInterface: int; Serial: int[] }
 
 [<Struct>]
 type private UsbPointerField = { Bit: int; Width: int; Min: int; Max: int }
@@ -2822,7 +2825,7 @@ let private xhciConfigureHub (hc: Controller) slot cfg cfgLen ep =
 
 // Overwrites the descriptor buffer: no interface may still be described there.
 // A stall costs only the serial number, and must not leave endpoint 0 halted.
-let private xhciMedia (hc: Controller) slot =
+let private xhciMedia (hc: Controller) slot config mscInterface =
     let buf = hc.xhciDescBuf
     let mutable id = 0
     let mutable serial = [||]
@@ -2839,7 +2842,8 @@ let private xhciMedia (hc: Controller) slot =
                     serial <- Array.zeroCreate ((len - 2) / 2)
                     for i = 0 to serial.Length - 1 do serial.[i] <- kRd16 buf ((2 + 2 * i) * 1<bytes>)
     let dev = xhciDevice hc slot
-    { Root = dev.rootPort; Route = dev.route; VidPid = id; Serial = serial }
+    { Root = dev.rootPort; Route = dev.route; VidPid = id
+      ConfigValue = config; MscInterface = mscInterface; Serial = serial }
 
 let private usbMscForget (hc: Controller) =
     hc.mscSlot <- 0
@@ -2851,6 +2855,7 @@ let private usbMscForget (hc: Controller) =
 let private xhciSameMedia a b =
     match a, b with
     | Some x, Some y when x.Root = y.Root && x.Route = y.Route && x.VidPid = y.VidPid &&
+                          x.ConfigValue = y.ConfigValue && x.MscInterface = y.MscInterface &&
                           x.Serial.Length > 0 && x.Serial.Length = y.Serial.Length ->
         let mutable i = 0
         while i < x.Serial.Length && x.Serial.[i] = y.Serial.[i] do i <- i + 1
@@ -3375,7 +3380,7 @@ let private xhciBuiltinDevice (hc: Controller) slot devClass vid pid =
                         next <- candidates.Length
                 // Every endpoint is configured: the descriptors may go.
                 if result = 0 && mscIn <> 0 then
-                    let media = xhciMedia hc slot
+                    let media = xhciMedia hc slot config mscInterface
                     if xhciDisconnected hc || (xhciDevice hc slot).failed <> 0 then
                         xhciFailSlot hc slot
                         result <- XHCI_CC_GONE
