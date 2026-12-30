@@ -14,7 +14,9 @@ import tempfile
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_waydroid_calculator import SCREEN, check, compare, load, read_screen, verify
+from check_waydroid_calculator import (
+    SCREEN, check, check_virgl_guest, compare, load, read_screen, require_virgl_draw,
+    require_virgl_renderer, verify)
 from run_waydroid import CAPTURES, DISPLAY, OUTER, foreground
 
 HARDWARE_RENDERER = 'GLES: Mesa, virgl (RBT Render/1), OpenGL ES 3.2 Mesa 25.2.8'
@@ -94,6 +96,38 @@ def test_log(good):
     rejects('same boot with another PID', 'same cold boot', compare, (good, renumbered))
 
 
+def test_virgl_denials(good):
+    """A real software session and isolated invalid claims, never a stand-in GPU run."""
+    reason = 'expected a Mesa VirGL renderer'
+    rejects('actual SwiftShader session as VirGL', reason, check_virgl_guest, good.log)
+    renderer = line_of(good.log, 'RBT-ANDROID renderer ')
+    rejects('no SurfaceFlinger identity for VirGL', 'RBT-ANDROID renderer ", saw 0',
+            check_virgl_guest, good.log.replace(renderer, ''))
+    rejects('conflicting SurfaceFlinger identities for VirGL', 'RBT-ANDROID renderer ", saw 2',
+            check_virgl_guest, good.log.replace(renderer, renderer + renderer.split('GLES:')[0] + HARDWARE_RENDERER + '\n'))
+    for driver in ('SwiftShader', 'ANGLE', 'llvmpipe', 'SoftPipe', 'swrast', 'lavapipe', 'software', 'zink'):
+        rejects(f'VirGL backed by {driver}', reason, require_virgl_renderer,
+                HARDWARE_RENDERER.replace('RBT Render/1', driver))
+    for name, renderer in (
+            ('missing renderer', ''),
+            ('truncated driver identity', HARDWARE_RENDERER.split(', OpenGL')[0]),
+            ('virgl outside renderer field', HARDWARE_RENDERER.replace('Mesa, virgl', 'virgl, other')),
+            ('extra renderer field', HARDWARE_RENDERER.replace('), OpenGL', '), unknown (host), OpenGL')),
+            ('host name alone', HARDWARE_RENDERER.replace('virgl ', ''))):
+        rejects(name, reason, require_virgl_renderer, renderer)
+
+    resumed = line_of(good.log, 'RBT-ANDROID resumed ')
+    pid = re.search(r' pid=(\d+)', resumed)[1]
+    package = re.search(r' package=(\S+)', resumed)[1]
+    for name, draw in (
+            ('unrelated PID', f'package={package} pid={int(pid) + 1} node=renderD128 pipeline=SkiaGL frames=1'),
+            ('wrong package', f'package=android pid={pid} node=renderD128 pipeline=SkiaGL frames=1'),
+            ('wrong node', f'package={package} pid={pid} node=renderD129 pipeline=SkiaGL frames=1'),
+            ('wrong pipeline', f'package={package} pid={pid} node=renderD128 pipeline=Vulkan frames=1'),
+            ('no rendered frames', f'package={package} pid={pid} node=renderD128 pipeline=SkiaGL frames=0')):
+        rejects(name, 'no verified SkiaGL frames', require_virgl_draw, draw, pid)
+
+
 def upside_down(image):
     """The same screen with its one result glyph rotated, which makes a 6 a 9."""
     left, top, right, bottom = foreground(image).getbbox()
@@ -154,6 +188,7 @@ def main():
     print('accepted: the two recordings')
     good = load(first)
     test_log(good)
+    test_virgl_denials(good)
     test_screens(first, good)
     test_files(first)
     print('PASS')

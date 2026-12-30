@@ -1,11 +1,15 @@
 """Accept two recorded Android Calculator runs of scripts/run_waydroid.py.
 
 python3 -IB scripts/check_waydroid_calculator.py FIRST_DIR SECOND_DIR
+python3 -IB scripts/check_waydroid_calculator.py --guest-virgl SERIAL_LOG
 
 Each directory is the WORK of one desktop run, which cold-booted its own VM. This
 only reads serial.log and the screenshots, judges them with the driver's own
 checks, and starts nothing. It demonstrates two cold starts with software
 rendering, not a reattachment within one session.
+
+--guest-virgl checks only the Android prerequisite for an accelerated run.
+It cannot attest to the host GPU, presentation or interaction.
 """
 from pathlib import Path
 import re
@@ -38,6 +42,18 @@ WINDOW_FRAME = re.compile(r'^\[WAYLAND-WIN\] frame\b.*', re.M)
 # What only a running window logs.
 LATE_WINDOW = re.compile(r'^\[(?:WAYLAND-WIN\] frame\b|DESKTOP-HOME\] attached real Wayland).*', re.M)
 KERNEL_TIME = re.compile(r'\[ *(\d+\.\d{6})\]')
+
+VIRGL_GATES = ('rbt-android: modules loaded: 9', *GATES[1:3],
+               'rbt-android: virtio-gpu render node ready', *GATES[3:])
+VIRGL_SYSTEM = ('RBT-ANDROID system init=/system/bin/init gralloc=minigbm_gbm_mesa egl=mesa vulkan= '
+                f'display={GUEST[0]}x{GUEST[1]}')
+# Match SurfaceFlinger's whole GLES line, not "virgl" in some other driver's
+# description. As in user/android-guest/app/virgl-check, vet the host name too.
+VIRGL = re.compile(r'GLES: Mesa, virgl(?: \([!-~][ -~]*\))?, OpenGL ES [23]\.[0-9] '
+                   r'Mesa [0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?(?: \(git-[0-9a-f]+\))?')
+FALLBACK = re.compile(r'llvmpipe|softpipe|swrast|swiftshader|angle|lavapipe|software|zink', re.I)
+VIRGL_DRAW = re.compile(rf'package={re.escape(CALCULATOR[1])} pid=([1-9]\d*) '
+                        r'node=renderD128 pipeline=SkiaGL frames=[1-9]\d{0,8}')
 
 
 class Recording(NamedTuple):
@@ -95,7 +111,20 @@ def once(log, marker, pattern, start=0, end=None):
     return line
 
 
-def check_guest(log, start, end):
+def require_virgl_renderer(renderer):
+    if (len(renderer) > 164 or renderer.count('), ') > 1 or FALLBACK.search(renderer)
+            or not VIRGL.fullmatch(renderer)):
+        raise RuntimeError(f'expected a Mesa VirGL renderer without software fallback: {renderer}')
+
+
+def require_virgl_draw(draw, pid):
+    # The app emits this only after checking gfxinfo, /proc maps and render-node fd.
+    verified = VIRGL_DRAW.fullmatch(draw)
+    if not verified or verified[1] != pid:
+        raise RuntimeError(f'no verified SkiaGL frames for Calculator pid={pid}: {draw}')
+
+
+def check_guest(log, start, end, *, virgl=False):
     """Require one guest to have booted Android and resumed the app: (app, renderer, end of its report)."""
     slots = {line[1] for line in MARKED.finditer(log)}
     if len(slots) != 1 or None in slots:
@@ -108,16 +137,47 @@ def check_guest(log, start, end):
         start = line.end()
         return line
 
-    for gate in GATES:
+    # Report the actual renderer mismatch before ancillary boot-profile errors.
+    identity = once(log, 'RBT-ANDROID renderer ', prefix + RENDERER, start, end)
+    renderer = identity[1]
+    if virgl:
+        require_virgl_renderer(renderer)
+    else:
+        require_swiftshader(renderer)
+
+    gates = VIRGL_GATES if virgl else GATES
+    step('rbt-android: modules loaded: ', gate_pattern(gates[0]))
+    for gate in gates[1:]:
         step(gate, gate_pattern(gate))
     step('RBT-ANDROID framework ', FRAMEWORK)
-    step('RBT-ANDROID system ', SYSTEM)
-    renderer = step('RBT-ANDROID renderer ', RENDERER)[1]
-    require_swiftshader(renderer)
+    step('RBT-ANDROID system ', VIRGL_SYSTEM if virgl else SYSTEM)
+    if identity.start() < start:
+        raise RuntimeError(f'out of order: {identity[0]}')
+    start = identity.end()
+    if virgl:
+        draw = step('RBT-ANDROID virgl verified ', r'RBT-ANDROID virgl verified (.+)')[1]
     step('RBT-ANDROID isolated ', ISOLATION)
     resumed = step('RBT-ANDROID resumed ', RESUMED)
     uid = require_app('calculator', resumed)
-    return f'{resumed[4]} uid={uid} pid={resumed[3]}', renderer, start
+    app = f'{resumed[4]} uid={uid} pid={resumed[3]}'
+    if virgl:
+        require_virgl_draw(draw, resumed[3])
+        app += f'; {draw}'
+    return app, renderer, start
+
+
+def check_virgl_guest(log):
+    """Require the accelerated guest's own report from one live Calculator VM."""
+    if error := DENIED.search(log):
+        raise RuntimeError(f'forbidden log entry: {error[0]}')
+    launch = once(log, '[HOME] launch ', rf'\[HOME\] launch {re.escape(CALCULATOR[0])}')
+    guest = once(log, '[HV] guest start, RAM ', GUEST_START, launch.end())
+    stop = re.search(r'^\[(?:HOME\] (?:stopping|retired) |LINUX\] retired|PANIC\])', log, re.M)
+    end = min((match.start() for match in (stop, ENDED.search(log)) if match), default=len(log))
+    app, renderer, _ = check_guest(log, guest.end(), end, virgl=True)
+    if re.search(r'^\[PANIC\]', log, re.M):
+        raise RuntimeError('host panic in the recording')
+    return app, renderer
 
 
 def check_window(log, start, end):
@@ -187,7 +247,11 @@ def check(first, second):
 
 def main():
     if len(sys.argv) != 3:
-        raise ValueError('usage: check_waydroid_calculator.py FIRST_DIR SECOND_DIR')
+        raise ValueError('usage: check_waydroid_calculator.py FIRST_DIR SECOND_DIR | --guest-virgl SERIAL_LOG')
+    if sys.argv[1] == '--guest-virgl':
+        app, renderer = check_virgl_guest(read_log(sys.argv[2]))
+        print(f'Android guest only (host GPU and presentation not verified):\n  app: {app}\n  renderer: {renderer}')
+        return
     directories = sys.argv[1:]
     verdicts = check(*directories)
     print(f'PASS: two independent cold boots of {CALCULATOR[0]}, not a same-session reattachment '
