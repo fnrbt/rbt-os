@@ -79,9 +79,9 @@ class Fixture(unittest.TestCase):
                     bDeviceSubClass='00', bDeviceProtocol='00', speed='480', serial='CANARY-serial',
                     product='CANARY product', manufacturer='CANARY maker')
 
-    def interface(self, path, code, driver):
+    def interface(self, path, code, driver, alternate=0):
         self.device(path, 'usb', driver, bInterfaceClass=code[:2], bInterfaceSubClass=code[2:4],
-                    bInterfaceProtocol=code[4:], interface='CANARY interface')
+                    bInterfaceProtocol=code[4:], bAlternateSetting=f'{alternate:2d}', interface='CANARY interface')
 
     def input(self, parent, number, properties, axes):
         path = self.put(f'{parent}/input/input{number}', properties=properties, capabilities__abs=axes,
@@ -262,9 +262,24 @@ class InventoryTest(Fixture):
         self.assertEqual(list(usb), ['1-4', '1-5', '1-6', 'usb1'])
         self.assertEqual(usb['1-5'], {
             'id': '1234:0005', 'class': '00:00:00', 'mbps': '480', 'pci': '0000:00:14.0',
-            'interfaces': {'1-5:1.0': {'class': '0e:01:00', 'driver': 'uvcvideo'},
-                           '1-5:1.1': {'class': '0e:02:00', 'driver': 'uvcvideo'}}})
-        self.assertEqual(usb['usb1']['interfaces'], {'1-0:1.0': {'class': '09:00:00', 'driver': 'hub'}})
+            'interfaces': {'1-5:1.0': {'class': '0e:01:00', 'alternate': 0, 'driver': 'uvcvideo'},
+                           '1-5:1.1': {'class': '0e:02:00', 'alternate': 0, 'driver': 'uvcvideo'}}})
+        self.assertEqual(usb['usb1']['interfaces'], {
+            '1-0:1.0': {'class': '09:00:00', 'alternate': 0, 'driver': 'hub'}})
+
+    def test_composite_touch_and_storage_keep_their_active_settings(self):
+        # Linux may select UAS on the storage interface while touch stays on alternate zero.
+        storage = f'{TOUCH_USB}/1-4:1.2'
+        self.interface(storage, '080662', 'uas', alternate=1)
+        self.disk(f'{storage}/host4/target4:0:0/4:0:0:0/block/sdc')
+        data = self.baseline()
+        interfaces = data['usb']['1-4']['interfaces']
+        touch = data['inputs']['input10']
+        self.assertTrue(touch['direct_multitouch'])
+        self.assertEqual(interfaces[touch['usb_interface']],
+                         {'class': '03:00:00', 'alternate': 0, 'driver': 'usbhid'})
+        self.assertEqual(interfaces[data['disks']['sdc']['usb_interface']],
+                         {'class': '08:06:62', 'alternate': 1, 'driver': 'uas'})
 
     def test_display(self):
         data = self.baseline()
@@ -391,7 +406,9 @@ class UnknownTest(Fixture):
         self.machine()
         data = self.baseline(deny=(
             f'{GPU}/vendor', f'{PANEL}/modes', f'{TOUCH_HID}/input/input10/properties', 'proc/cpuinfo',
-            'sys/devices/virtual/dmi/id/product_sku'))
+            'sys/devices/virtual/dmi/id/product_sku', f'{TOUCH_USB}/1-4:1.0/bAlternateSetting'))
+        self.assertEqual(data['usb']['1-4']['interfaces']['1-4:1.0'],
+                         {'class': '03:00:00', 'alternate': None, 'driver': 'usbhid'})
         self.assertEqual((data['pci']['0000:00:02.0']['id'], data['pci']['0000:00:02.0']['class']), (None, '030000'))
         panel = data['connectors']['card0-DP-1']
         self.assertEqual((panel['status'], panel['modes']), ('connected', None))
@@ -452,6 +469,7 @@ class UnknownTest(Fixture):
         self.put('sys/firmware/efi', fw_platform_size='CANARY')
         self.put(GPU, vendor='0xCANARY', revision='')
         self.put(TOUCH_USB, idVendor='CANARY', speed='CANARY')
+        self.put(f'{TOUCH_USB}/1-4:1.0', bAlternateSetting=256)
         self.put(PANEL, status='CANARY', modes='CANARY\n1920x1080\nCANARY2')
         self.put(f'{TOUCH_HID}/input/input10', properties='CANARY', capabilities__abs='')
         (self.root / HDA / 'hdaudioC0D0/vendor_id').write_bytes(b'\xff\xfe')
@@ -471,6 +489,7 @@ class UnknownTest(Fixture):
         self.assertEqual((gpu['id'], gpu['revision'], gpu['driver']), (None, None, 'i915'))
         self.assertEqual(data['pci']['0000:00:1f.6']['driver'], 'unrecognized')
         self.assertEqual((data['usb']['1-4']['id'], data['usb']['1-4']['mbps']), (None, None))
+        self.assertIsNone(data['usb']['1-4']['interfaces']['1-4:1.0']['alternate'])
         panel = data['connectors']['card0-DP-1']
         self.assertEqual((panel['status'], panel['modes']), (None, ['unrecognized', '1920x1080']))
         self.assertIsNone(data['inputs']['input10']['direct_multitouch'])

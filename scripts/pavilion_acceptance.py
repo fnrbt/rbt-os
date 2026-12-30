@@ -25,6 +25,9 @@ listed name, says whether RBT supports the device.
 
 PCI class 01xxxx is storage, 0200xx Ethernet, 0280xx other network (often Wi-Fi),
 03xxxx display and 04xxxx audio. USB interface class 0e is video, e0 wireless.
+USB keys use port:configuration.interface. The class and alternate setting are
+the ones active in Linux. For example, UAS (08:06:62) on alternate 1 does not
+tell us whether alternate 0 offers bulk-only storage (08:06:50) for RBT.
 Connector type does not identify the built-in panel. Connector modes are advertised
 resolutions, not the active Linux mode or the GOP mode. CPU flags, DMAR and IOMMU
 groups show what this Linux boot exposed, not how firmware is configured.
@@ -65,7 +68,7 @@ CASES = {
     'speakers': 'Built-in speakers, nothing plugged in. Left-only then right-only tone comes from the correct side; 5 minutes of playback at moderate volume without dropouts, on 3 boots.',
     'microphone': 'Consent of everyone nearby, nobody speaking, external inputs unplugged. Capture 30 s of a test tone on the built-in microphone in memory, replay and discard it: correct pitch and speed, no dropouts. Muted capture is silent. Repeat 3 times.',
     'webcam': 'Consent of everyone nearby, nobody in view, any shutter or pop-up open. Point the built-in camera at a test chart and view it live for 5 minutes without recording: correctly oriented and colored. 5 stop/start cycles succeed.',
-    'usb': 'Try each external port with a mouse and, where rated, a SuperSpeed device; record port and negotiated speed. 10 replug cycles per port enumerate within 5 s without stale devices or loss of built-in USB devices.',
+    'usb': 'Try each external port with a mouse and, where rated, a SuperSpeed device; record port and negotiated speed. 10 replug cycles per port enumerate within 5 s without stale devices or loss of built-in USB devices. For composite HID/storage, compare each configuration, interface and alternate setting; verify independent input and storage discovery without media access. A changed configuration or storage interface must not retain the previous media generation.',
     'acpi': 'Compare table signatures with Linux and log parse errors. One power-button event is delivered once; 5 software power-offs remove power and 5 software reboots return to firmware.',
     'smp': 'Compare the online logical CPU count with Linux. A pinned checksum workload runs on every CPU for 10 minutes with correct results and no stalls, on 3 boots.',
     'vmx-ept': 'Separate from VT-d; no media writes or device passthrough. Record VMX and EPT capability MSRs and the firmware lock state from the candidate. Start and stop a minimal memory-only EPT-backed guest 10 times on every CPU, with the expected exit and an intentional guest EPT violation caught. CPU flags alone are not a pass.',
@@ -284,9 +287,14 @@ def usb_devices(data):
         'class': data.hexes(path, ('bDeviceClass', 'bDeviceSubClass', 'bDeviceProtocol'), 2),
         'mbps': data.choice(f'{path}/speed', ('1.5', '12', '480', '5000', '10000', '20000')),
         'pci': data.ancestor(path, PCI), 'interfaces': {}})
-    interfaces = data.table(directory, USB_INTERFACE, lambda path: {
-        'class': data.hexes(path, ('bInterfaceClass', 'bInterfaceSubClass', 'bInterfaceProtocol'), 2),
-        'driver': data.driver(path)})
+
+    def interface(path):
+        alternate = data.number(f'{path}/bAlternateSetting')
+        return {'class': data.hexes(path, ('bInterfaceClass', 'bInterfaceSubClass', 'bInterfaceProtocol'), 2),
+                'alternate': alternate if alternate is not None and alternate <= 255 else None,
+                'driver': data.driver(path)}
+
+    interfaces = data.table(directory, USB_INTERFACE, interface)
     if devices is None or interfaces is None:
         return None
     for name, row in interfaces.items():
