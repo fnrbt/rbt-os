@@ -254,14 +254,15 @@ let testAlphaTest () =
     // all values are dyadic, so the expected colors are exact.
     let fogged tag func reference shader = alphaTested func reference (Array.append (tokens [ tag ]) shader)
     let fog = Vector3(1f, 0.25f, 0.5f)
-    let bind (c31: Vector4) (fog: Vector3) =
-        let constants = Array.create 132 0.125f
+    let bindTable (c33: float32[]) (c31: Vector4) (fog: Vector3) =
+        let constants = Array.append (Array.create 132 0.125f) c33
         c31.CopyTo(constants, 124)
         [| fog.X; fog.Y; fog.Z; 99f |].CopyTo(constants, 128) // Byte offset 512; w is unused.
         let bindings = Bindings()
         bindings[struct (0, 153)] <-
-            Storage { Bytes = constants |> Array.collect (fun (x: float32) -> BitConverter.GetBytes x); Start = 0; Size = 528 }
+            Storage { Bytes = constants |> Array.collect (fun (x: float32) -> BitConverter.GetBytes x); Start = 0; Size = 4 * constants.Length }
         bindings
+    let bind = bindTable [||] // Only table fog needs c33.
     let runTargets bindings shader (color: Vector4) (specular: Vector4) (vertexFog: Vector4) =
         let lane = Lane shader
         for d in shader.Kernel.Inputs do // Lane has no slots past the highest declared input.
@@ -269,7 +270,7 @@ let testAlphaTest () =
                 match d.Index with
                 | 8 -> color
                 | 9 -> specular
-                | 10 -> vertexFog
+                | 10 | 11 -> vertexFog // FOG0 or FOGDEPTH; no shader reads both.
                 | other -> failwithf "fog: unexpected input slot %d" other
         run shader bindings Unchecked.defaultof<Slice> [| lane |]
         lane.Helper, List.ofArray lane.Outputs
@@ -294,6 +295,86 @@ let testAlphaTest () =
                     equal (name + " discarded") (not passes) discarded
                     let factor = if mode = "FOG0" then 0f else factor // Constant fog hides the shader's color.
                     if passes then equal name (blend (Vector3(0.25f, 0.5f, 0.75f)) factor alpha) output
+
+    // Table fog: z is FOGDEPTH.x and c33 = (start, end, density, unused). Only the
+    // exponentials are inexact.
+    let table = bindTable [| 1f; 5f; 0.5f; 99f |] (Vector4(0.125f)) fog
+    let near tolerance (a: Vector4) (b: Vector4) =
+        a.W = b.W && [ a.X - b.X; a.Y - b.Y; a.Z - b.Z ] |> List.forall (fun d -> abs d <= tolerance)
+    for mode, tag, tolerance, factors in
+        [ "FOG3", 0x33474F46u, 0f, [ 0f, 1f; 2f, 0.75f; 4f, 0.25f; 9f, 0f ]
+          "FOG4", 0x34474F46u, 1e-5f, [ -2f, 1f; 0f, 1f; 2f, MathF.Exp(-1f); 4f, MathF.Exp(-2f) ]
+          "FOG5", 0x35474F46u, 1e-5f, [ -2f, MathF.Exp(-1f); 0f, 1f; 2f, MathF.Exp(-1f); 4f, MathF.Exp(-4f) ] ] do
+        for func, name, below, _, above, _ in functions do
+            let name = mode + " " + name
+            let kernel = fogged tag func 128u passColor2 |> load name
+            equal (name + " inputs") [ 8; 11 ] (kernel.Inputs |> List.map (fun input -> input.Index) |> List.sort)
+            let shader = Shader.compile kernel
+            for z, factor in factors do
+                for alpha, passes in [ 0.25f, below; 1f, above ] do
+                    let color = Vector4(0.25f, 0.5f, 0.75f, alpha)
+                    let discarded, outputs = runTargets table shader color decoy (Vector4(z, 0.5f, 0.5f, 0.5f))
+                    let name = sprintf "%s z %g alpha %g" name z alpha
+                    equal (name + " discarded") (not passes) discarded
+                    let expected = if passes then blend (Vector3(0.25f, 0.5f, 0.75f)) factor alpha else Vector4.Zero
+                    if not (near tolerance expected outputs[0]) then equal name expected outputs[0]
+
+    // The canonical vertex prefix adds raw depth at location 11: oPos.z in vs_2_0,
+    // o11.x in vs_3_0, which here is v0.w. Position is still flipped once.
+    let vertex3 declaration body =
+        tokens ([ 0xFFFE0300u
+                  0x0200001Fu; 0x80000000u; 0x900F0000u    // dcl_position0 v0
+                  0x0200001Fu; 0x80000000u; 0xE00F0000u ]  // dcl_position0 o0
+                @ declaration
+                @ [ 0x02000001u; 0xE00F0000u; 0x90E40000u ] // mov o0, v0
+                @ body
+                @ [ 0x0000FFFFu ])
+    let dclFog = [ 0x0200001Fu; 0x8000000Bu; 0xE001000Bu ]   // dcl_fog0 o11.x
+    let writeFog = [ 0x02000001u; 0xE001000Bu; 0x90FF0000u ] // mov o11.x, v0.w
+    let fogVertex3 = vertex3 dclFog writeFog
+    let fogVertex = fogged 0x33474F46u 8u 0u
+    for name, source, depth in [ "vs_2_0 fog depth", d3d9Vertex, (fun (p: Vector4) -> p.Z)
+                                 "vs_3_0 fog depth", fogVertex3, (fun (p: Vector4) -> p.W) ] do
+        let kernel = fogVertex source |> load name
+        equal (name + " stage") true (kernel.Stage = Stage.Vertex)
+        equal (name + " outputs") [ 11 ] (kernel.Outputs |> List.map (fun output -> output.Index))
+        let shader = Shader.compile kernel
+        for p in [ Vector4(1f, 2f, 3f, 4f); Vector4(0f, -5f, -6f, 7f) ] do
+            let lane = Lane shader
+            lane.Inputs[0] <- p
+            run shader (Bindings()) Unchecked.defaultof<Slice> [| lane |]
+            equal (name + " position") (Vector4(p.X, -p.Y, p.Z, p.W)) lane.Position
+            equal name (depth p) lane.Outputs[11].X
+    // The same prefix before ps_2_0 is still pixel fog.
+    equal "FOG3 ALWAYS 0 pixel" true ((fogVertex passColor2 |> load "FOG3 ALWAYS 0 pixel").Stage = Stage.Fragment)
+
+    let tableRejects =
+        [ for source, shader in [ "vs_2_0", d3d9Vertex; "vs_3_0", fogVertex3 ] do
+              let valid = fogVertex shader
+              yield source + " without a fog tag", alphaTested 8u 0u shader
+              for tag in [ 0x30474F46u; 0x31474F46u; 0x32474F46u; 0x34474F46u; 0x35474F46u; 0x36474F46u ] do
+                  yield sprintf "%s with tag %08x" source tag, fogged tag 8u 0u shader
+              for func, reference in [ 0u, 0u; 5u, 128u; 7u, 0u; 8u, 1u; 9u, 0u ] do
+                  yield sprintf "FOG3 %s, alpha %d %d" source func reference, fogged 0x33474F46u func reference shader
+              for length in 4 .. valid.Length - 1 do
+                  yield sprintf "FOG3 %s, cut to %d" source length, Array.take length valid
+              yield "FOG3 nested prefix, " + source, fogVertex valid
+              yield "FOG3 repeated tag, " + source, fogVertex (Array.skip 12 valid)
+              yield "alpha test around FOG3, " + source, alphaTested 8u 0u valid
+          yield "vs_3_0 fog depth without a prefix", fogVertex3
+          yield "FOG3 vs_3_0, no fog output", fogVertex (vertex3 [] [])
+          yield "FOG3 vs_3_0, undeclared fog output", fogVertex (vertex3 [] writeFog)
+          yield "FOG3 vs_3_0, unwritten fog output", fogVertex (vertex3 dclFog [])
+          for tag in [ 0x33474F46u; 0x34474F46u; 0x35474F46u ] do
+              let reject what func reference shader = sprintf "table fog %08x, %s" tag what, fogged tag func reference shader
+              yield reject "function 0" 0u 128u passColor2
+              yield reject "function 9" 9u 128u passColor2
+              yield reject "reference 256" 8u 256u passColor2
+              yield reject "ps_3_0" 5u 128u passColor3
+              yield reject "ps_3_0, ALWAYS 0" 8u 0u passColor3
+              yield reject "nested prefix" 5u 128u (fogged tag 5u 128u passColor2)
+              yield reject "repeated tag" 5u 128u (Array.append (tokens [ tag ]) passColor2)
+              yield reject "missing end token" 5u 128u (Array.take (passColor2.Length - 4) passColor2) ]
 
     // The shader already reads both COLOR1 and the constant buffer: v1 + c0.
     let specularPlusConstant =
@@ -387,7 +468,7 @@ let testAlphaTest () =
                         "RGIR", alphaTested 5u 128u plain
                         "no color 0", alphaTested 5u 128u colorOne
                         "ALWAYS without color 0", alphaTested 8u 0u colorOne
-                        "unknown fog tag", fogged 0x33474F46u 5u 128u passColor2
+                        "unknown fog tag", fogged 0x36474F46u 5u 128u passColor2
                         "bare fog tag", Array.skip 12 validFog
                         "cut inside the fog tag", Array.take 14 validFog
                         "fog without shader", Array.take 16 validFog
@@ -402,7 +483,7 @@ let testAlphaTest () =
                         "fog, reference 256", fogged 0x31474F46u 8u 256u passColor2
                         "fog, no color 0", fogged 0x30474F46u 8u 0u (writes [ 1u ])
                         "fog, sparse outputs", fogged 0x30474F46u 8u 0u (writes [ 0u; 2u ])
-                        "fog, three outputs", fogged 0x30474F46u 8u 0u (writes [ 0u; 1u; 2u ]) ] do
+                        "fog, three outputs", fogged 0x30474F46u 8u 0u (writes [ 0u; 1u; 2u ]) ] @ tableRejects do
         match decodeRaw blob with
         | Error _ -> ()
         | Ok _ -> failwithf "malformed RD9A shader was accepted (%s)" name

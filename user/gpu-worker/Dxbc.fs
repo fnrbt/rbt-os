@@ -51,21 +51,30 @@ let private isD3D9 (bytes: byte[]) : bool =
 /// "RD9A" as a little-endian uint32. The private prefix is this magic, ALPHAFUNC
 /// (D3DCMPFUNC, 1..8) and ALPHAREF (0..255), followed by either:
 ///   - raw ps_2_0/ps_3_0 tokens at byte 12, or
-///   - one fog selector ("FOG0".."FOG2") at byte 12, then raw ps_2_0 tokens at byte 16.
-/// Fog without an alpha test uses ALPHAFUNC ALWAYS (8). A selector is never valid
-/// outside this prefix. The fog color defaults to c32.rgb, which the producer and
-/// the reader manage; the worker binds no constants for it.
+///   - one fog selector ("FOG0".."FOG5") at byte 12, then raw ps_2_0 tokens at byte 16, or
+///   - "FOG3" at byte 12, then raw vs_2_0/vs_3_0 tokens at byte 16. This vertex form
+///     requires exactly ALPHAFUNC ALWAYS (8) and ALPHAREF 0, and has no alpha test.
+/// FOG3, FOG4 and FOG5 select linear, exp and exp2 pixel fog. Fog without an alpha
+/// test uses ALPHAFUNC ALWAYS (8). A selector is never valid outside this prefix.
+/// The fog color defaults to c32.rgb, which the producer and the reader manage; the
+/// worker binds no constants for it.
 [<Literal>]
 let private AlphaTestMagic = 0x41394452u
 
 [<Literal>]
 let private AlphaTestBytes = 12
 
+[<Literal>]
+let private LinearFogSelector = 0x33474F46u // "FOG3"
+
 let private fogSource (selector: uint32) : Gpu.D3D9Reader.PixelFog option =
     match selector with
     | 0x30474F46u -> Some Gpu.D3D9Reader.PixelFog.Zero // "FOG0"
     | 0x31474F46u -> Some Gpu.D3D9Reader.PixelFog.SpecularAlpha // "FOG1"
     | 0x32474F46u -> Some Gpu.D3D9Reader.PixelFog.VertexFog // "FOG2"
+    | LinearFogSelector -> Some Gpu.D3D9Reader.PixelFog.Linear
+    | 0x34474F46u -> Some Gpu.D3D9Reader.PixelFog.Exp // "FOG4"
+    | 0x35474F46u -> Some Gpu.D3D9Reader.PixelFog.Exp2 // "FOG5"
     | _ -> None
 
 let private hasAlphaTest (bytes: byte[]) : bool =
@@ -106,8 +115,23 @@ let private testAlpha (func: uint32) (reference: uint32) (kernel: Kernel) : Kern
             yield instr ]
     { kernel with Body = { Instrs = body }; NextId = id + 4 }
 
-let private decodeAlphaTest (bytes: byte[]) : Result<Kernel, string> =
+/// Whether the prefix is the canonical vertex form: ALWAYS, reference 0, "FOG3",
+/// then a vs_2_0 or vs_3_0 version token.
+let private isFogVertex (bytes: byte[]) : bool =
+    bytes.Length >= AlphaTestBytes + 8
+    && word bytes 4 = 8u
+    && word bytes 8 = 0u
+    && word bytes AlphaTestBytes = LinearFogSelector
+    && match word bytes (AlphaTestBytes + 4) with
+       | 0xFFFE0200u
+       | 0xFFFE0300u -> true
+       | _ -> false
+
+let private decodePrefixed (bytes: byte[]) : Result<Kernel, string> =
     if bytes.Length < AlphaTestBytes + 4 then Error "RD9A: truncated alpha test prefix"
+    elif isFogVertex bytes then
+        let offset = AlphaTestBytes + 4
+        Gpu.D3D9Reader.decodeFogVertex (Array.sub bytes offset (bytes.Length - offset))
     else
         let func = word bytes 4
         let reference = word bytes 8
@@ -140,13 +164,12 @@ let private decodeAlphaTest (bytes: byte[]) : Result<Kernel, string> =
 /// test and fog prefix, for the worker's devices. Other pixel and compute shaders are
 /// returned exactly as the reader produced them.
 let decode (bytes: byte[]) : Result<Kernel, string> =
-    if hasAlphaTest bytes then decodeAlphaTest bytes
-    else
-        let decoded =
-            if isD3D9 bytes then Gpu.D3D9Reader.decodeBytes bytes
-            else Gpu.DxbcReader.decodeBytes bytes
-        match decoded with
-        | Ok kernel when kernel.Stage = Stage.Vertex ->
-            let flipped = flipPosition kernel
-            Validate.kernel flipped |> Result.map (fun () -> flipped)
-        | result -> result
+    let decoded =
+        if hasAlphaTest bytes then decodePrefixed bytes
+        elif isD3D9 bytes then Gpu.D3D9Reader.decodeBytes bytes
+        else Gpu.DxbcReader.decodeBytes bytes
+    match decoded with
+    | Ok kernel when kernel.Stage = Stage.Vertex ->
+        let flipped = flipPosition kernel
+        Validate.kernel flipped |> Result.map (fun () -> flipped)
+    | result -> result

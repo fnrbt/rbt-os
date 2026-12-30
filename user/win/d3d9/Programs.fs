@@ -1454,7 +1454,7 @@ let fetchChannel (kind: int64) (src: int64) (i: int64) : int64 =
     if kind <= 3L then read32 (src + i * 4L)
     elif kind = 4L then
         // D3DCOLOR is ARGB; the shader sees RGBA.
-        channel (read32 src) (if i = 3L then 24 else int (16L - i * 8L))
+        vertexChannel (read32 src) (if i = 3L then 24 else int (16L - i * 8L))
     elif kind = 5L then toSingle (float (int64 (ptrRead8 (src + i))))
     elif kind = 8L then toSingle (float (int64 (ptrRead8 (src + i))) / 255.0)
     elif kind = 13L || kind = 14L then
