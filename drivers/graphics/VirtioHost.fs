@@ -2897,6 +2897,51 @@ let vgpuDoSetMode w h bpp =
 
 // Bind virtio-GPU backend (gpu_disp.fs dispatches on vgpuBound)
 let mutable vgpuBound = 0
+
+// One-shot completion of the one permanent binding, for the single strict
+// startup coordinator. Negotiated features are visible before the bind ends.
+// The waiter is a scalar identity; both are written only under rtLock.
+let mutable private vgpuBindFinished = false
+let mutable private vgpuBindWaiter : ProcIdentity = 0L<procidentity>
+
+/// True only if the bind finished before the deadline and VirGL is ready.
+/// Fails closed on a timeout, a failed bind or a second concurrent waiter.
+let internal vgpuAwaitVirglBound (deadline: Deadline) : bool =
+    let me = currentProcIdentity ()
+    let lk = kptrOf (rtProcAreaGet ())
+    rtLock lk
+    let finished = vgpuBindFinished
+    let registered = not finished && me <> 0L<procidentity> && vgpuBindWaiter = 0L<procidentity>
+    if registered then vgpuBindWaiter <- me
+    rtUnlock lk
+    let completed =
+        if finished then true
+        elif not registered then false
+        else
+            try
+                Proc.waitUntil (fun () -> vgpuBindFinished) deadline
+            finally
+                rtLock lk
+                if vgpuBindWaiter = me then vgpuBindWaiter <- 0L<procidentity>
+                rtUnlock lk
+    // A wake can be scheduled late: check the deadline again.
+    completed && vgpuBindFinished && not (deadlinePassed deadline) && vgpuBound = 1 && vgpuIsVirglReady ()
+
+let private vgpuPublishBind () =
+    // rtSpawn's PID reservation lock: no PID reuse across serial check + wake.
+    let lk = kptrOf (rtProcAreaGet ())
+    rtLock lk
+    cpuMfence ()
+    vgpuBindFinished <- true
+    // Pairs with the waiter's fence between publishing its sleep and rechecking.
+    cpuMfence ()
+    let waiter = vgpuBindWaiter
+    let pid = int (procIdentityPid waiter)
+    let serial = int (int64 waiter >>> 32)
+    // The waiter clears its own registration. Never wake a reused pid.
+    if pid > 0 && serial > 0 && ipcSerialOfPid pid = serial then rtSignalWaiter pid
+    rtUnlock lk
+
 let virtioGpuBind () =
     match rtActorOpen 4 with
     | None -> putS "[GPU-V] provider unavailable\n"
@@ -2914,6 +2959,7 @@ let virtioGpuBind () =
             vgpuContext <- 0L
             rtActorClose instance
             putS "[GPU-V] Init failed\n"
+    vgpuPublishBind ()
 
 
 // Plain framebuffer backend (std VGA / bochs-display, i.e. the BGA PCI id).

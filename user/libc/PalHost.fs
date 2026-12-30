@@ -78,6 +78,12 @@ let private sysFutexWaitIo = 0x103BL
 let private sysRingLink = 0x10B0L
 [<Literal>]
 let private ringOpPark = 1L
+[<Literal>]
+let private ringOpDisconnect = 3L
+[<Literal>]
+let private ringOpReceive = 5L
+[<Literal>]
+let private errRingClosed = -32L
 // Fixed guest address of the RingLink view (RBT_RING_WORKER_BASE).
 [<Literal>]
 let private ringGuestVa = 0x803e000000L
@@ -967,6 +973,8 @@ let private provisionRuntimePackage (rpk: byte[]) : Result<RuntimePkgInfo, strin
 type private OwnedRing = {
     RingEnd: RingLink.End
     mutable RingOpen: bool
+    // Its SDK guest disconnected the link while it was still up.
+    mutable RingLeft: bool
 }
 
 let private closeOwnedRing (ring: OwnedRing) : unit =
@@ -1038,7 +1046,8 @@ let rec private releasePalRpcBuffers (v: CapRpc.Value) : unit =
     | _ -> ()
 
 // A project's exit status is application output, not a probe assertion.
-type private GuestMode = SyscallProbe | RuntimeGuest | ProjectGuest
+// The SDK modes are for the two guests of a ring pair only; Virgl admits no other backend.
+type private GuestMode = SyscallProbe | RuntimeGuest | ProjectGuest | SdkRenderGuest | SdkRenderVirglGuest
 
 let private runWithPkgCore
     (gate: Ring3Gate)
@@ -1064,9 +1073,10 @@ let private runWithPkgCore
                 | PeerRing (_, grantGpu) -> grantGpu
                 | HostRing grantGpu -> grantGpu
                 | NoRing -> true
+            let isSdkPeer = mode = SdkRenderGuest || mode = SdkRenderVirglGuest
             // Packages/1 and Vfs/1, by name and by fixed handle. Ring peers keep them
-            // even without Gpu/1.
-            let storesGranted = not isVirglWorker
+            // even without Gpu/1, except those of an SDK pair.
+            let storesGranted = not isVirglWorker && not isSdkPeer
             let runtimeMode = mode <> SyscallProbe
             let isWorker = vfsChannel.IsSome || chanRingBytes > 0 || surfaceCfg.IsSome
             let surfW, surfH, surfStride, surfBytes, surfPages =
@@ -1080,6 +1090,8 @@ let private runWithPkgCore
             | Error msg ->
                 if not isWorker then fail msg
                 Error msg
+            | Ok _ when isSdkPeer && (not isRingPeer || rpkBytesOpt.IsSome || vfsChannel.IsSome || surfaceCfg.IsSome || netEpOpt.IsSome || blkCapOpt.IsSome) ->
+                Error "SDK guest outside its ring pair"
             | Ok (struct (entryVa, elfSegs, elfReadOnly)) ->
                 putS "[PAL-PROBE] parsed ELF entry=0x"
                 putxL entryVa
@@ -1187,6 +1199,7 @@ let private runWithPkgCore
                             putS "[PAL-PROBE] Packages/1 runtime RPK1 ready (assets="
                             putd info.Paths.Length
                             putS " pkgCap=1 vfsCap=3)\n"
+                        | None when isSdkPeer -> () // the stores are never granted
                         | None ->
                             putS "[PAL-PROBE] Packages/1 + VfsScope RAM store ready (pal-test: hello.txt, config.txt, vfsCap=3, vfsChildCap=4, vfsGcCap=5)\n"
                         let soRwTotalPages = if runtimeMode then soSlotCount * soSlotRwPages else 0
@@ -1272,7 +1285,8 @@ let private runWithPkgCore
                                     if not isWorker then failCode "initial heap pool NoAccess failed" (mapUserProcessErr e)
                                     Error "initial heap pool NoAccess failed"
                                 | None ->
-                                    match spawnThread sb entryVa mainStackTop pkgCapHandle with
+                                    // An SDK guest has no package handle to start with.
+                                    match spawnThread sb entryVa mainStackTop (if isSdkPeer then 0L else pkgCapHandle) with
                                     | Error e ->
                                         revokeDomain root
                                         if not isWorker then failCode "main spawnThread failed" (mapUserProcessErr e)
@@ -1492,6 +1506,8 @@ let private runWithPkgCore
                                         let mutable guestExited = false
                                         let mutable exitCode = -1L
                                         let mutable lastSyscall = 0L
+                                        // An SDK client's first received sidecar is still to be logged.
+                                        let mutable sdkReceivePending = isSdkPeer && not gpuGranted
                                         let mutable faultInfo : (int * int64 * int64) option = None
                                         let mutable faultRip = 0L
                                         let mutable killedInfo = false
@@ -1759,6 +1775,10 @@ let private runWithPkgCore
                                         // gpuPendingSlot is that scope's slot, or -1 when none is pending.
                                         let mutable gpuLastTicket = 0
                                         let mutable gpuPendingSlot = -1
+                                        // Set below for an SDK worker only. Strict: caps fails rather than report
+                                        // not ready. Pending: the first scoped submission is still to be logged.
+                                        let mutable gpuSdkStrict = false
+                                        let mutable gpuSdkSubmitPending = false
                                         // All scopes share one worker's limits, with separate accounts for
                                         // textures and geometry leases. Run after the scope's own plan, which has
                                         // already rejected repeated keys. A submission naming any lease must also
@@ -1884,16 +1904,18 @@ let private runWithPkgCore
                                         let gpuCapsMethodFor (maxResources: int) =
                                                 CapRpc.methodOf 2 "caps" CapRpc.emptyKind CapRpc.recordKind (fun _ ->
                                                     let ready = vgpuIsVirglReady ()
-                                                    CapRpc.Record [|
-                                                        ("ready", CapRpc.Word (if ready then 1L else 0L))
-                                                        ("max_resources", CapRpc.Word (int64 maxResources))
-                                                        ("max_submit_bytes", CapRpc.Word (int64 RENDER_MAX_SUBMIT_BYTES))
-                                                        ("width", CapRpc.Word (int64 gpuFbWidth))
-                                                        ("height", CapRpc.Word (int64 gpuFbHeight))
-                                                        ("hw_backend", CapRpc.Word (int64 hwBackendKind))
-                                                        // These flags advertise raw BO, batch and present methods.
-                                                        ("hw_caps", CapRpc.Word (if gpuRenderOnly then 0L else int64 hwCapFlags))
-                                                    |])
+                                                    if gpuSdkStrict && not ready then CapRpc.Error CapRpc.denied
+                                                    else
+                                                        CapRpc.Record [|
+                                                            ("ready", CapRpc.Word (if ready then 1L else 0L))
+                                                            ("max_resources", CapRpc.Word (int64 maxResources))
+                                                            ("max_submit_bytes", CapRpc.Word (int64 RENDER_MAX_SUBMIT_BYTES))
+                                                            ("width", CapRpc.Word (int64 gpuFbWidth))
+                                                            ("height", CapRpc.Word (int64 gpuFbHeight))
+                                                            ("hw_backend", CapRpc.Word (int64 hwBackendKind))
+                                                            // These flags advertise raw BO, batch and present methods.
+                                                            ("hw_caps", CapRpc.Word (if gpuRenderOnly then 0L else int64 hwCapFlags))
+                                                        |])
                                         // Every object but those of open_session.
                                         let gpuCapsMethod = gpuCapsMethodFor RENDER_MAX_USER3D_RESOURCES
                                         // The object called selects the scope; no argument names one. A dropped
@@ -2001,6 +2023,11 @@ let private runWithPkgCore
                                                                                 | None -> finalRc <- RENDER_ERR_BAD_ARG
                                                                             if uploadBuf <> 0 then bufRelease uploadBuf
                                                                             if rbBuf <> 0 then bufRelease rbBuf
+                                                                            if gpuSdkSubmitPending && finalRc = RENDER_OK && scopeSlot > 0 && not imageExport then
+                                                                                gpuSdkSubmitPending <- false
+                                                                                putS "[SDK-RENDER] worker submit3d ok scope="
+                                                                                putd scopeSlot
+                                                                                nl ()
                                                                             CapRpc.Word (int64 finalRc)
                                                                 | _ -> CapRpc.Word (int64 RENDER_ERR_BAD_ARG)
                                                         | _ -> CapRpc.Error CapRpc.badType
@@ -2220,6 +2247,11 @@ let private runWithPkgCore
                                                 Some (CapRpc.service "Gpu/1" [| gpuCapsMethod; gpuSubmitMethod; gpuReleaseTextureMethod; gpuOpenSessionMethod |])
                                             elif gpuRenderOnly then Some (CapRpc.service "Gpu/1" [| gpuCapsMethod; gpuSubmitMethod |])
                                             else Some gpuDisplaySvc
+
+                                        // Before any guest step, and only for the worker of an SDK pair.
+                                        if isSdkPeer && gpuGranted then
+                                            gpuSdkStrict <- (mode = SdkRenderVirglGuest)
+                                            gpuSdkSubmitPending <- true
 
                                         let palEnvSvc =
                                             CapRpc.service "PalEnv/1" [|
@@ -3659,7 +3691,18 @@ let private runWithPkgCore
                                                         let parkResult =
                                                             if rdi <> ringOpPark || rsi < 1L || rsi > 3L then 0L
                                                             else tryRingPark g rsi
-                                                        if rdi <> ringOpPark then RingLink.call g rdi rsi rdx
+                                                        if rdi <> ringOpPark then
+                                                            if isSdkPeer && rdi = ringOpDisconnect then
+                                                                match ringMode with
+                                                                | PeerRing (ring, _) when int64 (RingLink.ready g 3) <> errRingClosed -> ring.RingLeft <- true
+                                                                | _ -> ()
+                                                            let ringResult = RingLink.call g rdi rsi rdx
+                                                            if sdkReceivePending && rdi = ringOpReceive && ringResult > 0L then
+                                                                sdkReceivePending <- false
+                                                                putS "[SDK-RENDER] client sidecar received bytes="
+                                                                putd (int ringResult)
+                                                                nl ()
+                                                            ringResult
                                                         elif rsi < 1L || rsi > 3L then errInval
                                                         elif parkResult <> 0L then parkResult
                                                         elif not th.InSignalFrame && (th.PendingSignals &&& ~~~th.SignalMask &&& supportedSignalMask) <> 0L then
@@ -4135,8 +4178,8 @@ let openRingWorker (gate: Ring3Gate) (elfBytes: byte[]) (ringBytes: int) : Resul
 let openVirglWorker (gate: Ring3Gate) (elfBytes: byte[]) (ringBytes: int) : Result<ChanWorkerSession, string> =
     openChanWorkerWith gate elfBytes ringBytes (HostRing false)
 
-let private openRingPeer gate elfBytes (ring: OwnedRing) (grantGpu: bool) : Result<RingPeer, string> =
-    match runWithPkgCore gate elfBytes None RuntimeGuest None OsChan.DefaultRingBytes None None None None None None (PeerRing (ring, grantGpu)) with
+let private openRingPeer (mode: GuestMode) gate elfBytes (ring: OwnedRing) (grantGpu: bool) : Result<RingPeer, string> =
+    match runWithPkgCore gate elfBytes None mode None OsChan.DefaultRingBytes None None None None None None (PeerRing (ring, grantGpu)) with
     | Ok (Some (RingPeerWorker peer)) -> Ok peer
     | Ok _ -> Error "ring peer did not return session"
     | Error msg -> Error msg
@@ -4182,37 +4225,68 @@ let private pumpRingPair (worker: RingPeer) (client: RingPeer) : Result<int64, s
     | Some r -> r
     | None -> Error "ring pair stopped"
 
+// An SDK peer for pumpRingPair. A strict one fails if VirGL is not ready on either
+// side of a slice, and any fails on an exit that exitExpected refuses.
+let private guardSdkPeer (strict: bool) (exitExpected: int64 -> bool) (peer: RingPeer) : RingPeer =
+    let stepGuarded (stepLimit: int) : Result<PeerState, string> =
+        if strict && not (vgpuIsVirglReady ()) then Error "VirGL lost"
+        else
+            match peer.StepPeer stepLimit with
+            | Error msg -> Error msg
+            | Ok _ when strict && not (vgpuIsVirglReady ()) -> Error "VirGL lost"
+            | Ok (PeerExited code) when not (exitExpected code) ->
+                Error ("exited before the client, code=" + string code)
+            | Ok state -> Ok state
+    { StepPeer = stepGuarded; ClosePeer = peer.ClosePeer }
+
+// runRingPair for a RuntimeGuest pair or either SDK mode.
+let private runRingPairAs (mode: GuestMode) (gate: Ring3Gate) (workerElf: byte[]) (clientElf: byte[]) : Result<int64, string> =
+    let strict = mode = SdkRenderVirglGuest
+    let sdk = strict || mode = SdkRenderGuest
+    if strict && not (vgpuAwaitVirglBound (deadlineInMs 5000L<ms>)) then Error "VirGL not ready"
+    else
+        match RingLink.create () with
+        | None -> Error "ring link unavailable"
+        | Some (workerEnd, clientEnd) ->
+            let workerRing = { RingEnd = workerEnd; RingOpen = true; RingLeft = false }
+            let clientRing = { RingEnd = clientEnd; RingOpen = true; RingLeft = false }
+            let result =
+                // Accepted only while neither end is bound.
+                if not (RingLink.setLane workerEnd 1) then Error "ring lane rejected"
+                else
+                    match openRingPeer mode gate workerElf workerRing true with
+                    | Error msg -> Error ("worker: " + msg)
+                    | Ok worker ->
+                        let outcome =
+                            // No Gpu/1: the client reaches the GPU only through its ring.
+                            match openRingPeer mode gate clientElf clientRing false with
+                            | Error msg -> Error ("client: " + msg)
+                            | Ok client ->
+                                let finished =
+                                    if sdk then
+                                        putS "[SDK-RENDER] bound lane=1 profile="
+                                        putS (if strict then "virgl" else "generic")
+                                        nl ()
+                                        // A worker may finish early only after the client hung up.
+                                        let workerDone (code: int64) = code = 0L && clientRing.RingLeft
+                                        pumpRingPair (guardSdkPeer strict workerDone worker)
+                                                     (guardSdkPeer strict (fun _ -> true) client)
+                                    else pumpRingPair worker client
+                                client.ClosePeer ()
+                                finished
+                        worker.ClosePeer ()
+                        outcome
+            // Still open only if a session failed before it bound its end.
+            closeOwnedRing workerRing
+            closeOwnedRing clientRing
+            result
+
 /// Run a worker and a client in separate roots, joined by one direct ring that
 /// the worker sees as dedicated to lane 1. Returns the client's exit code, which
 /// may be nonzero; a fault in either guest, a deadlock or running past
 /// ringPairLimitMs is an Error. Blocks until then. Both guests are gone on return.
 let runRingPair (gate: Ring3Gate) (workerElf: byte[]) (clientElf: byte[]) : Result<int64, string> =
-    match RingLink.create () with
-    | None -> Error "ring link unavailable"
-    | Some (workerEnd, clientEnd) ->
-        let workerRing = { RingEnd = workerEnd; RingOpen = true }
-        let clientRing = { RingEnd = clientEnd; RingOpen = true }
-        let result =
-            // Accepted only while neither end is bound.
-            if not (RingLink.setLane workerEnd 1) then Error "ring lane rejected"
-            else
-                match openRingPeer gate workerElf workerRing true with
-                | Error msg -> Error ("worker: " + msg)
-                | Ok worker ->
-                    let outcome =
-                        // No Gpu/1: the client reaches the GPU only through its ring.
-                        match openRingPeer gate clientElf clientRing false with
-                        | Error msg -> Error ("client: " + msg)
-                        | Ok client ->
-                            let finished = pumpRingPair worker client
-                            client.ClosePeer ()
-                            finished
-                    worker.ClosePeer ()
-                    outcome
-        // Still open only if a session failed before it bound its end.
-        closeOwnedRing workerRing
-        closeOwnedRing clientRing
-        result
+    runRingPairAs RuntimeGuest gate workerElf clientElf
 
 let openPackagedVfsWorker (gate: Ring3Gate) (elfBytes: byte[]) (pkg: byte[] option) (reqPath: string) (respPath: string) : Result<VfsWorkerSession, string> =
     match runWithPkgCore gate elfBytes pkg RuntimeGuest (Some (reqPath, respPath)) 0 None None None None None None NoRing with
@@ -4286,11 +4360,17 @@ let runWithNetAndBlk (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes
     let guestMode = readFwStringTrimmed "opt/fsc/pal-guest-mode" 63
     let runtimeMode = guestMode = "runtime"
     // ring-pair: pal-guest is the client ELF, pal-pkg the worker ELF.
-    let ringPairMode = guestMode = "ring-pair"
+    // The sdk-render modes are the same pair without stores; -virgl also requires VirGL.
+    let pairMode =
+        if guestMode = "sdk-render" then SdkRenderGuest
+        elif guestMode = "sdk-render-virgl" then SdkRenderVirglGuest
+        else RuntimeGuest
+    let sdkRenderMode = pairMode <> RuntimeGuest
+    let ringPairMode = sdkRenderMode || guestMode = "ring-pair"
     let maxRingElfBytes = 67108864 // 64 MiB, the kernel's pal-guest load cap
     let failGuest (msg: string) : unit =
         if ringPairMode then
-            putS "[RING-PAIR] error="
+            putS (if sdkRenderMode then "[SDK-RENDER] error=" else "[RING-PAIR] error=")
             putS msg
             nl ()
         else fail msg
@@ -4329,9 +4409,9 @@ let runWithNetAndBlk (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes
             match rpkBytesOpt with
             | None -> failGuest "missing, truncated or oversized opt/fsc/pal-pkg worker ELF"
             | Some workerBytes ->
-                match runRingPair gate workerBytes clientBytes with
+                match runRingPairAs pairMode gate workerBytes clientBytes with
                 | Ok code ->
-                    putS "[RING-PAIR] exit="
+                    putS (if sdkRenderMode then "[SDK-RENDER] exit=" else "[RING-PAIR] exit=")
                     putd (int code)
                     nl ()
                 | Error msg -> failGuest msg

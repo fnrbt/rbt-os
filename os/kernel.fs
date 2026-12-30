@@ -1486,8 +1486,9 @@ let private runPalProbe (useNet: bool) (useBlk: bool) =
         elif ppSize = -1<bytes> then fwBootObject "opt/fsc/pal-pkg" (24576 * 4096)
         else noFrozenBuf
     let palPkgSize = if palPkg <> noFrozenBuf then bufFrozenLength palPkg * 1<bytes> else 0<bytes>
-    let doneRing = ringCreate 1
-    let palWorker (gate, elf, size, pkg, pkgSize, netOpt, useBlk, ring) =
+    // The scheduled pal-probe owns its cleanup. Boot must not wait for it:
+    // dispatch has not started yet.
+    let palWorker (gate, elf, size, pkg, pkgSize, netOpt, useBlk) =
         if elf <> noFrozenBuf then bufFrozenTake elf |> ignore
         if pkg <> noFrozenBuf then bufFrozenTake pkg |> ignore
         let blkCapOpt, blkCleanup =
@@ -1500,7 +1501,6 @@ let private runPalProbe (useNet: bool) (useBlk: bool) =
             else (None, fun () -> ())
         PalProbe.runWithNetAndBlk gate elf size pkg pkgSize netOpt blkCapOpt
         blkCleanup ()
-        ringTryWriteWake ring 1 |> ignore
     let palAbort child =
         if palElf <> noFrozenBuf then bufFrozenReclaim palElf child
         if palPkg <> noFrozenBuf then bufFrozenReclaim palPkg child
@@ -1518,13 +1518,11 @@ let private runPalProbe (useNet: bool) (useBlk: bool) =
                             let moved = netMoveEndpoint network.palNet child false
                             if netEndpointValid moved then Some moved else None
                         else None
-                    Some (userBoot.Gate, palElf, palSize, palPkg, palPkgSize, netOpt, useBlk, doneRing))
+                    Some (userBoot.Gate, palElf, palSize, palPkg, palPkgSize, netOpt, useBlk))
             palWorker palAbort
     if palElf <> noFrozenBuf then bufFrozenRelease palElf
     if palPkg <> noFrozenBuf then bufFrozenRelease palPkg
-    if int64 palPid <> 0L then
-        sync (Recv doneRing) |> ignore
-    else
+    if int64 palPid = 0L then
         putS "[PAL-PROBE] FAIL: failed to spawn pal-probe process\n"
 if palProbe && not palDeferred && not dualGpuDemo then runPalProbe false false
 if vmProbe then BootExt.vmProbe userBoot.Gate
