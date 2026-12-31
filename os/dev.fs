@@ -267,7 +267,7 @@ let private noteMsi (b: Bdf) vector apicId kind =
 
 /// Route entry -> vector on the CPU whose LAPIC id is apicId, and unmask it.
 let msixSetVector (b: Bdf) (entry: int) (vector: int<vector>) (apicId: int) =
-    lyrMsixRoute (lyrMsixEntry b entry) (sx32 (0xFEE00000L ||| (int64 (apicId &&& 255) <<< 12))) (int vector &&& 255)
+    lyrMsixRoute (lyrMsixEntry b entry) (sx32 (ArchIrq.msiAddress apicId)) (ArchIrq.msiData (int vector))
     noteMsi b (int vector) apicId 2
 
 [<Measure>] type vtdir
@@ -475,10 +475,10 @@ let msiProgram (b: Bdf) (vector: int<vector>) (apicId: int) : bool =
     else
         let ctl = pciRd16 b ((c + 2) * 1<regoff>)
         let is64 = ctl &&& 0x80 <> 0
-        pciWr32 b ((c + 4) * 1<regoff>) (sx32 (4276092928L ||| (int64 (apicId &&& 255) <<< 12)))
+        pciWr32 b ((c + 4) * 1<regoff>) (sx32 (ArchIrq.msiAddress apicId))
         if is64 then pciWr32 b ((c + 8) * 1<regoff>) 0
         let dataOff = if is64 then c + 12 else c + 8
-        pciWr16 b (dataOff * 1<regoff>) (int vector &&& 255)
+        pciWr16 b (dataOff * 1<regoff>) (ArchIrq.msiData (int vector))
         pciWr16 b ((c + 2) * 1<regoff>) ((ctl &&& ~~~0x70) ||| 1)   // one message + MSI enable
         noteMsi b (int vector) apicId 1
         true

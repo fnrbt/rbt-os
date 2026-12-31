@@ -226,9 +226,9 @@ let rtNativeHeapBenchWorker () =
     data.[127] <- 0x54321
     rootSet slot data
     let before = gcCollections ()
-    let t0 = Raw.rdtsc ()
+    let t0 = ArchHw.rdCounter ()
     gcCollect ()
-    let ticks = Raw.rdtsc () - t0
+    let ticks = ArchHw.rdCounter () - t0
     let afterExplicit = gcCollections ()
     let kept = rootGet slot
     let valid = kept.[0] = 0x12345 && kept.[127] = 0x54321

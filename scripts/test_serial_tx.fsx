@@ -1,7 +1,7 @@
 // dotnet fsi --define:ADDR64 --define:RBT scripts/test_serial_tx.fsx
 #load "../os/rbt_prelude.fs" "vheap_host.fs"
 boot ()
-#load "../os/rc_attrs.fs" "../os/units.fs" "../os/raw.fs" "../os/addr.fs" "../os/time.fs" "../os/hw.fs"
+#load "../os/rc_attrs.fs" "../os/units.fs" "../os/raw.fs" "../os/addr.fs" "../os/arch/x64/hw.fs" "../os/arch/x64/pci.fs" "../os/time.fs" "../os/hw.fs"
 #load "../os/mem.fs" "../os/stubs.fs" "../os/rt_str.fs" "../os/base.fs"
 
 let check reason ok = if not ok then failwith reason

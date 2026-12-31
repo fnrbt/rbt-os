@@ -131,13 +131,16 @@ let clockPteLoan : int64 = 0x200L
 let clockRoNxFlags : int64 = (1L <<< 63) ||| 0x200L ||| 5L
 let clockRoNxOwnedFlags : int64 = (1L <<< 63) ||| 5L
 
-/// Verify that a leaf PTE enforces strict Read-Only + User + Present + NX
-/// (Present=1, Write=0, User=1, NX=1).
+/// Verify that a leaf PTE enforces strict Read-Only + User + Present + NX.
 let isStrictReadOnlyUserNxPte (pte: int64) : bool =
+#if HOST_TEST
     (pte &&& 1L <> 0L) &&
     (pte &&& 2L = 0L) &&
     (pte &&& 4L <> 0L) &&
     (pte &&& clockPteNx <> 0L)
+#else
+    ArchMmu.isStrictRoUserNxPte pte
+#endif
 
 /// Compute fixed-point `(tsc_mult, tsc_shift)` such that
 ///   delta_ns = (delta_tsc * tsc_mult) >> tsc_shift
@@ -329,13 +332,13 @@ let framePaddr () : PAddr = if clockFrame = kptrNull then paddrOf 0L else paddrO
 /// Used by delegated roots (`EngineApp`) without allocating per-app tables.
 let sharedClockPdeEntry () : int64 =
     if sharedClockPt = kptrNull then 0L
-    else (int64 (paddrOfKva sharedClockPt) &&& 0x000FFFFFFFFFF000L) ||| clockPteLoan ||| 5L
+    else ArchMmu.sharedRoPde (paddrOfKva sharedClockPt)
 
 let private writeSnapshotLocked (nowTsc: int64) (irqCount: int64) : unit =
     if clockFrame <> kptrNull then
         let ver = kRd32 clockFrame (offVersion * 1<bytes>)
         kWr32 clockFrame (offVersion * 1<bytes>) (ver + 1)
-        mfence ()
+        ArchHw.dmb ()
         let rawNs = scaleTscDeltaNs (nowTsc - clockTsc0) clockMult clockShift
         let monoNs = if rawNs > clockLastMonoNs then rawNs else clockLastMonoNs
         clockLastMonoNs <- monoNs
@@ -359,12 +362,12 @@ let private writeSnapshotLocked (nowTsc: int64) (irqCount: int64) : unit =
         kWr64 clockFrame (offKusdInterrupt100ns * 1<bytes>) (monoNs / 100L)
         kWr64 clockFrame (offKusdSystem100ns * 1<bytes>) (ntEpochOffset100ns + wallNs / 100L)
         kWr64 clockFrame (offKusdTickCountQuad * 1<bytes>) tickMs
-        mfence ()
+        ArchHw.dmb ()
         kWr32 clockFrame (offVersion * 1<bytes>) (ver + 2)
         clockLastIrqTicks <- irqCount
         clockLastRefreshTsc <- nowTsc
 
-/// Initialize the global RO kernel clock page right after TSC calibration.
+/// Initialize the global RO kernel clock page right after counter calibration.
 let init (tscFreqHz: int64) (tsc0: int64) : unit =
     if tscFreqHz > 0L then
         if clockFrame = kptrNull then
@@ -376,7 +379,7 @@ let init (tscFreqHz: int64) (tsc0: int64) : unit =
             let pt = pageAllocK ()
             if pt = kptrNull then kernelPanic "clock page table allocation failed"
             kZero pt pageBytes
-            let leaf = (int64 (paddrOfKva clockFrame) &&& 0x000FFFFFFFFFF000L) ||| clockRoNxFlags
+            let leaf = ArchMmu.roUserNxPte (paddrOfKva clockFrame) true
             kWr64 pt ((clockPagePtIndex * 8) * 1<bytes>) leaf
             sharedClockPt <- pt
         let struct (mult, shift) = calcMultShift tscFreqHz
@@ -386,12 +389,12 @@ let init (tscFreqHz: int64) (tsc0: int64) : unit =
         clockTsc0 <- tsc0
         clockLastMonoNs <- 0L
         clockInitialized <- true
-        writeSnapshotLocked (rdtsc ()) 0L
+        writeSnapshotLocked (ArchHw.rdCounter ()) 0L
 
 /// Record the RTC wall-clock Unix epoch time (in nanoseconds) once read at boot.
 let setWallUnixNs (unixNs: int64) : unit =
     if unixNs > 0L && isReady () then
-        let nowTsc = rdtsc ()
+        let nowTsc = ArchHw.rdCounter ()
         let elapsedNs = scaleTscDeltaNs (nowTsc - clockTsc0) clockMult clockShift
         clockWallOffsetNs <- unixNs - elapsedNs
         writeSnapshotLocked nowTsc (if clockLastIrqTicks < 0L then 0L else clockLastIrqTicks)
@@ -401,7 +404,7 @@ let setWallUnixNs (unixNs: int64) : unit =
 let refresh (irqCounter: KPtr) : unit =
     if isReady () then
         let irqCount = if irqCounter = kptrNull then clockLastIrqTicks + 1L else kRd64 irqCounter 0<bytes>
-        let nowTsc = rdtsc ()
+        let nowTsc = ArchHw.rdCounter ()
         let elapsedTsc = nowTsc - clockLastRefreshTsc
         let oneMsTsc = if lyrTimeTscPerUs > 0L then lyrTimeTscPerUs * 1000L else 1000000L
         if irqCount <> clockLastIrqTicks || elapsedTsc >= oneMsTsc then
@@ -424,7 +427,7 @@ let allocProcStatusPage (pid: int64) : KPtr =
 let notifyWin32Msg (statusPage: KPtr) : unit =
     if statusPage <> kptrNull then
         kWr32 statusPage (statusOffWin32Pending * 1<bytes>) 1
-        mfence ()
+        ArchHw.dmb ()
         let next = kRd32 statusPage (statusOffWin32MsgSeq * 1<bytes>) + 1
         kWr32 statusPage (statusOffWin32MsgSeq * 1<bytes>) next
 
@@ -439,7 +442,7 @@ let notifyWin32ThreadMsg (statusPage: KPtr) (tid: int) : unit =
 /// Mark the Win32 message queue empty after confirming no unread events remain.
 let clearWin32Pending (statusPage: KPtr) : unit =
     if statusPage <> kptrNull then
-        mfence ()
+        ArchHw.dmb ()
         kWr32 statusPage (statusOffWin32Pending * 1<bytes>) 0
 
 /// Free a per-process status page on process teardown.

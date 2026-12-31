@@ -1,9 +1,9 @@
 // The private user windows of PML4[1]: os/page.fs over the software MMU.
 //   dotnet fsi --define:ADDR64 --define:RBT scripts/test_sparse_window.fsx
 #load "../os/rbt_prelude.fs" "vheap_host.fs"
-#load "../os/rc_attrs.fs" "../os/units.fs" "../os/raw.fs" "../os/addr.fs" "../os/time.fs" "../os/hw.fs"
-#load "../os/mem.fs" "../os/stubs.fs" "../os/rt_str.fs" "../os/base.fs" "../os/cpuinfo.fs" "../os/rt_boot.fs"
-#load "../os/pci.fs" "../os/ioapic.fs" "../os/page.fs"
+#load "../os/rc_attrs.fs" "../os/units.fs" "../os/raw.fs" "../os/addr.fs" "../os/arch/x64/hw.fs" "../os/arch/x64/pci.fs" "../os/time.fs" "../os/hw.fs"
+#load "../os/mem.fs" "../os/stubs.fs" "../os/rt_str.fs" "../os/base.fs" "../os/cpuinfo.fs" "../os/rt_boot.fs" "../os/arch/x64/boot.fs"
+#load "../os/pci.fs" "../os/ioapic.fs" "../os/page_scalar.fs" "../os/page.fs" "../os/arch/x64/mmu.fs"
 
 let mutable checks = 0
 let equal name (expected: 'a) (actual: 'a) =

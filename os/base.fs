@@ -89,43 +89,20 @@ let mutable baseRaw = kptrNull
 let baseRawAt (off: int) : KPtr = if baseRaw = kptrNull then kptrNull else kAdd baseRaw (off * 1<bytes>)
 
 // ============================================================================
-// UART serial driver: the console UART is hw.fs uartConsole (a 16550); its
-// register offsets other than THR/LSR (hw.fs) are here.
+// Console serial driver (delegated to compile-time ArchHw HAL).
 // ============================================================================
-
-let uartIer = 1<regoff>
-let uartFcr = 2<regoff>
-let uartLcr = 3<regoff>
-let uartMcr = 4<regoff>
-let uartDll = 0<regoff>
-let uartDlm = 1<regoff>
 // Local APIC register window (xAPIC MMIO; the LAPIC ID is at +0x20).
 let lapicMmio : MmioBase = mmioOf 0xFEE00000L
 
-let uartInitOn (port: IoPort) =
-    // Disable interrupts
-    ioWr8 port uartIer 0x00
-    // Enable DLAB (set baud rate divisor)
-    ioWr8 port uartLcr 0x80
-    // Set divisor = 1 (115200 baud): low byte, high byte
-    ioWr8 port uartDll 0x01
-    ioWr8 port uartDlm 0x00
-    // 8 bits, no parity, one stop bit (8N1), disable DLAB
-    ioWr8 port uartLcr 0x03
-    // Enable FIFO, clear, 14-byte threshold
-    ioWr8 port uartFcr 0xC7
-    // Set RTS/DSR
-    ioWr8 port uartMcr 0x03
-
-let uartInit () = uartInitOn uartConsole
+let uartInit () = ArchHw.serialInit ()
 
 let serialWait () =
     let mutable spins = 1024
-    while spins > 0 && not (uartTxReady ()) do
+    while spins > 0 && not (ArchHw.serialTxReady ()) do
         spins <- spins - 1
 
 /// One byte on the console UART (after serialWait).
-let serialOut (c: int) = ioWr8 uartConsole uartThr c
+let serialOut (c: int) = ArchHw.putCh c
 
 // ---------------------------------------------------------------------------
 // Retain the byte stream for panic/console consumers. A separate fixed index
@@ -253,7 +230,7 @@ let mutable panicActive = 0
 let mutable kernelHeapFrozen = 0
 
 let kernelPanic (msg: string) =
-    cpuCli ()
+    ArchHw.irqDisable ()
     if panicHookCode <> kptrNull then
         if excClaimPanic () then
             let n = min 512 (int (strByteLen msg))
@@ -262,7 +239,7 @@ let kernelPanic (msg: string) =
                 kWr8 panicHookMsg (i * 1<bytes>) (strByteAt msg i)
                 i <- i + 1
             callCode2 (codeOf (int64 panicHookCode)) (int64 panicHookMsg) (int64 n) |> ignore
-        while true do cpuHlt ()
+        while true do ArchHw.cpuHalt ()
     // Native kernels and early boot have no screen hook. Bypass buffers and locks.
     let mutable i = 0
     let n = int (strByteLen msg)
@@ -273,7 +250,7 @@ let kernelPanic (msg: string) =
     serialWait ()
     serialOut 10
     while 1 = 1 do
-        cpuHlt ()
+        ArchHw.cpuHalt ()
 
 // Console lock owner tag: LAPIC ID + 1 (0 = free).
 let mutable putcSmp = 0
@@ -447,7 +424,7 @@ let serialFlushTerminal () =
                     remaining <- remaining - n
                     stalls <- 8192
                 else stalls <- stalls - 1
-            while stalls > 0 && ioRd8 uartConsole uartLsr &&& 0x40 = 0 do
+            while stalls > 0 && not (ArchHw.serialTxEmpty ()) do
                 stalls <- stalls - 1
             kWr64 q 72<bytes> 0L
 
@@ -688,6 +665,6 @@ let logAnomaly (pid: int) (kind: int) (label: string) (value: int64) =
 
 // Helper to avoid the printfn-no-args bug
 let ioWait () =
-    ioRd8 (ioPortOf 0x80) 0<regoff> |> ignore
+    ArchHw.ioDelay ()
 
 

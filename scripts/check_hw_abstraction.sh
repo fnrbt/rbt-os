@@ -9,7 +9,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 cd "${HW_ROOT:-$(dirname "$0")/..}"
 # Layer files (OS layer v1, docs/handoff/RC/layer/v1/README.txt) plus the page allocator.
-ALLOW='^os/(rc_attrs|units|raw|addr|addr_k|time|mem|hw|rt_str|rt_boot|rt|rt_heap|stubs|dma|dev|pci_compat|page)\.fs$'
+ALLOW='^os/(rc_attrs|units|raw|addr|addr_k|time|mem|hw|rt_str|rt_boot|rt|rt_heap|stubs|dma|dev|pci_compat|page|arch/(x64|arm64)/[a-z0-9_]+)\.fs$'
 PAT='\b(ptrRead(8|16|32|64)|ptrWrite(8|16|32|64)|objAddr|cpuRdtsc|structAt)\b'
 count() { grep -v '^\s*//' "$1" | grep -oE "$PAT" | wc -l; }
 sources=$(bash scripts/os_files.sh --sources) || exit 1

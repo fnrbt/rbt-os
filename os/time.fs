@@ -19,11 +19,12 @@ open Raw
 let mutable lyrTimeTscPerUs = 0L
 let mutable lyrTimeTsc0 = 0L
 
-/// Kernel boot only: the measured TSC rate (ticks per microsecond).
+/// Kernel boot only: the measured counter rate (ticks per microsecond).
 let timeSetTscPerUs (ticksPerUs: int64) =
     if ticksPerUs > 0L then
         lyrTimeTscPerUs <- ticksPerUs
-        if lyrTimeTsc0 = 0L then lyrTimeTsc0 <- rdtsc ()
+        ArchHw.setCounterFreqHz (ticksPerUs * 1000000L)
+        if lyrTimeTsc0 = 0L then lyrTimeTsc0 <- ArchHw.rdCounter ()
 
 let lyrTimePanicEmit (emit: int -> unit) =
     let msg = "\nPANIC [TIME] time read before timeSetTscPerUs\n"
@@ -33,16 +34,16 @@ let lyrTimePanicEmit (emit: int -> unit) =
         i <- i + 1
 
 let lyrTimePanic () =
-    lyrTimePanicEmit (fun c -> out8 1016 c)
-    cli ()
-    while true do hlt ()
+    lyrTimePanicEmit ArchHw.putCh
+    ArchHw.irqDisable ()
+    while true do ArchHw.cpuHalt ()
 
 let lyrTimeRate () =
     if lyrTimeTscPerUs <= 0L then lyrTimePanic ()
     lyrTimeTscPerUs
 
 /// Monotonic microseconds since the rate was set. Panics if called before timeSetTscPerUs.
-let nowUs () : int64<us> = ((rdtsc () - lyrTimeTsc0) / lyrTimeRate ()) * 1L<us>
+let nowUs () : int64<us> = ((ArchHw.rdCounter () - lyrTimeTsc0) / lyrTimeRate ()) * 1L<us>
 let nowMs () : int64<ms> = usToMsFloor (nowUs ())
 
 /// An absolute time in microseconds on the nowUs clock. A measured scalar avoids heap allocation in PID 0.
@@ -105,10 +106,10 @@ let kWrDeadline (p: KPtr) (off: int<bytes>) (d: Deadline) : unit = kWr64 p off (
 /// Busy-wait (pause loop) for sub-millisecond hardware settle times. Longer waits sleep via syncUs.
 let spinUs (d: int64<us>) =
     let dl = deadlineInUs d
-    while not (deadlinePassed dl) do pause ()
+    while not (deadlinePassed dl) do ArchHw.cpuPause ()
 
 /// Profiling only: the raw cycle counter and its conversion. Not for timeouts.
-let cycles () : int64<tsc> = rdtsc () * 1L<tsc>
+let cycles () : int64<tsc> = ArchHw.rdCounter () * 1L<tsc>
 let usToCycles (interval: int64<us>) : int64<tsc> = int64 interval * lyrTimeRate () * 1L<tsc>
 let cyclesToNs (c: int64<tsc>) : int64<ns> = (int64 c * 1000L / lyrTimeRate ()) * 1L<ns>
 

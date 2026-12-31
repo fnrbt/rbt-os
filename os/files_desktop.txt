@@ -7,6 +7,9 @@ os/units.fs
 os/raw.fs
 # Typed addresses and handles (track RC, R0-addr): first, used by every file
 os/addr.fs
+# Compile-time architecture HAL (x86_64): zero-overhead static dispatch
+os/arch/x64/hw.fs
+os/arch/x64/pci.fs
 os/time.fs
 os/hw.fs
 # Bulk memory, byte order, checksums (OS layer v1 mem.fs; track RB5): after addr.fs
@@ -19,15 +22,19 @@ os/base.fs
 os/cpuinfo.fs
 # Runtime layer, boot facts (RB7/RB8, layer v1): memory map + boot info, before pci/page
 os/rt_boot.fs
+os/arch/x64/boot.fs
 os/pci.fs
 os/ioapic.fs
 os/page_scalar.fs
 os/page.fs
+os/arch/x64/mmu.fs
 os/clock_page.fs
+os/arch/x64/irq.fs
 # OS layer v1 (track RC): BARs, MSI-X, DMA memory (needs the page tables)
 os/dev.fs
 # Runtime layer (layer v1): the only runtime-aware file
 os/rt.fs
+os/arch/x64/cpu.fs
 os/pci_enum.fs
 drivers/virtio/SplitRing.fs
 drivers/virtio/virtio.fs

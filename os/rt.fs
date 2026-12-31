@@ -157,14 +157,7 @@ let internal rtPanicStopPeers () : unit =
             if kRd8 a ((528 + cpu) * 1<bytes>) <> 0 then
                 let id = kRd8 a ((512 + cpu) * 1<bytes>)
                 if id <> self && id <> 255 then
-                    let mutable polls = 100000
-                    while polls > 0 && (Raw.rd32 0xFEE00300L &&& 0x1000) <> 0 do
-                        Raw.pause ()
-                        polls <- polls - 1
-                    if polls = 0 then usable <- false
-                    else
-                        Raw.wr32 0xFEE00310L (id <<< 24)
-                        Raw.wr32 0xFEE00300L 0x4400
+                    if not (ArchIrq.sendNmi id) then usable <- false
             cpu <- cpu + 1
 
 let perCpuBlock (cpu: int) : KPtr = kAdd (rtAreaGet ()) ((4096 + cpu * rtCpuBlockBytes) * 1<bytes>)

@@ -49,17 +49,17 @@ let private memFlushLines (start: KPtr) (finish: KPtr) =   // RC-HOT
     let mutable p = int64 start
     let e = int64 finish
     while p < e do
-        clflush p
-        p <- p + 64L
+        ArchHw.cacheClean (kptrOf p)
+        p <- p + int64 ArchHw.cacheLineBytes
 
 let private memFlushLinesOpt (start: KPtr) (finish: KPtr) =   // RC-HOT
     let mutable p = int64 start
     let e = int64 finish
     while p < e do
-        clflushopt p
-        p <- p + 64L
+        ArchHw.cacheCleanOpt (kptrOf p)
+        p <- p + int64 ArchHw.cacheLineBytes
 
-/// Write back and invalidate every 64-byte cache line of [k, k + len). No fence: flush all spans, then call
+/// Write back and invalidate every cache line of [k, k + len). No fence: flush all spans, then call
 /// kFlushFence once.
 let kFlushRange (k: KPtr) (len: int<bytes>) =
     let a = int64 k
@@ -67,8 +67,8 @@ let kFlushRange (k: KPtr) (len: int<bytes>) =
     let first = kptrOf ((a >>> 6) <<< 6)
     if memHasClflushopt () then memFlushLinesOpt first finish else memFlushLines first finish
 
-/// Orders the preceding kFlushRange flushes (clflushopt needs a fence; mfence also covers clflush).
-let kFlushFence () = mfence ()
+/// Orders the preceding kFlushRange flushes (clflushopt/dc cvac needs a barrier).
+let kFlushFence () = ArchHw.dmb ()
 
 // ---- sums and compares ----
 
