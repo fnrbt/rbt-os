@@ -286,7 +286,7 @@ let private transfer (job: Job) record (request: byte[]) (head: byte[]) chunk =
     else
         let headDeadline = deadlineInMs headLimit
         let deadline = deadlineInMs fetchLimit
-        let sock = WebNet.connect job.Ip job.Port
+        let sock = WebNet.connectExplicit job.Ip job.Port
         if sock <= 0 then noFrozenBuf
         else
             let body =

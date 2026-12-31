@@ -206,10 +206,10 @@ let isBlockedEgressIp (ip: int) =
     (a = 192 && b = 168) ||                       // 192.168.0.0/16 RFC1918
     a >= 224                                      // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
 
-let connect (ip: int) (port: int) =
+let private connectRaw (ip: int) (port: int) (enforceEgress: bool) =
     let slot = index 0
     if slot < 0 then -2
-    elif ip = 0 || port <= 0 || port > 65535 || isBlockedEgressIp ip then -5
+    elif ip = 0 || port <= 0 || port > 65535 || (enforceEgress && isBlockedEgressIp ip) then -5
     else
         // netsvc holds the request while DHCP is pending.
         let deadline = deadlineInMs 6000L<ms>
@@ -232,6 +232,12 @@ let connect (ip: int) (port: int) =
                 Some { Sock = result; Inbox = Array.zeroCreate netWebWindow; Head = 0; Count = 0
                        Offset = 0; Outstanding = 0; Eof = false; Error = 0; AwaitingRead = false }
         result
+
+let connect (ip: int) (port: int) = connectRaw ip port true
+
+/// Connect to an explicitly configured origin (e.g., signed OS package updates
+/// verified by dual Ed25519 signatures, which may live on a private LAN or VM host).
+let connectExplicit (ip: int) (port: int) = connectRaw ip port false
 
 let private valid (buf: byte[]) off len = off >= 0 && len >= 0 && off <= buf.Length - len
 
