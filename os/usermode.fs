@@ -452,6 +452,7 @@ let private ntSetDataAccess root page span writable =
                 kWr64 slot 0<bytes> (int64 (paddrOfKva data) ||| umNx ||| flags)
             install first a frame
             if first <> last then install last b tail
+            pcidFlushSpaceRange root page (int ((span + 4095L) / 4096L))
             0
 
 let private ntProtectImage root page span writable address length old =
@@ -459,7 +460,6 @@ let private ntProtectImage root page span writable address length old =
     let a = if kIsNull slot then 0L else kRd64 slot 0<bytes>
     let status = ntSetDataAccess root page span writable
     if status = 0 then
-        pcidFlushSpaceRange root page (int ((span + 4095L) / 4096L))
         kWr64 address 0<bytes> page
         kWr64 length 0<bytes> span
         kWr32 old 0<bytes> (if a &&& 2L <> 0L then 4 else 2)
@@ -3954,14 +3954,43 @@ type private EngineLaunch = NtResources.Launch<TcpGrant.Grant * byte[]>
 // The kinds say how a page may be mapped: 0 not at all, 1 constant, 2 code or 3
 // private data. A frame is null while its page is all zero, and once a private
 // page has gone to the child's own leaf.
+// Demand-paged read-only PE32+ image backed directly by contiguous sectors on
+// the G: (RBTGAME1) NVMe installation volume (eliminates the engine.pages cap).
+type private PeSectionMap =
+    { SecRva: int; SecRawOff: int; SecRawSize: int; SecVirtEnd: int }
+
+type private GameImageBacking =
+    { BaseLba: int64
+      FileSize: int64
+      Delta: int64
+      ImageBase: int64
+      OptOffset: int
+      HeaderBytes: int
+      Sections: PeSectionMap[]
+      RelocData: byte[]
+      // Byte offset into RelocData of the first IMAGE_BASE_RELOCATION block for
+      // page index `p` (or -1 if page `p` has no relocations).
+      RelocPageOffset: int[]
+      ScratchPage: KPtr }
+
 type private FileImage =
-    { FileUnit: int; FilePages: int; FileKinds: byte[]; FileFrames: KPtr[] }
+    { FileUnit: int
+      FilePages: int
+      FileKinds: byte[]
+      FileFrames: KPtr[]
+      GameBacking: GameImageBacking option }
 
 let private freeFrames (frames: KPtr[]) =
     for i = 0 to frames.Length - 1 do
         if frames.[i] <> kptrNull then
             pageFreeK frames.[i]
             frames.[i] <- kptrNull
+
+let private freeLoadedImage (loaded: FileImage) =
+    freeFrames loaded.FileFrames
+    match loaded.GameBacking with
+    | Some b when b.ScratchPage <> kptrNull -> pageFreeK b.ScratchPage
+    | _ -> ()
 
 // A subordinate process shares the issuer's executive, guard stacks, clock
 // and I/O aperture. Client data and the user VAD range are private. The
@@ -4045,7 +4074,7 @@ let private retireEngineSpace (space: EngineSpace) =
     NtSparse.retire space.Sparse
     let released = freed + releaseUserPages space.Tables 4
     // The root only borrowed these, so its account does not count them.
-    for loaded in space.Loaded do freeFrames loaded.FileFrames
+    for loaded in space.Loaded do freeLoadedImage loaded
     space.Loaded <- []
     released
 
@@ -4140,10 +4169,152 @@ let private engineCommit (image: LoadedImage) (space: EngineSpace) unit pages =
 let private loadedImage (space: EngineSpace) unit =
     List.tryFind (fun (loaded: FileImage) -> loaded.FileUnit = unit) space.Loaded
 
+// Read `length` bytes at `fileOffset` from the G: installation extent `(baseLba, fileSize)`
+// into `dst` (zero-filling any bytes past `fileSize`). Uses `scratch` (1 page) for unaligned edges.
+let private gameReadBytes (disk: DesktopEnvironment) (baseLba: int64) (fileSize: int64)
+                          (scratch: KPtr) (fileOffset: int64) (dst: KPtr) (length: int) : bool =
+    if length <= 0 then true
+    elif fileOffset < 0L || fileOffset >= fileSize then
+        kZero dst (length * 1<bytes>)
+        true
+    else
+        let avail = int (min (int64 length) (fileSize - fileOffset))
+        if avail < length then kZero (kAdd dst (avail * 1<bytes>)) ((length - avail) * 1<bytes>)
+        let mutable pos = 0
+        let mutable ok = true
+        while ok && pos < avail do
+            let cur = fileOffset + int64 pos
+            let sec = cur / 512L
+            let inSec = int (cur &&& 511L)
+            let rem = avail - pos
+            // Fast path: sector-aligned full-sector run directly into dst
+            if inSec = 0 && rem >= 512 then
+                let secs = min (rem / 512) 64
+                ok <- desktopInstallReadDirect disk (baseLba + sec) secs (kAdd dst (pos * 1<bytes>))
+                pos <- pos + secs * 512
+            else
+                let take = min rem (512 - inSec)
+                ok <- desktopInstallReadDirect disk (baseLba + sec) 1 scratch
+                if ok then kCopy (kAdd dst (pos * 1<bytes>)) (kAdd scratch (inSec * 1<bytes>)) (take * 1<bytes>)
+                pos <- pos + take
+        ok
+
+let private relocU16 (buf: byte[]) (at: int) =
+    int buf.[at] ||| (int buf.[at + 1] <<< 8)
+
+let private relocU32 (buf: byte[]) (at: int) =
+    int buf.[at] ||| (int buf.[at + 1] <<< 8) ||| (int buf.[at + 2] <<< 16) ||| (int buf.[at + 3] <<< 24)
+
+// Map one page of a demand-paged G: PE32+ image: read only this 4 KiB page from NVMe
+// and apply exact DIR64 relocations (including any straddling the page boundary).
+let private populateGamePage (disk: DesktopEnvironment) (b: GameImageBacking) (index: int) (frame: KPtr) : bool =
+    let pageRva = index * 4096
+    kZero frame 4096<bytes>
+    let mutable ok = true
+    if pageRva < b.HeaderBytes then
+        let take = min 4096 (b.HeaderBytes - pageRva)
+        ok <- gameReadBytes disk b.BaseLba b.FileSize b.ScratchPage (int64 pageRva) frame take
+        if ok && pageRva = 0 && b.OptOffset + 32 <= 4096 then
+            kWr64 frame ((b.OptOffset + 24) * 1<bytes>) b.ImageBase
+    else
+        let mutable found = -1
+        let mutable si = 0
+        while found < 0 && si < b.Sections.Length do
+            let s = b.Sections.[si]
+            if pageRva >= s.SecRva && pageRva < s.SecVirtEnd then found <- si
+            si <- si + 1
+        if found >= 0 then
+            let s = b.Sections.[found]
+            let inSec = pageRva - s.SecRva
+            if inSec < s.SecRawSize then
+                let take = min 4096 (s.SecRawSize - inSec)
+                ok <- gameReadBytes disk b.BaseLba b.FileSize b.ScratchPage (int64 s.SecRawOff + int64 inSec) frame take
+    // Helper: read an 8-byte raw value at `rva` across section/file (for straddling relocs only)
+    let readRaw64 (rva: int) : struct (bool * int64) =
+        let mutable sFound = -1
+        let mutable si = 0
+        while sFound < 0 && si < b.Sections.Length do
+            let s = b.Sections.[si]
+            if rva >= s.SecRva && rva < s.SecVirtEnd then sFound <- si
+            si <- si + 1
+        if sFound < 0 then
+            if rva < b.HeaderBytes then
+                let tmp = b.ScratchPage
+                // Use upper half of ScratchPage (+2048) as 8-byte staging while lower half does sector I/O
+                let dst8 = kAdd tmp 2048<bytes>
+                if gameReadBytes disk b.BaseLba b.FileSize tmp (int64 rva) dst8 8 then
+                    struct (true, kRd64 dst8 0<bytes>)
+                else struct (false, 0L)
+            else struct (true, 0L)
+        else
+            let s = b.Sections.[sFound]
+            let inSec = rva - s.SecRva
+            if inSec >= s.SecRawSize then struct (true, 0L)
+            else
+                let dst8 = kAdd b.ScratchPage 2048<bytes>
+                let take = min 8 (s.SecRawSize - inSec)
+                kZero dst8 8<bytes>
+                if gameReadBytes disk b.BaseLba b.FileSize b.ScratchPage (int64 s.SecRawOff + int64 inSec) dst8 take then
+                    struct (true, kRd64 dst8 0<bytes>)
+                else struct (false, 0L)
+    // Apply DIR64 relocations inside this page (and any straddling from page `index - 1`).
+    if ok && b.Delta <> 0L && b.RelocData.Length > 0 then
+        // 1. Check previous page for any DIR64 reloc at off in 4089..4095 straddling into this page
+        if index > 0 && b.RelocPageOffset.[index - 1] >= 0 then
+            let mutable pos = b.RelocPageOffset.[index - 1]
+            let prevRva = (index - 1) * 4096
+            while ok && pos + 8 <= b.RelocData.Length && relocU32 b.RelocData pos = prevRva do
+                let blen = relocU32 b.RelocData (pos + 4)
+                if blen < 8 || pos + blen > b.RelocData.Length then ok <- false
+                else
+                    let mutable e = pos + 8
+                    while ok && e + 2 <= pos + blen do
+                        let v = relocU16 b.RelocData e
+                        let ty = v >>> 12
+                        let off = v &&& 4095
+                        if ty = 10 && off > 4088 then
+                            let struct (rok, raw64) = readRaw64 (prevRva + off)
+                            if not rok then ok <- false
+                            else
+                                let relocated = raw64 + b.Delta
+                                let firstPart = 4096 - off
+                                for k = firstPart to 7 do
+                                    let bval = int ((relocated >>> (8 * k)) &&& 255L)
+                                    kWr8 frame ((k - firstPart) * 1<bytes>) bval
+                        e <- e + 2
+                    pos <- pos + blen
+        // 2. Apply this page's own relocations
+        if ok && b.RelocPageOffset.[index] >= 0 then
+            let mutable pos = b.RelocPageOffset.[index]
+            while ok && pos + 8 <= b.RelocData.Length && relocU32 b.RelocData pos = pageRva do
+                let blen = relocU32 b.RelocData (pos + 4)
+                if blen < 8 || pos + blen > b.RelocData.Length then ok <- false
+                else
+                    let mutable e = pos + 8
+                    while ok && e + 2 <= pos + blen do
+                        let v = relocU16 b.RelocData e
+                        let ty = v >>> 12
+                        let off = v &&& 4095
+                        if ty = 10 then
+                            if off <= 4088 then
+                                kWr64 frame (off * 1<bytes>) (kRd64 frame (off * 1<bytes>) + b.Delta)
+                            else
+                                let struct (rok, raw64) = readRaw64 (pageRva + off)
+                                if not rok then ok <- false
+                                else
+                                    let relocated = raw64 + b.Delta
+                                    let firstPart = 4096 - off
+                                    for k = 0 to firstPart - 1 do
+                                        let bval = int ((relocated >>> (8 * k)) &&& 255L)
+                                        kWr8 frame ((off + k) * 1<bytes>) bval
+                        e <- e + 2
+                    pos <- pos + blen
+    ok
+
 // Map one page of an image from the file volume. Code is never writable and data
 // never executable. Constants and code stay the image's own frames; a private
 // page belongs to the child's root from here on, like any other private leaf.
-let private loadedPage (space: EngineSpace) (loaded: FileImage) page err =
+let private loadedPage (disk: DesktopEnvironment) (space: EngineSpace) (loaded: FileImage) page err =
     let index = page - loaded.FileUnit * 16
     let kind = int loaded.FileKinds.[index]
     let slot = umLeafSlot space.Tables (umUserWindowBase + int64 page * 4096L<userva>)
@@ -4151,16 +4322,29 @@ let private loadedPage (space: EngineSpace) (loaded: FileImage) page err =
     // A resident page that denied the access must not be replaced.
     elif slot <> kptrNull && kRd64 slot 0<bytes> &&& 1L <> 0L then false
     else
-        if loaded.FileFrames.[index] = kptrNull then loaded.FileFrames.[index] <- umTryNewPage ()
-        let frame = loaded.FileFrames.[index]
+        let mutable ok = true
+        if loaded.FileFrames.[index] = kptrNull then
+            let fresh = umTryNewPage ()
+            if fresh = kptrNull then ok <- false
+            else
+                match loaded.GameBacking with
+                | Some b ->
+                    if populateGamePage disk b index fresh then
+                        loaded.FileFrames.[index] <- fresh
+                    else
+                        pageFreeK fresh
+                        ok <- false
+                | None ->
+                    loaded.FileFrames.[index] <- fresh
+        let frame = if ok then loaded.FileFrames.[index] else kptrNull
         let flags = if kind = 2 then 5L ||| umLoan elif kind = 3 then umNx ||| 7L else umNx ||| 5L ||| umLoan
         let mapped =
-            frame <> kptrNull &&
+            ok && frame <> kptrNull &&
             umTryMapUserPage space.Tables (umUserWindowBase + int64 page * 4096L<userva>) (paddrOfKva frame) flags
         if mapped && kind = 3 then loaded.FileFrames.[index] <- kptrNull
         mapped
 
-let private engineImage (image: LoadedImage) (space: EngineSpace) word =
+let private engineImage (disk: DesktopEnvironment) (image: LoadedImage) (space: EngineSpace) word =
     let op = word >>> 24
     let ranges = space.Images
     let va page = umUserWindowBase + int64 page * 4096L<userva>
@@ -4170,6 +4354,8 @@ let private engineImage (image: LoadedImage) (space: EngineSpace) word =
         let unit = word &&& 0xffffff
         if unit >= ranges.Length || ranges.[unit] = 0 then false
         else
+            let startVa = int64 (va (unit * 16))
+            let pageCount = ranges.[unit] - unit * 16
             for page = unit * 16 to ranges.[unit] - 1 do
                 let slot = umLeafSlot space.Tables (va page)
                 if slot <> kptrNull then
@@ -4177,12 +4363,13 @@ let private engineImage (image: LoadedImage) (space: EngineSpace) word =
                     kWr64 slot 0<bytes> 0L
                     if entry &&& (umLoan ||| 5L) = 5L then
                         pageFreeK (kvaOfPaddr (paddrOf (entry &&& umPageAddressMask)))
+            pcidFlushSpaceRange space.Tables startVa pageCount
             ranges.[unit] <- 0
             // No leaf borrows these frames any more.
             match loadedImage space unit with
             | Some loaded ->
                 space.Loaded <- List.filter (fun (other: FileImage) -> other.FileUnit <> unit) space.Loaded
-                freeFrames loaded.FileFrames
+                freeLoadedImage loaded
             | None -> ()
             if space.Executable = unit then space.Executable <- -unit
             true
@@ -4204,7 +4391,7 @@ let private engineImage (image: LoadedImage) (space: EngineSpace) word =
             let index = if ranges.[unit] > page && Option.isNone loaded then enginePage image page else -1
             if Option.isSome loaded then
                 announce ()
-                loadedPage space (Option.get loaded) page err
+                loadedPage disk space (Option.get loaded) page err
             elif index < 0 then false
             else
                 announce ()
@@ -4237,8 +4424,8 @@ let private engineImage (image: LoadedImage) (space: EngineSpace) word =
 // the image in new frames, already relocated. Its address is chosen here too.
 
 // Most bytes of a file, and most pages of all such images in one engine.
-let private fileImageBytes = 0x4000000L
-let private fileImagePages = 32768
+let private fileImageBytes = 0x20000000L
+let private fileImagePages = 131072
 
 type private FileStage =
     { StageToken: int; StageHandle: int64; StageSize: int; StageFrames: KPtr[]; mutable StageNext: int }
@@ -4500,11 +4687,148 @@ let private commitFile (packaged: bool[]) (space: EngineSpace) (stage: FileStage
             if ok then
                 setFrame64 frames (opt + 24) start
                 space.Images.[unit] <- unit * 16 + pages
-                space.Loaded <- { FileUnit = unit; FilePages = pages; FileKinds = kinds; FileFrames = frames } :: space.Loaded
+                space.Loaded <- { FileUnit = unit; FilePages = pages; FileKinds = kinds; FileFrames = frames; GameBacking = None } :: space.Loaded
                 unit
             else
                 freeFrames frames
                 0
+
+// Commit a demand-paged PE32+ image directly from the read-only G: (RBTGAME1)
+// NVMe installation volume. Reads only the 4 KiB PE header and the .reloc directory
+// up front; all code/data/rodata pages are faulted in lazily on demand with strict W^X.
+let private commitGameImage (disk: DesktopEnvironment) (packaged: bool[]) (space: EngineSpace)
+                            (baseLba: int64) (fileSize: int64) : int =
+    let cap = desktopInstallCapacity disk
+    let fileSectors = (fileSize + 511L) / 512L
+    if fileSize < 512L || fileSize > 0x28000000L || baseLba < 0L || baseLba + fileSectors > cap then 0
+    else
+        let hdr = umTryNewPage ()
+        let scratch = umTryNewPage ()
+        if hdr = kptrNull || scratch = kptrNull then
+            if hdr <> kptrNull then pageFreeK hdr
+            if scratch <> kptrNull then pageFreeK scratch
+            0
+        else
+            let hdrOk = gameReadBytes disk baseLba fileSize scratch 0L hdr (int (min 4096L fileSize))
+            let pe = if hdrOk && kRd16 hdr 0<bytes> = 0x5a4d then kRd32 hdr 60<bytes> else 0
+            let opt = pe + 24
+            if not hdrOk || pe < 64 || pe &&& 3 <> 0 || pe > 4096 - 264 || kRd32 hdr (pe * 1<bytes>) <> 0x4550 then
+                pageFreeK hdr
+                pageFreeK scratch
+                0
+            else
+                let sections = kRd16 hdr ((pe + 6) * 1<bytes>)
+                let flags = kRd16 hdr ((pe + 22) * 1<bytes>)
+                let table = opt + kRd16 hdr ((pe + 20) * 1<bytes>)
+                let tableEnd = table + sections * 40
+                let alignment = kRd32 hdr ((opt + 32) * 1<bytes>)
+                let extent = kRd32 hdr ((opt + 56) * 1<bytes>)
+                let headers = kRd32 hdr ((opt + 60) * 1<bytes>)
+                let numDirs = kRd32 hdr ((opt + 108) * 1<bytes>)
+                let relocRva = if numDirs > 5 then kRd32 hdr ((opt + 152) * 1<bytes>) else 0
+                let relocSize = if numDirs > 5 then kRd32 hdr ((opt + 156) * 1<bytes>) else 0
+                let prefBase = kRd64 hdr ((opt + 24) * 1<bytes>)
+                let valid =
+                    kRd16 hdr ((pe + 4) * 1<bytes>) = 0x8664 && kRd16 hdr (opt * 1<bytes>) = 0x20b &&
+                    sections >= 1 && sections <= 96 && flags &&& 3 = 2 &&
+                    table >= opt + 240 && tableEnd <= 4096 &&
+                    alignment >= 4096 && alignment <= 65536 && alignment &&& (alignment - 1) = 0 &&
+                    extent > 0 && int64 extent <= 0x28000000L &&
+                    headers >= tableEnd && int64 headers <= fileSize && headers <= extent
+                let pages = if valid then (extent + 4095) / 4096 else 0
+                let unit = if valid then vacantUnits packaged space pages else 0
+                if unit = 0 then
+                    pageFreeK hdr
+                    pageFreeK scratch
+                    0
+                else
+                    let kinds = Array.create pages 0uy
+                    let headerPages = (headers + 4095) / 4096
+                    for p = 0 to headerPages - 1 do kinds.[p] <- 1uy
+                    let secList = ResizeArray<PeSectionMap>(sections)
+                    let mutable free = headerPages
+                    let mutable ok = true
+                    let mutable relocFileOff = -1L
+                    let mutable si = 0
+                    while ok && si < sections do
+                        let at = table + si * 40
+                        let virtualSize = kRd32 hdr ((at + 8) * 1<bytes>)
+                        let rva = kRd32 hdr ((at + 12) * 1<bytes>)
+                        let raw = kRd32 hdr ((at + 16) * 1<bytes>)
+                        let from = kRd32 hdr ((at + 20) * 1<bytes>)
+                        let rights = kRd32 hdr ((at + 36) * 1<bytes>)
+                        let code = rights &&& 0x20000000 <> 0
+                        let writes = rights < 0
+                        let length = if virtualSize <> 0 then virtualSize else raw
+                        let inside = length > 0 && rva > 0 && rva &&& (alignment - 1) = 0 && length <= pages * 4096 && rva <= pages * 4096 - length
+                        if not inside || rva / 4096 < free || raw < 0 || from < 0 ||
+                           (code && writes) || (writes && rights &&& 0x10000000 <> 0) then ok <- false
+                        else
+                            let count = (length + 4095) / 4096
+                            let k = if code then 2uy elif writes then 3uy else 1uy
+                            for p = rva / 4096 to rva / 4096 + count - 1 do kinds.[p] <- k
+                            free <- rva / 4096 + count
+                            let rawClamped = min raw (count * 4096)
+                            if rawClamped > 0 && (int64 from + int64 rawClamped > fileSize) then ok <- false
+                            secList.Add({ SecRva = rva; SecRawOff = from; SecRawSize = rawClamped; SecVirtEnd = rva + count * 4096 })
+                            if relocSize > 0 && relocRva >= rva && relocRva + relocSize <= rva + raw then
+                                relocFileOff <- int64 from + int64 (relocRva - rva)
+                        si <- si + 1
+                    // Load and index .reloc if present (only ~2.7 MiB for 365 MiB msedge.dll!)
+                    let mutable relocBuf : byte[] = [||]
+                    let relocPageOff = Array.create pages -1
+                    if ok && relocSize > 0 then
+                        if relocFileOff < 0L || relocSize > 16 * 1024 * 1024 then ok <- false
+                        else
+                            relocBuf <- Array.zeroCreate<byte> relocSize
+                            let mutable rpos = 0
+                            while ok && rpos < relocSize do
+                                let take = min 4096 (relocSize - rpos)
+                                if gameReadBytes disk baseLba fileSize scratch (relocFileOff + int64 rpos) hdr take then
+                                    for b = 0 to take - 1 do
+                                        relocBuf.[rpos + b] <- byte (kRd8 hdr (b * 1<bytes>) &&& 0xff)
+                                    rpos <- rpos + take
+                                else ok <- false
+                            if ok then
+                                let mutable pos = 0
+                                while ok && relocSize - pos >= 8 do
+                                    let prva = relocU32 relocBuf pos
+                                    let blen = relocU32 relocBuf (pos + 4)
+                                    if prva = 0 && blen = 0 then pos <- relocSize
+                                    elif blen < 8 || blen &&& 1 <> 0 || blen > relocSize - pos || prva < 0 || prva &&& 4095 <> 0 || prva / 4096 >= pages then ok <- false
+                                    else
+                                        let pg = prva / 4096
+                                        if relocPageOff.[pg] < 0 then relocPageOff.[pg] <- pos
+                                        // Validate reloc types (only 0=pad and 10=DIR64)
+                                        let mutable e = pos + 8
+                                        while ok && e + 2 <= pos + blen do
+                                            let ty = (relocU16 relocBuf e) >>> 12
+                                            if ty <> 0 && ty <> 10 then ok <- false
+                                            e <- e + 2
+                                        pos <- pos + blen
+                    pageFreeK hdr
+                    if ok then
+                        let start = int64 umUserWindowBase + int64 unit * 65536L
+                        let backing =
+                            { BaseLba = baseLba
+                              FileSize = fileSize
+                              Delta = start - prefBase
+                              ImageBase = start
+                              OptOffset = opt
+                              HeaderBytes = headers
+                              Sections = secList.ToArray()
+                              RelocData = relocBuf
+                              RelocPageOffset = relocPageOff
+                              ScratchPage = scratch }
+                        let frames = Array.create pages kptrNull
+                        space.Images.[unit] <- unit * 16 + pages
+                        space.Loaded <- { FileUnit = unit; FilePages = pages; FileKinds = kinds; FileFrames = frames; GameBacking = Some backing } :: space.Loaded
+                        putS "[PAGER] demand-mapped G: PE unit="; putx unit; putS " pages="; putd pages
+                        putS " relocB="; putd relocSize; nl ()
+                        unit
+                    else
+                        pageFreeK scratch
+                        0
 
 let private engineDiskSectors = 32769L
 let private engineHiveSectors = 1024L
@@ -5197,7 +5521,7 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
                 index < spaces.Length &&
                 (match spaces.[index] with
                  | Some space ->
-                     let accepted = engineImage image space word
+                     let accepted = engineImage disk image space word
                      // Its grants end with the executable's own image.
                      if space.Executable < 0 then detachLaunch space
                      accepted
@@ -5407,6 +5731,20 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
                 serving <- false
         elif pending < 0 && expected = 0 && not complete && word >>> 24 = 0x33 then
             if endpointTrySend replies (Pcm.desktopWaveRequest audio wavePage word) <> 1 then
+                ok <- false
+                serving <- false
+        elif pending < 0 && expected = 0 && not complete && word = 0x3da00006 then
+            // Demand-paged G: (RBTGAME1) installation PE32+ image commit.
+            // diskPage holds u32 lba at +0 and u64 fileSize at +8.
+            let unit =
+                match liveSpace () with
+                | Some space when mode = 10 && space.Executable > 0 && space.Images.[space.Executable] <> 0 && not (kIsNull diskPage) ->
+                    if packaged.Length = 0 then packaged <- packagedUnits image
+                    let lba = int64 (uint32 (kRd32 diskPage 0<bytes>))
+                    let size = kRd64 diskPage 8<bytes>
+                    commitGameImage disk packaged space lba size
+                | _ -> 0
+            if endpointTrySend replies unit <> 1 then
                 ok <- false
                 serving <- false
         elif pending < 0 && expected = 0 && not complete && word >= 0x3da00000 && word <= 0x3da00005 then

@@ -24,12 +24,12 @@ let mutable nativeIdtr = kptrNull
 
 let nativeExceptionsInit () =
     let idt = pageAllocK ()
-    let arena = pageAllocContiguousK 4
+    let arena = pageAllocContiguousK 16
     let idtr = pageAllocK ()
     if idt = kptrNull || arena = kptrNull || idtr = kptrNull then
         kernelPanic "out of pages"
     kZero idt 4096<bytes>
-    stubsInit idt (cpuReadCS ()) (mmioOf 0xFEE000B0L) arena 16384<bytes>
+    stubsInit idt (cpuReadCS ()) (mmioOf 0xFEE000B0L) arena 65536<bytes>
     excStubsInstall ()
     kWr16 idtr 0<bytes> (256 * 16 - 1)
     kWrPtr idtr 2<bytes> idt

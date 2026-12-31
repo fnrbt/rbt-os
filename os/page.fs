@@ -2608,5 +2608,9 @@ let ring3AfterDispatch (gate: Ring3Gate) (targetState: KPtr) : unit =
         if kRd64 slot 0<bytes> = 0L then
             // Kernel still owns hardware FPU (user never touched FPU): clear TS so kernel never #NMs.
             cpuClts ()
+        else
+            // User thread still owns hardware FPU on this CPU: arm CR0.TS=1 so any
+            // Ring-0 kernel SSE/XMM instruction triggers #NM and safely FXSAVEs user state first.
+            cpuSetCr0Ts ()
     pcidExitLocal ()
     kCopy targetState gate.Ring3State 160<bytes>

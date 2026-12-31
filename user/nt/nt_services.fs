@@ -307,6 +307,31 @@ let desktopDiskBind (env: DesktopEnvironment) (stage: int) : DesktopEnvironment 
 let private desktopStageCopy (env: DesktopEnvironment) (exchange: KPtr) (at: int) (count: int) : unit =
     kCopy exchange (kAdd env.Buffer (at * HV_DISK_SECTOR)) (count * HV_DISK_SECTOR)
 
+/// Total 512-byte sectors on the read-only G: installation volume, or 0 if absent.
+let desktopInstallCapacity (env: DesktopEnvironment) : int64 =
+    match env.Install with
+    | Some media -> media.InstallCapacity
+    | None -> 0L
+
+/// Read `count` 512-byte sectors starting at `lba` from the read-only G: installation
+/// volume directly into kernel memory `dst` (using `env.Stage` in chunks).
+let desktopInstallReadDirect (env: DesktopEnvironment) (lba: int64) (count: int) (dst: KPtr) : bool =
+    match env.Install with
+    | Some media when not (kIsNull env.Buffer) && env.StageSectors > 0 && count > 0 &&
+                      lba >= 0L && lba <= media.InstallCapacity - int64 count ->
+        desktopDiskReset env
+        let mutable doneSec = 0
+        let mutable ok = true
+        while ok && doneSec < count do
+            let chunk = min (count - doneSec) env.StageSectors
+            if media.InstallRead (lba + int64 doneSec) chunk env.Stage && media.InstallLive () then
+                kCopy (kAdd dst (doneSec * HV_DISK_SECTOR)) env.Buffer (chunk * HV_DISK_SECTOR)
+                doneSec <- doneSec + chunk
+            else
+                ok <- false
+        ok
+    | _ -> false
+
 // Whether windows can be offered: only on a whole-window stage, and only from
 // a provider whose identity can be checked again before each later copy.
 let private desktopWindowReady (env: DesktopEnvironment) (media: DesktopInstall) : bool =
