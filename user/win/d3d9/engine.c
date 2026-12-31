@@ -7,6 +7,10 @@
 #include "engine.h"
 #include "programs.h"
 #include "textures.h"
+#include "rbt_gpu_direct.h"
+
+extern struct RbtDirectGpuDesc *g_rbtDirectGpu;
+int64_t ProgramShaderGen(void);
 
 enum {
     ShaderSlots = 64, PipelineSlots = 64, FrameCapacity = 131072,
@@ -28,6 +32,10 @@ static _Alignas(16) BYTE pass[PassCapacity];
 static _Alignas(16) BYTE batch[CommandSpace + GrantCapacity];
 static struct Shader { int64_t handle, bytes, hashA, hashB; } shaders[ShaderSlots];
 static struct EnginePipeline { int64_t handle, layout, vertex, pixel, state, inputs; } pipelines[PipelineSlots];
+// O(1) shader & pipeline lookup indexes + 64-slot zero-hash pointer cache
+static uint32_t shaderIndex[256];
+static uint32_t pipelineIndex[256];
+static struct ShaderPtrCache { int64_t data, bytes, alpha, gen, handle; } shaderFast[64];
 
 // Everything Engine.fs keeps between calls. Its field literals are these offsets.
 static struct Engine {
@@ -95,8 +103,15 @@ static struct Engine {
         int64_t triangles; // That fit in one packet
         struct { int64_t offset, channels; } entries[9]; // Specular color and eight coordinate sets
     } attributes;
+    // O(1) shader & pipeline lookup caches (offsets >= 4704; existing offsets unchanged)
+    uint32_t *shaderIndex;
+    uint32_t *pipelineIndex;
+    struct ShaderPtrCache *shaderFast;
+    int64_t engineShaderGen;
+    int64_t lastPipeVertex, lastPipePixel, lastPipeState, lastPipeInputs, lastPipeEntry;
 } engine = {
     .frame = frame, .shaders = shaders, .pipelines = pipelines,
+    .shaderIndex = shaderIndex, .pipelineIndex = pipelineIndex, .shaderFast = shaderFast,
     .grant = batch + CommandSpace, .limit = FrameCapacity, .passFrame = pass, .passLimit = PassCapacity,
     // Shader model 3 for textured fixed-function draws. Opcodes carry their operand
     // count in bits 24-27.
@@ -248,7 +263,17 @@ AT(struct Engine, linkedCodeBytes, 4544);
 AT(struct Engine, attributes, 4552);
 AT(struct Attributes, entries, 8);
 _Static_assert(sizeof engine.attributes.entries == 9 * 16, "attribute entries");
-_Static_assert(sizeof(struct Engine) == 4704, "struct Engine");
+AT(struct Engine, shaderIndex, 4704);
+AT(struct Engine, pipelineIndex, 4712);
+AT(struct Engine, shaderFast, 4720);
+AT(struct Engine, engineShaderGen, 4728);
+AT(struct Engine, lastPipeVertex, 4736);
+AT(struct Engine, lastPipePixel, 4744);
+AT(struct Engine, lastPipeState, 4752);
+AT(struct Engine, lastPipeInputs, 4760);
+AT(struct Engine, lastPipeEntry, 4768);
+_Static_assert(sizeof(struct ShaderPtrCache) == 40, "ShaderPtrCache");
+_Static_assert(sizeof(struct Engine) == 4776, "struct Engine");
 // Version, input and output declarations, two M4X4, a MOV for all but the position, end, and for table
 // or vertex fog a declaration and at most a DP3, an RSQ and a MUL
 _Static_assert(COUNT(engine.stageCode) == 1 + 2 * 3 * COUNT(engine.linkedLocations) + 2 * 4 +
@@ -368,6 +393,22 @@ int64_t EngineDrawBudget(int64_t samplers, int64_t attachments)
 
 // F# has no division by a variable.
 int64_t EngineTriangles(int64_t bytes, int64_t stride) { return bytes > 0 ? bytes / (3 * stride) : 0; }
+
+// Generation counter for Programs.fs shader bytecode mutations (O(1) zero-hash fast path).
+int64_t EngineProgramShaderGen(void) { return ProgramShaderGen(); }
+
+// O(1) DirectGpuContext pipeline cache bridge into shared-.text Rbt.Gpu.rbo (returns slot+1 or 0).
+int64_t EngineDirectCacheLookup(int64_t vertex, int64_t pixel, int64_t state, int64_t inputs)
+{
+    const uint64_t keyA = ((uint64_t)vertex & 0xFFFFFFFFULL) | (((uint64_t)pixel & 0xFFFFFFFFULL) << 32);
+    return (int64_t)rbtGpuDirectCacheLookup(g_rbtDirectGpu, keyA, (uint64_t)state, (uint64_t)inputs);
+}
+
+void EngineDirectCacheInsert(int64_t vertex, int64_t pixel, int64_t state, int64_t inputs, int64_t slotPlusOne)
+{
+    const uint64_t keyA = ((uint64_t)vertex & 0xFFFFFFFFULL) | (((uint64_t)pixel & 0xFFFFFFFFULL) << 32);
+    (void)rbtGpuDirectCacheInsert(g_rbtDirectGpu, keyA, (uint64_t)state, (uint64_t)inputs, (uint64_t)slotPlusOne);
+}
 
 HRESULT EngineReset(UINT width, UINT height, D3DFORMAT depthFormat)
 {

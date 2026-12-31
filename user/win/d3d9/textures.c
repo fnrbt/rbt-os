@@ -10,10 +10,14 @@
 #include <stdint.h>
 #include "textures.h"
 #include "texture-upload.h"
+#include "rbt_gpu_direct.h"
 #ifdef D3D9_ENGINE
 #include "engine.h"
+extern struct RbtDirectGpuDesc *g_rbtDirectGpu;
 // In texture-upload.inc.
 static HRESULT txUpdate(UINT64 texture, const RECT *area, BOOL whole, D3DFORMAT format, const BYTE *data, UINT pitch);
+#else
+static struct RbtDirectGpuDesc *g_rbtDirectGpu = NULL;
 #endif
 
 // F# exports.
@@ -156,6 +160,16 @@ _Static_assert(sizeof tex < 64 * 1024, "zero-filled storage stays small");
 static BOOL texIsBlock(D3DFORMAT format)
 {
     return format == D3DFMT_DXT1 || format == D3DFMT_DXT3 || format == D3DFMT_DXT5;
+}
+
+// Native GPU formats that LockRect backs directly with GPU-mapped DMA staging memory
+// so UnlockRect emits a zero-copy GPU DMA upload descriptor without CPU conversion or txEnvelope copies.
+static BOOL texIsDirectDmaFormat(D3DFORMAT format)
+{
+    return format == D3DFMT_A8R8G8B8 || format == D3DFMT_X8R8G8B8 ||
+           format == D3DFMT_A8B8G8R8 || format == D3DFMT_X8B8G8R8 ||
+           format == D3DFMT_DXT1 || format == D3DFMT_DXT3 || format == D3DFMT_DXT5 ||
+           format == D3DFMT_R32F || format == D3DFMT_A16B16G16R16F;
 }
 
 static BOOL texIsBackBuffer(D3DFORMAT format)
@@ -365,7 +379,16 @@ void TexFrameDone(void)
 
 static BOOL texAllocate(struct TexSurface *s)
 {
-    if (!s->data) s->data = VirtualAlloc(NULL, (SIZE_T)s->bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!s->data) {
+        // Direct zero-copy DMA path: native GPU formats allocate straight from the
+        // process's IOMMU-mapped DMA staging pool so LockRect returns a GPU-visible pointer.
+        if (texIsDirectDmaFormat(s->parent->format)) {
+            s->data = (BYTE *)rbtGpuDirectDmaAlloc(g_rbtDirectGpu, (uint64_t)s->bytes, 256);
+        }
+        if (!s->data) {
+            s->data = VirtualAlloc(NULL, (SIZE_T)s->bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        }
+    }
     return s->data != NULL;
 }
 
@@ -377,7 +400,8 @@ static void texDestroy(struct TexResource *r)
     for (UINT i = 0; i < r->faces * r->levels; ++i) {
         struct TexSurface *s = &r->surfaces[i];
         texRetire(s);
-        if (s->data) VirtualFree(s->data, 0, MEM_RELEASE);
+        if (s->data && !rbtGpuDirectDmaGpuVa(g_rbtDirectGpu, s->data))
+            VirtualFree(s->data, 0, MEM_RELEASE);
     }
     VirtualFree(r, 0, MEM_RELEASE);
 }
@@ -680,7 +704,52 @@ static HRESULT texLock(struct TexSurface *s, D3DLOCKED_RECT *out, const RECT *re
 static HRESULT texUnlock(struct TexSurface *s)
 {
     if (!s || !s->locked) return D3DERR_INVALIDCALL;
-    if (texLockUploads(s)) s->stale = TRUE;
+    if (texLockUploads(s)) {
+        BOOL uploadedDirect = FALSE;
+        struct RbtDirectGpuDesc *desc = rbtGpuDirectValid(g_rbtDirectGpu);
+        const struct TexResource *r = s->parent;
+        if (desc && s->data && r->type == D3DRTYPE_TEXTURE &&
+            (r->pool == D3DPOOL_DEFAULT || r->pool == D3DPOOL_MANAGED) &&
+            texIsDirectDmaFormat(r->format)) {
+            const uint64_t baseGpuVa = rbtGpuDirectDmaGpuVa(desc, s->data);
+            if (baseGpuVa) {
+                if (!s->texture) {
+                    const UINT64 texH = D3d9NextHandle();
+                    const UINT64 viewH = D3d9NextHandle();
+                    const uint64_t ext = ((uint64_t)s->width) | (((uint64_t)s->height) << 32);
+                    const uint64_t fmtUsage = ((uint64_t)(uint32_t)r->format) | (((uint64_t)r->usage) << 32);
+                    if (rbtGpuDirectEmitCmd(desc, RBT_GPU_CMD_CREATE_TEX, RBT_GPU_FLAG_ZERO_COPY_DMA,
+                                            texH, viewH, ext, fmtUsage)) {
+                        s->texture = texH;
+                        s->view = viewH;
+                    }
+                }
+                if (s->texture) {
+                    RECT area = (!s->complete || s->pending.right == 0 || texIsWhole(s, &s->pending) ||
+                                 texIsBlock(r->format))
+                                    ? texWhole(s, NULL)
+                                    : s->pending;
+                    int64_t offset = texIsWhole(s, &area) ? 0 : texRegion(s, &area);
+                    if (offset < 0) {
+                        area = texWhole(s, NULL);
+                        offset = 0;
+                    }
+                    const uint32_t w = (uint32_t)(area.right - area.left);
+                    const uint32_t h = (uint32_t)(area.bottom - area.top);
+                    const uint32_t rows = texIsBlock(r->format) ? ((h + 3u) >> 2) : h;
+                    if (rbtGpuDirectEmitDmaTex(desc, s->texture, baseGpuVa + (uint64_t)offset,
+                                               (uint32_t)area.left, (uint32_t)area.top,
+                                               w, rows, (uint32_t)s->pitch, (uint32_t)r->format)) {
+                        s->complete = TRUE;
+                        s->pending.right = 0;
+                        s->stale = FALSE;
+                        uploadedDirect = TRUE;
+                    }
+                }
+            }
+        }
+        if (!uploadedDirect) s->stale = TRUE;
+    }
     s->locked = FALSE;
     s->lockFlags = 0;
     return S_OK;

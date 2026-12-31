@@ -143,6 +143,42 @@ HRESULT TxUpload(UINT64 *texture, UINT64 *view, UINT width, UINT height, D3DFORM
     const HRESULT flushed = D3d9FlushDraws();
     if (FAILED(flushed)) return flushed;
 #endif
+    // Direct Shared-.text Rbt.Gpu.rbo zero-copy DMA fast path:
+    // Eliminates the 256 KB static txEnvelope chunk-copy loop and syscall 0x71000002!
+    struct RbtDirectGpuDesc *directDesc = rbtGpuDirectValid(g_rbtDirectGpu);
+    if (directDesc) {
+        const UINT64 newTexture = D3d9NextHandle();
+        const UINT64 newView = D3d9NextHandle();
+        const uint64_t ext = ((uint64_t)width) | (((uint64_t)height) << 32);
+        const uint64_t fmtUsage = ((uint64_t)(uint32_t)format) | (((uint64_t)usage) << 32);
+        if (!rbtGpuDirectEmitCmd(directDesc, RBT_GPU_CMD_CREATE_TEX, RBT_GPU_FLAG_ZERO_COPY_DMA,
+                                 newTexture, newView, ext, fmtUsage))
+            return D3DERR_DEVICELOST;
+        if (data) {
+            uint64_t srcGpuVa = rbtGpuDirectDmaGpuVa(directDesc, data);
+            uint32_t dmaPitch = pitch;
+            uint32_t dmaRows = texIsBlock(format) ? ((height + 3u) >> 2) : height;
+            uint32_t dmaFmt = (uint32_t)format;
+            if (!srcGpuVa || !texIsDirectDmaFormat(format)) {
+                // Convert once directly into a single contiguous GPU DMA slice (zero txEnvelope chunking).
+                BYTE *dmaDst = (BYTE *)rbtGpuDirectDmaAlloc(directDesc, (uint64_t)bytes, 256);
+                if (!dmaDst) return E_OUTOFMEMORY;
+                TexConvert((int64_t)(UINT)format, (int64_t)(uintptr_t)data, pitch, width, 0, height,
+                           (int64_t)(uintptr_t)dmaDst);
+                srcGpuVa = rbtGpuDirectDmaGpuVa(directDesc, dmaDst);
+                dmaPitch = rowBytes;
+                dmaRows = height;
+                dmaFmt = (uint32_t)D3DFMT_A8B8G8R8;
+            }
+            if (!rbtGpuDirectEmitDmaTex(directDesc, newTexture, srcGpuVa, 0, 0, width, dmaRows, dmaPitch, dmaFmt))
+                return D3DERR_DEVICELOST;
+        }
+        *texture = newTexture;
+        *view = newView;
+        return D3D_OK;
+    }
+
+    // Legacy fallback: Render/1 txEnvelope chunk upload (only when direct GPU ring is absent).
     // The renderer requires new handles to increase in the order of their commands.
     const UINT64 newTexture = D3d9NextHandle();
     const UINT64 newView = D3d9NextHandle();
@@ -190,6 +226,30 @@ static HRESULT txUpdate(UINT64 texture, const RECT *area, BOOL whole, D3DFORMAT 
     const UINT width = (UINT)(area->right - area->left), height = (UINT)(area->bottom - area->top);
     const UINT rowBytes = width * 4;
     const UINT bytes = rowBytes * height;
+    // Direct Shared-.text Rbt.Gpu.rbo zero-copy DMA update: no 256 KB cap, no txEnvelope copy!
+    struct RbtDirectGpuDesc *directDesc = rbtGpuDirectValid(g_rbtDirectGpu);
+    if (directDesc) {
+        const HRESULT flushed = D3d9FlushDraws();
+        if (FAILED(flushed)) return flushed;
+        uint64_t srcGpuVa = rbtGpuDirectDmaGpuVa(directDesc, data);
+        uint32_t dmaPitch = pitch;
+        uint32_t dmaRows = texIsBlock(format) ? ((height + 3u) >> 2) : height;
+        uint32_t dmaFmt = (uint32_t)format;
+        if (!srcGpuVa || !texIsDirectDmaFormat(format)) {
+            BYTE *dmaDst = (BYTE *)rbtGpuDirectDmaAlloc(directDesc, (uint64_t)bytes, 256);
+            if (!dmaDst) return S_FALSE;
+            TexConvert((int64_t)(UINT)format, (int64_t)(uintptr_t)data, pitch, width, 0, height,
+                       (int64_t)(uintptr_t)dmaDst);
+            srcGpuVa = rbtGpuDirectDmaGpuVa(directDesc, dmaDst);
+            dmaPitch = rowBytes;
+            dmaRows = height;
+            dmaFmt = (uint32_t)D3DFMT_A8B8G8R8;
+        }
+        return rbtGpuDirectEmitDmaTex(directDesc, texture, srcGpuVa,
+                                      (uint32_t)area->left, (uint32_t)area->top,
+                                      width, dmaRows, dmaPitch, dmaFmt)
+                   ? D3D_OK : D3DERR_DEVICELOST;
+    }
     if (bytes > TxPayloadBytes) return S_FALSE;
     const HRESULT flushed = D3d9FlushDraws();
     if (FAILED(flushed)) return flushed;
@@ -221,6 +281,14 @@ HRESULT TxSrgbView(UINT64 texture, BOOL colorTarget, UINT64 *view)
     if (FAILED(flushed)) return flushed;
 #endif
     const UINT64 created = D3d9NextHandle();
+    struct RbtDirectGpuDesc *directDesc = rbtGpuDirectValid(g_rbtDirectGpu);
+    if (directDesc) {
+        if (!rbtGpuDirectEmitCmd(directDesc, RBT_GPU_CMD_CREATE_SRGB_VIEW, 0,
+                                 created, texture, (uint64_t)(colorTarget != 0), 0))
+            return D3DERR_DEVICELOST;
+        *view = created;
+        return D3D_OK;
+    }
     txBegin(FALSE);
     if (colorTarget) TX_EMIT(TxCreateTargetSrgbView, created, texture);
     else TX_EMIT(TxCreateSrgbView, created, texture);
@@ -245,6 +313,15 @@ HRESULT TxSampler(UINT64 *sampler, DWORD u, DWORD v, DWORD w, DWORD mag, DWORD m
     if (FAILED(flushed)) return flushed;
 #endif
     const UINT64 created = D3d9NextHandle();
+    struct RbtDirectGpuDesc *directDesc = rbtGpuDirectValid(g_rbtDirectGpu);
+    if (directDesc) {
+        const uint64_t addrPack = ((uint64_t)u) | (((uint64_t)v) << 8) | (((uint64_t)w) << 16);
+        const uint64_t filtPack = ((uint64_t)mag) | (((uint64_t)min) << 8) | (((uint64_t)mip) << 16);
+        if (!rbtGpuDirectEmitCmd(directDesc, RBT_GPU_CMD_CREATE_SAMPLER, 0, created, addrPack, filtPack, 0))
+            return D3DERR_DEVICELOST;
+        *sampler = created;
+        return D3D_OK;
+    }
     txBegin(FALSE);
     TX_EMIT(TxCreateSampler, created, TxAddressTags[u - 1], TxAddressTags[v - 1], TxAddressTags[w - 1],
             TxFilterTags[mag - 1], TxFilterTags[min - 1], TxFilterTags[mip - 1]);
@@ -262,6 +339,15 @@ void TxDestroy(UINT64 texture, UINT64 view, UINT64 srgbView, UINT64 sampler)
     // more, but they still exist.
     (void)D3d9FlushDraws();
 #endif
+    struct RbtDirectGpuDesc *directDesc = rbtGpuDirectValid(g_rbtDirectGpu);
+    if (directDesc) {
+        if (!rbtGpuDirectEmitCmd(directDesc, RBT_GPU_CMD_DESTROY_OBJ, 0, texture, view, srgbView, sampler)) {
+#ifdef D3D9_ENGINE
+            D3d9Lose();
+#endif
+        }
+        return;
+    }
     txBegin(FALSE);
     if (srgbView) TX_EMIT(TxDestroyView, srgbView);
     if (view) TX_EMIT(TxDestroyView, view);
@@ -339,6 +425,12 @@ HRESULT TxCopyTarget(UINT64 src, UINT64 dst, UINT width, UINT height)
 {
     const HRESULT flushed = D3d9FlushDraws();
     if (FAILED(flushed)) return flushed;
+    struct RbtDirectGpuDesc *directDesc = rbtGpuDirectValid(g_rbtDirectGpu);
+    if (directDesc) {
+        const uint64_t ext = ((uint64_t)width) | (((uint64_t)height) << 32);
+        return rbtGpuDirectEmitCmd(directDesc, RBT_GPU_CMD_COPY_TARGET, 0, src, dst, ext, 0)
+                   ? D3D_OK : D3DERR_DEVICELOST;
+    }
     const UINT64 commandBuffer = D3d9NextHandle();
     txBegin(FALSE);
     TX_EMIT(TxCopyTexture, src, dst, width, height, commandBuffer);

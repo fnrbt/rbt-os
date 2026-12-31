@@ -61,7 +61,7 @@ let rec private destroyIfUnused (s: int64) (o: int64) : unit =
         elif kind = KVertexShader || kind = KPixelShader || kind = KLayout then
             purgePipelines s o
             if gpu <> 0L then handleCommand s 0x000D gpu // DestroyShaderModule
-        release (read64 (o + OData))
+        release s (read64 (o + OData))
         write32 (o + OKind) 0
         if kind = KChain then write64 (s + SChain) 0L
         if kind = KChain || kind = KView then unbind s (read64 (o + OLink))

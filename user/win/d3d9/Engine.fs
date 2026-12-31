@@ -74,6 +74,12 @@ let countTriangles (bytes: int64) (stride: int64) : int64 = 0L
 /// result are undefined.
 [<CompilerIntrinsic("win64:ProgramVertexOutputs")>]
 let boundVertexOutputs () : int64 = 0L
+[<CompilerIntrinsic("win64:EngineProgramShaderGen")>]
+let programShaderGen () : int64 = 0L
+[<CompilerIntrinsic("win64:EngineDirectCacheLookup")>]
+let directCacheLookup (vertex: int64) (pixel: int64) (state: int64) (inputs: int64) : int64 = 0L
+[<CompilerIntrinsic("win64:EngineDirectCacheInsert")>]
+let directCacheInsert (vertex: int64) (pixel: int64) (state: int64) (inputs: int64) (slotPlusOne: int64) : unit = ()
 /// How many whole `size`s fit in `total`, which must be small enough to multiply by 3
 let countWhole (total: int64) (size: int64) : int64 = countTriangles (3L * total) size
 
@@ -444,6 +450,36 @@ let EntryInputs = 40L
 [<Literal>]
 let PipelineSlots = 64L
 
+/// O(1) shader & pipeline hash indexes and fast caches (engine.c asserts every offset)
+[<Literal>]
+let EShaderIndex = 4704L
+[<Literal>]
+let EPipelineIndex = 4712L
+[<Literal>]
+let EShaderFast = 4720L
+[<Literal>]
+let EShaderGen = 4728L
+[<Literal>]
+let ELastPipeVertex = 4736L
+[<Literal>]
+let ELastPipePixel = 4744L
+[<Literal>]
+let ELastPipeState = 4752L
+[<Literal>]
+let ELastPipeInputs = 4760L
+[<Literal>]
+let ELastPipeEntry = 4768L
+[<Literal>]
+let HashTableSlots = 256L
+[<Literal>]
+let HashTableMask = 255L
+[<Literal>]
+let ShaderFastSlots = 64L
+[<Literal>]
+let ShaderFastMask = 63L
+[<Literal>]
+let ShaderFastStride = 40L
+
 // struct ProgramPacket
 [<Literal>]
 let PVertexShader = 0L
@@ -716,6 +752,59 @@ let swapStreams (e: int64) : unit =
 let forgetField (e: int64) (field: int64) (first: int64) : unit =
     if get e field >= first then put e field 0L
 
+let clearHashTable (table: int64) : unit =
+    let mutable i = 0L
+    while i < HashTableSlots do
+        write32 (table + i * 4L) 0L
+        i <- i + 1L
+
+let invalidateEngineCaches (e: int64) : unit =
+    put e EShaderGen (get e EShaderGen + 1L)
+    put e ELastPipeEntry 0L
+    clearHashTable (get e EShaderIndex)
+    clearHashTable (get e EPipelineIndex)
+
+let insertShaderIndex (idxTable: int64) (hashA: int64) (slotPlusOne: int64) : unit =
+    let mutable slot = (hashA ^^^ (hashA >>> 32)) &&& HashTableMask
+    while read32 (idxTable + slot * 4L) <> 0L do
+        slot <- (slot + 1L) &&& HashTableMask
+    write32 (idxTable + slot * 4L) slotPlusOne
+
+let rebuildShaderIndex (e: int64) : unit =
+    let idxTable = get e EShaderIndex
+    clearHashTable idxTable
+    let table = get e EShaders
+    let mutable i = 0L
+    while i < ShaderSlots do
+        let entry = table + i * ShaderStride
+        if get entry 0L <> 0L then
+            insertShaderIndex idxTable (get entry ShaderHashA) (i + 1L)
+        i <- i + 1L
+
+let pipeHash (vertex: int64) (pixel: int64) (state: int64) (inputs: int64) : int64 =
+    let k0 = (vertex ^^^ (pixel * -7046029254386353131L)) * -4658895280553007687L
+    let k1 = (state ^^^ (inputs * -7723592293110705685L)) * -7046029254386353131L
+    let h = k0 ^^^ k1
+    (h ^^^ (h >>> 32)) &&& HashTableMask
+
+let insertPipelineIndex (idxTable: int64) (vertex: int64) (pixel: int64) (state: int64) (inputs: int64) (slotPlusOne: int64) : unit =
+    let mutable slot = pipeHash vertex pixel state inputs
+    while read32 (idxTable + slot * 4L) <> 0L do
+        slot <- (slot + 1L) &&& HashTableMask
+    write32 (idxTable + slot * 4L) slotPlusOne
+
+let rebuildPipelineIndex (e: int64) : unit =
+    let idxTable = get e EPipelineIndex
+    clearHashTable idxTable
+    let table = get e EPipelines
+    let mutable i = 0L
+    while i < PipelineSlots do
+        let entry = table + i * EntryStride
+        if get entry 0L <> 0L then
+            insertPipelineIndex idxTable (get entry EntryVertex) (get entry EntryPixel)
+                (get entry EntryState) (get entry EntryInputs) (i + 1L)
+        i <- i + 1L
+
 /// A batch failed: the provider may or may not have what it created. Forget those objects;
 /// their handles are never used again. Earlier batches succeeded, so keep theirs.
 let forget (e: int64) : unit =
@@ -743,6 +832,10 @@ let forget (e: int64) : unit =
         while geometry <> 0L && i < Programs.GeometrySlots do
             forgetField (Programs.geometryAt geometry i) GeometryHandle first
             i <- i + 1L
+        put e EShaderGen (get e EShaderGen + 1L)
+        put e ELastPipeEntry 0L
+        rebuildShaderIndex e
+        rebuildPipelineIndex e
 
 /// Give up the batch being encoded, which has no pending draws, for the reason `status`.
 let abandon (e: int64) (status: int) : int =
@@ -1171,55 +1264,94 @@ let prefixBytes (alpha: int64) : int64 =
 /// The provider's module for these tokens, or 0 with EStatus set. A new one is created in the
 /// batch being encoded, after sending pending draws. `alpha` is the alphaKey to
 /// compile into a pixel shader, or the vertexKey for a vertex shader. `keep` is a module that the draw also
-/// needs. The application may reuse the memory of a released shader, so entries are identified
-/// by their contents: two 64-bit hashes, the length and the alpha key.
+/// needs. Uses O(1) generation-checked pointer cache (0 bytecode hashes on steady-state hit),
+/// falling back to a single-pass dual-hash + 256-slot O(1) open-addressed table.
 let prepareShader (e: int64) (data: int64) (bytes: int64) (alpha: int64) (keep: int64) : int64 =
-    let size = bytes ||| (alpha <<< 32)
-    let a = hashWords data bytes 0x4BF29CE484222325L 0x00000100000001B3L
-    let b = hashWords data bytes 0x1656667B19E3779FL 0x1E3779B185EBCA87L
-    let table = get e EShaders
-    let mutable found = 0L
-    let mutable i = 0L
-    while found = 0L && i < ShaderSlots do
-        let entry = table + i * ShaderStride
-        if get entry ShaderBytes = size && get entry ShaderHashA = a && get entry ShaderHashB = b then
-            found <- get entry 0L
-        i <- i + 1L
-    if found <> 0L then found
+    let gen = get e EShaderGen + programShaderGen ()
+    let fastSlot = (((data >>> 4) ^^^ (alpha * 17L) ^^^ (bytes >>> 2)) &&& ShaderFastMask)
+    let fast = get e EShaderFast + fastSlot * ShaderFastStride
+    if get fast 0L = data && get fast 8L = bytes && get fast 16L = alpha && get fast 24L = gen && get fast 32L <> 0L then
+        get fast 32L
     else
-        let payload = prefixBytes alpha + bytes
-        let flushed = flushBatch e
-        let room = if flushed < 0 then flushed else ensureRoom e (payload + ShaderOverhead)
-        if room < 0 then
-            put e EStatus (int64 room)
-            0L
+        let size = bytes ||| (alpha <<< 32)
+        // Single-pass dual 64-bit hash (2x fewer loads than two separate passes)
+        let mutable a = 0x4BF29CE484222325L ^^^ bytes
+        let mutable b = 0x1656667B19E3779FL ^^^ bytes
+        let mutable off = 0L
+        while off < bytes do
+            let w = read32 (data + off)
+            let ma = (a ^^^ w) * 0x00000100000001B3L
+            a <- ma ^^^ (ma >>> 32)
+            let mb = (b ^^^ w) * 0x1E3779B185EBCA87L
+            b <- mb ^^^ (mb >>> 32)
+            off <- off + 4L
+        let table = get e EShaders
+        let idxTable = get e EShaderIndex
+        let mutable found = 0L
+        let mutable probe = (a ^^^ (a >>> 32)) &&& HashTableMask
+        let mutable doneProbe = false
+        while not doneProbe do
+            let idxPlusOne = read32 (idxTable + probe * 4L)
+            if idxPlusOne = 0L then doneProbe <- true
+            else
+                let entry = table + (idxPlusOne - 1L) * ShaderStride
+                if get entry ShaderBytes = size && get entry ShaderHashA = a && get entry ShaderHashB = b then
+                    found <- get entry 0L
+                    doneProbe <- true
+                else
+                    probe <- (probe + 1L) &&& HashTableMask
+        if found <> 0L then
+            put fast 0L data
+            put fast 8L bytes
+            put fast 16L alpha
+            put fast 24L gen
+            put fast 32L found
+            found
         else
-            let next = get e ENextShader
-            let slot =
-                if keep <> 0L && get (table + next * ShaderStride) 0L = keep then (next + 1L) &&& (ShaderSlots - 1L)
-                else next
-            put e ENextShader ((slot + 1L) &&& (ShaderSlots - 1L))
-            let entry = table + slot * ShaderStride
-            // Pipelines keep the modules they use alive.
-            let old = get entry 0L
-            if old <> 0L then handleCommand e 0x000D old // DestroyShaderModule
-            let shader = newHandle e
-            handleCommand e 0x000C shader // CreateShaderModule
-            emit32 e payload
-            if alpha <> 0L then
-                emit32 e AlphaMagic
-                emit32 e (alpha &&& 15L)
-                emit32 e ((alpha >>> 4) &&& 255L)
-                let fog = fogSelector alpha
-                if fog <> 0L then emit32 e (FogMagic + ((fog - 1L) <<< 24))
-            let target = reserve e bytes
-            if target <> 0L then move target data bytes
-            emit32 e 0L
-            put entry 0L shader
-            put entry ShaderBytes size
-            put entry ShaderHashA a
-            put entry ShaderHashB b
-            shader
+            let payload = prefixBytes alpha + bytes
+            let flushed = flushBatch e
+            let room = if flushed < 0 then flushed else ensureRoom e (payload + ShaderOverhead)
+            if room < 0 then
+                put e EStatus (int64 room)
+                0L
+            else
+                let next = get e ENextShader
+                let slot =
+                    if keep <> 0L && get (table + next * ShaderStride) 0L = keep then (next + 1L) &&& (ShaderSlots - 1L)
+                    else next
+                put e ENextShader ((slot + 1L) &&& (ShaderSlots - 1L))
+                let entry = table + slot * ShaderStride
+                // Pipelines keep the modules they use alive.
+                let old = get entry 0L
+                if old <> 0L then handleCommand e 0x000D old // DestroyShaderModule
+                let shader = newHandle e
+                handleCommand e 0x000C shader // CreateShaderModule
+                emit32 e payload
+                if alpha <> 0L then
+                    emit32 e AlphaMagic
+                    emit32 e (alpha &&& 15L)
+                    emit32 e ((alpha >>> 4) &&& 255L)
+                    let fog = fogSelector alpha
+                    if fog <> 0L then emit32 e (FogMagic + ((fog - 1L) <<< 24))
+                let target = reserve e bytes
+                if target <> 0L then move target data bytes
+                emit32 e 0L
+                put entry 0L shader
+                put entry ShaderBytes size
+                put entry ShaderHashA a
+                put entry ShaderHashB b
+                if old <> 0L then
+                    put e EShaderGen (get e EShaderGen + 1L)
+                    rebuildShaderIndex e
+                else
+                    insertShaderIndex idxTable a (slot + 1L)
+                let newGen = get e EShaderGen + programShaderGen ()
+                put fast 0L data
+                put fast 8L bytes
+                put fast 16L alpha
+                put fast 24L newGen
+                put fast 32L shader
+                shader
 
 // --- pipelines -----------------------------------------------------------------
 
@@ -1367,40 +1499,72 @@ let createPipeline (e: int64) (layout: int64) (vertex: int64) (pixel: int64) (st
     emit32 e 0L
     pipeline
 
-/// Set EPipeline and ELayout, which is 0 if nothing is bound. As in prepareShader, a new pipeline
-/// follows the pending draws.
+/// Set EPipeline and ELayout, which is 0 if nothing is bound. Uses O(1) MRU +
+/// DirectGpuContext (Rbt.Gpu.rbo) cache + 256-slot open-addressed hash table.
 let preparePipeline (e: int64) (vertex: int64) (pixel: int64) (state: int64) (inputs: int64) : int =
-    let table = get e EPipelines
-    let mutable found = 0L
-    let mutable i = 0L
-    while found = 0L && i < PipelineSlots do
-        let entry = table + i * EntryStride
-        if get entry 0L <> 0L && get entry EntryVertex = vertex && get entry EntryPixel = pixel &&
-           get entry EntryState = state && get entry EntryInputs = inputs then found <- entry
-        i <- i + 1L
-    let flushed = if found = 0L then flushBatch e else Ok
-    let room = if found = 0L && flushed >= 0 then ensureRoom e DrawCommandRoom else flushed
-    if room < 0 then room
-    else
-        if found = 0L then
-            let slot = get e ENextPipeline
-            put e ENextPipeline ((slot + 1L) &&& (PipelineSlots - 1L))
-            found <- table + slot * EntryStride
-            if get found 0L <> 0L then
-                handleCommand e 0x0013 (get found 0L) // DestroyRenderPipeline
-                if get found EntryLayout <> 0L then
-                    handleCommand e 0x000F (get found EntryLayout) // DestroyBindGroupLayout
-            let layout = if bindingCount inputs = 0L then 0L else createLayout e inputs
-            let pipeline = createPipeline e layout vertex pixel state inputs
-            put found 0L pipeline
-            put found EntryLayout layout
-            put found EntryVertex vertex
-            put found EntryPixel pixel
-            put found EntryState state
-            put found EntryInputs inputs
-        put e EPipeline (get found 0L)
-        put e ELayout (get found EntryLayout)
+    let lastEntry = get e ELastPipeEntry
+    if lastEntry <> 0L && get e ELastPipeVertex = vertex && get e ELastPipePixel = pixel &&
+       get e ELastPipeState = state && get e ELastPipeInputs = inputs && get lastEntry 0L <> 0L then
+        put e EPipeline (get lastEntry 0L)
+        put e ELayout (get lastEntry EntryLayout)
         Ok
+    else
+        let table = get e EPipelines
+        let mutable found = 0L
+        // O(1) lookup in shared-.text Rbt.Gpu.rbo DirectGpuContext pipeline cache when active
+        let directSlot = directCacheLookup vertex pixel state inputs
+        if directSlot > 0L && directSlot <= PipelineSlots then
+            let cand = table + (directSlot - 1L) * EntryStride
+            if get cand 0L <> 0L && get cand EntryVertex = vertex && get cand EntryPixel = pixel &&
+               get cand EntryState = state && get cand EntryInputs = inputs then
+                found <- cand
+        let idxTable = get e EPipelineIndex
+        if found = 0L then
+            let mutable probe = pipeHash vertex pixel state inputs
+            let mutable doneProbe = false
+            while not doneProbe do
+                let idxPlusOne = read32 (idxTable + probe * 4L)
+                if idxPlusOne = 0L then doneProbe <- true
+                else
+                    let entry = table + (idxPlusOne - 1L) * EntryStride
+                    if get entry 0L <> 0L && get entry EntryVertex = vertex && get entry EntryPixel = pixel &&
+                       get entry EntryState = state && get entry EntryInputs = inputs then
+                        found <- entry
+                        doneProbe <- true
+                    else
+                        probe <- (probe + 1L) &&& HashTableMask
+        let flushed = if found = 0L then flushBatch e else Ok
+        let room = if found = 0L && flushed >= 0 then ensureRoom e DrawCommandRoom else flushed
+        if room < 0 then room
+        else
+            if found = 0L then
+                let slot = get e ENextPipeline
+                put e ENextPipeline ((slot + 1L) &&& (PipelineSlots - 1L))
+                found <- table + slot * EntryStride
+                let old = get found 0L
+                if old <> 0L then
+                    handleCommand e 0x0013 old // DestroyRenderPipeline
+                    if get found EntryLayout <> 0L then
+                        handleCommand e 0x000F (get found EntryLayout) // DestroyBindGroupLayout
+                let layout = if bindingCount inputs = 0L then 0L else createLayout e inputs
+                let pipeline = createPipeline e layout vertex pixel state inputs
+                put found 0L pipeline
+                put found EntryLayout layout
+                put found EntryVertex vertex
+                put found EntryPixel pixel
+                put found EntryState state
+                put found EntryInputs inputs
+                if old <> 0L then rebuildPipelineIndex e
+                else insertPipelineIndex idxTable vertex pixel state inputs (slot + 1L)
+                directCacheInsert vertex pixel state inputs (slot + 1L)
+            put e ELastPipeVertex vertex
+            put e ELastPipePixel pixel
+            put e ELastPipeState state
+            put e ELastPipeInputs inputs
+            put e ELastPipeEntry found
+            put e EPipeline (get found 0L)
+            put e ELayout (get found EntryLayout)
+            Ok
 
 // --- targets -------------------------------------------------------------------
 
@@ -2762,6 +2926,7 @@ let writePixelCode (e: int64) : int64 =
     let alphaAt = writeCombine (code + PixelPrefixBytes) 0x80070800L (combine &&& 15L) // oC0.xyz
     let finish = writeCombine alphaAt 0x80080800L (combine >>> 4) // oC0.w
     write32 finish 0xFFFFL
+    put e EShaderGen (get e EShaderGen + 1L)
     finish + 4L - code
 
 /// Start EPacket with the vertices that D3d9.fs left at Frame, and with the constants of
@@ -2927,6 +3092,7 @@ let useFogColor (e: int64) (p: int64) : unit =
 /// 3 for the output and the end. VertexFog takes 9 more, and OutputFog 12, with its declaration. FullFog
 /// takes 3, but is not used with SpecularInput, which saves 7.
 let writeLinkedPixel (e: int64) (code: int64) (inputs: int64) (fog: int64) : int64 =
+    put e EShaderGen (get e EShaderGen + 1L)
     let combination = wholeCombine (get e ECombine)
     let specular = (inputs &&& SpecularInput) <> 0L
     let secondMask = (if specular then 7L else 0L) ||| (if fog = VertexFog then 8L else 0L)
@@ -3100,6 +3266,7 @@ let writeLinkedVertex (e: int64) (d: int64) (inputs: int64) (count: int64) : int
         at <- at + 12L
         register <- register + 1L
     write32 at 0xFFFFL
+    put e EShaderGen (get e EShaderGen + 1L)
     at + 4L - code
 
 /// Tell D3d9.fs what the pixel shader reads besides position and diffuse color, and write the vertex
@@ -3431,4 +3598,5 @@ let engineShutdown (e: int64) : int =
             handleCommand e 0x000D (get entry 0L)
             put entry 0L 0L
         i <- i + 1L
+    invalidateEngineCaches e
     if get e ECommands = 0L then Ok else send e 0L

@@ -216,7 +216,9 @@ let createBuffer (s: int64) (desc: int64) (initial: int64) (out: int64) : int =
         else
             let size = (bytes + 3L) &&& -4L
             let o = create s KBuffer
-            let data = if o = 0L then 0L else allocate s size
+            // Prefer GPU-mapped DMA staging memory when DirectGpuContext is active (zero-copy Map/Unmap).
+            let dmaPtr = if o = 0L then 0L else dmaAlloc size
+            let data = if dmaPtr <> 0L then dmaPtr elif o = 0L then 0L else allocate s size
             if data = 0L then
                 if o <> 0L then write32 (o + OKind) 0
                 OutOfMemory

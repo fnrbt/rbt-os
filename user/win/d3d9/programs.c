@@ -84,6 +84,12 @@ static struct State {
     int64_t geometryHit; // The entry of geometry that the last draw matches, or -1
     // D3d9ProgramReset leaves these alone: Engine.fs has to retire the handles.
     struct Geometry geometry[GeometrySlots], candidate; // candidate has the key of the last draw.
+    // O(1) shader-pair validation & vertex-input resolution caches + shader mutation generation.
+    int64_t shaderGen;
+    int64_t lastValidVs, lastValidPs;
+    int64_t lastResVs, lastResDecl, lastResFvf, lastResCount;
+    int64_t lastResElems[16];
+    uint32_t lastResRegs[16];
 } state = {
     .geometryHit = -1,
     .frequencies = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
@@ -138,7 +144,16 @@ AT(struct State, divisors, 9824);
 AT(struct State, geometryHit, 9952);
 AT(struct State, geometry, 9960);
 AT(struct State, candidate, 15976);
-_Static_assert(sizeof(struct State) == 16728, "state");
+AT(struct State, shaderGen, 16728);
+AT(struct State, lastValidVs, 16736);
+AT(struct State, lastValidPs, 16744);
+AT(struct State, lastResVs, 16752);
+AT(struct State, lastResDecl, 16760);
+AT(struct State, lastResFvf, 16768);
+AT(struct State, lastResCount, 16776);
+AT(struct State, lastResElems, 16784);
+AT(struct State, lastResRegs, 16912);
+_Static_assert(sizeof(struct State) == 16976, "state");
 AT(struct Geometry, age, 8);
 AT(struct Geometry, vertexCount, 16);
 AT(struct Geometry, indexCount, 24);
@@ -222,6 +237,7 @@ HRESULT ProgramFixedVertex(struct ProgramPacket *packet, UINT *inputs)
 void ProgramClearDecl(void) { D3d9ProgramClearDecl(S); }
 UINT ProgramFrequency(UINT stream) { return state.frequencies[stream]; }
 void ProgramSetFrequency(UINT stream, UINT frequency) { state.frequencies[stream] = frequency; }
+int64_t ProgramShaderGen(void) { return state.shaderGen; }
 
 HRESULT ProgramDraw(D3DPRIMITIVETYPE type, INT base, UINT min, UINT num, UINT start, UINT primitiveCount,
                     BOOL indexed, const void *up, UINT stride, const void *indices, D3DFORMAT format,

@@ -159,7 +159,11 @@ let map (s: int64) (resource: int64) (subresource: int) (kind: int) (flags: int)
 let unmap (s: int64) (resource: int64) (subresource: int) : unit =
     if isKind s resource KBuffer && subresource = 0 && read32 (resource + OFlags) <> 0 then
         write32 (resource + OFlags) 0
-        write32 (resource + ODirty) 1
+        let gpu = read64 (resource + OGpu)
+        if gpu <> 0L && dmaUploadBuf gpu (read64 (resource + OData)) (readU32 (resource + OSize)) = 1L then
+            write32 (resource + ODirty) 0
+        else
+            write32 (resource + ODirty) 1
 
 /// UpdateSubresource on a default-usage buffer. As in D3D11, an update that is
 /// out of range or not allowed by the usage is dropped.
@@ -341,9 +345,16 @@ let private matches (s: int64) (entry: int64) (vertex: int64) (pixel: int64) (la
                 index <- index + 1
         same
 
-/// The wire handle of the pipeline for the current state.
+/// The wire handle of the pipeline for the current state (O(1) via DirectGpuContext cache when active).
 let private preparePipeline (s: int64) (vertex: int64) (pixel: int64) (layout: int64) (topology: int) : int64 =
     let mutable found = 0L
+    let keyA = vertex ^^^ (pixel * 0x100000001b3L)
+    let keyB = layout
+    let keyC = int64 topology
+    let cachedSlot = directCacheLookup keyA keyB keyC
+    if cachedSlot > 0L && cachedSlot <= int64 MaxPipelines then
+        let cand = s + SPipelines + (cachedSlot - 1L) * PipelineBytes
+        if matches s cand vertex pixel layout topology then found <- cand
     let mutable i = 0
     while found = 0L && i < MaxPipelines do
         let entry = s + SPipelines + int64 i * PipelineBytes
@@ -355,6 +366,7 @@ let private preparePipeline (s: int64) (vertex: int64) (pixel: int64) (layout: i
         found <- s + SPipelines + int64 next * PipelineBytes
         destroyPipeline s found
         createPipeline s found vertex pixel layout topology
+        directCacheInsert keyA keyB keyC (int64 (next + 1))
     read64 found
 
 let private putDraw (s: int64) (indexed: bool) (count: int64) (instances: int64) (first: int64) (baseVertex: int) (firstInstance: int64) : unit =

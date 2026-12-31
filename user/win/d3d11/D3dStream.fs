@@ -129,19 +129,23 @@ let prepareBuffer (s: int64) (buffer: int64) : unit =
         put32 s (2 ||| (if bind &&& 1 <> 0 then 8 else 0) ||| (if bind &&& 2 <> 0 then 4 else 0))
         put32 s 0
     if read32 (buffer + ODirty) <> 0 then
-        closePass s
-        let grant = read32 (s + SGrants)
-        let used = readU32 (s + SPayloadBytes)
-        if grant >= MaxGrants || used + size > FrameBytes then fail s DriverError
-        else
-            copy (s + SPayload + used) (read64 (buffer + OData)) size
-            write32 (s + SGrantBytes + 4L * int64 grant) (int size)
-            write32 (s + SGrants) (grant + 1)
-            write32 (s + SPayloadBytes) (int (used + size))
-            handleCommand s 0x0003 (read64 (buffer + OGpu)) // WriteBuffer
-            put64 s 0L
-            put32 s grant
+        // Zero-copy GPU DMA upload path when buffer is backed by DirectGpuContext DMA staging memory.
+        if dmaUploadBuf (read64 (buffer + OGpu)) (read64 (buffer + OData)) size = 1L then
             write32 (buffer + ODirty) 0
+        else
+            closePass s
+            let grant = read32 (s + SGrants)
+            let used = readU32 (s + SPayloadBytes)
+            if grant >= MaxGrants || used + size > FrameBytes then fail s DriverError
+            else
+                copy (s + SPayload + used) (read64 (buffer + OData)) size
+                write32 (s + SGrantBytes + 4L * int64 grant) (int size)
+                write32 (s + SGrants) (grant + 1)
+                write32 (s + SPayloadBytes) (int (used + size))
+                handleCommand s 0x0003 (read64 (buffer + OGpu)) // WriteBuffer
+                put64 s 0L
+                put32 s grant
+                write32 (buffer + ODirty) 0
 
 /// The application's DXBC container goes to the provider byte for byte, in the
 /// length-prefixed field that otherwise holds RGIR.

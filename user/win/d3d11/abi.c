@@ -8,9 +8,18 @@
 #include <d3d11.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "../d3d9/rbt_gpu_direct.h"
 
 int _fltused;
 __declspec(dllimport) BOOL WINAPI RbtSubmitGpu(HWND, const uint32_t *, UINT);
+
+// Process-private direct GPU capability block bound by RBT-OS loader (NULL on legacy path).
+struct RbtDirectGpuDesc *g_rbtDirectGpu = NULL;
+__attribute__((used))
+const struct RbtDirectGpuAnchor rbtDirectGpuAnchor = {
+    RBT_DIRECT_GPU_ANCHOR_MAGIC,
+    &g_rbtDirectGpu
+};
 
 // --- data layout, mirrored by D3dMemory.fs ----------------------------------
 
@@ -114,11 +123,37 @@ int CorePresent(int64_t, int64_t, int64_t, int64_t);
 int CoreGetBuffer(int64_t, int64_t, int64_t, int64_t, int64_t);
 int CoreResize(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 
-// Imported by F# as win64:RbtD3d11IsWindow and win64:RbtD3d11Submit.
+// Imported by F# as win64:RbtD3d11*.
 int64_t RbtD3d11IsWindow(int64_t window) { return IsWindow((HWND)(uintptr_t)window) != 0; }
 int64_t RbtD3d11Submit(int64_t window, int64_t frame, int64_t bytes)
 {
+    struct RbtDirectGpuDesc *desc = rbtGpuDirectValid(g_rbtDirectGpu);
+    if (desc && frame && bytes >= 28) {
+        const uint32_t *hdr = (const uint32_t *)(uintptr_t)frame;
+        return rbtGpuDirectSubmitBatch(desc, hdr, (uint32_t)bytes, hdr[3]) != 0;
+    }
     return RbtSubmitGpu((HWND)(uintptr_t)window, (const uint32_t *)(uintptr_t)frame, (UINT)bytes) != 0;
+}
+int64_t RbtD3d11DmaAlloc(int64_t bytes)
+{
+    return (int64_t)(uintptr_t)rbtGpuDirectDmaAlloc(g_rbtDirectGpu, (uint64_t)bytes, 64);
+}
+int64_t RbtD3d11DmaUploadBuf(int64_t gpuHandle, int64_t cpuPtr, int64_t bytes)
+{
+    struct RbtDirectGpuDesc *desc = rbtGpuDirectValid(g_rbtDirectGpu);
+    if (!desc || !gpuHandle || !cpuPtr || bytes <= 0) return 0;
+    const uint64_t gpuVa = rbtGpuDirectDmaGpuVa(desc, (const void *)(uintptr_t)cpuPtr);
+    if (!gpuVa) return 0;
+    return rbtGpuDirectEmitDmaBuf(desc, (uint64_t)gpuHandle, gpuVa, 0, (uint64_t)bytes) != 0;
+}
+int64_t RbtD3d11DirectCacheLookup(int64_t keyA, int64_t keyB, int64_t keyC)
+{
+    return (int64_t)rbtGpuDirectCacheLookup(g_rbtDirectGpu, (uint64_t)keyA, (uint64_t)keyB, (uint64_t)keyC);
+}
+void RbtD3d11DirectCacheInsert(int64_t keyA, int64_t keyB, int64_t keyC, int64_t slotPlusOne)
+{
+    (void)rbtGpuDirectCacheInsert(g_rbtDirectGpu, (uint64_t)keyA, (uint64_t)keyB, (uint64_t)keyC,
+                                  (uint64_t)slotPlusOne);
 }
 
 // --- shared slots -----------------------------------------------------------

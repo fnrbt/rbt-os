@@ -3,6 +3,7 @@
 //
 // As in generate.fsx, every byte comes from Codec.encode, and patch offsets and enum
 // tags are found by encoding a command again with one field changed.
+#load "../../../../rbt-gpu/src/Core/RbtCompat.fs"
 #load "../../../../rbt-gpu/src/Core/Ir.fs"
 #load "../../../../rbt-gpu/src/Core/IrBinary.fs"
 #load "../../../../rbt-gpu/src/Core/Device.fs"

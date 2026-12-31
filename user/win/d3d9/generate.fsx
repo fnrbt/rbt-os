@@ -4,6 +4,7 @@
 // Every byte comes from Codec.encode. Patch offsets and enum tags are found by
 // encoding a command again with one field changed, so neither this script nor
 // the client knows the wire format.
+#load "../../../../rbt-gpu/src/Core/RbtCompat.fs"
 #load "../../../../rbt-gpu/src/Core/Ir.fs"
 #load "../../../../rbt-gpu/src/Core/IrBinary.fs"
 #load "../../../../rbt-gpu/src/Core/Device.fs"

@@ -15,8 +15,17 @@
 #include <stddef.h>
 #include "../win_protocol.h"
 #include "unsupported.h"
+#include "rbt_gpu_direct.h"
 
 int _fltused;
+// Process-private direct GPU capability block bound by RBT-OS loader (NULL on legacy path).
+struct RbtDirectGpuDesc *g_rbtDirectGpu = NULL;
+__attribute__((used))
+const struct RbtDirectGpuAnchor rbtDirectGpuAnchor = {
+    RBT_DIRECT_GPU_ANCHOR_MAGIC,
+    &g_rbtDirectGpu
+};
+
 #ifdef D3D9_ENGINE
 #include "textures.h"
 #include "programs.h"
@@ -25,6 +34,12 @@ int _fltused;
 BOOL WINAPI RbtSubmitGpu(HWND, const uint32_t *, UINT);
 BOOL WINAPI RbtSubmitDrawGpu(HWND, const uint32_t *, UINT);
 BOOL WINAPI RbtReadGpu(HWND, const uint32_t *, UINT, void *, UINT);
+static BOOL arenaIsDma;
+static struct {
+    UINT64 gpuHandle;
+    UINT lockOffset, lockBytes;
+    DWORD lockFlags;
+} bufferDma[1024];
 #else
 __declspec(dllimport) BOOL WINAPI RbtSubmitGpu(HWND, const uint32_t *, UINT);
 #endif
@@ -551,6 +566,10 @@ HRESULT D3d9FlushDraws(void)
 // Wait for what D3d9SendDraw has in flight, if anything, with a batch of no commands.
 static HRESULT fence(void)
 {
+    if (rbtGpuDirectValid(g_rbtDirectGpu)) {
+        drawsInFlight = FALSE;
+        return D3D_OK;
+    }
     static const UINT empty[] = {
         0x31444e52, 12, 0, 0, // Envelope: 12 bytes of commands, no grant, nothing to present
         0x53434752, 1, 0      // "RGCS", version 1, no commands
@@ -580,7 +599,8 @@ static void retire(void)
     // The next device uses the same connection. It must not be the one to learn that draws of
     // this one failed, and there is no longer a device to report that.
     (void)fence();
-    if (state.arena) VirtualFree(state.arena, 0, MEM_RELEASE);
+    if (state.arena && !arenaIsDma) VirtualFree(state.arena, 0, MEM_RELEASE);
+    arenaIsDma = FALSE;
     state.arena = NULL;
     state.arenaBytes = 0;
     submitWindow = NULL;
@@ -905,7 +925,15 @@ static HRESULT WINAPI createDevice(Factory *, UINT adapter, D3DDEVTYPE type, HWN
     live = TRUE;
     submitWindow = window;
     state.focus = focus;
-    state.arena = VirtualAlloc(NULL, ArenaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    arenaIsDma = FALSE;
+    // Direct zero-copy path: back vertex/index buffer arena directly with GPU-mapped DMA staging memory
+    // so IDirect3DVertexBuffer9::Lock and IDirect3DIndexBuffer9::Lock return GPU-visible pointers!
+    state.arena = (BYTE *)rbtGpuDirectDmaAlloc(g_rbtDirectGpu, ArenaBytes, 4096);
+    if (state.arena) {
+        arenaIsDma = TRUE;
+    } else {
+        state.arena = VirtualAlloc(NULL, ArenaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    }
     state.arenaBytes = state.arena ? ArenaBytes : 0;
     hr = state.arena ? startTargets(pp) : E_OUTOFMEMORY;
     if (FAILED(hr)) {
@@ -1015,6 +1043,49 @@ static const IDirect3D9Vtbl factoryMethods = {
 
 // Buffers have no private data. Priorities apply to managed video memory, of
 // which there is none, so SetPriority reports the previous priority of zero.
+#ifdef D3D9_ENGINE
+static HRESULT d3d9LockWithDma(void *self, UINT offset, UINT size, void **out, DWORD flags)
+{
+    const HRESULT hr = D3d9Lock(S, P(self), U(offset), U(size), P(out), U(flags));
+    if (SUCCEEDED(hr) && arenaIsDma) {
+        const struct Buffer *b = (const struct Buffer *)self;
+        const size_t idx = (size_t)(b - buffers);
+        if (idx < MaxBuffers) {
+            bufferDma[idx].lockOffset = offset;
+            bufferDma[idx].lockBytes = size ? size : (UINT)(b->length - offset);
+            bufferDma[idx].lockFlags = flags;
+        }
+    }
+    return hr;
+}
+
+static HRESULT d3d9UnlockWithDma(void *self)
+{
+    const HRESULT hr = D3d9Unlock(P(self));
+    if (SUCCEEDED(hr) && arenaIsDma) {
+        const struct Buffer *b = (const struct Buffer *)self;
+        const size_t idx = (size_t)(b - buffers);
+        struct RbtDirectGpuDesc *desc = rbtGpuDirectValid(g_rbtDirectGpu);
+        if (desc && idx < MaxBuffers && !(bufferDma[idx].lockFlags & D3DLOCK_READONLY) && bufferDma[idx].lockBytes) {
+            if (!bufferDma[idx].gpuHandle) bufferDma[idx].gpuHandle = D3d9NextHandle();
+            const BYTE *ptr = state.arena + b->offset + bufferDma[idx].lockOffset;
+            const uint64_t gpuVa = rbtGpuDirectDmaGpuVa(desc, ptr);
+            if (gpuVa) {
+                rbtGpuDirectEmitDmaBuf(desc, bufferDma[idx].gpuHandle, gpuVa,
+                                       (uint64_t)bufferDma[idx].lockOffset,
+                                       (uint64_t)bufferDma[idx].lockBytes);
+            }
+        }
+    }
+    return hr;
+}
+#define BUFFER_LOCK_CALL(self, offset, size, out, flags) d3d9LockWithDma(self, offset, size, out, flags)
+#define BUFFER_UNLOCK_CALL(self) d3d9UnlockWithDma(self)
+#else
+#define BUFFER_LOCK_CALL(self, offset, size, out, flags) D3d9Lock(S, P(self), U(offset), U(size), P(out), U(flags))
+#define BUFFER_UNLOCK_CALL(self) D3d9Unlock(P(self))
+#endif
+
 #define BUFFER(prefix, type, descType) \
     static HRESULT WINAPI prefix##Device(type *, Device **out) \
     { return D3d9GetParent(S, KindDevice, P(out)); } \
@@ -1025,8 +1096,8 @@ static const IDirect3D9Vtbl factoryMethods = {
     static DWORD WINAPI prefix##GetPriority(type *) { return 0; } \
     static void WINAPI prefix##PreLoad(type *) {} \
     static HRESULT WINAPI prefix##Lock(type *self, UINT offset, UINT size, void **out, DWORD flags) \
-    { return D3d9Lock(S, P(self), U(offset), U(size), P(out), U(flags)); } \
-    static HRESULT WINAPI prefix##Unlock(type *self) { return D3d9Unlock(P(self)); } \
+    { return BUFFER_LOCK_CALL(self, offset, size, out, flags); } \
+    static HRESULT WINAPI prefix##Unlock(type *self) { return BUFFER_UNLOCK_CALL(self); } \
     static HRESULT WINAPI prefix##Desc(type *self, descType *out) { return D3d9BufferDesc(P(self), P(out)); }
 #define BUFFER_SLOTS(prefix) \
     .QueryInterface = prefix##Query, .AddRef = prefix##AddRef, .Release = prefix##Release, \

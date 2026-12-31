@@ -20,11 +20,19 @@ let write32 (address: int64) (value: int) : unit = failwith "intrinsic"
 [<CompilerIntrinsic("ptr_write64")>]
 let write64 (address: int64) (value: int64) : unit = failwith "intrinsic"
 
-// Leaf functions in abi.c. Neither may call back into this library.
+// Leaf functions in abi.c. None may call back into this library.
 [<CompilerIntrinsic("win64:RbtD3d11IsWindow")>]
 let isWindow (window: int64) : int64 = failwith "intrinsic"
 [<CompilerIntrinsic("win64:RbtD3d11Submit")>]
 let submitFrame (window: int64) (frame: int64) (bytes: int64) : int64 = failwith "intrinsic"
+[<CompilerIntrinsic("win64:RbtD3d11DmaAlloc")>]
+let dmaAlloc (bytes: int64) : int64 = failwith "intrinsic"
+[<CompilerIntrinsic("win64:RbtD3d11DmaUploadBuf")>]
+let dmaUploadBuf (gpuHandle: int64) (cpuPtr: int64) (bytes: int64) : int64 = failwith "intrinsic"
+[<CompilerIntrinsic("win64:RbtD3d11DirectCacheLookup")>]
+let directCacheLookup (keyA: int64) (keyB: int64) (keyC: int64) : int64 = failwith "intrinsic"
+[<CompilerIntrinsic("win64:RbtD3d11DirectCacheInsert")>]
+let directCacheInsert (keyA: int64) (keyB: int64) (keyC: int64) (slotPlusOne: int64) : unit = failwith "intrinsic"
 
 // --- HRESULT ---------------------------------------------------------------
 
@@ -182,5 +190,6 @@ let allocate (s: int64) (bytes: int64) : int64 =
         p <- p + readU32 p
     found
 
-let release (data: int64) : unit =
-    if data <> 0L then write32 (data - 12L) 0
+let release (s: int64) (data: int64) : unit =
+    let start = s + SArena
+    if data >= start && data < start + ArenaBytes then write32 (data - 12L) 0

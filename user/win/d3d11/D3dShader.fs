@@ -213,6 +213,6 @@ let createLayout (s: int64) (descs: int64) (count: int64) (code: int64) (length:
             elif out = 0L then result <- False
         if result = Ok then giveObject s o out
         else
-            release elements
+            release s elements
             if o <> 0L then write32 (o + OKind) 0
         result

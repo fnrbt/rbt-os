@@ -151,6 +151,25 @@ let PGeometry = 9960L
 /// struct Geometry: the key of the draw being packed
 [<Literal>]
 let PCandidate = 15976L
+/// O(1) shader-pair validation & vertex-input resolution caches + mutation generation (programs.c asserts offsets)
+[<Literal>]
+let PShaderGen = 16728L
+[<Literal>]
+let PLastValidVs = 16736L
+[<Literal>]
+let PLastValidPs = 16744L
+[<Literal>]
+let PLastResVs = 16752L
+[<Literal>]
+let PLastResDecl = 16760L
+[<Literal>]
+let PLastResFvf = 16768L
+[<Literal>]
+let PLastResCount = 16776L
+[<Literal>]
+let PLastResElems = 16784L
+[<Literal>]
+let PLastResRegs = 16912L
 
 [<Literal>]
 let GeometrySlots = 8L
@@ -375,8 +394,18 @@ let addObjectRef (p: int64) (o: int64) : int64 =
     put o ORefs refs
     refs
 
-let freeIfUnused (o: int64) : unit =
-    if get o ORefs = 0L && get o OBound = 0L then put o OKind 0L
+let invalidateProgramCaches (p: int64) (bumpGen: bool) : unit =
+    put p PLastValidVs 0L
+    put p PLastValidPs 0L
+    put p PLastResVs 0L
+    put p PLastResCount 0L
+    if bumpGen then put p PShaderGen (get p PShaderGen + 1L)
+
+let freeIfUnused (p: int64) (o: int64) : unit =
+    if get o ORefs = 0L && get o OBound = 0L then
+        let kind = get o OKind
+        put o OKind 0L
+        invalidateProgramCaches p (kind = KindVertexShader || kind = KindPixelShader)
 
 /// Give a completed entry to the application.
 let publish (p: int64) (o: int64) (kind: int64) (out: int64) : unit =
@@ -391,7 +420,7 @@ let bindObject (p: int64) (field: int64) (o: int64) : unit =
     put p field o
     if old <> 0L then
         put old OBound (get old OBound - 1L)
-        freeIfUnused old
+        freeIfUnused p old
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramAddRef")>]
 let programAddRef (p: int64) (o: int64) : int64 = addObjectRef p o
@@ -403,7 +432,7 @@ let programRelease (p: int64) (o: int64) : int64 =
     else
         put o ORefs (refs - 1L)
         if refs = 1L then
-            freeIfUnused o
+            freeIfUnused p o
             put p POwed (get p POwed - 1L)
         refs - 1L
 
@@ -1189,6 +1218,7 @@ let specialize (p: int64) (o: int64) (integers: int64) (booleans: int64) : int =
     // The room is exact, so it is full after the last register in OExternals.
     let finish = at + get o ODefinitions
     let mutable result = Ok
+    let mutable changed = false
     let mutable n = 0L
     while result = Ok && at < finish do
         if hasBit (o + OExternals) n then
@@ -1200,6 +1230,9 @@ let specialize (p: int64) (o: int64) (integers: int64) (booleans: int64) : int =
             let step = if loops then signed32 (read32 (source + 8L)) else 0L
             if count > 255L || first > 255L || step < -128L || step > 127L then result <- InvalidCall
             else
+                if read32 at <> 0x05000030L || read32 (at + 8L) <> count ||
+                   read32 (at + 12L) <> first || read32 (at + 16L) <> (step &&& 0xFFFFFFFFL) then
+                    changed <- true
                 write32 at 0x05000030L // DEFI
                 write32 (at + 4L) (0xF00F0000L ||| n)
                 write32 (at + 8L) count
@@ -1208,11 +1241,14 @@ let specialize (p: int64) (o: int64) (integers: int64) (booleans: int64) : int =
                 write32 (at + 20L) 0L
                 at <- at + IntegerDefinitionBytes
         if hasBit (o + OExternals) (ExternalBools + n) then
+            let bval = flag (read32 (booleans + n * 4L) <> 0L)
+            if read32 at <> 0x0200002FL || read32 (at + 8L) <> bval then changed <- true
             write32 at 0x0200002FL // DEFB
             write32 (at + 4L) (0xE00F0800L ||| n)
-            write32 (at + 8L) (flag (read32 (booleans + n * 4L) <> 0L))
+            write32 (at + 8L) bval
             at <- at + BooleanDefinitionBytes
         n <- n + 1L
+    if changed then put p PShaderGen (get p PShaderGen + 1L)
     result
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramCreateShader")>]
@@ -1239,6 +1275,7 @@ let programCreateShader (p: int64) (kind: int64) (code: int64) (out: int64) : in
                         put o ODefinitions definitions
                         write32 block (read32 code)
                         move (block + 4L + definitions) (code + 4L) (size - 4L)
+                        put p PShaderGen (get p PShaderGen + 1L)
                         publish p o kind out
                         Ok
 
@@ -1442,6 +1479,7 @@ let programReset (p: int64) : unit =
     while field < PStateBytes do
         put p field 0L
         field <- field + 8L
+    invalidateProgramCaches p true
 
 // --- queries -----------------------------------------------------------------------------
 
@@ -1580,38 +1618,76 @@ let instanceSource (p: int64) (i: int64) : int64 = p + PSources + (15L - i) * So
 
 /// Find the source of every input of the vertex shader, in register order, and tell those that
 /// advance per vertex from those that advance per instance.
+/// Uses O(1) cached element resolution when (shader, declaration, fvf) matches the previous draw.
 let resolveInputs (p: int64) (s: int64) (shader: int64) (extent: int64) : int =
     let declaration = get p PDeclaration
-    let elements = if declaration <> 0L then get p PArena + get declaration OOffset else p + PFvfElements
-    let count = if declaration <> 0L then get declaration OCount else get p PElementCount
+    let fvf = get s Fvf
+    let cachedCount = get p PLastResCount
+    let cacheHit =
+        cachedCount > 0L && get p PLastResVs = shader && get p PLastResDecl = declaration &&
+        (declaration <> 0L || get p PLastResFvf = fvf)
     let mutable result = Ok
     let mutable inputs = 0L
     let mutable instanceInputs = 0L
     let mutable instanceMask = 0L
-    let mutable n = 0L
-    while result = Ok && n < 16L do
-        if hasBit (shader + OInputs) n then
-            let element = findElement elements count (read32 (shader + OSemantics + n * 4L))
-            if element = 0L then result <- InvalidCall
+    if cacheHit then
+        let mutable i = 0L
+        while result = Ok && i < cachedCount do
+            let element = get p (PLastResElems + i * 8L)
+            let n = read32 (p + PLastResRegs + i * 4L)
+            let stream = elementStream element
+            let frequency = read32 (p + PFrequencies + stream * 4L)
+            write32 (p + PLocations + (inputs + instanceInputs) * 4L) n
+            if stream = 0L || frequency = 1L then
+                result <-
+                    resolveElement p s element (p + PSources + inputs * SourceBytes) (candidateInput p inputs) extent
+                inputs <- inputs + 1L
+            elif (frequency >>> 30) <> FrequencyInstance || (frequency &&& FrequencyValue) = 0L ||
+                 read32 (p + PFrequencies) = 1L then result <- InvalidCall
             else
-                let stream = elementStream element
-                let frequency = read32 (p + PFrequencies + stream * 4L)
-                write32 (p + PLocations + (inputs + instanceInputs) * 4L) n
-                // drawInstances has checked the frequency of stream 0, which is always per vertex.
-                if stream = 0L || frequency = 1L then
-                    result <-
-                        resolveElement p s element (p + PSources + inputs * SourceBytes) (candidateInput p inputs) extent
-                    inputs <- inputs + 1L
-                // Data per instance needs a stream 0 that says how many instances there are.
-                elif (frequency >>> 30) <> FrequencyInstance || (frequency &&& FrequencyValue) = 0L ||
-                     read32 (p + PFrequencies) = 1L then result <- InvalidCall
+                result <- resolveElement p s element (instanceSource p instanceInputs) (candidateInput p inputs) extent
+                put p (PDivisors + instanceInputs * 8L) (frequency &&& FrequencyValue)
+                instanceInputs <- instanceInputs + 1L
+                instanceMask <- instanceMask ||| (1L <<< int n)
+            i <- i + 1L
+    else
+        let elements = if declaration <> 0L then get p PArena + get declaration OOffset else p + PFvfElements
+        let count = if declaration <> 0L then get declaration OCount else get p PElementCount
+        let mutable resolved = 0L
+        let mutable n = 0L
+        while result = Ok && n < 16L do
+            if hasBit (shader + OInputs) n then
+                let element = findElement elements count (read32 (shader + OSemantics + n * 4L))
+                if element = 0L then result <- InvalidCall
                 else
-                    // Instanced draws are never kept, so the next input can overwrite this key.
-                    result <- resolveElement p s element (instanceSource p instanceInputs) (candidateInput p inputs) extent
-                    put p (PDivisors + instanceInputs * 8L) (frequency &&& FrequencyValue)
-                    instanceInputs <- instanceInputs + 1L
-                    instanceMask <- instanceMask ||| (1L <<< int n)
-        n <- n + 1L
+                    put p (PLastResElems + resolved * 8L) element
+                    write32 (p + PLastResRegs + resolved * 4L) n
+                    resolved <- resolved + 1L
+                    let stream = elementStream element
+                    let frequency = read32 (p + PFrequencies + stream * 4L)
+                    write32 (p + PLocations + (inputs + instanceInputs) * 4L) n
+                    // drawInstances has checked the frequency of stream 0, which is always per vertex.
+                    if stream = 0L || frequency = 1L then
+                        result <-
+                            resolveElement p s element (p + PSources + inputs * SourceBytes) (candidateInput p inputs) extent
+                        inputs <- inputs + 1L
+                    // Data per instance needs a stream 0 that says how many instances there are.
+                    elif (frequency >>> 30) <> FrequencyInstance || (frequency &&& FrequencyValue) = 0L ||
+                         read32 (p + PFrequencies) = 1L then result <- InvalidCall
+                    else
+                        // Instanced draws are never kept, so the next input can overwrite this key.
+                        result <- resolveElement p s element (instanceSource p instanceInputs) (candidateInput p inputs) extent
+                        put p (PDivisors + instanceInputs * 8L) (frequency &&& FrequencyValue)
+                        instanceInputs <- instanceInputs + 1L
+                        instanceMask <- instanceMask ||| (1L <<< int n)
+            n <- n + 1L
+        if result = Ok && inputs > 0L then
+            put p PLastResVs shader
+            put p PLastResDecl declaration
+            put p PLastResFvf fvf
+            put p PLastResCount resolved
+        else
+            put p PLastResCount 0L
     put p PInputCount inputs
     put p PInstanceInputs instanceInputs
     put p PInstanceMask instanceMask
@@ -1926,7 +2002,13 @@ let shadersMatch (p: int64) (vertexShader: int64) (pixelShader: int64) : bool =
 /// Can the bound shaders, either of which may be 0, draw together? A single one needs shader model 2
 /// to work with the fixed-function stage; whether the two link is up to the caller.
 let validateShaders (p: int64) (vertexShader: int64) (pixelShader: int64) : int =
-    if vertexShader <> 0L && pixelShader <> 0L then accept (shadersMatch p vertexShader pixelShader)
+    if vertexShader <> 0L && pixelShader <> 0L then
+        if vertexShader = get p PLastValidVs && pixelShader = get p PLastValidPs then Ok
+        elif shadersMatch p vertexShader pixelShader then
+            put p PLastValidVs vertexShader
+            put p PLastValidPs pixelShader
+            Ok
+        else InvalidCall
     else
         let shader = vertexShader ||| pixelShader
         if shader <> 0L && isModel2 (read32 (get p PArena + get shader OOffset)) then Ok else NotAvailable
@@ -2118,7 +2200,8 @@ let programDraw (p: int64) (s: int64) : int =
          get p PVertexCapacity then OutOfVideoMemory
     else
         put p PInstanceCount instances
-        if declaration = 0L then expandFvf p fvf
+        if declaration = 0L && (get p PLastResCount = 0L || get p PLastResDecl <> 0L || get p PLastResFvf <> fvf) then
+            expandFvf p fvf
         let elements = elementCount kind primitives
         // Application memory has no size: trust the vertex range that the call names.
         let readable =
