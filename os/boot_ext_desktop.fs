@@ -21,8 +21,8 @@ let hdaTestStart (client: AudioClient) gate : unit = HdaTest.hdaTestStart client
 let ndTestBoot (app: NetEndpoint) (dummy: NdPort) restart : unit = NdTest.ndTestBoot app dummy restart
 let hvNetTestBoot (vm0: NetEndpoint) (vm1: NetEndpoint) : unit = HvNetTest.hvNetTestBoot vm0 vm1
 let lineTestStart () : unit = LineTest.lineTestStart ()
-let wifiBoot (iwlNet: NdPort) (mtNet: NdPort) (rtwNet: NdPort) (app: NetEndpoint) (iwlFw: FwPort) (mtFw: FwPort) (rtwFw: FwPort) iwlRoute mtRoute rtwRoute : unit =
-    WifiTest.wifiBoot iwlNet mtNet rtwNet app iwlFw mtFw rtwFw iwlRoute mtRoute rtwRoute
+let wifiBoot (iwlNet: NdPort) (mtNet: NdPort) (rtwNet: NdPort) (brcmNet: NdPort) (app: NetEndpoint) (iwlFw: FwPort) (mtFw: FwPort) (rtwFw: FwPort) (brcmFw: FwPort) iwlRoute mtRoute rtwRoute brcmRoute : unit =
+    WifiTest.wifiBoot iwlNet mtNet rtwNet brcmNet app iwlFw mtFw rtwFw brcmFw iwlRoute mtRoute rtwRoute brcmRoute
 
 let recPrepare () : RecPlan = Recorder.recPrepare ()
 let recCaptureServer (plan: RecPlan) : CaptureServerPorts option = Recorder.recCaptureServer plan

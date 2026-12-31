@@ -415,7 +415,7 @@ logPrintPrevious 12   // last lines of the previous boot (e.g. its panic), on sc
 
 #if !NETWORK_PROBE || FIRMWARE_PROBE
 type private FirmwareBoot =
-    { Bluetooth: FwPort[]; Graphics: FwPort; IntelWifi: FwPort; MediaTekWifi: FwPort; RealtekWifi: FwPort
+    { Bluetooth: FwPort[]; Graphics: FwPort; IntelWifi: FwPort; MediaTekWifi: FwPort; RealtekWifi: FwPort; BroadcomWifi: FwPort
       FontHome: FwPort; FontApps: FwPort
       Test: (FwPort * FwPort) option; Storage: SendEndpoint; UsbStorage: SendEndpoint[] }
 
@@ -426,6 +426,7 @@ let private wireFirmware bluetoothCount withGraphics =
     let struct (iwl, iwlService) = fwLink ()
     let struct (mt, mtService) = fwLink ()
     let struct (rtw, rtwService) = fwLink ()
+    let struct (brcm, brcmService) = fwLink ()
     let struct (fontHome, fontHomeService) = fwLink ()
     let struct (fontApps, fontAppsService) = fwLink ()
     let test =
@@ -449,6 +450,7 @@ let private wireFirmware bluetoothCount withGraphics =
                                     "iwlwifi-7265D-29.ucode" |]
                yield mtService, [| "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin"; "mediatek/WIFI_RAM_CODE_MT7922_1.bin" |]
                yield rtwService, [| "rtw88/rtw8822b_fw.bin" |]
+               yield brcmService, [| "brcm/brcmfmac43602-pcie.bin" |]
                yield fontHomeService, [| "fonts.rbtf"; "prism.rbta"; "sumi.rbta"; "solstice.rbta" |]
                yield fontAppsService, [| "fonts.rbtf" |]
                match test with
@@ -459,7 +461,7 @@ let private wireFirmware bluetoothCount withGraphics =
                | None -> () |] bluetoothCount
     { Bluetooth = Array.map (fun struct (client, _) -> client) bluetooth
       Graphics = match gpu with Some (struct (client, _)) -> client | None -> fwNoPort
-      IntelWifi = iwl; MediaTekWifi = mt; RealtekWifi = rtw
+      IntelWifi = iwl; MediaTekWifi = mt; RealtekWifi = rtw; BroadcomWifi = brcm
       FontHome = fontHome; FontApps = fontApps
       Test = Option.map (fun (primary, peer, _, _) -> primary, peer) test
       Storage = storage; UsbStorage = usbStorage }
@@ -1217,8 +1219,8 @@ let graphics =
 // namespace leaves the console its explicit FADT power fallback.
 type private BootAcpiPorts =
     { Rtl: AcpiClient option; Igc: AcpiClient option; Buttons: AcpiClient option
-      E1000: AcpiClient option; Vnet: AcpiClient option; Hda: AcpiClient option
-      Iwl: AcpiClient option; Mt: AcpiClient option; Rtw: AcpiClient option
+      E1000: AcpiClient option; Tg3: AcpiClient option; Vnet: AcpiClient option; Hda: AcpiClient option
+      Iwl: AcpiClient option; Mt: AcpiClient option; Rtw: AcpiClient option; Brcm: AcpiClient option
       Nvme: AcpiClient option; Ahci: AcpiClient option; Sdhci: AcpiClient option; Touchpad: AcpiClient option
       Ec: AcpiClient option; Console: AcpiClient option; ConsoleReady: AcpiReady option
       HvReady: AcpiReady option }
@@ -1227,18 +1229,20 @@ let acpiPowerHw = acpiPowerHardware ()
 let private bootAcpi =
     let absent =
         { Rtl = None; Igc = None; Buttons = None; Ec = None; Console = None; ConsoleReady = None; HvReady = None
-          E1000 = None; Vnet = None; Hda = None; Iwl = None; Mt = None; Rtw = None
+          E1000 = None; Tg3 = None; Vnet = None; Hda = None; Iwl = None; Mt = None; Rtw = None; Brcm = None
           Nvme = None; Ahci = None; Sdhci = None; Touchpad = None }
     if acpiRsdp = acpiNone then absent
     else
         let rtl, rtlProvider = acpiPort AcpiRoute
         let igc, igcProvider = acpiPort AcpiRoute
         let e1000, e1000Provider = acpiPort AcpiRoute
+        let tg3, tg3Provider = acpiPort AcpiRoute
         let vnet, vnetProvider = acpiPort AcpiRoute
         let hda, hdaProvider = acpiPort AcpiRoute
         let iwl, iwlProvider = acpiPort AcpiRoute
         let mt, mtProvider = acpiPort AcpiRoute
         let rtw, rtwProvider = acpiPort AcpiRoute
+        let brcm, brcmProvider = acpiPort AcpiRoute
         let nvme, nvmeProvider = acpiPort AcpiRoute
         let ahci, ahciProvider = acpiPort AcpiRoute
         let sdhci, sdhciProvider = acpiPort AcpiRoute
@@ -1260,12 +1264,12 @@ let private bootAcpi =
             { Ioapic = ioapicBaseM (); GsiBase = acpiIoapicGsiBase
               RedirMax = ioapicMaxRedir; IsaFlags = acpiIsoFlags }
         let ports = [| rtlProvider; igcProvider; buttonsProvider; ecProvider; consoleProvider
-                       e1000Provider; vnetProvider; hdaProvider; iwlProvider; mtProvider; rtwProvider
+                       e1000Provider; tg3Provider; vnetProvider; hdaProvider; iwlProvider; mtProvider; rtwProvider; brcmProvider
                        nvmeProvider; ahciProvider; sdhciProvider; touchpadProvider |]
         let observers = [| consoleObserver; hvObserver |]
         let id = acpiStart acpiPowerHw routes sci (acpiRsdp, acpiDsdt, acpiFadt) ports observers
         if id = 0L<procidentity> then
-            for port in [| rtl; igc; buttons; ec; console; e1000; vnet; hda; iwl; mt; rtw; nvme; ahci; sdhci; touchpad |] do acpiCloseClient port
+            for port in [| rtl; igc; buttons; ec; console; e1000; tg3; vnet; hda; iwl; mt; rtw; brcm; nvme; ahci; sdhci; touchpad |] do acpiCloseClient port
             acpiCloseReady consoleReady
             acpiCloseReady hvReady
             absent
@@ -1278,7 +1282,7 @@ let private bootAcpi =
                     acpiCloseReady consoleReady
                     None, None
             { Rtl = rtl; Igc = igc; Buttons = buttons; Ec = ec; Console = consolePort
-              E1000 = e1000; Vnet = vnet; Hda = hda; Iwl = iwl; Mt = mt; Rtw = rtw
+              E1000 = e1000; Tg3 = tg3; Vnet = vnet; Hda = hda; Iwl = iwl; Mt = mt; Rtw = rtw; Brcm = brcm
               Nvme = nvme; Ahci = ahci; Sdhci = sdhci; Touchpad = touchpad
               ConsoleReady = ready; HvReady = hvReady }
 let hvAcpiReady = bootAcpi.HvReady
@@ -1301,11 +1305,13 @@ let network =
 #if !NETWORK_PROBE
 let vnetRestart = vnetBoot network.vnet network.vnetReplacement bootAcpi.Vnet
 e1000Boot network.e1000 bootAcpi.E1000
+tg3Boot network.tg3 bootAcpi.Tg3
 rtlBoot network.rtl bootAcpi.Rtl
 igcBoot network.igc bootAcpi.Igc
 #else
 let vnetRestart = vnetBoot network.vnet network.vnetReplacement None
 e1000Boot network.e1000 None
+tg3Boot network.tg3 None
 rtlBoot network.rtl None
 igcBoot network.igc None
 #endif
@@ -1333,7 +1339,7 @@ do
     for ep in firmware.UsbStorage do endpointCloseSend ep |> ignore
     let started = storageInitOutWired false 0 0L<sendendpoint> firmware.Storage
     startFirmwareTest started firmware.Test
-    WifiTest.wifiBoot network.iwl network.mt network.rtw network.wifi firmware.IntelWifi firmware.MediaTekWifi firmware.RealtekWifi None None None
+    WifiTest.wifiBoot network.iwl network.mt network.rtw network.brcm network.wifi firmware.IntelWifi firmware.MediaTekWifi firmware.RealtekWifi firmware.BroadcomWifi None None None None
 #endif
 
 #if !NETWORK_PROBE
@@ -1673,7 +1679,7 @@ DemoV3.boot demoV3Plan
 startFirmwareTest storageBoot.Started firmware.Test
 
 // --- Wi-Fi: wired control, network and per-radio firmware clients ---
-BootExt.wifiBoot network.iwl network.mt network.rtw network.wifi firmware.IntelWifi firmware.MediaTekWifi firmware.RealtekWifi bootAcpi.Iwl bootAcpi.Mt bootAcpi.Rtw
+BootExt.wifiBoot network.iwl network.mt network.rtw network.brcm network.wifi firmware.IntelWifi firmware.MediaTekWifi firmware.RealtekWifi firmware.BroadcomWifi bootAcpi.Iwl bootAcpi.Mt bootAcpi.Rtw bootAcpi.Brcm
 
 // --- SSH-2 server (rbt-ssh + Root Dinah REPL, TCP port 22) ---
 match BootExt.sshServer with

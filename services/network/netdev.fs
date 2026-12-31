@@ -106,6 +106,7 @@ let ndKindRtl8125 = 3
 let ndKindVmNet = 4          // a VMM's virtio-net backend (track H): static address, no DHCP
 let ndKindWifi = 5           // a Wi-Fi station (track WF): 802.3 frames, link up once the port is authorized
 let ndKindE1000 = 6
+let ndKindTg3 = 7            // Broadcom BCM57766/BCM57765/BCM57762 Gigabit Ethernet
 
 // message kinds (aux of a ndfMsg buf)
 let ndMsgRegister = 1        // on the wired device registration endpoint

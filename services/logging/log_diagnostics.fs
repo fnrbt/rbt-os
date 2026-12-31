@@ -134,6 +134,7 @@ let private interfaceName kind =
     elif kind = ndKindRtl8125 then "RTL8125"
     elif kind = ndKindVmNet then "vmnet"
     elif kind = ndKindE1000 then "e1000"
+    elif kind = ndKindTg3 then "tg3"
     else "unknown"
 
 let private radio () =

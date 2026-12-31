@@ -802,9 +802,11 @@ type NetWiring = {
     rtl: NdPort
     igc: NdPort
     e1000: NdPort
+    tg3: NdPort
     iwl: NdPort
     mt: NdPort
     rtw: NdPort
+    brcm: NdPort
     guests: NdPort[]
     dummy: NdPort
     test: NetEndpoint
@@ -828,9 +830,11 @@ let netBoot guestCount concurrent (forward: (int * NdForward) option) =
     let struct (rtl, rtlReg) = ndPortCreate ndKindRtl8125 -1
     let struct (igc, igcReg) = ndPortCreate ndKindIgc -1
     let struct (e1000, e1000Reg) = ndPortCreate ndKindE1000 -1
+    let struct (tg3, tg3Reg) = ndPortCreate ndKindTg3 -1
     let struct (iwl, iwlReg) = ndPortCreate ndKindWifi -1
     let struct (mt, mtReg) = ndPortCreate ndKindWifi -1
     let struct (rtw, rtwReg) = ndPortCreate ndKindWifi -1
+    let struct (brcm, brcmReg) = ndPortCreate ndKindWifi -1
     let guests = Array.zeroCreate<NdPort> guestCount
     let struct (dummy, dummyReg) = ndPortCreate ndKindVmNet 2
     let struct (_, _, test, testSession) = netEndpointCreate 64 256 -1
@@ -841,7 +845,7 @@ let netBoot guestCount concurrent (forward: (int * NdForward) option) =
     let struct (_, _, probeWitness, probeWitnessSession) = netEndpointCreate 32 64 -1
     let struct (_, _, palNet, palNetSession) = netEndpointCreate 64 256 -1
     let struct (_, _, sshd, sshdSession) = netEndpointCreate 64 256 -1
-    let fixedPorts = [| uplink; vnetReplacementReg; rtlReg; igcReg; e1000Reg; iwlReg; mtReg; rtwReg; dummyReg |]
+    let fixedPorts = [| uplink; vnetReplacementReg; rtlReg; igcReg; e1000Reg; tg3Reg; iwlReg; mtReg; rtwReg; brcmReg; dummyReg |]
     let registrations = Array.init (fixedPorts.Length + guestCount) (fun i ->
         if i < fixedPorts.Length then fixedPorts.[i]
         else
@@ -864,6 +868,6 @@ let netBoot guestCount concurrent (forward: (int * NdForward) option) =
         else Some (Option.isSome forward, rs, ss, factory)) netProc
     if int64 p = 0L then kernelPanic "network provider wiring"
     putS "[NET] stack pid="; putd (int (procIdentityPid p)); nl ()
-    { vnet = vnet; vnetReplacement = vnetReplacement; rtl = rtl; igc = igc; e1000 = e1000; iwl = iwl; mt = mt; rtw = rtw
+    { vnet = vnet; vnetReplacement = vnetReplacement; rtl = rtl; igc = igc; e1000 = e1000; tg3 = tg3; iwl = iwl; mt = mt; rtw = rtw; brcm = brcm
       guests = guests; dummy = dummy; test = test; wifi = wifi; hvTest0 = hvTest0; hvTest1 = hvTest1
       probe = probe; probeWitness = probeWitness; palNet = palNet; sshd = sshd; web = web }

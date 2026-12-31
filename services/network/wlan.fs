@@ -1102,6 +1102,7 @@ let private wlOnRegister (state0: WlanState) (h: int) =
         wlTag ()
         putS (if m.chip = wfChipIwl then "device Intel AX2xx "
               elif m.chip = wfChipRtw88 then "device Realtek RTL8822BE "
+              elif m.chip = wfChipBrcm then "device Broadcom BCM43602 "
               else "device MT7922 ")
         putMac m.macLo macHi
         nl ()

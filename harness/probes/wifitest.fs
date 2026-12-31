@@ -831,26 +831,32 @@ let private wifiStart (name: string) (radio: WfRadioResource) (nd: NdPort) (fw: 
                     endpointRevoke ac |> ignore
             | None, None -> ()
 
-// Board composition: bind the specifically granted Intel, MT7922, and RTL8822BE resources.
+// Board composition: bind the specifically granted Intel, MT7922, RTL8822BE, and BCM43602 resources.
 // A test is an ordinary control peer of exactly one station, not a global admin.
-let wifiBoot (iwlNet: NdPort) (mtNet: NdPort) (rtwNet: NdPort) (app: NetEndpoint)
-             (iwlFw: FwPort) (mtFw: FwPort) (rtwFw: FwPort) iwlRoute mtRoute rtwRoute =
+let wifiBoot (iwlNet: NdPort) (mtNet: NdPort) (rtwNet: NdPort) (brcmNet: NdPort) (app: NetEndpoint)
+             (iwlFw: FwPort) (mtFw: FwPort) (rtwFw: FwPort) (brcmFw: FwPort) iwlRoute mtRoute rtwRoute brcmRoute =
     let iwl = pciFindIds [| 0x27238086; 0x27258086; 0x51F08086; 0x7AF08086; 0x51F18086; 0x7A708086; 0x54F08086; 0x7F708086
                             0x095A8086; 0x24F38086; 0x24F48086; 0x24FD8086 |] 0
     let mt = pciFindId 0x14C3 0x0616 0
     let rtw = pciFindIds [| 0xB82210EC |] 0
+    let brcm = pciFindIds [| 0x43BA14E4; 0x43BB14E4; 0x43BC14E4 |] 0
     let iwlScript = wifiScript "opt/fsc/wifitest/iwl"
     let mtScript = wifiScript "opt/fsc/wifitest/mt7922"
     let rtwScript = wifiScript "opt/fsc/wifitest/rtw88"
+    let brcmScript = wifiScript "opt/fsc/wifitest/brcmfmac"
     let startIwl = iwl >= 0 && ndPortValid iwlNet
     let startMt = mt >= 0 && ndPortValid mtNet
     let startRtw = rtw >= 0 && ndPortValid rtwNet
-    let onlyIwl = startIwl && iwlScript <> "" && mtScript = "" && rtwScript = "" && netEndpointValid app
-    let onlyMt = startMt && mtScript <> "" && iwlScript = "" && rtwScript = "" && netEndpointValid app
-    let onlyRtw = startRtw && rtwScript <> "" && iwlScript = "" && mtScript = "" && netEndpointValid app
-    let useMgrIwl = not onlyIwl && not onlyMt && not onlyRtw && startIwl && netEndpointValid app
-    let useMgrMt = not onlyIwl && not onlyMt && not onlyRtw && not useMgrIwl && startMt && netEndpointValid app
-    let useMgrRtw = not onlyIwl && not onlyMt && not onlyRtw && not useMgrIwl && not useMgrMt && startRtw && netEndpointValid app
+    let startBrcm = brcm >= 0 && ndPortValid brcmNet
+    let onlyIwl = startIwl && iwlScript <> "" && mtScript = "" && rtwScript = "" && brcmScript = "" && netEndpointValid app
+    let onlyMt = startMt && mtScript <> "" && iwlScript = "" && rtwScript = "" && brcmScript = "" && netEndpointValid app
+    let onlyRtw = startRtw && rtwScript <> "" && iwlScript = "" && mtScript = "" && brcmScript = "" && netEndpointValid app
+    let onlyBrcm = startBrcm && brcmScript <> "" && iwlScript = "" && mtScript = "" && rtwScript = "" && netEndpointValid app
+    let anyOnly = onlyIwl || onlyMt || onlyRtw || onlyBrcm
+    let useMgrIwl = not anyOnly && startIwl && netEndpointValid app
+    let useMgrMt = not anyOnly && not useMgrIwl && startMt && netEndpointValid app
+    let useMgrRtw = not anyOnly && not useMgrIwl && not useMgrMt && startRtw && netEndpointValid app
+    let useMgrBrcm = not anyOnly && not useMgrIwl && not useMgrMt && not useMgrRtw && startBrcm && netEndpointValid app
     if startIwl then
         wifiStart "iwl" (wifiResource iwl) iwlNet iwlFw iwlRoute
             (if onlyIwl then Some app else None) iwlScript
@@ -872,6 +878,13 @@ let wifiBoot (iwlNet: NdPort) (mtNet: NdPort) (rtwNet: NdPort) (app: NetEndpoint
     else
         fwClosePort rtwFw
         ndClosePort rtwNet; acpiCloseClient rtwRoute
-    if not (onlyIwl || onlyMt || onlyRtw || useMgrIwl || useMgrMt || useMgrRtw) then
+    if startBrcm then
+        wifiStart "brcmfmac" (wifiResource brcm) brcmNet brcmFw brcmRoute
+            (if onlyBrcm then Some app else None) brcmScript
+            (if useMgrBrcm then Some app else None) brcmfmacMain
+    else
+        fwClosePort brcmFw
+        ndClosePort brcmNet; acpiCloseClient brcmRoute
+    if not (anyOnly || useMgrIwl || useMgrMt || useMgrRtw || useMgrBrcm) then
         if netEndpointValid app then WifiMgr.startNetOnly app |> ignore
         else netCloseEndpoint app

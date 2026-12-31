@@ -743,6 +743,49 @@ let private hdaAmpOut (d: HdaState) (cad: int) (nid: int) (g: int) = hdaVerb d c
 let private hdaAmpIn (d: HdaState) (cad: int) (nid: int) (idx: int) (mute: int) (g: int) =
     hdaVerb d cad nid 3 (0x7000 ||| (idx <<< 8) ||| (mute <<< 7) ||| g) |> ignore
 
+// Cirrus Logic CS4206 (1013:4206) / CS4208 (1013:4208) Apple iMac17,1 speaker
+// GPIO/EAPD amp quirk (Linux sound/pci/hda/patch_cirrus.c cs420x_fixup_imac27_122).
+// AFG GPIO0 = HP amp/sense, GPIO1 = L/R speaker amp, GPIO3 = sub/speaker amp power.
+// Non-Cirrus codecs skip this completely and emit zero extra verbs.
+let hdaCirrusVendor = 0x1013
+let hdaCs4206Device = 0x4206
+let hdaCs4208Device = 0x4208
+let hdaCirrusGpioMask = 0x0B       // GPIO0 | GPIO1 | GPIO3
+let hdaCirrusGpioDir = 0x0B        // outputs
+let hdaCirrusGpioSpkOn = 0x0B      // speakers + HP sense active (HP unplugged)
+let hdaCirrusGpioHpOn = 0x01       // speakers muted, HP amp active (HP plugged)
+
+let hdaIsCirrusAppleCodec (codecId: int) : bool =
+    let vendor = (codecId >>> 16) &&& 0xFFFF
+    let device = codecId &&& 0xFFFF
+    vendor = hdaCirrusVendor && (device = hdaCs4206Device || device = hdaCs4208Device)
+
+let hdaCirrusGpioData (hpPlugged: int) : int =
+    if hpPlugged = 1 then hdaCirrusGpioHpOn else hdaCirrusGpioSpkOn
+
+let hdaEmitCirrusAppleInit (emit: int -> int -> int -> unit) (codecId: int) (afg: int) (spkPin: int) (hpPlugged: int) : bool =
+    if not (hdaIsCirrusAppleCodec codecId) || afg <= 0 then false
+    else
+        // Enable GPIO mask, output direction, and initial speaker/HP amp state on AFG
+        emit afg 0x716 hdaCirrusGpioMask
+        emit afg 0x717 hdaCirrusGpioDir
+        emit afg 0x715 (hdaCirrusGpioData hpPlugged)
+        if spkPin > 0 then
+            let spkActive = hpPlugged <> 1
+            emit spkPin 0x705 0x00                                  // D0 power state
+            emit spkPin 0x70C (if spkActive then 0x02 else 0x00)    // EAPD enable/disable
+            emit spkPin 0x707 (if spkActive then 0x40 else 0x00)    // PIN_OUT
+            emit spkPin 0x003 0xB000                                // unmute output amp L+R
+        true
+
+let hdaEmitCirrusAppleJack (emit: int -> int -> int -> unit) (codecId: int) (afg: int) (spkPin: int) (hpPlugged: int) : bool =
+    if not (hdaIsCirrusAppleCodec codecId) || afg <= 0 then false
+    else
+        emit afg 0x715 (hdaCirrusGpioData hpPlugged)
+        if spkPin > 0 then
+            emit spkPin 0x70C (if hpPlugged = 1 then 0x00 else 0x02)
+        true
+
 // A speaker-only machine still needs PIN_OUT. A fixed headphone output
 // without usable presence detection stays live and never mutes the speaker.
 let private hdaApplyJack (d: HdaState) () =
@@ -754,6 +797,10 @@ let private hdaApplyJack (d: HdaState) () =
         hdaVerb d cad d.AnSpk 0x707 (if d.HpPlugged = 1 then 0 else 0x40) |> ignore
     if d.AnDacHp <> 0 then
         hdaVerb d cad d.AnHp 0x707 (if d.HpPlugged = 1 || not d.HpSense then 0xC0 else 0) |> ignore
+    let codecId = tg d (516 + cad)
+    if hdaIsCirrusAppleCodec codecId then
+        let afg = tg d (512 + cad)
+        hdaEmitCirrusAppleJack (fun nid verb param -> hdaVerb d cad nid verb param |> ignore) codecId afg d.AnSpk d.HpPlugged |> ignore
 
 let private hdaSetupPin (d: HdaState) pin actor =
     let cad = d.AnCad
@@ -775,6 +822,11 @@ let private hdaSetupPin (d: HdaState) pin actor =
 let private hdaSetupAnalogOut (d: HdaState) actor =
     d.AnDacSpk <- hdaSetupPin d d.AnSpk actor
     d.AnDacHp <- hdaSetupPin d d.AnHp actor
+    let cad = d.AnCad
+    let codecId = tg d (516 + cad)
+    if hdaIsCirrusAppleCodec codecId then
+        let afg = tg d (512 + cad)
+        hdaEmitCirrusAppleInit (fun nid verb param -> hdaVerb d cad nid verb param |> ignore) codecId afg d.AnSpk d.HpPlugged |> ignore
     hdaApplyJack d ()
     if d.AnDacSpk <> 0 || d.AnDacHp <> 0 then d.OutPresent <- 1
 

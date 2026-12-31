@@ -143,6 +143,8 @@ user/browser/WebNet.fs
 models/nic/regs/rtl8125_regs.fs
 drivers/network/rtl8125.fs
 drivers/network/e1000.fs
+drivers/network/tg3.fs
+drivers/network/tg3_os.fs
 drivers/network/vnet.fs
 drivers/network/wireguard.fs
 harness/probes/ndtest.fs
@@ -614,6 +616,8 @@ drivers/network/mt7922.fs
 drivers/network/rtw88.fs
 drivers/network/rtw88_os.fs
 drivers/network/rtw89.fs
+drivers/network/brcmfmac.fs
+drivers/network/brcmfmac_os.fs
 harness/probes/wifitest.fs
 harness/probes/ipc_bench.fs
 harness/probes/cap_bench.fs

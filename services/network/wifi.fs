@@ -76,6 +76,7 @@ let wukWatch = 0x0EC9          // subscribe to wukStatus changes on the bound re
 let wfChipIwl = 1
 let wfChipMt = 2
 let wfChipRtw88 = 3
+let wfChipBrcm = 4
 // capability bits (WfRegister.caps)
 let wfCapBand2 = 1
 let wfCapBand5 = 2
@@ -456,7 +457,7 @@ let wfUnbind (radio: WfRadioResource) =
 
 let wfDrvRegister (events: SendEndpoint) (chip: int) (caps: int) (macLo: int) (macHi: int) (rfkill: int) =
     let mhi = macHi &&& 0xFFFF
-    if (chip <> wfChipIwl && chip <> wfChipMt && chip <> wfChipRtw88) || (macLo = 0 && mhi = 0) || (macLo &&& 1) <> 0 then 0
+    if (chip <> wfChipIwl && chip <> wfChipMt && chip <> wfChipRtw88 && chip <> wfChipBrcm) || (macLo = 0 && mhi = 0) || (macLo &&& 1) <> 0 then 0
     else
         let h = wfMsgAlloc wfkRegister 0
         if h <= 0 then 0
