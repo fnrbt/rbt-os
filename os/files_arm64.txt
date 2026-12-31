@@ -26,6 +26,7 @@ os/arch/arm64/mmu.fs
 os/clock_page.fs
 os/arch/arm64/irq.fs
 os/dev.fs
+os/staggered_heap.fs
 os/rt.fs
 os/arch/arm64/cpu.fs
 os/pci_enum.fs

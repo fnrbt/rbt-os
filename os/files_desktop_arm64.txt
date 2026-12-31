@@ -27,6 +27,7 @@ os/arch/arm64/mmu.fs
 os/clock_page.fs
 os/arch/arm64/irq.fs
 os/dev.fs
+os/staggered_heap.fs
 os/rt.fs
 os/arch/arm64/cpu.fs
 os/pci_enum.fs
@@ -130,10 +131,13 @@ models/nic/regs/rtl8125_regs.fs
 drivers/network/rtl8125.fs
 drivers/network/e1000.fs
 drivers/network/vnet.fs
+drivers/network/wireguard.fs
 harness/probes/ndtest.fs
 services/graphics/gpu_disp.fs
 lib/graphics/gfx.fs
 services/graphics/gpu_capture.fs
+lib/protocols/ScreenCaptureWire.fs
+services/graphics/ScreenCaptureSvc.fs
 ../rbt-composit/src/ScenePolicy.fs
 os/managed_link.fs
 os/dyn_rbo.fs
@@ -257,6 +261,7 @@ services/graphics/gpu_main.fs
 models/nic/regs/igc_regs.fs
 drivers/network/igc.fs
 drivers/audio/hda.fs
+drivers/audio/hda_capture.fs
 harness/probes/hda_test.fs
 drivers/acpi/acpi_scan.fs
 drivers/input/lpss_i2c.fs
@@ -273,6 +278,8 @@ services/input/UsbHidHost.fs
 drivers/usb/gamepad.fs
 drivers/usb/xhci.fs
 drivers/usb/uvc.fs
+lib/protocols/MediaCaptureWire.fs
+services/media/MediaCaptureSvc.fs
 drivers/audio/uac.fs
 harness/probes/uac_test.fs
 services/storage/bdev.fs
