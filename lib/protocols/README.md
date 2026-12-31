@@ -12,7 +12,8 @@ Every `*.protocol.fs` file is compiled by `tools/protocol/ProtocolGen`, which ge
 Contracts are intentionally kept **tiny, cohesive, and single-purpose** so that Ring-0 process boundaries, capability attenuation, and GC lifetimes fall out directly from the protocol shapes:
 
 1. **Split control-plane vs data-plane wherever authority or lifetime diverges**:
-   - **`Net`**: `ControlRequest`/`ControlResponse` (MAC/MTU/link policy) delegates an attenuated `Channel<INetData>` (`DataRequest`/`DataEvent` carrying zero-copy `SharedBuffer` frames). A netstack, VM virtio-net backend, or WireGuard tunnel gets only `INetData` with zero link/MTU admin rights.
+   - **`Net`**: `ControlRequest`/`ControlResponse` (MAC/MTU/link policy) and `WifiRequest`/`WifiResponse` (Settings radio power, scan, connect, forget) are strictly separated from `Channel<INetData>` (`DataRequest`/`DataEvent` carrying zero-copy `SharedBuffer` frames). A netstack, VM virtio-net backend, or WireGuard tunnel gets only `INetData` with zero link/MTU/Wi-Fi credential authority.
+   - **`Bluetooth`**: `ControlRequest`/`ControlResponse` (Settings/Prism radio power, scan, pairing, connect/disconnect, forget) delegates an attenuated per-device `Channel<IBtGattDevice>` (`GattRequest`/`GattResponse`) to apps needing one BLE peripheral without room-scanning or bond-vault rights. Internal HCI/ACL/ISO/BondVault protocols remain private in `BtWire`.
    - **`Audio`**: `ControlRequest`/`ControlResponse` (device caps, sink routing, volume, jack events) delegates an attenuated `Channel<IAudioStream>` (`StreamRequest`/`StreamEvent` carrying zero-copy PCM `SharedBuffer` periods). An app or VM never receives global mixer or routing authority.
    - **`Display`**: `ControlRequest`/`ControlResponse` (connector enumeration, modeset, hotplug) delegates an attenuated `Channel<IDisplayScanout>` (`ScanoutRequest`/`ScanoutEvent` for `Flip`, cursor, and `VBlank`). A compositor receives only its leased output plane, never global modeset or unrelated displays.
    - **`Memory`**: `IMemBudget` (`BudgetRequest`/`BudgetResponse` for hierarchical quota carving, allocation, return, and `PressureHint` ballooning) is separated from `IMemRegion` (`RegionRequest`/`RegionResponse` for slicing, narrowing rights, revocable sub-delegation, and revocation of an existing region).
@@ -29,7 +30,8 @@ Contracts are intentionally kept **tiny, cohesive, and single-purpose** so that 
 | Contract | File | Planes / Types | Purpose |
 | --- | --- | --- | --- |
 | **Input** | `Input.protocol.fs` | `Event` (data), `Control` (control) | Hardware-agnostic keyboard, pointer, scroll, touch, gesture, button, switch, LEDs |
-| **Net** | `Net.protocol.fs` | `INetData` / `DataRequest` / `DataEvent` (data), `ControlRequest` / `ControlResponse` (control) | Zero-copy NIC RX/TX frames, MAC/MTU/link info, link events |
+| **Net** | `Net.protocol.fs` | `INetData` / `DataRequest` / `DataEvent` (data), `ControlRequest` / `ControlResponse` (NIC control), `WifiRequest` / `WifiResponse` (Wi-Fi control) | Zero-copy NIC RX/TX frames, MAC/MTU/link info, Wi-Fi scan/connect/radio |
+| **Bluetooth** | `Bluetooth.protocol.fs` | `ControlRequest` / `ControlResponse` (Settings control), `IBtGattDevice` / `GattRequest` / `GattResponse` (per-device GATT) | Radio power, discovery, pairing, lifecycle, attenuated BLE GATT access |
 | **Audio** | `Audio.protocol.fs` | `IAudioStream` / `StreamRequest` / `StreamEvent` (data), `ControlRequest` / `ControlResponse` (control) | Zero-copy PCM playback/capture streams, routing, volume, jack events |
 | **Display** | `Display.protocol.fs` | `IDisplayScanout` / `ScanoutRequest` / `ScanoutEvent` (data), `ControlRequest` / `ControlResponse` (control) | Scanout page flips, hardware cursor, VBlank, modesetting, hotplug |
 | **Power** | `Power.protocol.fs` | `PowerEvent` (events), `ControlRequest` / `ControlResponse` (control) | Battery, thermal zones, backlight, sleep targets, EC/ACPI notifications |

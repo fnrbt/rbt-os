@@ -52,6 +52,7 @@
     <Protocol Include="Display.protocol.fs" />
     <Protocol Include="Power.protocol.fs" />
     <Protocol Include="Memory.protocol.fs" />
+    <Protocol Include="Bluetooth.protocol.fs" />
     <ProjectReference Include="$(Generator)" ReferenceOutputAssembly="false" Private="false" />
   </ItemGroup>
   <Target Name="GenerateContracts" BeforeTargets="CoreCompile" DependsOnTargets="ResolveProjectReferences">

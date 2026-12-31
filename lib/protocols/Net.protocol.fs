@@ -9,8 +9,10 @@ open Wire
 //   - `INetData` / `DataRequest` / `DataEvent` form the hot zero-copy packet
 //     data-plane carrying kernel-attached `SharedBuffer` frames (safe to hand
 //     to a netstack, VM virtio-net backend, or tunnel without admin rights).
-//   - `ControlRequest` / `ControlResponse` form the slow control-plane
-//     (MAC/MTU/link queries, link/MTU administration, and data-plane delegation).
+//   - `ControlRequest` / `ControlResponse` form the wired/generic NIC control
+//     plane (MAC/MTU/link queries, link/MTU administration, and data delegation).
+//   - `WifiRequest` / `WifiResponse` form the Settings/wireless control plane
+//     (radio power, scan, connect, forget), strictly isolated from `INetData`.
 
 [<RequireQualifiedAccess>]
 type LinkState =
@@ -83,4 +85,49 @@ type ControlResponse =
     | [<WireId(1)>] Info of info: DeviceInfo
     | [<WireId(2)>] DataChannel of port: Channel<INetData>
     | [<WireId(3)>] LinkChanged of state: LinkState * speedMbps: int * duplex: Duplex
+    | [<WireId(4)>] Ack of status: NetError
+
+[<RequireQualifiedAccess>]
+type RadioState =
+    | Off
+    | On
+
+[<RequireQualifiedAccess>]
+type WifiSecurity =
+    | Open
+    | Wpa2Psk
+    | Wpa3Sae
+    | Enterprise
+
+[<RequireQualifiedAccess>]
+type WifiState =
+    | Disconnected
+    | Scanning
+    | Associating
+    | Connected
+
+type BssSummary =
+    { BssidLo: uint32
+      BssidHi: uint16
+      Channel: uint16
+      Rssi: int16
+      Security: WifiSecurity
+      Connected: bool
+      Saved: bool }
+
+// Wireless Settings control plane: radio power, scan, connect, forget.
+// Credentials and SSIDs travel in off-heap SharedBuffer attachments.
+[<Protocol>]
+type WifiRequest =
+    | [<WireId(1)>] SetRadioPower of state: RadioState
+    | [<WireId(2)>] Scan
+    | [<WireId(3)>] Connect of security: WifiSecurity * length: int * credentials: SharedBuffer
+    | [<WireId(4)>] Disconnect
+    | [<WireId(5)>] Forget of length: int * ssid: SharedBuffer
+
+[<Protocol>]
+type WifiResponse =
+    | [<WireId(1)>] ScanResult of index: int * total: int * bss: BssSummary * ssid: SharedBuffer
+    | [<WireId(2)>] StateChanged of state: WifiState * channel: uint16 * rssi: int16
+    | [<WireId(3)>] RadioChanged of state: RadioState
     | [<WireId(4)>] Ack of status: NetError
