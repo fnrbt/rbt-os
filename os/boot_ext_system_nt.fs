@@ -74,14 +74,17 @@ let private wifiStart (name: string) (radio: WfRadioResource) (nd: NdPort) (fw: 
                     | _ -> None) driver
         if int64 hw = 0L then close ()
 
-let wifiBoot (iwlNet: NdPort) (mtNet: NdPort) (app: NetEndpoint) (iwlFw: FwPort) (mtFw: FwPort) iwlRoute mtRoute : unit =
+let wifiBoot (iwlNet: NdPort) (mtNet: NdPort) (rtwNet: NdPort) (app: NetEndpoint) (iwlFw: FwPort) (mtFw: FwPort) (rtwFw: FwPort) iwlRoute mtRoute rtwRoute : unit =
     let iwl = pciFindIds [| 0x27238086; 0x27258086; 0x51F08086; 0x7AF08086; 0x51F18086; 0x7A708086; 0x54F08086; 0x7F708086
                             0x24F38086; 0x24F48086; 0x24FD8086 |] 0
     let mt = pciFindId 0x14C3 0x0616 0
+    let rtw = pciFindIds [| 0xB82210EC |] 0
     if iwl >= 0 && ndPortValid iwlNet then wifiStart "iwl" (wifiResource iwl) iwlNet iwlFw iwlRoute iwlMain
     else fwClosePort iwlFw; ndClosePort iwlNet; acpiCloseClient iwlRoute
     if mt >= 0 && ndPortValid mtNet then wifiStart "mt7922" (wifiResource mt) mtNet mtFw mtRoute mtMain
     else fwClosePort mtFw; ndClosePort mtNet; acpiCloseClient mtRoute
+    if rtw >= 0 && ndPortValid rtwNet then wifiStart "rtw88" (wifiResourceBar rtw 2) rtwNet rtwFw rtwRoute rtw88Main
+    else fwClosePort rtwFw; ndClosePort rtwNet; acpiCloseClient rtwRoute
     netCloseEndpoint app
 
 let recPrepare () : RecPlan = ()

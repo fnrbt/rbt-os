@@ -75,6 +75,7 @@ let wukWatch = 0x0EC9          // subscribe to wukStatus changes on the bound re
 // chip kinds
 let wfChipIwl = 1
 let wfChipMt = 2
+let wfChipRtw88 = 3
 // capability bits (WfRegister.caps)
 let wfCapBand2 = 1
 let wfCapBand5 = 2
@@ -411,18 +412,20 @@ type WfDriverPorts = {
 let mutable private radioPci = -1
 let wifiRadioPci () = radioPci
 
-let wifiResource (i: int) =
+let wifiResourceBar (i: int) (barIdx: int) =
     let bus = pciBusOf i
     let dev = pciDevOf i
     let fn = pciFnOf i
     let b = bdfOf bus dev fn
-    let bar = barMap (pciBarOf b 0)
+    let bar = barMap (pciBarOf b barIdx)
     let irq = irqWaitAlloc ()
     pciIntxDisable b
     pciEnableMemoryBusMaster bus dev fn
     let msi = msiProgram b (irqWaitVector irq) bspLapicId
     radioPci <- int b
     { Bar = bar; Irq = irq; Msi = msi; Intx = -1; Bdf = int b; DeviceId = pciDeviceOf i }
+
+let wifiResource (i: int) = wifiResourceBar i 0
 
 // ACPI RPC must run in the driver proc. These radios use legacy causes
 // with MSI or INTx, not the separate MSI-X cause/IVAR programming model.
@@ -453,7 +456,7 @@ let wfUnbind (radio: WfRadioResource) =
 
 let wfDrvRegister (events: SendEndpoint) (chip: int) (caps: int) (macLo: int) (macHi: int) (rfkill: int) =
     let mhi = macHi &&& 0xFFFF
-    if (chip <> wfChipIwl && chip <> wfChipMt) || (macLo = 0 && mhi = 0) || (macLo &&& 1) <> 0 then 0
+    if (chip <> wfChipIwl && chip <> wfChipMt && chip <> wfChipRtw88) || (macLo = 0 && mhi = 0) || (macLo &&& 1) <> 0 then 0
     else
         let h = wfMsgAlloc wfkRegister 0
         if h <= 0 then 0

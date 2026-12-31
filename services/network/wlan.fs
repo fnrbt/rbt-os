@@ -1100,7 +1100,9 @@ let private wlOnRegister (state0: WlanState) (h: int) =
         state0.MediaTek <- m.chip = wfChipMt
         state0.Ready <- true
         wlTag ()
-        putS (if m.chip = wfChipIwl then "device Intel AX2xx " else "device MT7922 ")
+        putS (if m.chip = wfChipIwl then "device Intel AX2xx "
+              elif m.chip = wfChipRtw88 then "device Realtek RTL8822BE "
+              else "device MT7922 ")
         putMac m.macLo macHi
         nl ()
 

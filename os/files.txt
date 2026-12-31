@@ -268,6 +268,8 @@ services/network/wlan.fs
 services/network/wpa.fs
 drivers/network/iwl.fs
 drivers/network/mt7922.fs
+drivers/network/rtw88.fs
+drivers/network/rtw88_os.fs
 drivers/network/rtw89.fs
 os/boot_ext_minimal.fs
 os/native_guest.fs

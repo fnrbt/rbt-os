@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Emulated Realtek RTL8822BE (10ec:b822) PCIe 802.11ac Wi-Fi device model for Linux rtw88_8822be & RBT-OS Rtw88. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>FakeRtw88.Core</AssemblyName>
+    <RootNamespace>FakeRtw88</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarnOn>3390</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Rtw88Device.fs" />
+  </ItemGroup>
+</Project>

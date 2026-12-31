@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    NativeAOT shared library: the Realtek RTL8822BE (10ec:b822) PCIe Wi-Fi model
+    behind the fsc-pci-model C ABI (models/gpu/qemu/abi/fakegpu_model.h + fsc_pci_model.h).
+    Publish: dotnet publish models/rtw88/Native/FakeRtw88.Native.fsproj -c Release -r linux-x64 -o models/rtw88/Native/out
+    Output: models/rtw88/Native/out/libfakertw88.so
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>libfakertw88</AssemblyName>
+    <RootNamespace>FakeRtw88.Native</RootNamespace>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <SelfContained>true</SelfContained>
+    <NoWarn>$(NoWarn);9;202;IL3053;IL2104</NoWarn>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <IlcGenerateStackTraceData>true</IlcGenerateStackTraceData>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Exports.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <DirectPInvoke Include="libc" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/FakeRtw88.Core.fsproj" />
+  </ItemGroup>
+</Project>
