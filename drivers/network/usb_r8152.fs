@@ -1396,3 +1396,126 @@ let receiveBatch (state: R8152State) (stripFcs: bool) (buf: byte[]) : R8152Resul
             state.Stats.MalformedDescs <- state.Stats.MalformedDescs + 1L
             state.Stats.RxDrops <- state.Stats.RxDrops + 1L
             R8152Err e
+
+// ============================================================================
+// Zero-Copy Off-Heap OwnedBuf + NetDev Pipeline (Core Memory Model Showcase)
+// ============================================================================
+// Packs/unpacks 8-byte-aligned R8152 TX_DESC / RX_DESC batches directly in
+// off-heap cleaner-backed OwnedBuf rings (8x16 KiB RX, 4x16 KiB TX) with ZERO
+// managed byte[] payload copies. Disposable worker: 192 KiB heap / 24 KiB stack.
+
+let r8152WorkerHeapBytes : int64<bytes> = 196608L<bytes>
+let r8152WorkerStackBytes : int64<bytes> = 24576L<bytes>
+let r8152RxRingDepth = 8
+let r8152TxRingDepth = 4
+let r8152AggBytes : int<bytes> = 16384<bytes>
+
+let private align8Owned (n: int) : int = (n + 7) &&& ~~~7
+
+/// Pack Ethernet frames (each in an off-heap OwnedBuf) with 8-byte TX_DESC
+/// headers directly into off-heap `dstBatch` OwnedBuf (0 managed byte[]!).
+let encodeTxBatchOwned
+    (mtu: int)
+    (maxAgg: int)
+    (frames: OwnedBuf.OwnedBuf[])
+    (offloads: TxOffload[])
+    (dstBatch: OwnedBuf.OwnedBuf)
+    : R8152Result<int> =
+    let maxFrame = mtu + 18
+    let cap = min maxAgg (int (OwnedBuf.length dstBatch))
+    if frames.Length = 0 || frames.Length <> offloads.Length || not (OwnedBuf.isAlive dstBatch) then
+        R8152Err ErrInvalidLength
+    else
+        let mutable pos = 0
+        let mutable err : R8152Error option = None
+        let mutable i = 0
+        while i < frames.Length && Option.isNone err do
+            let f = frames.[i]
+            let flen = int (OwnedBuf.length f)
+            if not (OwnedBuf.isAlive f) || flen < 14 || flen > maxFrame then
+                err <- Some ErrInvalidLength
+            else
+                let aligned = align8Owned (TX_DESC_LEN + flen)
+                if pos + aligned > cap then
+                    err <- Some ErrInvalidLength
+                else
+                    let opts1 = TX_FS ||| TX_LS ||| (uint32 flen &&& TX_LEN_MASK)
+                    let mutable opts2 = 0u
+                    match offloads.[i].VlanTag with
+                    | Some tci -> opts2 <- opts2 ||| TX_VLAN_TAG ||| uint32 (tci &&& 0xFFFFus)
+                    | None -> ()
+                    OwnedBuf.wr32 dstBatch (pos * 1<bytes>) (int opts1)
+                    OwnedBuf.wr32 dstBatch ((pos + 4) * 1<bytes>) (int opts2)
+                    OwnedBuf.copyBetween dstBatch ((pos + TX_DESC_LEN) * 1<bytes>) f 0<bytes> (flen * 1<bytes>) |> ignore
+                    pos <- pos + aligned
+            i <- i + 1
+        match err with
+        | Some e -> R8152Err e
+        | None -> R8152Ok pos
+
+/// Decode an aggregated RX_DESC batch directly in off-heap `rxBuf` OwnedBuf into
+/// zero-copy `OwnedBuf.slice` views (0 managed byte[] allocations, 0 payload copies!).
+let decodeRxBatchOwned
+    (mtu: int)
+    (maxAgg: int)
+    (stripFcs: bool)
+    (rxBuf: OwnedBuf.OwnedBuf)
+    (rxLen: int)
+    : R8152Result<(RxDesc * OwnedBuf.OwnedBuf)[]> =
+    let maxFrame = mtu + 22
+    let avail = int (OwnedBuf.length rxBuf)
+    if not (OwnedBuf.isAlive rxBuf) || rxLen < RX_DESC_LEN || rxLen > avail || rxLen > maxAgg then
+        R8152Err ErrInvalidLength
+    else
+        let results = Array.zeroCreate<(RxDesc * OwnedBuf.OwnedBuf) option> 32
+        let mutable count = 0
+        let mutable pos = 0
+        let mutable err : R8152Error option = None
+        while pos + RX_DESC_LEN <= rxLen && count < results.Length && Option.isNone err do
+            let o1 = uint32 (OwnedBuf.rd32 rxBuf (pos * 1<bytes>))
+            let o2 = uint32 (OwnedBuf.rd32 rxBuf ((pos + 4) * 1<bytes>))
+            let o3 = uint32 (OwnedBuf.rd32 rxBuf ((pos + 8) * 1<bytes>))
+            let wireLen = int (o1 &&& RX_LEN_MASK)
+            if wireLen = 0 then
+                pos <- rxLen
+            elif wireLen < 14 || wireLen > maxFrame || pos + RX_DESC_LEN + wireLen > rxLen then
+                err <- Some ErrInvalidLength
+            elif (o1 &&& RX_CRC_ERR) <> 0u then
+                err <- Some ErrRxCrcError
+            else
+                let outLen = if stripFcs && wireLen >= 18 then wireLen - 4 else wireLen
+                let desc : RxDesc = {
+                    PacketLength = outLen
+                    CrcError = false
+                    Csum = {
+                        Ipv4Ok = (o2 &&& RX_IPV4_CS) <> 0u
+                        Ipv6Ok = (o2 &&& RX_IPV6_CS) <> 0u
+                        TcpOk = (o2 &&& RX_TCP_CS) <> 0u
+                        UdpOk = (o2 &&& RX_UDP_CS) <> 0u
+                        IpFail = false; TcpFail = false; UdpFail = false
+                    }
+                    VlanTag = if (o3 &&& RX_VLAN_TAG) <> 0u then Some (uint16 (o3 &&& RX_VLAN_MASK)) else None
+                    Opts1 = o1; Opts2 = o2; Opts3 = o3
+                }
+                match OwnedBuf.slice ((pos + RX_DESC_LEN) * 1<bytes>) (outLen * 1<bytes>) rxBuf with
+                | Ok sub ->
+                    results.[count] <- Some (desc, sub)
+                    count <- count + 1
+                    pos <- pos + align8Owned (RX_DESC_LEN + wireLen)
+                | Error _ -> err <- Some ErrInvalidLength
+        match err with
+        | Some e -> R8152Err e
+        | None -> R8152Ok (Array.init count (fun k -> Option.get results.[k]))
+
+/// Copy a zero-copy R8152 RX slice into a NetDev-framed OwnedBuf at `ndHeadroom` (128 B).
+let r8152FrameToNetBuf (rxSlice: OwnedBuf.OwnedBuf) : OwnedBuf.OwnedBuf option =
+    let len = OwnedBuf.length rxSlice
+    if int len <= 0 || int len > 2048 then None
+    else
+        match OwnedBuf.allocZeroed ((ndHeadroom + int len) * 1<bytes>) with
+        | Error _ -> None
+        | Ok netBuf ->
+            OwnedBuf.wr32 netBuf (ndOffFrame * 1<bytes>) ndHeadroom
+            OwnedBuf.wr32 netBuf (ndOffData * 1<bytes>) ndHeadroom
+            if OwnedBuf.copyBetween netBuf (ndHeadroom * 1<bytes>) rxSlice 0<bytes> len then Some netBuf
+            else None

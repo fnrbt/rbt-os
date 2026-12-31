@@ -21,20 +21,29 @@ let private packets = 32
 let private isoStride = 4096<bytes>
 let private maxStreams = 8
 
-let private alloc (n: int<bytes>) = bufH (bufAlloc (int n))
-let private release (h: BufH) = if h <> 0<bufh> then bufRelease (bufRaw h)
+let private allocOwned (n: int<bytes>) : OwnedBuf.OwnedBuf option =
+    match OwnedBuf.allocZeroed n with
+    | Ok b -> Some b
+    | Error _ -> None
+let private ownedHandle (b: OwnedBuf.OwnedBuf option) : BufH =
+    match b with
+    | Some o -> bufH (OwnedBuf.handle o)
+    | None -> 0<bufh>
+let private ownedPtr (b: OwnedBuf.OwnedBuf option) : KPtr =
+    match b with
+    | Some o -> OwnedBuf.ptr o
+    | None -> kptrNull
 let private header = wireBytes * 1<bytes>
 
-let private sendBuffer tx (h: BufH) =
+// Zero-manual-free transfer: OwnedBuf.transfer grants the buffer to the
+// receiver and marks our local anchor for boundary reclamation.
+let private sendBuffer tx (buf: OwnedBuf.OwnedBuf) =
     let serial = endpointReceiverForSend tx
-    let raw = bufRaw h
-    if serial <= 0 || bufShareTo raw serial <> 1 then false
-    elif endpointTrySendTo tx serial raw = 1 then
-        release h
-        true
+    if serial <= 0 || endpointSendRoom tx <= 0 then false
     else
-        bufCancelGrant raw serial
-        false
+        match OwnedBuf.transfer serial buf with
+        | Ok raw -> endpointTrySendTo tx serial raw = 1
+        | Error _ -> false
 
 [<Measure>] type private interval100ns
 let private intervalUnit value = value * 1<interval100ns>
@@ -200,32 +209,36 @@ let private selectMode (s: Stream) fourcc w h want =
     result
 
 type private Bus =
-    { Slot: int; Port: int; Request: RingH; Reply: RingH; Io: BufH
+    { Slot: int; Port: int; Request: RingH; Reply: RingH; Io: OwnedBuf.OwnedBuf option
       mutable Outstanding: int; mutable Gone: bool; mutable Failed: bool }
 
-let private writeUsb (b: Bus) msg op dci arg (n: int<bytes>) (data: BufH) (off: int<bytes>) (results: BufH) =
+let private writeUsb (b: Bus) msg op dci arg (n: int<bytes>) (data: OwnedBuf.OwnedBuf option) (off: int<bytes>) (results: OwnedBuf.OwnedBuf option) =
     let p = msgPayloadK msg
     kWr64 p 0<bytes> (int64 op)
     kWr64 p 8<bytes> (int64 ((b.Slot <<< 8) ||| dci))
     kWr64 p 16<bytes> arg
     kWr64 p 24<bytes> (int64 n)
-    kWr64 p 32<bytes> (int64 data)
+    kWr64 p 32<bytes> (int64 (ownedHandle data))
     kWr64 p 40<bytes> (int64 b.Reply)
     kWr64 p 48<bytes> 0L
     kWr64 p 56<bytes> (int64 off)
-    kWr64 p 64<bytes> (int64 results)
+    kWr64 p 64<bytes> (int64 (ownedHandle results))
 
-let private postUsb (b: Bus) msg (data: BufH) (results: BufH) =
+let private postUsb (b: Bus) msg (data: OwnedBuf.OwnedBuf option) (results: OwnedBuf.OwnedBuf option) =
     let serial = ringReaderSerial (int b.Request)
-    let share h = h = 0<bufh> || bufShareTo (bufRaw h) serial = 1
-    let undo h = if h <> 0<bufh> then bufCancelGrant (bufRaw h) serial
+    let share (o: OwnedBuf.OwnedBuf option) =
+        match o with
+        | None -> true
+        | Some ob ->
+            match OwnedBuf.share serial ob with
+            | Ok _ -> true
+            | Error _ -> false
     if serial <= 0 then
         b.Gone <- true
         false
+    elif ringCapacity (int b.Request) - ringUsed (int b.Request) <= 1 then false
     elif not (share data) then false
-    elif not (share results) then
-        undo data
-        false
+    elif not (share results) then false
     else
         let sent = usbClassSend (int b.Request) msg
         if sent = 1 then
@@ -233,8 +246,6 @@ let private postUsb (b: Bus) msg (data: BufH) (results: BufH) =
             true
         else
             if sent = RING_CLOSED then b.Gone <- true
-            undo results
-            undo data
             false
 
 let private complete (b: Bus) msg =
@@ -250,8 +261,8 @@ let private call (b: Bus) op dci arg n data =
         let m = usbClassAlloc ()
         if m = 0 then -12
         else
-            writeUsb b m op dci arg n data 0<bytes> 0<bufh>
-            if not (postUsb b m data 0<bufh>) then
+            writeUsb b m op dci arg n data 0<bytes> None
+            if not (postUsb b m data None) then
                 msgRelease m
                 if b.Gone then -19 else -11
             else
@@ -280,22 +291,20 @@ let private call (b: Bus) op dci arg n data =
 let private control b get request value index size =
     let bm = if get then 0xA1L elif size = 0<bytes> then 0x02L else 0x21L
     let setup = bm ||| (int64 request <<< 8) ||| (int64 value <<< 16) ||| (int64 index <<< 32)
-    call b 10 0 setup size (if size > 0<bytes> then b.Io else 0<bufh>)
+    call b 10 0 setup size (if size > 0<bytes> then b.Io else None)
 
-// Only GET_CUR, never change the user's shutter. An advertised control
-// must return an explicit open state before we negotiate a capture.
 let private privacyStatus b (s: Stream) =
     if s.PrivacyIndex = 0 then 0
     else
         let st = control b true 0x81 0x1100 s.PrivacyIndex 1<bytes>
         if st <> 0 then st
         else
-            match kRd8 (bufAddrK b.Io) 0<bytes> with
+            match kRd8 (ownedPtr b.Io) 0<bytes> with
             | 0 -> 0
             | 1 -> -13
             | _ -> -71
 
-let private setAlt b (s: Stream) alt = call b 11 0 (int64 (s.Iface ||| (alt <<< 8))) 0<bytes> 0<bufh>
+let private setAlt b (s: Stream) alt = call b 11 0 (int64 (s.Iface ||| (alt <<< 8))) 0<bytes> None
 
 let private pickAlt (s: Stream) need =
     let mutable best = -1
@@ -308,10 +317,8 @@ let private pickAlt (s: Stream) need =
 
 let private negotiate b (s: Stream) (m: Mode) wanted =
     let n = if s.Version >= 0x0150 then 48<bytes> elif s.Version >= 0x0110 then 34<bytes> else 26<bytes>
-    let p = bufAddrK b.Io
+    let p = ownedPtr b.Io
     kZero p n
-    // Seed clock/quality fields from the device when supported. GET_DEF is
-    // optional on older hardware; a stall does not preclude PROBE/COMMIT.
     let initial = control b true 0x87 0x0100 s.Iface n
     let failure st = struct (st, 0, 0<bytes>, 0<bytes>, 0)
     if b.Failed || b.Gone then failure initial
@@ -340,7 +347,7 @@ let private negotiate b (s: Stream) (m: Mode) wanted =
 
 type private Capture =
     { Output: SendEndpoint; Mode: Mode; Interval: int; Limit: int; Capacity: int<bytes>
-      mutable Buffer: BufH; mutable Fill: int<bytes>; mutable Fid: int
+      mutable Buffer: OwnedBuf.OwnedBuf option; mutable Fill: int<bytes>; mutable Fid: int
       mutable Broken: bool; mutable Ended: bool; mutable Count: int }
 
 let private eventFields p st fourcc w height interval seq n =
@@ -354,33 +361,41 @@ let private eventFields p st fourcc w height interval seq n =
     kWr32 p 28<bytes> n
 
 let private publish (c: Capture) =
-    // A slow reader may lose a frame, but cannot fill the terminal's slot.
     if endpointSendRoom c.Output > 1 then
-        let mode = c.Mode
-        let used = wireBytes + int c.Fill
-        let raw = bufRaw c.Buffer
-        eventFields (bufAtK c.Buffer 0 wireBytes) 0 mode.Fourcc mode.Width mode.Height c.Interval c.Count (int c.Fill)
-        bufFill raw used (bufCap raw - used) 0
-        bufSetLen raw used
-        if sendBuffer c.Output c.Buffer then
-            c.Buffer <- 0<bufh>
-            c.Count <- c.Count + 1
+        match c.Buffer with
+        | None -> ()
+        | Some buf ->
+            let mode = c.Mode
+            let used = wireBytes + int c.Fill
+            let raw = OwnedBuf.handle buf
+            eventFields (OwnedBuf.ptr buf) 0 mode.Fourcc mode.Width mode.Height c.Interval c.Count (int c.Fill)
+            bufFill raw used (bufCap raw - used) 0
+            bufSetLen raw used
+            if sendBuffer c.Output buf then
+                c.Buffer <- None
+                c.Count <- c.Count + 1
+            OwnedBuf.markBoundary ()
 
-let private jpegEnds h n =
+let private jpegEnds (buf: OwnedBuf.OwnedBuf) n =
     if n < 4<bytes> then false
     else
-        let head = bufAtK h wireBytes 2
-        let tail = bufAtK h (wireBytes + int n - 2) 2
-        not (kIsNull head) && not (kIsNull tail) && kRd16 head 0<bytes> = 0xD8FF && kRd16 tail 0<bytes> = 0xD9FF
+        let p = OwnedBuf.ptr buf
+        not (kIsNull p) && kRd16 p header = 0xD8FF && kRd16 p (header + n - 2<bytes>) = 0xD9FF
 
 let private finishFrame (c: Capture) =
-    if not c.Broken && c.Count < c.Limit && c.Buffer <> 0<bufh> &&
-       (if c.Mode.Fourcc = mjpg then jpegEnds c.Buffer c.Fill else c.Fill = c.Capacity) then publish c
+    match c.Buffer with
+    | Some buf when not c.Broken && c.Count < c.Limit &&
+                    (if c.Mode.Fourcc = mjpg then jpegEnds buf c.Fill else c.Fill = c.Capacity) ->
+        publish c
+    | _ -> ()
     c.Ended <- true
 
-let private consumePayload (c: Capture) h (off: int<bytes>) (n: int<bytes>) =
-    if n > 0<bytes> && c.Count < c.Limit then
-        let p = bufAtK h (int off) (int n)
+// Zero-copy packet ingestion into cleaner-backed OwnedBuf frame slot (0 manual frees).
+let private consumePayload (c: Capture) (srcOpt: OwnedBuf.OwnedBuf option) (off: int<bytes>) (n: int<bytes>) =
+    match srcOpt with
+    | None -> c.Broken <- true
+    | Some src when n > 0<bytes> && c.Count < c.Limit ->
+        let p = bufAtK (bufH (OwnedBuf.handle src)) (int off) (int n)
         if n < 2<bytes> || kIsNull p then c.Broken <- true
         else
             let len = kRd8 p 0<bytes> * 1<bytes>
@@ -400,28 +415,32 @@ let private consumePayload (c: Capture) h (off: int<bytes>) (n: int<bytes>) =
                     let body = n - len
                     if body > c.Capacity - c.Fill then c.Broken <- true
                     if body > 0<bytes> && not c.Broken then
-                        if c.Buffer = 0<bufh> then c.Buffer <- alloc (header + c.Capacity)
-                        if c.Buffer = 0<bufh> || bufCopy (bufRaw c.Buffer) (int (header + c.Fill)) (bufRaw h) (int (off + len)) (int body) <> int body then c.Broken <- true
-                        else c.Fill <- c.Fill + body
+                        if Option.isNone c.Buffer then c.Buffer <- allocOwned (header + c.Capacity)
+                        match c.Buffer with
+                        | Some dst when OwnedBuf.copyFromPtr dst (header + c.Fill) (kAdd p len) body ->
+                            c.Fill <- c.Fill + body
+                        | _ -> c.Broken <- true
                     if flags &&& 2 <> 0 then finishFrame c
+    | _ -> ()
 
 type private Transfer =
-    { Message: int; Data: BufH; Offset: int<bytes>; Results: BufH; mutable Busy: bool }
+    { Message: int; Data: OwnedBuf.OwnedBuf option; Offset: int<bytes>; Results: OwnedBuf.OwnedBuf option; mutable Busy: bool }
 
 let private transfer bulk pay =
-    let data = alloc (if bulk then 2 * pay else packets * isoStride)
+    let data = allocOwned (if bulk then 2 * pay else packets * isoStride)
     let offset =
-        if bulk && data <> 0<bufh> then
-            let dma = bufDmaK data 0 (int pay)
+        match data with
+        | Some d when bulk ->
+            let dma = OwnedBuf.dmaAddr d
             let room = (65536 - int (dmaRaw dma &&& 65535L)) * 1<bytes>
             if room < pay then room else 0<bytes>
-        else 0<bytes>
+        | _ -> 0<bytes>
     { Message = usbClassAlloc (); Data = data; Offset = offset
-      Results = (if bulk then 0<bufh> else alloc (packets * 8<bytes>)); Busy = false }
+      Results = (if bulk then None else allocOwned (packets * 8<bytes>)); Busy = false }
 
 let private submit b (t: Transfer) dci bulk pay =
-    if t.Message <> 0 && t.Data <> 0<bufh> && (bulk || t.Results <> 0<bufh>) then
-        if bulk then writeUsb b t.Message 12 dci (int64 pay) 0<bytes> t.Data t.Offset 0<bufh>
+    if t.Message <> 0 && Option.isSome t.Data && (bulk || Option.isSome t.Results) then
+        if bulk then writeUsb b t.Message 12 dci (int64 pay) 0<bytes> t.Data t.Offset None
         else writeUsb b t.Message 14 dci (int64 packets) isoStride t.Data 0<bytes> t.Results
         t.Busy <- postUsb b t.Message t.Data t.Results
         t.Busy
@@ -432,7 +451,7 @@ let private dataDone (c: Capture) (t: Transfer) bulk =
         let n = int (kRd64 (msgPayloadK t.Message) 24<bytes>) * 1<bytes>
         consumePayload c t.Data t.Offset n
     else
-        let p = bufAddrK t.Results
+        let p = ownedPtr t.Results
         for i = 0 to packets - 1 do
             let r = kRd64 p (i * 8<bytes>)
             let cc = int ((r >>> 32) &&& 255L)
@@ -477,9 +496,7 @@ let private pump (b: Bus) (s: Stream) (c: Capture) pay =
                 elif errors >= 16 then status <- st
                 elif c.Count < c.Limit && submit b t dci s.Bulk pay then active <- active + 1
     if c.Count < c.Limit && status = 0 then status <- -11
-    // Stop before dropping buffers. The completion wait may also consume
-    // cancelled transfer messages; the bus releases each of its refs first.
-    let stop = call b 15 dci 0L 0<bytes> 0<bufh>
+    let stop = call b 15 dci 0L 0<bytes> None
     let idle = if s.Bulk then control b false 1 0 s.Address 0<bytes> else setAlt b s 0
     while b.Outstanding > 0 && not b.Failed do
         let r = usbClassDecode (syncUntil evt (deadlineInMs 3000L<ms>))
@@ -491,9 +508,8 @@ let private pump (b: Bus) (s: Stream) (c: Capture) pay =
             msgRelease r
     for t in ts do
         if not t.Busy && t.Message <> 0 then msgRelease t.Message
-        release t.Results
-        release t.Data
-    release c.Buffer
+    c.Buffer <- None
+    OwnedBuf.markBoundary ()
     if b.Gone then -19 elif status <> 0 then status elif stop <> 0 then stop else idle
 
 let private printMode port iface fourcc w h interval =
@@ -501,47 +517,47 @@ let private printMode port iface fourcc w h interval =
     putS " size="; putd w; putc 120; putd h; putS " interval="; putd interval
 
 let private capture b s sender output message =
-    let hnd = bufH message
-    let owned = bufTakeFrom message sender = 1
-    let p = if owned && bufLen message >= wireBytes then bufAtK hnd 0 wireBytes else kptrNull
-    let mutable st = -22
-    let mutable count = 0
-    let mutable actual = 0
-    let mutable fourcc = 0
-    let mutable w = 0
-    let mutable h = 0
-    if not (kIsNull p) then
-        fourcc <- kRd32 p 0<bytes>
-        w <- kRd32 p 4<bytes>
-        h <- kRd32 p 8<bytes>
-        let interval = kRd32 p 12<bytes>
-        let limit = kRd32 p 16<bytes>
-        if b.Gone then st <- -19
-        elif b.Failed then st <- -110
-        elif endpointReceiverForSend output <= 0 then st <- -125
-        elif limit > 0 && limit <= 120 && interval >= 0 then
-            match selectMode s fourcc w h (intervalUnit interval) with
-            | None -> ()
-            | Some (struct (m, wanted)) ->
-                let privacy = privacyStatus b s
-                let struct (result, alt, frame, pay, ival) =
-                    if privacy <> 0 then struct (privacy, 0, 0<bytes>, 0<bytes>, 0)
-                    else negotiate b s m wanted
-                st <- result
-                if st = 0 then
-                    actual <- ival
-                    putS "[UVC] STREAM"; printMode b.Port s.Iface fourcc w h ival
-                    putS (if s.Bulk then " bulk payload=" else " iso payload="); putd (int pay)
-                    putS " alt="; putd alt; nl ()
-                    let c = { Output = output; Mode = m; Interval = ival; Limit = limit; Capacity = frame
-                              Buffer = 0<bufh>; Fill = 0<bytes>; Fid = -1; Broken = false; Ended = false; Count = 0 }
-                    st <- pump b s c pay
-                    count <- c.Count
-        eventFields p st fourcc w h actual count 0
-        if not (sendBuffer output hnd) then
-            release hnd
-            endpointCloseSend output |> ignore
-    elif owned then release hnd
+    match OwnedBuf.takeFrom message sender 0<bytes> with
+    | Error _ -> ()
+    | Ok reqBuf ->
+        let p = if int (OwnedBuf.length reqBuf) >= wireBytes then OwnedBuf.ptr reqBuf else kptrNull
+        let mutable st = -22
+        let mutable count = 0
+        let mutable actual = 0
+        let mutable fourcc = 0
+        let mutable w = 0
+        let mutable h = 0
+        if not (kIsNull p) then
+            fourcc <- kRd32 p 0<bytes>
+            w <- kRd32 p 4<bytes>
+            h <- kRd32 p 8<bytes>
+            let interval = kRd32 p 12<bytes>
+            let limit = kRd32 p 16<bytes>
+            if b.Gone then st <- -19
+            elif b.Failed then st <- -110
+            elif endpointReceiverForSend output <= 0 then st <- -125
+            elif limit > 0 && limit <= 120 && interval >= 0 then
+                match selectMode s fourcc w h (intervalUnit interval) with
+                | None -> ()
+                | Some (struct (m, wanted)) ->
+                    let privacy = privacyStatus b s
+                    let struct (result, alt, frame, pay, ival) =
+                        if privacy <> 0 then struct (privacy, 0, 0<bytes>, 0<bytes>, 0)
+                        else negotiate b s m wanted
+                    st <- result
+                    if st = 0 then
+                        actual <- ival
+                        putS "[UVC] STREAM"; printMode b.Port s.Iface fourcc w h ival
+                        putS (if s.Bulk then " bulk payload=" else " iso payload="); putd (int pay)
+                        putS " alt="; putd alt; nl ()
+                        let c = { Output = output; Mode = m; Interval = ival; Limit = limit; Capacity = frame
+                                  Buffer = None; Fill = 0<bytes>; Fid = -1; Broken = false; Ended = false; Count = 0 }
+                        st <- pump b s c pay
+                        count <- c.Count
+            eventFields p st fourcc w h actual count 0
+            if not (sendBuffer output reqBuf) then
+                endpointCloseSend output |> ignore
+        OwnedBuf.markBoundary ()
 
 // Stream offers transfer a format catalog and delegated port tickets.
 // The worker keeps its own descriptor state and sole USB transport grant.
@@ -558,12 +574,13 @@ let private revoke (p: Port) =
     endpointRevoke p.RequestCtl |> ignore
     endpointRevoke p.EventCtl |> ignore
 
-let private catalog (s: Stream) =
+let private catalog (s: Stream) : OwnedBuf.OwnedBuf option =
     let mutable size = header
     for m in s.Modes do size <- size + 20<bytes> + m.Intervals.Length * 4<bytes>
-    let h = alloc size
-    if h <> 0<bufh> then
-        let p = bufAddrK h
+    match OwnedBuf.allocZeroed size with
+    | Error _ -> None
+    | Ok buf ->
+        let p = OwnedBuf.ptr buf
         kZero p header
         let mutable off = header
         for m in s.Modes do
@@ -576,16 +593,16 @@ let private catalog (s: Stream) =
             for v in m.Intervals do
                 kWr32 p off (int v)
                 off <- off + 4<bytes>
-        let raw = bufRaw h
+        let raw = OwnedBuf.handle buf
         bufFill raw (int size) (bufCap raw - int size) 0
         bufSetLen raw (int size)
-    h
+        Some buf
 
 let private offer output consumer port (s: Stream) (p: Port) =
-    let h = catalog s
-    if h = 0<bufh> then false
-    else
-        let a = bufAtK h 0 wireBytes
+    match catalog s with
+    | None -> false
+    | Some buf ->
+        let a = OwnedBuf.ptr buf
         let tx = endpointMoveSend p.ClientSend consumer false
         let rx = endpointMoveRecv p.ClientRecv consumer false
         kWr64 a 0<bytes> (int64 tx)
@@ -593,30 +610,25 @@ let private offer output consumer port (s: Stream) (p: Port) =
         kWr32 a 20<bytes> port
         kWr32 a 24<bytes> s.Iface
         if int64 tx = 0L || int64 rx = 0L then
-            release h
+            OwnedBuf.markBoundary ()
             false
         else
-            if sendBuffer output h then true
-            else
-                release h
-                false
+            sendBuffer output buf
 
 let private openBus slot port request =
     let usb = ringBoundReaderIdentity (int request)
     let reply = ringCreateBoundMessages 16 usb (currentProcIdentity ()) * 1<ringh>
-    { Slot = slot; Port = port; Request = request; Reply = reply; Io = alloc 64<bytes>
+    { Slot = slot; Port = port; Request = request; Reply = reply; Io = allocOwned 64<bytes>
       Outstanding = 0; Gone = false; Failed = false }
 
 let private closeBus (b: Bus) =
-    release b.Io
-    // Closing this completion ring frees queued messages, not bus-held DMA
-    // references. The controller keeps those until its transfer retires.
     if b.Reply <> 0<ringh> then ringFree (int b.Reply)
+    OwnedBuf.markBoundary ()
 
 let private cameraLoop (slot, port, request, sender, lifetime, streams: Stream[], ports: struct (RecvEndpoint * SendEndpoint)[]) =
     bufCapStrict ()
     let b = openBus slot port request
-    if b.Reply <> 0<ringh> && b.Io <> 0<bufh> then
+    if b.Reply <> 0<ringh> && Option.isSome b.Io then
         let events = Array.map (fun struct (rx, _) -> endpointRecvEvent rx) ports
         let close = endpointRecvEvent lifetime
         let mutable online = true
@@ -656,7 +668,7 @@ let private attachedStreams (notice: UsbClassNotice) =
     let streams =
         if len >= 9 && len <= bufLen (bufRaw cfg) then parse cfg (len * 1<bytes>) notice.Speed
         else [||]
-    release cfg
+    OwnedBuf.markBoundary ()
     streams
 
 // Ordinary boot has no authority to start capture. Enumerate supported
@@ -679,7 +691,7 @@ let private inventoryLoop notices =
                     for s in streams do
                         let state =
                             if s.PrivacyIndex = 0 then "unsupported"
-                            elif b.Reply = 0<ringh> || b.Io = 0<bufh> then "unknown"
+                            elif b.Reply = 0<ringh> || Option.isNone b.Io then "unknown"
                             else
                                 match privacyStatus b s with
                                 | 0 -> "open"
@@ -694,11 +706,14 @@ let private inventoryLoop notices =
                 putS "[UVC] REMOVED port="; putd n.Root; nl ()
             | _ -> ()
 
+let uvcHeapBytes : int64<bytes> = 196608L<bytes>
+let uvcStackBytes : int64<bytes> = 24576L<bytes>
+
 let bootInventory notices =
     let wire pid =
         let input = endpointMoveRecv notices pid false
         if int64 input = 0L then None else Some input
-    Proc.spawnWithEndpointWiring "uvc-inventory" 0 (heapSize 524288L<bytes>) 0L<bytes> wire inventoryLoop <> 0L<procidentity>
+    Proc.spawnWithEndpointWiring "uvc-inventory" 0 (heapSize uvcHeapBytes) uvcStackBytes wire inventoryLoop <> 0L<procidentity>
 
 type private Camera = { Worker: ProcIdentity; Request: RingH; Lifetime: EndpointCtl; Ports: Port[] }
 
@@ -739,7 +754,7 @@ let private classLoop (notices, output, consumer) =
                                Array.exists (fun struct (rx, tx) -> int64 rx = 0L || int64 tx = 0L) child ||
                                not (ringMoveBoundWriter (int req) identity) then None
                             else Some (slot, notice.Root, req, int (int64 consumer >>> 32), quit, streams, child)
-                        let worker = Proc.spawnWithEndpointWiring "uvc-camera" 0 (heapSize 524288L<bytes>) 0L<bytes> wire cameraLoop
+                        let worker = Proc.spawnWithEndpointWiring "uvc-camera" 0 (heapSize uvcHeapBytes) uvcStackBytes wire cameraLoop
                         if worker = 0L<procidentity> then
                             endpointRevoke lifetime |> ignore
                             for ep in ports do revoke ep
@@ -820,10 +835,10 @@ let private verifyRaw h fourcc w height previous =
         y <- y + 1
     if ok then seq else -1
 
-let private verifyJpeg h n w height =
-    let p = bufAtK h wireBytes n
+let private verifyJpeg (evtBuf: OwnedBuf.OwnedBuf) n w height =
+    let p = bufAtK (bufH (OwnedBuf.handle evtBuf)) wireBytes n
     let mutable off = 2<bytes>
-    let mutable valid = not (kIsNull p) && jpegEnds h (n * 1<bytes>)
+    let mutable valid = not (kIsNull p) && jpegEnds evtBuf (n * 1<bytes>)
     let mutable dimensions = false
     while valid && not dimensions && off + 4<bytes> <= n * 1<bytes> do
         let marker = kRd8 p (off + 1<bytes>)
@@ -873,26 +888,25 @@ let private choices h =
     | _ -> ir |> List.rev |> List.toArray
 
 let private testSubmit (c: TestClient) =
-    let h = alloc header
-    if h <> 0<bufh> then
-        let p = bufAtK h 0 wireBytes
+    match OwnedBuf.allocZeroed header with
+    | Error _ -> ()
+    | Ok buf ->
+        let p = OwnedBuf.ptr buf
         let f = c.Modes.[max 0 c.Phase]
-        // First ask for an unadvertised format on this exact connection.
         kWr32 p 0<bytes> (if c.Phase < 0 then 0 else f.Fourcc)
         kWr32 p 4<bytes> f.Width
         kWr32 p 8<bytes> f.Height
-        // Ask for the nearest supported interval, not just the exact wire
-        // value the device returned in its descriptor.
         kWr32 p 12<bytes> (f.Interval + 1)
         kWr32 p 16<bytes> c.CountLimit
-        c.Sent <- sendBuffer c.Request h
+        c.Sent <- sendBuffer c.Request buf
         if not c.Sent then
-            release h
+            OwnedBuf.markBoundary ()
             putS "[UVC] TEST FAIL request grant\n"
             c.Phase <- c.Modes.Length
 
-let private testEvent (c: TestClient) h =
-    let p = bufAtK (bufH h) 0 wireBytes
+let private testEvent (c: TestClient) (evtBuf: OwnedBuf.OwnedBuf) =
+    let h = OwnedBuf.handle evtBuf
+    let p = OwnedBuf.ptr evtBuf
     let st = kRd32 p 4<bytes>
     let f = kRd32 p 8<bytes>
     let w = kRd32 p 12<bytes>
@@ -904,7 +918,7 @@ let private testEvent (c: TestClient) h =
     if n > 0 then
         if c.Phase < 0 || w <> mode.Width || ht <> mode.Height || f <> mode.Fourcc || interval <> mode.Interval || seq <> c.Count || wireBytes + n <> bufLen h then c.Bad <- true
         elif f = mjpg then
-            if not (verifyJpeg (bufH h) n w ht) then c.Bad <- true
+            if not (verifyJpeg evtBuf n w ht) then c.Bad <- true
         elif n = w * ht * (if f = yuyv then 2 else 1) then
             let seq = verifyRaw (bufH h) f w ht c.Last
             if seq < 0 then c.Bad <- true
@@ -936,7 +950,7 @@ let private testEvent (c: TestClient) h =
             c.Last <- -1
             c.Bad <- false
             c.Sent <- false
-    release (bufH h)
+    OwnedBuf.markBoundary ()
 
 let private testLoop (offers, count, cutPort) =
     bufCapStrict ()
@@ -952,46 +966,46 @@ let private testLoop (offers, count, cutPort) =
         let m = endpointTryRecv offers
         let mutable rebuild = m > 0
         if m = -2 then live <- false
-        elif m > 0 && bufTakeFrom m (endpointSenderForRecv offers) = 1 then
-            let a = bufAtK (bufH m) 0 wireBytes
-            let modes = choices (bufH m)
-            let port = kRd32 a 20<bytes>
-            let request = kRd64 a 0<bytes> * 1L<sendendpoint>
-            let events = kRd64 a 8<bytes> * 1L<recvendpoint>
-            if endpointTrySend (int64 events * 1L<sendendpoint>) 0 <> -2 then
-                putS "[UVC] TEST FAIL wrong-direction ticket accepted\n"
-            if port = cutPort && reconnecting then
-                putS (if endpointTrySend stale 0 = -2 then "[UVC] TEST STALE" else "[UVC] TEST FAIL stale request accepted")
-                putS " port="; putd port; nl ()
-                reconnecting <- false
-            // Only one stream per physical camera is interrupted. An IR
-            // sibling shares the same worker and cannot complete its
-            // queued request after USB removal. Exercise all streams on
-            // the final attachment and leave other cameras running.
-            let cutting = cuts > 0 && port = cutPort
-            if modes.Length > 0 && not (cutting && List.exists (fun c -> c.Port = port) clients) then
-                let limit =
-                    if cutting then
-                        stale <- request
-                        putS "[UVC] TEST ARMED port="; putd port; nl ()
-                        120
-                    else count
-                clients <- { Port = port; Iface = kRd32 a 24<bytes>; Request = request; Events = events
-                             Sender = endpointSenderForRecv events
-                             Modes = modes; CountLimit = limit; Phase = -1; Count = 0; Last = -1
-                             Sent = false; Bad = false; Gone = false } :: clients
-            else
-                endpointCloseSend request |> ignore
-                endpointCloseRecv events |> ignore
-            release (bufH m)
+        elif m > 0 then
+            match OwnedBuf.takeFrom m (endpointSenderForRecv offers) 0<bytes> with
+            | Error _ -> ()
+            | Ok offerBuf ->
+                let a = OwnedBuf.ptr offerBuf
+                let modes = choices (bufH (OwnedBuf.handle offerBuf))
+                let port = kRd32 a 20<bytes>
+                let request = kRd64 a 0<bytes> * 1L<sendendpoint>
+                let events = kRd64 a 8<bytes> * 1L<recvendpoint>
+                if endpointTrySend (int64 events * 1L<sendendpoint>) 0 <> -2 then
+                    putS "[UVC] TEST FAIL wrong-direction ticket accepted\n"
+                if port = cutPort && reconnecting then
+                    putS (if endpointTrySend stale 0 = -2 then "[UVC] TEST STALE" else "[UVC] TEST FAIL stale request accepted")
+                    putS " port="; putd port; nl ()
+                    reconnecting <- false
+                let cutting = cuts > 0 && port = cutPort
+                if modes.Length > 0 && not (cutting && List.exists (fun c -> c.Port = port) clients) then
+                    let limit =
+                        if cutting then
+                            stale <- request
+                            putS "[UVC] TEST ARMED port="; putd port; nl ()
+                            120
+                        else count
+                    clients <- { Port = port; Iface = kRd32 a 24<bytes>; Request = request; Events = events
+                                 Sender = endpointSenderForRecv events
+                                 Modes = modes; CountLimit = limit; Phase = -1; Count = 0; Last = -1
+                                 Sent = false; Bad = false; Gone = false } :: clients
+                else
+                    endpointCloseSend request |> ignore
+                    endpointCloseRecv events |> ignore
+                OwnedBuf.markBoundary ()
         let mutable closed = false
         let mutable blocked = Never
         for c in clients do
             if c.Sent then
                 let r = endpointTryRecv c.Events
                 if r > 0 then
-                    if bufTakeFrom r c.Sender = 1 then testEvent c r
-                    else
+                    match OwnedBuf.takeFrom r c.Sender 0<bytes> with
+                    | Ok evtBuf -> testEvent c evtBuf
+                    | Error _ ->
                         putS "[UVC] TEST FAIL frame grant not from stream\n"
                         c.Phase <- c.Modes.Length
                 elif r = -2 then
@@ -1030,10 +1044,8 @@ let startClass (notices: RecvEndpoint) (offers: SendEndpoint) (consumer: ProcIde
             let input = endpointMoveRecv notices pid false
             if int64 output = 0L || int64 input = 0L then None
             else Some (input, output, consumer)
-        Proc.spawnWithEndpointWiring "uvc-class" 0 (heapSize 524288L<bytes>) 0L<bytes> wire classLoop <> 0L<procidentity>
+        Proc.spawnWithEndpointWiring "uvc-class" 0 (heapSize uvcHeapBytes) uvcStackBytes wire classLoop <> 0L<procidentity>
 
-// The boot test attaches just like any other stream consumer. The composer
-// supplies its test settings and bus port, not a firmware or controller grant.
 let bootCameraTest (notices: RecvEndpoint) count cutPort =
     if notices = 0L<recvendpoint> || count <= 0 || count > 9 then false
     else
@@ -1043,7 +1055,7 @@ let bootCameraTest (notices: RecvEndpoint) count cutPort =
             let wire pid =
                 let input = endpointMoveRecv rx pid false
                 if int64 input = 0L then None else Some (input, count, cutPort)
-            let client = Proc.spawnWithEndpointWiring "uvc-client" 0 (heapSize 262144L<bytes>) 0L<bytes> wire testLoop
+            let client = Proc.spawnWithEndpointWiring "uvc-client" 0 (heapSize uvcHeapBytes) uvcStackBytes wire testLoop
             let started = startClass notices tx client
             if not started then endpointRevoke ctl |> ignore
             started

@@ -228,6 +228,9 @@ let private usbBlkServe req boot (observer: SendEndpoint) (msc: UsbMscPort) init
 let usbBlkProc (req: int, boot: int, msc: UsbMscPort) =
     usbBlkServe req boot 0L<sendendpoint> msc 0
 
+let usbBlkProcInitial (req: int, boot: int, msc: UsbMscPort, initial: int) =
+    usbBlkServe req boot 0L<sendendpoint> msc initial
+
 // A composer that already consumed the initial media notice may hand over
 // the transport and receive partition changes on its own protected endpoint.
 let usbBlkObserve (req, observer, msc, initial) =

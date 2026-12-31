@@ -1278,3 +1278,157 @@ let receiveNtb16 (state: NcmState) (buf: byte[]) : NcmResult<byte[][]> =
         | NcmErr e ->
             state.Stats.MalformedNtbs <- state.Stats.MalformedNtbs + 1L
             NcmErr e
+
+// ============================================================================
+// Zero-Copy Off-Heap OwnedBuf + NetDev Pipeline (Core Memory Model Showcase)
+// ============================================================================
+// Encodes/decodes NTB16 directly in off-heap cleaner-backed OwnedBuf memory
+// using KPtr + int<bytes> offsets with ZERO managed byte[] payload copies.
+// Disposable usb-cdc-ncm worker budget: 192 KiB Cheney heap / 24 KiB stack.
+
+let ncmWorkerHeapBytes : int64<bytes> = 196608L<bytes>
+let ncmWorkerStackBytes : int64<bytes> = 24576L<bytes>
+let ncmMaxBatchDatagrams = 32
+
+let private alignUpOwned (v: int) (align: int) : int =
+    if align <= 1 then v
+    else
+        let rem = v % align
+        if rem = 0 then v else v + (align - rem)
+
+let private alignDivOwned (v: int) (divisor: int) (remTarget: int) : int =
+    let d = max 1 divisor
+    let r = remTarget % d
+    let cur = v % d
+    if cur <= r then v + (r - cur) else v + (d - cur + r)
+
+/// Encode up to 32 Ethernet frames (each in an off-heap OwnedBuf) directly
+/// into off-heap `dstNtb` OwnedBuf as an NTB16 transfer block (0 managed byte[]!).
+let encodeNtb16Owned
+    (seq: uint16)
+    (ntbParams: NtbParameters)
+    (maxSeg: int)
+    (frames: OwnedBuf.OwnedBuf[])
+    (dstNtb: OwnedBuf.OwnedBuf)
+    : NcmResult<int> =
+    if frames.Length = 0 || frames.Length > ncmMaxBatchDatagrams then
+        NcmErr ErrTooManyDatagrams
+    elif not (OwnedBuf.isAlive dstNtb) then
+        NcmErr ErrBufferTooShort
+    else
+        let maxOut = min (int ntbParams.NtbOutMaxSize) (int (OwnedBuf.length dstNtb))
+        let ndpAlign = max 4 (int ntbParams.NdpOutAlignment)
+        let dgDiv = max 1 (int ntbParams.NdpOutDivisor)
+        let dgRem = int ntbParams.NdpOutPayloadRemainder
+        let ndpPos = alignUpOwned NTH16_HEADER_LEN ndpAlign
+        let ndpLen = NDP16_HEADER_LEN + (frames.Length + 1) * NDP16_ENTRY_LEN
+        let mutable pos = ndpPos + ndpLen
+        let dgOffs = Array.zeroCreate<int> frames.Length
+        let dgLens = Array.zeroCreate<int> frames.Length
+        let mutable err : NcmError option = None
+        let mutable i = 0
+        while i < frames.Length && Option.isNone err do
+            let f = frames.[i]
+            let flen = int (OwnedBuf.length f)
+            if not (OwnedBuf.isAlive f) || flen < 14 || flen > maxSeg then
+                err <- Some ErrDatagramLength
+            else
+                pos <- alignDivOwned pos dgDiv dgRem
+                if pos + flen > maxOut then
+                    err <- Some ErrBadBlockLength
+                else
+                    dgOffs.[i] <- pos
+                    dgLens.[i] <- flen
+                    pos <- pos + flen
+            i <- i + 1
+        match err with
+        | Some e -> NcmErr e
+        | None ->
+            let totalLen = pos
+            OwnedBuf.wr32 dstNtb 0<bytes> (int NTH16_SIG)
+            OwnedBuf.wr16 dstNtb 4<bytes> NTH16_HEADER_LEN
+            OwnedBuf.wr16 dstNtb 6<bytes> (int seq)
+            OwnedBuf.wr16 dstNtb 8<bytes> totalLen
+            OwnedBuf.wr16 dstNtb 10<bytes> ndpPos
+            OwnedBuf.wr32 dstNtb (ndpPos * 1<bytes>) (int NDP16_SIG_NOCRC)
+            OwnedBuf.wr16 dstNtb ((ndpPos + 4) * 1<bytes>) ndpLen
+            OwnedBuf.wr16 dstNtb ((ndpPos + 6) * 1<bytes>) 0
+            let mutable j = 0
+            while j < frames.Length do
+                let entOff = ndpPos + NDP16_HEADER_LEN + j * NDP16_ENTRY_LEN
+                OwnedBuf.wr16 dstNtb (entOff * 1<bytes>) dgOffs.[j]
+                OwnedBuf.wr16 dstNtb ((entOff + 2) * 1<bytes>) dgLens.[j]
+                OwnedBuf.copyBetween dstNtb (dgOffs.[j] * 1<bytes>) frames.[j] 0<bytes> (dgLens.[j] * 1<bytes>) |> ignore
+                j <- j + 1
+            let termOff = ndpPos + NDP16_HEADER_LEN + frames.Length * NDP16_ENTRY_LEN
+            OwnedBuf.wr16 dstNtb (termOff * 1<bytes>) 0
+            OwnedBuf.wr16 dstNtb ((termOff + 2) * 1<bytes>) 0
+            NcmOk totalLen
+
+/// Decode an NTB16 transfer block directly from off-heap `ntbBuf` OwnedBuf into
+/// zero-copy `OwnedBuf.slice` views (0 managed byte[] allocations, 0 payload copies!).
+let decodeNtb16Owned
+    (ndpAlign: int)
+    (maxSeg: int)
+    (ntbBuf: OwnedBuf.OwnedBuf)
+    (ntbLen: int)
+    : NcmResult<OwnedBuf.OwnedBuf[]> =
+    let avail = int (OwnedBuf.length ntbBuf)
+    if not (OwnedBuf.isAlive ntbBuf) || ntbLen < NTH16_HEADER_LEN || ntbLen > avail then
+        NcmErr ErrBufferTooShort
+    else
+        let sig32 = uint32 (OwnedBuf.rd32 ntbBuf 0<bytes>)
+        let hdrLen = OwnedBuf.rd16 ntbBuf 4<bytes>
+        let blkLen = OwnedBuf.rd16 ntbBuf 8<bytes>
+        let ndpIdx = OwnedBuf.rd16 ntbBuf 10<bytes>
+        if sig32 <> NTH16_SIG then NcmErr ErrBadNthSignature
+        elif hdrLen <> NTH16_HEADER_LEN || blkLen < NTH16_HEADER_LEN || blkLen > ntbLen then NcmErr ErrBadBlockLength
+        elif ndpIdx < NTH16_HEADER_LEN || ndpIdx + NDP16_HEADER_LEN > blkLen || (ndpAlign > 1 && ndpIdx % ndpAlign <> 0) then
+            NcmErr ErrBadNdpAlignment
+        else
+            let ndpSig = uint32 (OwnedBuf.rd32 ntbBuf (ndpIdx * 1<bytes>))
+            let ndpLen = OwnedBuf.rd16 ntbBuf ((ndpIdx + 4) * 1<bytes>)
+            if ndpSig <> NDP16_SIG_NOCRC && ndpSig <> NDP16_SIG_CRC32 then
+                NcmErr ErrBadNdpSignature
+            elif ndpLen < NDP16_HEADER_LEN + NDP16_ENTRY_LEN || ndpIdx + ndpLen > blkLen then
+                NcmErr ErrBadNdpLength
+            else
+                let maxEntries = min ncmMaxBatchDatagrams ((ndpLen - NDP16_HEADER_LEN) / NDP16_ENTRY_LEN)
+                let slices = Array.zeroCreate<OwnedBuf.OwnedBuf option> maxEntries
+                let mutable count = 0
+                let mutable idx = 0
+                let mutable done_ = false
+                let mutable err : NcmError option = None
+                while idx < maxEntries && not done_ && Option.isNone err do
+                    let entOff = ndpIdx + NDP16_HEADER_LEN + idx * NDP16_ENTRY_LEN
+                    let dOff = OwnedBuf.rd16 ntbBuf (entOff * 1<bytes>)
+                    let dLen = OwnedBuf.rd16 ntbBuf ((entOff + 2) * 1<bytes>)
+                    if dOff = 0 && dLen = 0 then
+                        done_ <- true
+                    elif dLen < 14 || dLen > maxSeg || dOff < NTH16_HEADER_LEN || dOff + dLen > blkLen then
+                        err <- Some ErrDatagramOutOfBounds
+                    else
+                        match OwnedBuf.slice (dOff * 1<bytes>) (dLen * 1<bytes>) ntbBuf with
+                        | Ok sub ->
+                            slices.[count] <- Some sub
+                            count <- count + 1
+                        | Error _ -> err <- Some ErrDatagramOutOfBounds
+                    idx <- idx + 1
+                match err with
+                | Some e -> NcmErr e
+                | None ->
+                    let out = Array.init count (fun k -> Option.get slices.[k])
+                    NcmOk out
+
+/// Copy a zero-copy RX slice into a NetDev-framed OwnedBuf at `ndHeadroom` (128 B).
+let ncmFrameToNetBuf (rxSlice: OwnedBuf.OwnedBuf) : OwnedBuf.OwnedBuf option =
+    let len = OwnedBuf.length rxSlice
+    if int len <= 0 || int len > 2048 then None
+    else
+        match OwnedBuf.allocZeroed ((ndHeadroom + int len) * 1<bytes>) with
+        | Error _ -> None
+        | Ok netBuf ->
+            OwnedBuf.wr32 netBuf (ndOffFrame * 1<bytes>) ndHeadroom
+            OwnedBuf.wr32 netBuf (ndOffData * 1<bytes>) ndHeadroom
+            if OwnedBuf.copyBetween netBuf (ndHeadroom * 1<bytes>) rxSlice 0<bytes> len then Some netBuf
+            else None

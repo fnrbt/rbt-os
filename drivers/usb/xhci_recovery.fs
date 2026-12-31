@@ -146,8 +146,13 @@ let private recoveryClient (firmware, pci, trampoline, msc: UsbMscPort, control:
     let session = Power.openS3Session firmware pci trampoline
     let generation = syncUntil (endpointRecvEvent msc.Changes) (deadlineInMs 9000L<ms>)
     require (generation > 0) "USB recovery needs a boot mass-storage device"
-    let buf = bufAlloc (int (testOff + testBytes) + 4)
-    require (buf <> 0) "USB recovery buffer allocation"
+    let ownedBuf =
+        match OwnedBuf.allocZeroed ((int (testOff + testBytes) + 4) * 1<bytes>) with
+        | Ok b -> b
+        | Error _ ->
+            require false "USB recovery buffer allocation"
+            failwith "unreachable"
+    let buf = OwnedBuf.handle ownedBuf
     require (usbMscReadCapacity msc generation buf = 0) "USB recovery capacity read"
     let cap = bufAtK (bufH buf) 0 8
     let capLast = be32 cap 0<bytes>
@@ -184,7 +189,7 @@ let private recoveryClient (firmware, pci, trampoline, msc: UsbMscPort, control:
     putS "[USB RECOVERY] resume input\n"
     expectGesture input 0x41 39
     testSwap msc generation input buf
-    bufRelease buf
+    OwnedBuf.markBoundary ()
     Power.closeS3Session session
     putS "[USB RECOVERY] pass\n"
 

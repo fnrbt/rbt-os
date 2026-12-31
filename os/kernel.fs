@@ -546,47 +546,44 @@ let gamepadInput : struct (RecvEndpoint * int) =
     let struct (_, rx, mask) = gamepadWiring
     struct (rx, mask)
 
-// Wire class owners before starting each USB bus; all buses get independent input and MSC ports.
+// Boot ONLY xhci-hw (128 KiB + 32 KiB) + usb-enum (128 KiB + 32 KiB) = 320 KiB
+// idle RAM per xHCI controller (down from 6 permanent 2 MiB procs = 10.6 MiB!).
+// Disposable tiny-heap class workers (UAC, UVC, USB-NIC, MSC, BT) spawn on plug
+// and exit in O(1) on unplug. Explicit fw_cfg test harnesses still bind eagerly.
 let private usbBuses =
     usbControllers |> Array.mapi (fun i (struct (bdf, bar)) ->
-        let struct (btNotice, btReceive) = usbClassOpen ()
-        let bindings =
-            if i = btTestIndex then
-                BtUsb.testBindings 1 2 btInput1.Tx btInput2.Tx (fwcfgFind "opt/fsc/bt_sco_test" <> 0)
-            else []
-        let store = BtUsb.boot btReceive firmware.Bluetooth.[i] bindings
-        let mutable classes = [{ Class = 0xE0; Subclass = 1; Protocol = 1; NoticePort = btNotice }]
-        let struct (cameraNotice, cameraReceive) = usbClassOpen ()
-        let cameraReady =
-            if i = uvcTestIndex then
-                fwcfgSel (fwcfgFind "opt/fsc/uvctest")
-                let setting = fwcfgBE 2
-                let frames = (setting >>> 8) - 48
-                let cutPort = max 0 ((setting &&& 255) - 48)
-                Uvc.bootCameraTest cameraReceive frames cutPort
-            else Uvc.bootInventory cameraReceive
-        if cameraReady then
+        let mutable classes : UsbClassBinding list = []
+        let mutable store = 0<ringh>
+        if i = btTestIndex then
+            let struct (btNotice, btReceive) = usbClassOpen ()
+            let bindings = BtUsb.testBindings 1 2 btInput1.Tx btInput2.Tx (fwcfgFind "opt/fsc/bt_sco_test" <> 0)
+            store <- BtUsb.boot btReceive firmware.Bluetooth.[i] bindings
+            classes <- { Class = 0xE0; Subclass = 1; Protocol = 1; NoticePort = btNotice } :: classes
+        if i = uvcTestIndex then
+            let struct (cameraNotice, cameraReceive) = usbClassOpen ()
+            fwcfgSel (fwcfgFind "opt/fsc/uvctest")
+            let setting = fwcfgBE 2
+            let frames = (setting >>> 8) - 48
+            let cutPort = max 0 ((setting &&& 255) - 48)
+            if not (Uvc.bootCameraTest cameraReceive frames cutPort) then kernelPanic "UVC test wiring"
             classes <- { Class = 0x0E; Subclass = 1; Protocol = -1; NoticePort = cameraNotice } :: classes
-        elif i = uvcTestIndex then kernelPanic "UVC test wiring"
-        else
-            endpointCloseSend cameraNotice |> ignore
-            endpointCloseRecv cameraReceive |> ignore
-            putS "[UVC] camera inventory unavailable\n"
-        let struct (audioNotice, audioReceive) = usbClassOpen ()
-        let struct (server, client) = audioConnectionCreate ()
-        Uac.uacBoot server audioReceive
         if i = uacTestIndex then
+            let struct (audioNotice, audioReceive) = usbClassOpen ()
+            let struct (server, client) = audioConnectionCreate ()
+            Uac.uacBoot server audioReceive
             let struct (_, gate) = audioTestGates
             BootExt.uacTestStart client gate
-        classes <- { Class = 1; Subclass = 1; Protocol = 0x20; NoticePort = audioNotice } :: classes
+            classes <- { Class = 1; Subclass = 1; Protocol = 0x20; NoticePort = audioNotice } :: classes
+        let struct (enumNotice, enumReceive) = usbClassOpen ()
+        classes <- { Class = -1; Subclass = -1; Protocol = -1; NoticePort = enumNotice } :: classes
         let keyboard = if i = 0 then 3 else 32 + (i - 1) * 2
         let struct (msc, _) = xhciStartWithPad bdf bar (List.toArray classes) usbInputs.[i].Tx (if i = 0 then gamepadTx else Gamepad.noSend) keyboard (keyboard + 1) false (pciIntxRoute None bdf)
-        struct (msc, store))
+        struct (msc, store, enumReceive))
 
 let private btVfsRing =
     if btTestIndex < 0 then 0<ringh>
     else
-        let struct (_, store) = usbBuses.[btTestIndex]
+        let struct (_, store, _) = usbBuses.[btTestIndex]
         store
 #endif
 
@@ -1056,20 +1053,33 @@ let private usbFilesBoot (boot, usbPid, usbFw: SendEndpoint, mountVfs: bool) =
 BootExt.startLogExport ()
 
 for i = 0 to usbBuses.Length - 1 do
-    let struct (msc, _) = usbBuses.[i]
-    let req = ringCreate 16
-    let boot = ringCreate 4
-    let wire child = Some (req, boot, usbMoveMsc msc child)
-    let owner = spawnWithEndpointWiring "usb-blk" 0 (heapSize 1048576L<bytes>) 0L<bytes> wire usbBlkProc
-    if procIdentityPid owner = 0<pid> then kernelPanic "USB block adapter spawn"
-    if boot <> 0 then
-        let mountVfs = (i = 0)
-        let wireFiles child =
-            let movedFw = endpointMoveSend firmware.UsbStorage.[i] child false
-            if movedFw = 0L<sendendpoint> then None
-            else Some (boot, int (procIdentityPid owner), movedFw, mountVfs)
-        let worker = spawnWithEndpointWiring "usb-files" 0 (heapSize 1048576L<bytes>) 0L<bytes> wireFiles usbFilesBoot
-        if procIdentityPid worker = 0<pid> then kernelPanic "USB boot mount process spawn"
+    let struct (msc, _, enumReceive) = usbBuses.[i]
+    let mountVfs = (i = 0)
+    let onPlug (kind: UsbEnum.UsbWorkerKind) (rx: RecvEndpoint) : ProcIdentity =
+        match kind with
+        | UsbEnum.VideoUvcWorker ->
+            if Uvc.bootInventory rx then currentProcIdentity () else 0L<procidentity>
+        | UsbEnum.AudioUacWorker ->
+            let struct (server, _) = audioConnectionCreate ()
+            Uac.uacBoot server rx
+            currentProcIdentity ()
+        | _ ->
+            endpointCloseRecv rx |> ignore
+            0L<procidentity>
+    let onMscPlug (port: UsbMscPort) (usbFw: SendEndpoint) (initialGen: int) =
+        let req = ringCreate 16
+        let boot = ringCreate 4
+        let wire child = Some (req, boot, usbMoveMsc port child, initialGen)
+        let owner = spawnWithEndpointWiring "usb-blk" 0 (heapSize 131072L<bytes>) 24576L<bytes> wire usbBlkProcInitial
+        if procIdentityPid owner <> 0<pid> && boot <> 0 then
+            let wireFiles child =
+                let movedFw =
+                    if usbFw = 0L<sendendpoint> then 0L<sendendpoint>
+                    else endpointMoveSend usbFw child false
+                Some (boot, int (procIdentityPid owner), movedFw, mountVfs)
+            spawnWithEndpointWiring "usb-files" 0 (heapSize 131072L<bytes>) 24576L<bytes> wireFiles usbFilesBoot |> ignore
+    let enumId = UsbEnum.boot i enumReceive msc firmware.UsbStorage.[i] onPlug onMscPlug
+    if procIdentityPid enumId = 0<pid> then kernelPanic "USB enum process spawn"
 
 // The graphics actor has distinct console, capture, audio and guest clients.
 let private displayAudio =

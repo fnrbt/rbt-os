@@ -153,8 +153,10 @@ services/input/Ps2Host.fs
 services/input/UsbHidHost.fs
 drivers/usb/gamepad.fs
 drivers/usb/xhci.fs
+services/input/console.fs
 drivers/usb/uvc.fs
 drivers/audio/uac.fs
+services/usb/usb_enum.fs
 services/storage/bdev.fs
 os/vtd.fs
 os/amdvi.fs

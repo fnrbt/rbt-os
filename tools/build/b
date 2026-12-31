@@ -265,6 +265,8 @@ ACTORS = {
                     "lib/graphics/UiTextMetrics.fs", "user/apps/Candidate.fs",
                     "user/compositor/ImeWire.fs", "user/compositor/ImeActor.fs")),
     "machines": (15, "user/machines/MachineTransport.fs", WINDOW_SOURCES),
+    "driver-usb-desc": (16, "services/usb/usb_enum.fs",
+                        ("drivers/usb/UsbDescActor.fs",)),
 }
 IME_NOTICES = (f"{IME_NATIVE}/LEXICON-NOTICE.txt", f"{IME_NATIVE}/MODEL-NOTICE.txt")
 # The generator, the validator module it imports, then its packs in argument

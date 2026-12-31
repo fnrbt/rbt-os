@@ -281,10 +281,12 @@ services/input/Ps2Host.fs
 services/input/UsbHidHost.fs
 drivers/usb/gamepad.fs
 drivers/usb/xhci.fs
+services/input/console.fs
 drivers/usb/uvc.fs
 lib/protocols/MediaCaptureWire.fs
 services/media/MediaCaptureSvc.fs
 drivers/audio/uac.fs
+services/usb/usb_enum.fs
 harness/probes/uac_test.fs
 services/storage/bdev.fs
 os/vtd.fs

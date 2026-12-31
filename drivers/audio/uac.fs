@@ -40,8 +40,18 @@ let private wirePut (m: MsgH) (off: int<bytes>) (v: int64) = kWr64 (msgPayloadK 
 let private wireInt (m: MsgH) (off: int<bytes>) = int (wire m off)
 let private newMsg () = usbClassAlloc () * 1<msgh>
 let private dropMsg (m: MsgH) = msgRelease (int m)
-let private newBuf (n: int<bytes>) = bufAlloc (int n) * 1<bufh>
-let private dropBuf (b: BufH) = bufRelease (bufRaw b)
+let private allocOwned (n: int<bytes>) : OwnedBuf.OwnedBuf option =
+    match OwnedBuf.allocZeroed n with
+    | Ok b -> Some b
+    | Error _ -> None
+let private ownedHandle (b: OwnedBuf.OwnedBuf option) : BufH =
+    match b with
+    | Some o -> bufH (OwnedBuf.handle o)
+    | None -> 0<bufh>
+let private ownedPtr (b: OwnedBuf.OwnedBuf option) : KPtr =
+    match b with
+    | Some o -> OwnedBuf.ptr o
+    | None -> kptrNull
 
 [<Struct>]
 type private UacWiring = { Notices: RecvEndpoint; Audio: AudioServer }
@@ -67,9 +77,9 @@ type private UacState =
       mutable Slot: int
       mutable Online: bool
       mutable ControlIf: int
-      mutable Io: BufH
+      mutable Io: OwnedBuf.OwnedBuf option
       mutable IrqDci: int
-      mutable IrqBuf: BufH
+      mutable IrqBuf: OwnedBuf.OwnedBuf option
       mutable IrqMsg: MsgH
       mutable IrqActive: bool
       mutable Headphone: int
@@ -88,8 +98,8 @@ type private UacState =
       StreamSample: int<bytes> array
       StreamPacket: int<bytes> array
       StreamReady: bool array
-      TransferData: BufH array
-      TransferResult: BufH array
+      TransferData: OwnedBuf.OwnedBuf option array
+      TransferResult: OwnedBuf.OwnedBuf option array
       TransferMsg: MsgH array
       TransferActive: bool array
       TransferCount: int array
@@ -115,9 +125,9 @@ let private uacState (wiring: UacWiring) =
       Slot = 0
       Online = false
       ControlIf = 0
-      Io = 0<bufh>
+      Io = None
       IrqDci = 0
-      IrqBuf = 0<bufh>
+      IrqBuf = None
       IrqMsg = 0<msgh>
       IrqActive = false
       Headphone = 0
@@ -136,8 +146,8 @@ let private uacState (wiring: UacWiring) =
       StreamSample = Array.zeroCreate<int<bytes>> 2
       StreamPacket = Array.zeroCreate<int<bytes>> 2
       StreamReady = Array.zeroCreate<bool> 2
-      TransferData = Array.zeroCreate<BufH> (2 * depth)
-      TransferResult = Array.zeroCreate<BufH> (2 * depth)
+      TransferData = Array.zeroCreate<OwnedBuf.OwnedBuf option> (2 * depth)
+      TransferResult = Array.zeroCreate<OwnedBuf.OwnedBuf option> (2 * depth)
       TransferMsg = Array.zeroCreate<MsgH> (2 * depth)
       TransferActive = Array.zeroCreate<bool> (2 * depth)
       TransferCount = Array.zeroCreate<int> (2 * depth)
@@ -159,32 +169,30 @@ let private makeRequest (d: UacState) (m: MsgH) (op: int) (dci: int) (arg: int64
     wirePut m 56<bytes> 0L
     wirePut m 64<bytes> (int64 results)
 
-// Transfer a distinct data/results reference to xHCI while keeping ours.
-// The owner accepts them with bufTake, then drops them before publishing the
-// completion. On a failed enqueue we reclaim only the grants we created.
-let private post (d: UacState) (m: MsgH) (data: BufH) (results: BufH) =
+// Share cleaner-backed OwnedBuf grants to xhci-hw while keeping ours.
+// Zero manual bufCancelGrant: we verify ring room first; peer death sweeps grants.
+let private post (d: UacState) (m: MsgH) (data: OwnedBuf.OwnedBuf option) (results: OwnedBuf.OwnedBuf option) =
     let reader = int (int64 d.Host >>> 32)
-    let give (b: BufH) = b = 0<bufh> || bufShareTo (bufRaw b) reader = 1
-    let undo (b: BufH) =
-        if b <> 0<bufh> then bufCancelGrant (bufRaw b) reader
-    if reader <= 0 || not (give data) then false
-    elif not (give results) then
-        undo data
-        false
-    elif usbClassSend (int d.Request) (int m) <> 1 then
-        undo results
-        undo data
-        false
-    else true
+    let give (b: OwnedBuf.OwnedBuf option) =
+        match b with
+        | None -> true
+        | Some o ->
+            match OwnedBuf.share reader o with
+            | Ok _ -> true
+            | Error _ -> false
+    if reader <= 0 || ringCapacity (int d.Request) - ringUsed (int d.Request) <= 1 then false
+    elif not (give data) then false
+    elif not (give results) then false
+    else usbClassSend (int d.Request) (int m) = 1
 
-let private call (d: UacState) (op: int) (dci: int) (arg: int64) (size: int<bytes>) (data: BufH) =
+let private call (d: UacState) (op: int) (dci: int) (arg: int64) (size: int<bytes>) (data: OwnedBuf.OwnedBuf option) =
     if not d.Online then -19
     else
         let m = newMsg ()
         if m = 0<msgh> then -12
         else
-            makeRequest d m op dci arg size data 0<bufh> d.SyncReplies
-            if not (post d m data 0<bufh>) then
+            makeRequest d m op dci arg size (ownedHandle data) 0<bufh> d.SyncReplies
+            if not (post d m data None) then
                 dropMsg m
                 -11
             else
@@ -211,7 +219,7 @@ let private call (d: UacState) (op: int) (dci: int) (arg: int64) (size: int<byte
                     if st = 0 && short then -5 else st
 
 let private setIf (d: UacState) (iface: int) (alt: int) =
-    call d setIfOp 0 (int64 (iface ||| (alt <<< 8))) 0<bytes> 0<bufh>
+    call d setIfOp 0 (int64 (iface ||| (alt <<< 8))) 0<bytes> None
 
 let private cur (d: UacState) (get: bool) (entity: int) (selector: int) (channel: int) (size: int<bytes>) =
     let bm = if get then 0xA1L else 0x21L
@@ -237,7 +245,7 @@ let private parseTerminal (d: UacState) (a: KPtr) (input: bool) =
 let private featureDefaults (d: UacState) (a: KPtr) (n: int<bytes>) =
     let entity = kRd8 a 3<bytes>
     let channels = (int n - 6) / 4
-    let p = bufAddrK d.Io
+    let p = ownedPtr d.Io
     let mutable c = 0
     while c < channels && d.Online do
         let controls = kRd32 a (5<bytes> + c * 4<bytes>)
@@ -329,13 +337,13 @@ let private parseConfig (d: UacState) (p: KPtr) (len: int<bytes>) (speed: int) =
 // clock. Read back a rate change and honor the optional validity control.
 let private clockValid (d: UacState) clock =
     if d.ClockControl.[clock] &&& 4 = 0 then true
-    else cur d true clock 2 0 1<bytes> = 0 && kRd8 (bufAddrK d.Io) 0<bytes> = 1
+    else cur d true clock 2 0 1<bytes> = 0 && kRd8 (ownedPtr d.Io) 0<bytes> = 1
 
 let private clockReady (d: UacState) (clock: int) =
     let controls = d.ClockControl.[clock] &&& 3
     if clock = 0 || (controls &&& 1) = 0 then false
     else
-        let a = bufAddrK d.Io
+        let a = ownedPtr d.Io
         let current () = cur d true clock 1 0 4<bytes> = 0 && kRd32 a 0<bytes> = int sampleRate
         let rateOk =
             if current () then true
@@ -346,7 +354,7 @@ let private clockReady (d: UacState) (clock: int) =
         rateOk && clockValid d clock
 
 let private readConnector (d: UacState) (entity: int) =
-    let a = bufAddrK d.Io
+    let a = ownedPtr d.Io
     kWr8 a 0<bytes> 0
     if cur d true entity 2 0 6<bytes> = 0 then
         let plugged = if kRd8 a 0<bytes> > 0 then 1 else 0
@@ -361,23 +369,23 @@ let private allocTransfers (d: UacState) (s: int) =
     let mutable ok = true
     let mutable i = s * depth
     while i < (s + 1) * depth && ok do
-        if d.TransferData.[i] = 0<bufh> then d.TransferData.[i] <- newBuf (packets * maxPacket)
-        if d.TransferResult.[i] = 0<bufh> then d.TransferResult.[i] <- newBuf (packets * 8<bytes>)
+        if Option.isNone d.TransferData.[i] then d.TransferData.[i] <- allocOwned (packets * maxPacket)
+        if Option.isNone d.TransferResult.[i] then d.TransferResult.[i] <- allocOwned (packets * 8<bytes>)
         if d.TransferMsg.[i] = 0<msgh> then d.TransferMsg.[i] <- newMsg ()
-        ok <- d.TransferData.[i] <> 0<bufh> && d.TransferResult.[i] <> 0<bufh> && d.TransferMsg.[i] <> 0<msgh>
+        ok <- Option.isSome d.TransferData.[i] && Option.isSome d.TransferResult.[i] && d.TransferMsg.[i] <> 0<msgh>
         i <- i + 1
     ok
 
+// Zero manual bufRelease: clearing OwnedBuf slots lets heap cleaners free off-heap pages.
 let private freeTransfers (d: UacState) (s: int) =
     let mutable i = s * depth
     while i < (s + 1) * depth do
-        if d.TransferData.[i] <> 0<bufh> then dropBuf d.TransferData.[i]
-        if d.TransferResult.[i] <> 0<bufh> then dropBuf d.TransferResult.[i]
         if d.TransferMsg.[i] <> 0<msgh> then dropMsg d.TransferMsg.[i]
-        d.TransferData.[i] <- 0<bufh>
-        d.TransferResult.[i] <- 0<bufh>
+        d.TransferData.[i] <- None
+        d.TransferResult.[i] <- None
         d.TransferMsg.[i] <- 0<msgh>
         i <- i + 1
+    OwnedBuf.markBoundary ()
 
 let private finishCapture (d: UacState) =
     if d.CaptureBuffer <> 0<bufh> then
@@ -464,8 +472,8 @@ let private capturePacket (d: UacState) (src: KPtr) (len: int<bytes>) =
 // after wakeup would delay both the first USB post and other runnable sinks.
 let private prepare (d: UacState) (s: int) (i: int) =
     let mutable count = packets
-    let data = d.TransferData.[i]
-    let results = d.TransferResult.[i]
+    let data = ownedHandle d.TransferData.[i]
+    let results = ownedHandle d.TransferResult.[i]
     let stride = d.StreamPacket.[s]
     if s = 0 then
         let dst = bufAddrK data
@@ -563,17 +571,17 @@ let private stopStream (d: UacState) (s: int) =
     d.StreamState.[s] <- 3
     if d.Pending.[s] = 0 then finishStream d s
     else
-        let status = call d stopOp d.StreamDci.[s] 0L 0<bytes> 0<bufh>
+        let status = call d stopOp d.StreamDci.[s] 0L 0<bytes> None
         if status <> 0 then
             failStream d s status
             d.Errors <- d.Errors + 1
 
 let private statusReply (d: UacState) (s: int) =
-    let b = newBuf (32 * 8<bytes>)
-    if b <> 0<bufh> then
-        let a = bufAddrK b
+    match OwnedBuf.allocZeroed (32 * 8<bytes>) with
+    | Error _ -> ()
+    | Ok b ->
+        let a = OwnedBuf.ptr b
         let field (i: int) (v: int) = kWr64 a (i * 8<bytes>) (int64 v)
-        kZero a (32 * 8<bytes>)
         field uacOutField (if d.Online && d.StreamReady.[0] then 1 else 0)
         field uacInField (if d.Online && d.StreamReady.[1] then 1 else 0)
         field uacHeadphoneField d.Headphone
@@ -585,7 +593,12 @@ let private statusReply (d: UacState) (s: int) =
         field uacOverrunsField d.Overruns.[s]
         field uacErrorsField d.Errors
         field uacBitsField (if d.Online && d.StreamReady.[s] then 8 * int d.StreamSample.[s] else 0)
-        if pcmSendBuf d.Wiring.Audio.Status (bufRaw b) <> 1 then dropBuf b
+        let serial = endpointReceiverForSend d.Wiring.Audio.Status
+        if serial > 0 && endpointSendRoom d.Wiring.Audio.Status > 0 then
+            match OwnedBuf.transfer serial b with
+            | Ok h -> endpointTrySendTo d.Wiring.Audio.Status serial h |> ignore
+            | Error _ -> ()
+        else OwnedBuf.markBoundary ()
 
 let private command (d: UacState) (c: int) =
     let s = c &&& 0xFF
@@ -619,18 +632,18 @@ let private command (d: UacState) (c: int) =
     else ack d c -22
 
 let private freeJack (d: UacState) () =
-    if d.IrqBuf <> 0<bufh> then dropBuf d.IrqBuf
     if d.IrqMsg <> 0<msgh> then dropMsg d.IrqMsg
-    d.IrqBuf <- 0<bufh>
+    d.IrqBuf <- None
     d.IrqMsg <- 0<msgh>
+    OwnedBuf.markBoundary ()
 
 let private armJack (d: UacState) () =
     if d.Online && d.IrqDci <> 0 then
-        if d.IrqBuf = 0<bufh> then d.IrqBuf <- newBuf 6<bytes>
+        if Option.isNone d.IrqBuf then d.IrqBuf <- allocOwned 6<bytes>
         if d.IrqMsg = 0<msgh> then d.IrqMsg <- newMsg ()
-        if d.IrqMsg <> 0<msgh> && d.IrqBuf <> 0<bufh> then
-            makeRequest d d.IrqMsg intrOp d.IrqDci 6L 0<bytes> d.IrqBuf 0<bufh> d.Replies
-            d.IrqActive <- post d d.IrqMsg d.IrqBuf 0<bufh>
+        if d.IrqMsg <> 0<msgh> && Option.isSome d.IrqBuf then
+            makeRequest d d.IrqMsg intrOp d.IrqDci 6L 0<bytes> (ownedHandle d.IrqBuf) 0<bufh> d.Replies
+            d.IrqActive <- post d d.IrqMsg d.IrqBuf None
         if not d.IrqActive then
             d.Errors <- d.Errors + 1
             freeJack d ()
@@ -639,7 +652,7 @@ let private jackDone (d: UacState) (m: MsgH) (status: int) =
     d.IrqActive <- false
     if status = 0 && d.Online then
         if wireInt m 24<bytes> = 6 then
-            let a = bufAddrK d.IrqBuf
+            let a = ownedPtr d.IrqBuf
             let entity = kRd8 a 5<bytes>
             if kRd8 a 1<bytes> = 1 && kRd8 a 3<bytes> = 2 && kRd8 a 4<bytes> = d.ControlIf && d.Connector.[entity] <> 0 then
                 let oldHp = d.Headphone
@@ -659,8 +672,8 @@ let private transferDone (d: UacState) (i: int) (status: int) =
     d.TransferActive.[i] <- false
     d.Pending.[s] <- d.Pending.[s] - 1
     if status = 0 then
-        let r = bufAddrK d.TransferResult.[i]
-        let data = bufAddrK d.TransferData.[i]
+        let r = ownedPtr d.TransferResult.[i]
+        let data = ownedPtr d.TransferData.[i]
         let width = d.StreamChannels.[s] * d.StreamSample.[s]
         let stride = d.StreamPacket.[s]
         let mutable td = 0
@@ -702,9 +715,9 @@ let private detach (d: UacState) () =
     d.Slot <- 0
     d.Request <- 0<ringh>
     if not d.IrqActive then freeJack d ()
-    if d.Io <> 0<bufh> then
-        dropBuf d.Io
-        d.Io <- 0<bufh>
+    if Option.isSome d.Io then
+        d.Io <- None
+        OwnedBuf.markBoundary ()
     let mutable s = 0
     while s < 2 do
         if d.StreamState.[s] <> 0 then
@@ -753,8 +766,8 @@ let private attach (d: UacState) (notice: UsbClassNotice) =
                && bindReplies d notice.Request then
                 d.Slot <- notice.Unit >>> 8
                 d.ControlIf <- notice.Interface
-                d.Io <- newBuf 6<bytes>
-                d.Online <- d.Io <> 0<bufh>
+                d.Io <- allocOwned 6<bytes>
+                d.Online <- Option.isSome d.Io
                 d.IrqDci <- 0
                 d.Headphone <- 1
                 d.Microphone <- 1
@@ -795,7 +808,7 @@ let private attach (d: UacState) (notice: UsbClassNotice) =
                         armJack d ()
                         endpointTrySend d.Wiring.Audio.Events uacReadyEvent |> ignore
                 else d.Online <- false
-        dropBuf cfg
+        OwnedBuf.markBoundary ()
 
 // A stopping stream or a draining playback stream owes an asynchronous
 // acknowledgement. Reserve those slots even if other commands arrive first.
@@ -851,8 +864,8 @@ let private driver (wiring: UacWiring) =
                 else
                     match queuedAttach with
                     | Some q when q.Unit = n.Unit && q.Request = n.Request ->
-                        dropBuf q.Buffer
                         queuedAttach <- None
+                        OwnedBuf.markBoundary ()
                     | _ -> ()
             | _ -> ()
         elif r < -2 then
@@ -863,9 +876,9 @@ let private driver (wiring: UacWiring) =
                 classConnected <- false
                 replies <- -1<ringh>
                 match queuedAttach with
-                | Some q ->
-                    dropBuf q.Buffer
+                | Some _ ->
                     queuedAttach <- None
+                    OwnedBuf.markBoundary ()
                 | None -> ()
                 if d.Slot <> 0 then detach d ()
             elif d.Host <> 0L<procidentity> then
@@ -910,12 +923,15 @@ let private driver (wiring: UacWiring) =
         else procCheckpoint () |> ignore
 
 // The composer delegates the duplex PCM service and the one class notice
-// reader. The attached USB function supplies only its bound request port.
+// reader. Tiny 128 KiB Cheney heap + 24 KiB stack (instead of 1 MiB + 1 MiB).
+let uacHeapBytes : int64<bytes> = 131072L<bytes>
+let uacStackBytes : int64<bytes> = 24576L<bytes>
+
 let uacBoot audio notices =
     let wire who =
         let rx = endpointMoveRecv notices who false
         let server = audioServerMove audio who
         if rx = 0L<recvendpoint> || not (audioServerWired server) then None
         else Some { Notices = rx; Audio = server }
-    let proc = spawnWithEndpointWiring "usb-audio" 0 (heapSize 0L<bytes>) 0L<bytes> wire driver
+    let proc = spawnWithEndpointWiring "usb-audio" 0 (heapSize uacHeapBytes) uacStackBytes wire driver
     if procIdentityPid proc = 0<pid> then failwith "uac: spawning driver"
