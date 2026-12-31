@@ -48,6 +48,11 @@ static VOID take_in(TAKE *t, ULONG64 *slot, ULONG64 bytes)
     take(t, slot, bytes, CAP_IN);
 }
 
+static VOID take_in_z(TAKE *t, ULONG64 *slot, ULONG64 bytes)
+{
+    take(t, slot, bytes, CAP_IN | CAP_ZTERM);
+}
+
 static VOID take_in_opt(TAKE *t, ULONG64 *slot, ULONG64 bytes)
 {
     take(t, slot, bytes, CAP_IN | CAP_OPTIONAL);
@@ -73,7 +78,7 @@ static VOID take_name(TAKE *t, ULONG64 *slot)
     if (!NT_SUCCESS(t->Status)) return;
     UNICODE_STRING *name = (UNICODE_STRING *)*slot;
     if (!name->Length) return;
-    take_in(t, (ULONG64 *)&name->Buffer, name->Length);
+    take_in_z(t, (ULONG64 *)&name->Buffer, name->Length);
     name->MaximumLength = name->Length; /* What the copy holds. */
 }
 
@@ -95,13 +100,20 @@ static VOID take_fill(TAKE *t, ULONG64 *slot)
     take_out(t, (ULONG64 *)&name->Buffer, name->MaximumLength);
 }
 
-/* An input LARGE_STRING. Its length is in bytes, for ANSI and Unicode alike. */
+/* An input LARGE_STRING. Its length is in bytes, for ANSI and Unicode alike.
+ * win32k's NtUserDefSetText -> RtlLargeStringToUnicodeString calls strlen/wcslen
+ * on Buffer, so always NUL-terminate the executive copy without reading past
+ * text->Length in guest memory. */
 static VOID take_large(TAKE *t, ULONG64 *slot)
 {
     take_in(t, slot, sizeof(GUI_LARGE));
     if (!NT_SUCCESS(t->Status)) return;
     GUI_LARGE *text = (GUI_LARGE *)*slot;
-    take_in(t, &text->Buffer, text->Length);
+    if (!text->Length) {
+        text->Buffer = 0;
+        return;
+    }
+    take_in_z(t, &text->Buffer, text->Length);
 }
 
 /* A structure that begins with its own size. */
@@ -154,7 +166,7 @@ static VOID take_menu_item(TAKE *t, ULONG64 *a)
     if (!NT_SUCCESS(t->Status)) return;
     UNICODE_STRING *caption = (UNICODE_STRING *)a[5];
     if (!caption->Buffer) return;
-    take_in(t, (ULONG64 *)&caption->Buffer, caption->Length);
+    take_in_z(t, (ULONG64 *)&caption->Buffer, caption->Length);
 
     /* TypeData is text only for a string item. For a bitmap item its low word is
      * a handle, and otherwise win32k just compares it with NULL. */
@@ -162,7 +174,7 @@ static VOID take_menu_item(TAKE *t, ULONG64 *a)
     BOOLEAN type = !!(item->Mask & 0x10);                   /* MIIM_TYPE */
     if (type && (item->Type & 0x004)) return;               /* MFT_BITMAP */
     if ((item->Mask & 0x40) || (type && !(item->Type & 0x900))) /* MIIM_STRING; not OWNERDRAW or SEPARATOR */
-        take_in_opt(t, &item->TypeData, (ULONG64)item->Characters * sizeof(WCHAR));
+        take(t, &item->TypeData, (ULONG64)item->Characters * sizeof(WCHAR), CAP_IN | CAP_OPTIONAL | CAP_ZTERM);
 }
 C_ASSERT(FIELD_OFFSET(GUI_MENUITEM, Bitmap) == 72);
 
@@ -237,8 +249,14 @@ static VOID take_message_call(TAKE *t, ULONG64 *a)
     case GUI_FNID_SENDMESSAGEWTOOPTION:
     case GUI_FNID_SENDMESSAGECALLBACK:
     case GUI_FNID_SENDNOTIFYMESSAGE:
-        /* These reach the client's hooks and window procedure with lParam. */
-        if (take_packed((ULONG)a[1], a[2], a[3])) {
+        /* Owner-draw controls (SysTabControl32, ListBoxX) send flat POD
+         * DRAWITEMSTRUCT (64B) and MEASUREITEMSTRUCT (32B) via SendMessage.
+         * win32k marshals them by value into the user-mode callback buffer. */
+        if ((ULONG)a[1] == 0x02b) {
+            take_out(t, &a[3], 64); /* WM_DRAWITEM */
+        } else if ((ULONG)a[1] == 0x02c) {
+            take_out(t, &a[3], 32); /* WM_MEASUREITEM */
+        } else if (take_packed((ULONG)a[1], a[2], a[3])) {
             take_refuse(t);
             return;
         }

@@ -368,7 +368,10 @@ static ULONG gui_private_dc(GUEST *guest, ULONG service, ULONG64 *a)
     ULONG instead = 0;
     if ((service == GUI_UserGetDC && !a[0]) ||
         (service == GUI_UserGetDCEx && !a[0] && !a[1] && (ULONG)a[2] == 3)) {
-        instead = GUI_GdiCreateCompatibleDC;
+        a[0] = a[1] = a[2] = a[5] = a[6] = 0;
+        a[3] = 2; /* DCTYPE_INFO: display metrics & 32-bit color depth, no surface */
+        a[4] = TRUE; /* The display */
+        return GUI_GdiOpenDCW;
     } else if (service == GUI_UserCallOneParam && a[0] && (ULONG)a[1] == 57 /* RELEASEDC */) {
         for (ULONG i = 0; i < RTL_NUMBER_OF(guest->PrivateDcs); ++i)
             if (guest->PrivateDcs[i] == a[0]) instead = GUI_GdiDeleteObjectApp;

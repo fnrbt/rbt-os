@@ -38,6 +38,7 @@
 #define CAP_OUT      2u
 #define CAP_OPTIONAL 4u /* A null pointer stays null. */
 #define CAP_ALWAYS   8u /* Publish even if the service fails. */
+#define CAP_ZTERM   16u /* Append a zeroed WCHAR terminator past an input copy. */
 
 /* The paged pool is 4 MB for the whole executive. */
 #define CAPTURE_LIMIT    ((SIZE_T)1 << 20) /* One call, unless it is a bulk write (split_bulk). */
@@ -336,8 +337,9 @@ static NTSTATUS split_buffer(CAPTURE *cap, ULONG64 *slot, SIZE_T bytes, ULONG fl
 {
     CAPTURE_BUFFER *parent, *buffer = NULL;
     if (!cap || cap->Sealed || !slot || ((ULONG64)slot & (sizeof(*slot) - 1)) ||
-        (flags & ~(CAP_IN | CAP_OUT | CAP_OPTIONAL | CAP_ALWAYS)) || !(flags & (CAP_IN | CAP_OUT)) ||
-        ((flags & CAP_ALWAYS) && !(flags & CAP_OUT))) return STATUS_INVALID_PARAMETER;
+        (flags & ~(CAP_IN | CAP_OUT | CAP_OPTIONAL | CAP_ALWAYS | CAP_ZTERM)) || !(flags & (CAP_IN | CAP_OUT)) ||
+        ((flags & CAP_ALWAYS) && !(flags & CAP_OUT)) ||
+        ((flags & CAP_ZTERM) && (flags & CAP_OUT))) return STATUS_INVALID_PARAMETER;
     parent = split_owner(cap, (ULONG64)slot, 1);
     if (parent && (!split_owner(cap, (ULONG64)slot, sizeof(*slot)) || !(parent->Flags & CAP_IN) || parent->Shared))
         return STATUS_INVALID_PARAMETER;
@@ -357,19 +359,26 @@ static NTSTATUS split_buffer(CAPTURE *cap, ULONG64 *slot, SIZE_T bytes, ULONG fl
 
     /* Inputs are snapshots of the client's own memory, so they may overlap
      * anything. Two outputs must be one buffer, or publishing has no order. */
-    for (CAPTURE_BUFFER *other = cap->Buffers; other; other = other->Next) {
-        if (!((other->Flags | flags) & CAP_OUT) ||
-            !split_overlap(va, va + bytes, other->User, other->User + other->Bytes)) continue;
-        if (other->User == va && other->Bytes == bytes) {
-            if (other == cap->Borrowed) return STATUS_INVALID_PARAMETER; /* There is no copy to share. */
-            buffer = other;
-        } else if (other->Flags & flags & CAP_OUT) return STATUS_INVALID_PARAMETER;
+    if (!(flags & CAP_ZTERM)) {
+        for (CAPTURE_BUFFER *other = cap->Buffers; other; other = other->Next) {
+            if (!((other->Flags | flags) & CAP_OUT) ||
+                !split_overlap(va, va + bytes, other->User, other->User + other->Bytes)) continue;
+            if (other->User == va && other->Bytes == bytes) {
+                if (other == cap->Borrowed) return STATUS_INVALID_PARAMETER; /* There is no copy to share. */
+                buffer = other;
+            } else if (other->Flags & flags & CAP_OUT) return STATUS_INVALID_PARAMETER;
+        }
     }
     if (buffer) {
         if (buffer == parent) return STATUS_INVALID_PARAMETER;
         /* A second reader might take private pointers for data. */
         if ((flags & CAP_IN) && buffer->Nested) return STATUS_INVALID_PARAMETER;
-    } else if (!(buffer = split_allocate(cap, bytes))) return STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+        const SIZE_T extra = (flags & CAP_ZTERM) ? sizeof(WCHAR) : 0;
+        if (bytes > CAPTURE_BUDGET - extra || !(buffer = split_allocate(cap, bytes + extra)))
+            return STATUS_INSUFFICIENT_RESOURCES;
+        buffer->Bytes = bytes;
+    }
 
     if ((flags & CAP_OUT) && split_revoking(cap->Process, va, bytes)) return STATUS_ACCESS_VIOLATION;
     if (!admit(cap->Guest, va, bytes, !!(flags & CAP_OUT))) return STATUS_ACCESS_VIOLATION;
