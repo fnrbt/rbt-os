@@ -3,7 +3,7 @@
 The caller owns QEMU, the negotiated QMP stream and the disk checks. Nothing here sends a
 guest command: the serial log is only read, to learn what each click did.
 
-The coordinates hold for a 1024x768 desktop with the default 12-item Apps catalog, no recorder
+The coordinates hold for a 1024x768 desktop with the default 15-item Apps catalog, no recorder
 and an enrolled boot key. They come from user/home/OsPanel.fs and user/home/SystemUpdates.fs.
 """
 import re
@@ -15,7 +15,7 @@ ACTIONS = ('update', 'rollback', 'restart', 'status', 'preview', 'stop-preview')
 
 # Button centres in screen pixels.
 APPS = (40, 13)             # 68x21 at (6, 3)
-SYSTEM_UPDATES = (108, 356)  # Row 12 of the menu: 26 px rows from y=31, after 12 apps.
+SYSTEM_UPDATES = (108, 434)  # Row 15 of the menu: 26 px rows from y=31, after 15 apps.
 # The popup's origin is (6, 28). Each button is 184x34.
 INSTALL = (110, 207)
 ROLL_BACK = (302, 207)
