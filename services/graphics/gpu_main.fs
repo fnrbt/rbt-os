@@ -985,26 +985,9 @@ let private readFrozenBytes (buf: FrozenBuf) : byte[] option =
     if buf = noFrozenBuf then None
     else
         let len = bufFrozenLength buf
-        let scratch = pageAllocK ()
-        if len <= 0 || kIsNull scratch then
-            if not (kIsNull scratch) then pageFreeK scratch
-            None
-        else
-            let out = Array.zeroCreate<byte> len
-            let mutable off = 0
-            let mutable ok = true
-            while ok && off < len do
-                let chunk = min (int pageBytes) (len - off)
-                if not (bufFrozenCopyOut buf (off * 1<bytes>) scratch (chunk * 1<bytes>)) then
-                    ok <- false
-                else
-                    for i = 0 to chunk - 1 do
-                        out.[off + i] <- byte (kRd8 scratch (i * 1<bytes>))
-                    off <- off + chunk
-            pageFreeK scratch
-            if ok then Some out else None
+        if len <= 0 then None else bufFrozenSliceBytes buf 0 len
 
-let private loadUiFontFace (buf: FrozenBuf) : Rbt.Renderer.Text.FontData option =
+let private loadUiFontFace (registry: WebFont.Registry) (buf: FrozenBuf) : Rbt.Renderer.Text.FontData option =
     if buf = noFrozenBuf then None
     elif not (bufFrozenTake buf) then failwith "gpu ui font grant"
     else
@@ -1015,17 +998,17 @@ let private loadUiFontFace (buf: FrozenBuf) : Rbt.Renderer.Text.FontData option 
                 if Rbt.Renderer.Pcf.isPcfData bytes then
                     Some (Rbt.Renderer.Text.loadPcf bytes)
                 else
-                    let registry = WebFont.create ()
                     let h = WebFont.register registry bytes
                     if h >= 3 then WebFont.scalableFace registry h else None
         bufFrozenRelease buf
         face
 
 let private loadUiFonts (regBuf: FrozenBuf) (boldBuf: FrozenBuf) (wm2TitleBuf: FrozenBuf) (menuBuf: FrozenBuf) : DesktopHost.UiFonts option =
-    let regOpt = loadUiFontFace regBuf
-    let boldOpt = loadUiFontFace boldBuf
-    let wm2Opt = loadUiFontFace wm2TitleBuf
-    let menuOpt = loadUiFontFace menuBuf
+    let registry = WebFont.create ()
+    let regOpt = loadUiFontFace registry regBuf
+    let boldOpt = loadUiFontFace registry boldBuf
+    let wm2Opt = loadUiFontFace registry wm2TitleBuf
+    let menuOpt = loadUiFontFace registry menuBuf
     match regOpt with
     | None ->
         putS "[GPU-P] UI fonts fallback=embedded Noto Sans PCF\n"
@@ -1048,8 +1031,10 @@ let private loadUiFonts (regBuf: FrozenBuf) (boldBuf: FrozenBuf) (wm2TitleBuf: F
         nl ()
         Some { DesktopHost.Regular = regFace; DesktopHost.Bold = boldFace; DesktopHost.Wm2Title = wm2Opt; DesktopHost.Menu = menuOpt }
 
-let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, firmware, demoA, demoB, presentation, outer, render: Render.Port option, scene: Render.Port option, proof, probeScene: byte[], deep, trace, renderEnv, uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont, themeName) =
+let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, firmware, demoA, demoB, presentation, outer, render: Render.Port option, scene: Render.Port option, proof, probeScene: byte[], deep, trace, renderEnv, uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont, desktopArt: FrozenBuf[], themeName, overlayFactory: (struct (int * int * DesktopHost.UiFonts option * string) -> HostedOverlay option) option) =
     let audio = displayAudioState audioPort
+    DesktopArt.take desktopArt
+    Composit.Shell.PrismSurface.setArtProvider DesktopArt.wallpaper
     let uiFonts = loadUiFonts uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont
     putS "[GPU-P] detect + bind in the GPU proc\n"
     gpuYieldOff <- 1
@@ -1087,7 +1072,11 @@ let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, fir
                 gfxStartWindow outer render themeName deep trace
             elif proof <> RenderProbeOff then
                 gfxRenderProofStart outer render proof renderEnv themeName deep
-            gpuProc capture ports inputs consoleOutput renderer audio applications uiFonts themeName scene
+            let overlay =
+                match overlayFactory with
+                | Some mk -> mk (struct (gpuFbWidth, gpuFbHeight, uiFonts, themeName))
+                | None -> None
+            gpuProcWithOverlay capture ports inputs consoleOutput renderer audio applications uiFonts themeName scene overlay
     else
         gpuYieldOff <- 0
         putS "[GPU-P] no display\n"
@@ -1104,7 +1093,7 @@ let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, fir
 
 type GpuBootPorts = { Guest0: GpuPort; Guest1: GpuPort; Linux: GpuPort; Console: GpuPort }
 
-let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guestGrant guest0 guest1 mixed presentation (startWorker: int -> Render.Port[]) (readScene: unit -> byte[]) renderEnv appFile (extra: GpuServerPort[]) (uiRegFont: FrozenBuf) (uiBoldFont: FrozenBuf) (uiWm2TitleFont: FrozenBuf) (uiMenuFont: FrozenBuf) (themeName: string) =
+let gpuStartWithOverlay (overlayFactory: (struct (int * int * DesktopHost.UiFonts option * string) -> HostedOverlay option) option) (desktopArt: FrozenBuf[]) (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guestGrant guest0 guest1 mixed presentation (startWorker: int -> Render.Port[]) (readScene: unit -> byte[]) renderEnv appFile (extra: GpuServerPort[]) (uiRegFont: FrozenBuf) (uiBoldFont: FrozenBuf) (uiWm2TitleFont: FrozenBuf) (uiMenuFont: FrozenBuf) (themeName: string) =
     let root = gpuDisplayRoot ()
     let proof = gfxRenderProbeMode ()
     let trace =
@@ -1227,7 +1216,8 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
             if not menuOk then None
             else
                 let env = Option.map (fun worker -> CapRpc.wireClient worker owner true) renderEnv
-                Some (root, captured, moved, keys, keyOut, audio, fw, a, b, presentation, outer, probeLane, sceneLane, proof, probeScene, deep, trace, env, uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont, themeName)
+                let sharedArt = DesktopArt.share desktopArt owner
+                Some (root, captured, moved, keys, keyOut, audio, fw, a, b, presentation, outer, probeLane, sceneLane, proof, probeScene, deep, trace, env, uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont, sharedArt, themeName, overlayFactory)
         | _ -> None
     // The process itself detects the display (up to 5K 5120x2880); wallpaper &
     // blurred atlases live off-heap in FrozenBuf so the copying heap stays 32 MiB.
@@ -1237,6 +1227,7 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
     nl ()
     // Closes only what did not move: the tokens of a moved lane are stale here.
     Option.iter Render.close scene
+    DesktopArt.releaseAll desktopArt
     if pid = 0L<procidentity> then
         gpuCloseServerPorts ports
         gpuClosePort demoA
@@ -1250,6 +1241,9 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
         kernelPanic "GPU endpoint wiring"
     if appFile <> 0L then AppHost.start appClients (AppHost.readPages appFile) [||]
     { Guest0 = guestA; Guest1 = guestB; Linux = linux; Console = console }
+
+let gpuStart inputs consoleOutput capture audioPort firmware guestGrant guest0 guest1 mixed presentation startWorker readScene renderEnv appFile extra uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont themeName =
+    gpuStartWithOverlay None [||] inputs consoleOutput capture audioPort firmware guestGrant guest0 guest1 mixed presentation startWorker readScene renderEnv appFile extra uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont themeName
 
 // Panic path (ap.fs): no closures, no locks; draws were already made to the
 // scanout by the panic screen code.  virtio-gpu needs a transfer + flush to

@@ -237,6 +237,9 @@ let usermodeInit requireNx storm qualify =
     if ArchHw.isArm64 then
         let gateState = umNewTable ()
         let gate = ring3Install gateState procTimerCounter
+        if fwcfgFind "opt/fsc/engine-screen" <> 0 then NtSparse.enable ()
+        if fwcfgFind "opt/fsc/nt-wait-profile" <> 0 then ntWaitProfileRequested <- true
+        if fwcfgFind "opt/fsc/nt-metrics" <> 0 then ntMetricsRequested <- true
         { State = kptrNull; Root = kptrNull; Shared = kptrNull; Gate = gate; OwnsRoot = false
           WorkerImage = kptrNull; Report = 0L<sendendpoint>; Slots = None; DataFlags = 7L ||| umNx; Storm = storm }
     else
@@ -460,6 +463,36 @@ let private ntSetDataAccess root page span writable =
             if first <> last then install last b tail
             pcidFlushSpaceRange root page (int ((span + 4095L) / 4096L))
             0
+
+// Ring-3 userland per-page image protection (0=RO, 1=RW, 2=RX, 3=RWX).
+// Always CoW-privatizes loaned template frames before enabling write so
+// shared .text / .rdata frames remain strictly immutable across processes.
+let private ntSetImagePageAccess root (va: UserVa) perm =
+    let slot = umLeafSlot root va
+    if kIsNull slot then false
+    else
+        let pte = kRd64 slot 0<bytes>
+        if pte &&& 5L <> 5L then false
+        else
+            let writable = perm = 1 || perm = 3
+            let exec = perm = 2 || perm = 3
+            let nx = if exec then 0L else umNx
+            if writable && pte &&& umLoan <> 0L then
+                let source = kvaOfPaddr (paddrOf (pte &&& umPageAddressMask))
+                let copy = umTryNewPage ()
+                if kIsNull copy then false
+                else
+                    kCopy copy source pageBytes
+                    kWr64 slot 0<bytes> (int64 (paddrOfKva copy) ||| nx ||| 7L)
+                    pcidFlushSpaceVa root (int64 va)
+                    true
+            else
+                let phys = pte &&& umPageAddressMask
+                let loan = pte &&& umLoan
+                let flags = if writable then 7L else 5L
+                kWr64 slot 0<bytes> (phys ||| nx ||| flags ||| loan)
+                pcidFlushSpaceVa root (int64 va)
+                true
 
 let private ntProtectImage root page span writable address length old =
     let slot = umLeafSlot root (page * 1L<userva>)
@@ -5594,6 +5627,12 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
         elif op = 0x35 && engineImagePage (int64 (word &&& 0xffffff) * 16L) then
             pending <- word
             true
+        elif op = 0x31 && word &&& 0x00cc0000 = 0 then
+            let root = UmSection.activeRoot target
+            let page = int64 (word &&& 0x3ffff)
+            let perm = (word >>> 20) &&& 3
+            let client at = (at >= 0x1400L && at < 0x1900L) || engineImagePage at
+            client page && ntSetImagePageAccess root (umUserWindowBase + page * 4096L<userva>) perm
         elif op = 0x3c && word &&& 0x3c0000 = 0 then
             // Only loaned constants in the client image apertures may be
             // privatized. No executable, executive, or section grants here.

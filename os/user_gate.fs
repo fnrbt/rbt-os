@@ -48,20 +48,21 @@ let umMapProcStatusPage (root: KPtr) (statusPage: KPtr) : bool =
 // Fixed-address images can also own previously vacant PML4 slots. Never
 // discard a private subtree (or expose a supervisor tree to user mode).
 let umSyncSupervisorMappings (kernel: KPtr) (user: KPtr) : unit =
-    for i in 2 .. 255 do
-        let off = (i * 8) * 1<bytes>
-        let supervisor = kRd64 kernel off &&& ~~~4L
-        if kRd64 user off &&& 4L = 0L then kWr64 user off supervisor
-        elif supervisor &&& 1L <> 0L then kernelPanic "ring-3 mapping conflicts with supervisor"
-    let ke = kRd64 kernel 8<bytes>
-    let ue = kRd64 user 8<bytes>
-    if ke &&& 1L <> 0L && ue &&& 1L <> 0L then
-        let kp = kvaOfPaddr (paddrOf (ke &&& umPageAddressMask))
-        let up = kvaOfPaddr (paddrOf (ue &&& umPageAddressMask))
-        for i in 1 .. 511 do
+    if not ArchHw.isArm64 then
+        for i in 2 .. 255 do
             let off = (i * 8) * 1<bytes>
-            if not (pageSparsePdpt i) && kRd64 up off &&& 4L = 0L then
-                kWr64 up off (kRd64 kp off &&& ~~~4L)
+            let supervisor = kRd64 kernel off &&& ~~~4L
+            if kRd64 user off &&& 4L = 0L then kWr64 user off supervisor
+            elif supervisor &&& 1L <> 0L then kernelPanic "ring-3 mapping conflicts with supervisor"
+        let ke = kRd64 kernel 8<bytes>
+        let ue = kRd64 user 8<bytes>
+        if ke &&& 1L <> 0L && ue &&& 1L <> 0L then
+            let kp = kvaOfPaddr (paddrOf (ke &&& umPageAddressMask))
+            let up = kvaOfPaddr (paddrOf (ue &&& umPageAddressMask))
+            for i in 1 .. 511 do
+                let off = (i * 8) * 1<bytes>
+                if not (pageSparsePdpt i) && kRd64 up off &&& 4L = 0L then
+                    kWr64 up off (kRd64 kp off &&& ~~~4L)
 
 let internal umTryCreateAddressSpace () : KPtr =
     let root = umTryNewPage ()
@@ -71,6 +72,11 @@ let internal umTryCreateAddressSpace () : KPtr =
         if pdpt = kptrNull then
             pageFreeK root
             kptrNull
+        elif ArchHw.isArm64 then
+            // ARM64 executes x86_64 Ring-3 guests through pure-F# DBT + software PML4.
+            // Never copy ARM64 Stage-1 L1 entries into the x86_64 guest PML4.
+            kWr64 root 8<bytes> (int64 (paddrOfKva pdpt) ||| 7L)
+            root
         else
             let kernel = kvaOfPaddr (addressSpaceCurrent ())
             kWr64 root 0<bytes> (kRd64 kernel 0<bytes> &&& ~~~4L)
@@ -111,7 +117,10 @@ let rec internal releaseUserEntries (table: KPtr) (level: int) : int =
     freed
 
 let internal releaseUserPages (table: KPtr) (level: int) : int =
-    if level = 4 && table <> kptrNull then pcidFreeSpace (paddrOfKva table)
+    if level = 4 && table <> kptrNull then
+        let rootPa = paddrOfKva table
+        pcidFreeSpace rootPa
+        ring3NotifyFreeSpace rootPa
     let freed = releaseUserEntries table level
     if pageTryFreeK table then freed + 1 else freed
 
@@ -138,7 +147,9 @@ let private umPairEntry (entry: int64) (flags: int64) : bool =
 let internal umReleasePairRoot (borrow: KPtr) : unit =
     let upper = if borrow = kptrNull then 0L else kRd64 borrow 8<bytes>
     if not (umPairEntry upper 7L) then kernelPanic "ring-3 pair root changed"
-    pcidFreeSpace (paddrOfKva borrow)
+    let phys = paddrOfKva borrow
+    pcidFreeSpace phys
+    if ArchHw.isArm64 then ring3NotifyFreeSpace phys
     let pdpt = kvaOfPaddr (paddrOf (upper &&& umPageAddressMask))
     if not (pageTryFreeK pdpt) || not (pageTryFreeK borrow) then kernelPanic "ring-3 pair root ownership"
 

@@ -72,8 +72,20 @@ let hwWriteCr0 (_v: int64) : unit = ()
 let hwReadCr3 () : int64 = archHalCall0 16
 let hwReadCr4 () : int64 = 0L
 let hwWriteCr4 (_v: int64) : unit = ()
-let hwReadMsr (_msr: int) : int64 = 0L
-let hwWriteMsr (_msr: int) (_v: int64) : unit = ()
+[<RcAttrs.PerProc>]
+let mutable private arm64GuestFsBase = 0L
+[<RcAttrs.PerProc>]
+let mutable private arm64GuestGsBase = 0L
+
+let hwReadMsr (msr: int) : int64 =
+    if msr = 0xC0000080 then 0xD01L // IA32_EFER: SCE | LME | LMA | NXE (x86_64 guest emulation)
+    elif msr = 0xC0000100 then arm64GuestFsBase
+    elif msr = 0xC0000102 then arm64GuestGsBase
+    else 0L
+
+let hwWriteMsr (msr: int) (v: int64) : unit =
+    if msr = 0xC0000100 then arm64GuestFsBase <- v
+    elif msr = 0xC0000102 then arm64GuestGsBase <- v
 let hwEnableInterrupts () : unit = archHalCall0 3 |> ignore
 let hwLoadIdtr (_descriptor: KPtr) : unit = ()
 
@@ -257,6 +269,9 @@ module ArchHw =
     let cacheCleanInvalidate (k: KPtr) : unit =
         if archHalOp 11 <> 0L then archHalCall1 11 (int64 k) |> ignore
         else mfence ()
+
+    let icacheSyncRange (baseAddr: int64) (len: int64) : unit =
+        if len > 0L && archHalOp 42 <> 0L then archHalCall2 42 baseAddr len |> ignore
 
     // Early serial debug console (PL011 / Apple S5L / QCOM GENI / DW-APB 8250)
     let private consoleKind () : uint64 =

@@ -465,6 +465,27 @@ arm_hal_icache_sync:                // x0 = addr (clean 2 cache lines covering u
     mov     x0, xzr
     ret
 
+arm_hal_icache_sync_range:          // x0 = base, x1 = len (strict ARMv8 PoU D-cache clean + I-cache inval)
+    cbz     x1, 3f
+    add     x1, x0, x1
+    bic     x9, x0, #63
+1:  cmp     x9, x1
+    b.hs    2f
+    dc      cvau, x9
+    add     x9, x9, #64
+    b       1b
+2:  dsb     ish
+    bic     x9, x0, #63
+4:  cmp     x9, x1
+    b.hs    5f
+    ic      ivau, x9
+    add     x9, x9, #64
+    b       4b
+5:  dsb     ish
+    isb
+3:  mov     x0, xzr
+    ret
+
 arm_hal_idle_wfi:                   // atomic enable IRQ + WFI + mask IRQ
     msr     daifclr, #2
     isb
@@ -640,7 +661,7 @@ arm_hal_ops:
     .quad   arm_hv_read_sysreg      // 39
     .quad   arm_hv_dcache_clean_range // 40
     .quad   arm_hv_dcache_inval_range // 41
-    .quad   0                       // 42
+    .quad   arm_hal_icache_sync_range // 42
 
     .bss
     .balign 4096

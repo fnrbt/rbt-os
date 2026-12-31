@@ -238,8 +238,15 @@ let private hvDiskLabels =
 let private hvCowRollback = fwcfgFind "opt/fsc/hv/cow-rollback" <> 0
 #endif
 hwEnableInterrupts ()
+#if ARM64
+// On Apple M1 HVF, QEMU traps WFI and can stall across multi-second CNTP_TVAL_EL0
+// physical-timer re-arms; keep ARM64 on the tick-exact cooperative yield-idle loop
+// so ClockPage, VirtIO-Input polling, and Win64 timers stay sub-millisecond responsive.
+putS "[RBT] ARM64 cooperative yield-idle enabled\n"
+#else
 procEnableHaltIdle ()
 putS "[RBT] tickless LAPIC HLT idle enabled\n"
+#endif
 pageGuardShootdownInit 0xF1<vector>
 #if !NETWORK_PROBE
 if fwcfgFind "opt/fsc/idle-test" <> 0 then
@@ -490,6 +497,9 @@ let desktopInput =
 let guestDisplay0 = not homeLinux && (match hvInput with Some boot -> boot.GpuMode > 0 || boot.FbMode > 0 | None -> localDesktop)
 let guestDisplay1 = localDesktop || (match hvInput with Some boot -> boot.Managed <> 0 && boot.GpuMode > 0 | None -> false)
 let private ps2Input = inputLink true
+#if ARM64
+let private virtioInput = inputLink desktopInput
+#endif
 let private consoleInput = inputLink desktopInput
 let private touchpadInput = inputLink desktopInput
 let private buttonInput = inputLink desktopInput
@@ -527,6 +537,9 @@ let private nativeInputs = ps2Input.Rx :: (usbInputs |> Array.map (fun p -> p.Rx
 let private desktopInputs =
     if desktopInput then
         let native = touchpadInput.Rx :: buttonInput.Rx :: nativeInputs
+#if ARM64
+        let native = virtioInput.Rx :: native
+#endif
         if btTestIndex >= 0 then btInput1.Rx :: btInput2.Rx :: native else native
     else []
 let private consoleInputs = if desktopInput then [consoleInput.Rx] else nativeInputs
@@ -1225,7 +1238,9 @@ let graphics =
                 Option.iter Render.close rootLane
                 [||]
         else BootExt.startRenderWorker userBoot.Gate count
-    gpuStart gpuDesktopInputs consoleInput.Tx gpuCapture gpuAudio firmware.Graphics guestGrant guestDisplay0 guestDisplay1 mixedDesktop presentation startWorker BootExt.readRenderScene renderEnv directApps ports uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont uiThemeName
+    let bootArt = if ntClientEnabled then BootExt.readBootDesktopArt () else [||]
+    let bootOverlay = if ntClientEnabled then Some BootExt.makeRootlessPrismOverlay else None
+    gpuStartWithOverlay bootOverlay bootArt gpuDesktopInputs consoleInput.Tx gpuCapture gpuAudio firmware.Graphics guestGrant guestDisplay0 guestDisplay1 mixedDesktop presentation startWorker BootExt.readRenderScene renderEnv directApps ports uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont uiThemeName
 
 // Start the namespace with separate clients for each role. A failed or absent
 // namespace leaves the console its explicit FADT power fallback.
@@ -1724,6 +1739,10 @@ let conPid =
 putS "[CON] console pid="
 putd (int conPid)
 putS " (type help + Enter)\n"
+#if ARM64
+if desktopInput then
+    VirtioInputHost.start virtioInput.Tx |> ignore
+#endif
 if fwcfgFind "opt/fsc/ipc-bench" <> 0 then BootExt.ipcBenchBoot smpCpusOnline
 if fwcfgFind "opt/fsc/mbench" <> 0 then
     let benchPid = spawnProc "heapbench" 0 (heapSize 1048576L<bytes>) 0L<bytes> rtNativeHeapBenchWorker

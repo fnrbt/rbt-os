@@ -357,6 +357,7 @@ let private prismPagerEnd =
 let private prismLastLevel = 12
 
 /// Label size of a bar with room to spare, and of the popups.
+[<Literal>]
 let private prismTextSize = 13.0
 
 /// Right-hand controls are placed from the clock leftwards. Levels 1 to 5 give

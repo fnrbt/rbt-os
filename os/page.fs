@@ -647,7 +647,7 @@ let pageSparseBarConflict (baseAddress: int64) : bool =
 /// if barsClear is false, firmware needs the range or something was mapped there.
 let pageEnableSparse (barsClear: bool) : unit =
     if not pageSparseEnabled then
-        if barsClear && pageSparseAllowed then pageSparseEnabled <- true
+        if ArchHw.isArm64 || (barsClear && pageSparseAllowed) then pageSparseEnabled <- true
         else pageSparseAllowed <- false
 
 // Only conventional RAM may lie in the window: the kernel never uses RAM that
@@ -700,7 +700,7 @@ let private pageMappingRefused (start: int64) (finish: int64) =
         pageMappingUserWindow start finish
         || (start < pageHeapEnd && finish > pageHeapBase)
         || (start < pageDynCodeEnd && finish > pageDynCodeBase)
-    if not refused && pageSparseOverlap start finish then pageSparseAllowed <- false
+    if not ArchHw.isArm64 && not refused && pageSparseOverlap start finish then pageSparseAllowed <- false
     refused
 
 // High allocation metadata lives below 4 GiB; count and first free index
@@ -811,7 +811,7 @@ let pageInit () =
         i <- i + 1
     // Records the firmware, framebuffer and ECAM veto only; the window stays inactive.
     pageSparseEnabled <- false
-    pageSparseAllowed <- sparse
+    pageSparseAllowed <- if ArchHw.isArm64 then true else sparse
     let count = if ArchHw.isArm64 then 0 else int ((top - pageHighBase) / pagePtSpanL)
     if count > 0 then
         let pages = (int (16<bytes> + 2 * poolMapBytes count) + pageSize - 1) / pageSize
@@ -2612,6 +2612,9 @@ let ring3BeforeDispatch (targetState: KPtr) : unit =
 /// attaches PCID + NOFLUSH bit 63 to CR3, and configures CR0.TS lazily.
 let ring3EnterPrepared (gate: Ring3Gate) (targetState: KPtr) : unit =
     kCopy gate.Ring3State targetState 176<bytes>
+    if ArchHw.isArm64 then
+        // Publish targetState pointer so ARM64 x86_64 DBT accesses live FXSAVE64 (XMM0..15 / MXCSR) directly.
+        kWrPtr gate.Ring3State 1200<bytes> targetState
     pcidPrepareGateCr3 gate.Ring3State
     let st = fpuState
     if st <> kptrNull && targetState <> kptrNull then

@@ -1028,6 +1028,8 @@ let ring3InstallLocal (state: KPtr) (kernelTimerCounter: KPtr) (idt: KPtr) (code
     ring3SetMsrs c
     { Ring3Entry = enter; Ring3State = state }
 
+let ring3NotifyFreeSpace (_root: PAddr) : unit = ()
+
 /// Returns on SYSCALL or timer; no managed code executes in the ring-0 entry.
 let ring3Dispatch (gate: Ring3Gate) : int =
     int (callCode1 gate.Ring3Entry (int64 gate.Ring3State))

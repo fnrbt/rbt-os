@@ -314,4 +314,15 @@ let ring3Install (state: KPtr) (_kernelTimerCounter: KPtr) : Ring3Gate =
     { Ring3Entry = codeOf 0L; Ring3State = state }
 let ring3InstallLocal (state: KPtr) (_kernelTimerCounter: KPtr) (_idt: KPtr) (_code: KPtr) : Ring3Gate =
     { Ring3Entry = codeOf 0L; Ring3State = state }
-let ring3Dispatch (_gate: Ring3Gate) : int = 0
+let mutable private ring3DispatchHook : (Ring3Gate -> int) = fun _ -> 0
+let mutable private ring3FreeSpaceHook : (PAddr -> unit) = fun _ -> ()
+
+let ring3RegisterDbt (dispatchFn: Ring3Gate -> int) (freeSpaceFn: PAddr -> unit) : unit =
+    ring3DispatchHook <- dispatchFn
+    ring3FreeSpaceHook <- freeSpaceFn
+
+let ring3NotifyFreeSpace (root: PAddr) : unit =
+    ring3FreeSpaceHook root
+
+let ring3Dispatch (gate: Ring3Gate) : int =
+    ring3DispatchHook gate

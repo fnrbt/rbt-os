@@ -882,7 +882,7 @@ let private gpuMakeChrome state =
 // either. A physical output does without until it frames a window: an unframed
 // Desktop Home covers all of it and has a wallpaper of its own.
 let private gpuWallpaper (state: GpuSurfaceState) : PrismSurface.OffHeapBackdrop option =
-    if Theme.isShowcase state.Look.Wallpaper && (state.Parent.IsSome || state.Chrome.IsSome) then
+    if Theme.isShowcase state.Look.Wallpaper && (state.Parent.IsSome || state.Chrome.IsSome || state.Overlay.IsSome) then
         Some (PrismSurface.wallpaperOffHeap state.Width state.Height)
     else None
 
@@ -5150,9 +5150,12 @@ let private gpuRun display ports applications width height (shell: DesktopShell 
             putS "[GPU-P] compositor unavailable\n"
             gpuAbortDisplay display ports
 
-let gpuProc capture ports inputs console renderer audio applicationDesktop uiFonts themeName (scene: Render.Port option) =
+let gpuProcWithOverlay capture ports inputs console renderer audio applicationDesktop uiFonts themeName (scene: Render.Port option) (overlay: HostedOverlay option) =
     let display = Scanout (physicalDisplay (), capture, inputs, console, renderer, audio, scene)
-    gpuRun display ports applicationDesktop gpuFbWidth gpuFbHeight None uiFonts themeName None
+    gpuRun display ports applicationDesktop gpuFbWidth gpuFbHeight None uiFonts themeName overlay
+
+let gpuProc capture ports inputs console renderer audio applicationDesktop uiFonts themeName (scene: Render.Port option) =
+    gpuProcWithOverlay capture ports inputs console renderer audio applicationDesktop uiFonts themeName scene None
 
 let private copyParentBox (buf: int) (pixels: KPtr) (w: int) (x0: int) (y0: int) (x1: int) (y1: int) =
     let stride = w * 4

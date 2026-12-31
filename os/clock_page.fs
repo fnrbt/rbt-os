@@ -139,7 +139,13 @@ let isStrictReadOnlyUserNxPte (pte: int64) : bool =
     (pte &&& 4L <> 0L) &&
     (pte &&& clockPteNx <> 0L)
 #else
-    ArchMmu.isStrictRoUserNxPte pte
+    if ArchHw.isArm64 then
+        (pte &&& 1L <> 0L) &&
+        (pte &&& 2L = 0L) &&
+        (pte &&& 4L <> 0L) &&
+        (pte &&& clockPteNx <> 0L)
+    else
+        ArchMmu.isStrictRoUserNxPte pte
 #endif
 
 /// Compute fixed-point `(tsc_mult, tsc_shift)` such that
@@ -332,6 +338,8 @@ let framePaddr () : PAddr = if clockFrame = kptrNull then paddrOf 0L else paddrO
 /// Used by delegated roots (`EngineApp`) without allocating per-app tables.
 let sharedClockPdeEntry () : int64 =
     if sharedClockPt = kptrNull then 0L
+    elif ArchHw.isArm64 then
+        (int64 (paddrOfKva sharedClockPt) &&& 0x000FFFFFFFFFF000L) ||| clockPteLoan ||| 5L
     else ArchMmu.sharedRoPde (paddrOfKva sharedClockPt)
 
 let private writeSnapshotLocked (nowTsc: int64) (irqCount: int64) : unit =
@@ -379,7 +387,11 @@ let init (tscFreqHz: int64) (tsc0: int64) : unit =
             let pt = pageAllocK ()
             if pt = kptrNull then kernelPanic "clock page table allocation failed"
             kZero pt pageBytes
-            let leaf = ArchMmu.roUserNxPte (paddrOfKva clockFrame) true
+            let leaf =
+                if ArchHw.isArm64 then
+                    (int64 (paddrOfKva clockFrame) &&& 0x000FFFFFFFFFF000L) ||| clockRoNxFlags
+                else
+                    ArchMmu.roUserNxPte (paddrOfKva clockFrame) true
             kWr64 pt ((clockPagePtIndex * 8) * 1<bytes>) leaf
             sharedClockPt <- pt
         let struct (mult, shift) = calcMultShift tscFreqHz

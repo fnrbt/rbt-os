@@ -217,6 +217,60 @@ let startDesktopHome
     // Desktop Home now has its own references, or the spawn failed.
     DesktopArt.releaseAll art
 
+let readBootDesktopArt () : FrozenBuf[] =
+    readDesktopArt ()
+
+let makeRootlessPrismOverlay (args: struct (int * int * DesktopHost.UiFonts option * string)) : HostedOverlay option =
+    let struct (w, h, uiFonts, themeName) = args
+    gpuApplyTheme themeName |> ignore
+    let menuItems =
+        [| ("PuTTY", "NT")
+           ("Notepad++", "NT")
+           ("SumatraPDF", "NT")
+           ("Terminal", "OS")
+           ("Files", "OS")
+           ("Browser", "OS") |]
+    let rtcSec = ArchBoot.wallClockSeconds ()
+    let clockOffsetMs = if rtcSec > 1700000000L then rtcSec * 1000L else 1767176640000L
+    let panel = OsPanel.create w h clockOffsetMs uiFonts 0 menuItems
+    let appsW = int (Rbt.Renderer.Text.measureWidthWithFallback panel.BoldFonts 13.0 "Apps")
+    let panelAction (action: OsPanel.Action) : HostedOverlayAction =
+        match action with
+        | OsPanel.FocusWindow sid -> OverlayFocusWindow sid
+        | OsPanel.SelectSource id -> OverlaySelectSource id
+        | OsPanel.SwitchWorkspace ws -> OverlaySwitchWorkspace ws
+        | _ -> OverlayNone
+    putS "[PRISM-BAR] OsPanel enabled on rootless NT desktop appsW="; putd appsW
+    putS " art0="; putd (if DesktopArt.has 0 then 1 else 0); nl ()
+    Some
+        { TopInset = fun () -> OsPanel.reservedTop panel
+          PopupBounds = fun () -> OsPanel.popupBounds panel
+          Blit = fun fb stride cx0 cy0 cx1 cy1 -> OsPanel.blit panel fb stride cx0 cy0 cx1 cy1
+          Captures = fun x y -> OsPanel.captures panel x y
+          Move = fun x y -> OsPanel.move panel x y
+          Button = fun x y isDown -> panelAction (OsPanel.button panel x y isDown)
+          Key = fun code pressed ->
+              match OsPanel.key panel code pressed with
+              | Some action -> Some (panelAction action)
+              | None -> None
+          ToggleLauncher = fun () -> OsPanel.toggleLauncher panel
+          ToggleAppearance = fun () -> OsPanel.toggleAppearance panel
+          SetWorkspace = fun ws -> OsPanel.setWorkspace panel ws
+          SetReducedMotion = fun reduced -> OsPanel.setReducedMotion panel reduced
+          Dismiss = fun () -> OsPanel.dismiss panel
+          Resize = fun nw nh -> OsPanel.setSize panel nw nh
+          UpdateWindows = fun rawTabs ->
+              let tabs = Array.init rawTabs.Length (fun i -> let (sid, title, focused) = rawTabs.[i] in ({ Sid = sid; Title = title; Focused = focused }: OsPanel.WindowTab))
+              OsPanel.updateWindows panel tabs
+          Tick = fun recording source ->
+              OsPanel.setSource panel source
+              OsPanel.setRecording panel recording
+              OsPanel.tick panel || panel.Dirty
+          IsAnimating = fun () -> OsPanel.isAnimating panel
+          OnBoot = fun () -> [||]
+          MachineRenders = None
+          Wakes = [||] }
+
 let dualGpu = Some DualGpuDemo.start
 let sshServer = if ArchHw.isArm64 then None else Some Sshd.start
 

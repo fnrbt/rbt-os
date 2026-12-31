@@ -90,12 +90,18 @@ let procTimerInitCalibrate () : int =
     irqUnmask 30
     256
 
+let mutable private dbtSliceDeadline = 0L
+
+let arm64SliceDeadline () : int64 = dbtSliceDeadline
+
 /// Arm ARM Generic Physical Timer (CNTP_TVAL_EL0) for `count` ticks.
 let procTimerArmCount (count: int) : unit =
     let ticks = if count < 1 then 1L else int64 count
+    dbtSliceDeadline <- ArchHw.rdCounter () + ticks
     archHalCall1 20 ticks |> ignore
 
 let procTimerStopArch () : unit =
+    dbtSliceDeadline <- 0L
     archHalCall0 21 |> ignore
 
 let supervisionTimerReadyArch (_tscPerLapicX256: int) : bool = false
