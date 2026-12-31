@@ -35,17 +35,27 @@ link_base:
     cbnz    x0, park
 .endm
 
-// Across the phases: x19 = device tree, x20 = arm_boot_info, x21 = 16 MiB scratch.
+// Across the phases: x19 = device tree, x20 = arm_boot_info, x21 = 16 MiB scratch,
+// x22 = 1 if booted at EL2 with our nVHE hypervisor active, 0 if booted at EL1.
 boot:
     msr     daifset, #0xf
-    mrs     x9, CurrentEL
-    cmp     x9, #(1 << 2)
-    b.ne    park
     adr     x9, _start              // absolute addresses are only right at the linked base
     ldr     x10, link_base
     cmp     x9, x10
     b.ne    park
 
+    mrs     x9, CurrentEL
+    cmp     x9, #(2 << 2)
+    b.eq    boot_from_el2
+    cmp     x9, #(1 << 2)
+    b.ne    park
+    mov     x22, xzr                // entered at EL1 (e.g. Apple HVF / QEMU without virtualization=on)
+    b       el1_boot_continue
+
+boot_from_el2:
+    bl      el2_hv_boot_init        // installs VBAR_EL2, HCR_EL2.RW=1, ICC_SRE_EL2, sets x22=1, ERETs here at EL1
+
+el1_boot_continue:
     msr     spsel, #1
     lea     x9, arm_vectors
     msr     vbar_el1, x9
@@ -61,12 +71,16 @@ boot:
     stp     xzr, xzr, [x9], #16
     b       1b
 2:
+    // Record EL2 hypervisor ownership now that .bss is zeroed
+    lea     x9, el2_hv_active
+    str     x22, [x9]
     lea     x9, boot_stack_top
     mov     sp, x9
     mov     x29, xzr
     mov     x30, xzr
     mov     x19, x0
     lea     x20, arm_boot_info
+    str     x22, [x20, #0xeb8]      // arm_boot_info + 0xEB8: EL2 hypervisor active flag (1 or 0)
 
     mov     x1, x20
     bl      arm_boot                // (dtb, info), returns 0 on success and prints its own line
@@ -173,13 +187,17 @@ boot:
     b       power_off
 
 desktop_boot:
-    str     x0, [x20, #0xe98]       // Save desktop_mode (1 or 2)
+    str     x0, [x20, #0xe98]       // Save desktop_mode (1, 2, or 3 = headless HV kernel)
+    cmp     x0, #3
+    b.eq    desktop_skip_pcie
 
     mov     x0, x19                 // 10: PCIe ECAM scan + BAR assignment for VirtIO-GPU/Input, scratch + 15 MiB
     mov     x1, x20
     add     x2, x21, #0xf00, lsl #12
     bl      arm_pcie_input
     check   10
+
+desktop_skip_pcie:
 
     // Allocate a 64 MiB contiguous PID-0 boot heap window for the unified shared RBT-OS kernel
     // (16384 pages = 0x4000000 bytes; falls back to 32 MiB on smaller RAM configs).
@@ -615,7 +633,14 @@ arm_hal_ops:
     .quad   arm_hal_idle_wfi        // 32
     .quad   arm_hal_rd_sp           // 33
     .quad   arm_hal_gic_el1_init    // 34
-    .quad   0                       // 35
+    .quad   arm_hv_el2_available    // 35
+    .quad   arm_hv_ping             // 36
+    .quad   arm_hv_vcpu_run         // 37
+    .quad   arm_hv_tlbi_s2          // 38
+    .quad   arm_hv_read_sysreg      // 39
+    .quad   arm_hv_dcache_clean_range // 40
+    .quad   arm_hv_dcache_inval_range // 41
+    .quad   0                       // 42
 
     .bss
     .balign 4096

@@ -6549,11 +6549,21 @@ let private vmRunGuest (boot: HvBootInput) (placement: int array) (disk: HvDiskP
     let high0 = pageGuestHighFree ()
     putS "[HV] VMM proc pid="
     putd (getMyPid ())
-    putS (if vendor = HV_SVM then " AMD SVM" elif vendor = HV_VMX then " Intel VMX" else " none")
+    putS (if vendor = HV_SVM then " AMD SVM" elif vendor = HV_VMX then " Intel VMX" elif vendor = HV_ARM64_EL2 then " ARM64 EL2" else " none")
     putS " vcpus="
     putd ncpu
     nl ()
-    if vendor <> HV_NONE then
+    if vendor = HV_ARM64_EL2 then
+        let media = boot.Media
+        let kSize = int (hvBootFileSize media HvBootFile.Kernel)
+        let iSize = int (hvBootFileSize media HvBootFile.Initrd)
+        let cSize = int (hvBootFileSize media HvBootFile.Cmdline)
+        ArchHv.runArm64Vm
+            mode boot.RamMiB ncpu kSize iSize cSize
+            (fun off dst n -> hvBootCopy media HvBootFile.Kernel (off * 1<bytes>) dst (n * 1<bytes>))
+            (fun off dst n -> hvBootCopy media HvBootFile.Initrd (off * 1<bytes>) dst (n * 1<bytes>))
+            (fun off dst n -> hvBootCopy media HvBootFile.Cmdline (off * 1<bytes>) dst (n * 1<bytes>))
+    elif vendor <> HV_NONE then
         let mib = boot.RamMiB
         let ram = int64 mib * 1048576L<bytes>
         let id = match control with Some c -> c.Id | None -> 0

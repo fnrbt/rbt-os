@@ -109,7 +109,7 @@ let private runLinux (scoped: LinuxExchange.Route<GpuPort, CapRpc.Value, Wire.Ch
         (not appliance ||
          (spec.Kind = ComponentLinux && boot.Managed = 0 && Option.isSome control && hvLinuxTransport boot))
     if not authorized || not accelerable || not presentable || boot.LinuxKind <> spec.Kind then false
-    elif headless || not (hvLinuxTransport boot) then run None None
+    elif headless || not (hvLinuxTransport boot) || hvHwVendor () = HV_ARM64_EL2 then run None None
     else
         let system = spec.Kind = SystemLinux
         let wl = if dedicated then hvWaylandBridgeCreateDedicated () else hvWaylandBridgeCreate ()

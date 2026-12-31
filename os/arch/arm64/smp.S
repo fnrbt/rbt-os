@@ -264,12 +264,17 @@ smp_secondary_apple:
     ldr     x0, [x15]
     orr     x0, x0, x14             // x0 = root | slot_index (exact same ABI as smp_secondary!)
 
-// PSCI entry: x0 = root | index, MMU off, EL1. No memory data access until the MMU is on, so a
+// PSCI entry: x0 = root | index, MMU off, EL1 or EL2. No memory data access until the MMU is on, so a
 // failure before then just parks and the boot CPU reaches its deadline.
     .balign 4
     .type   smp_secondary, %function
 smp_secondary:
     msr     daifset, #0xf
+    mrs     x9, CurrentEL
+    cmp     x9, #(2 << 2)
+    b.ne    .Lsmp_at_el1
+    bl      el2_hv_secondary_init   // sets VBAR_EL2 + per-CPU EL2 stack, preserves x0, ERETs here at EL1
+.Lsmp_at_el1:
     msr     spsel, #1
     adrp    x9, arm_vectors
     add     x9, x9, :lo12:arm_vectors

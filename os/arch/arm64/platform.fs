@@ -697,10 +697,13 @@ let desktopMode (dtb: uint64) (bound: uint64) : uint64 =
                         else p <- p + 1UL
                     let len = p - start
                     // "rbt.desk" = 0x7262742E6465736B, "top=1" = 0x746F703D31, "top=2" = 0x746F703D32
+                    // "rbt.hv=1" = 0x7262742E68763D31
                     if len = 13UL && textIs start 13UL 13UL 0x7262742E6465736BUL 0x746F703D31UL then
                         mode <- 1UL
                     elif len = 13UL && textIs start 13UL 13UL 0x7262742E6465736BUL 0x746F703D32UL then
                         mode <- 2UL
+                    elif len = 8UL && textIs start 8UL 8UL 0x7262742E68763D31UL 0UL then
+                        mode <- 3UL
                     p <- p + 1UL
                 mode
 

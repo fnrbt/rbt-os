@@ -38,6 +38,7 @@ SECTIONS
 
 ASSERT(_start == 0x800200000, "the Image header is not first")
 ASSERT((arm_vectors & 0x7ff) == 0, "arm_vectors is not 2 KiB aligned")
+ASSERT((el2_vectors & 0x7ff) == 0, "el2_vectors is not 2 KiB aligned")
 ASSERT(arm_user_code_end > arm_user_start, "the user page is empty")
 ASSERT(arm_user_entry == arm_user_start, "arm_user_entry is not first in the user page")
 ASSERT(arm_user_end - arm_user_start == 0x1000, "the user startup and shim are not exactly one page")

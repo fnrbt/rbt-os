@@ -208,6 +208,7 @@ let private wallClock =
 if wallClock > 0L then ClockPage.setWallUnixNs (wallClock * 1000000000L)
 let private bootTests = stormLevel > 0 || fwcfgFind "opt/fsc/boot-tests" <> 0 || fwcfgFind "opt/fsc/user-divide" <> 0
 let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || userProcessProbe || palProbe || dualGpuDemo || vmProbe || vmLiveUrl || pwaUrl || capBench || installedDesktop) stormLevel bootTests
+ArchHv.reportBootStatus ()
 let private hvInput = hvBoot ()
 let private mixedDesktop =
     match hvInput with

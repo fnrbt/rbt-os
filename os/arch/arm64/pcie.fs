@@ -905,7 +905,8 @@ let pcieAndInputInit (dtb: uint64) (bootInfo: uint64) (queuePage: uint64) : uint
         kWr64 info BiPcieKbdFound 0L
         kWr64 info BiPciePtrFound 0L
         let pcieDevs =
-            if ecamBase <> 0UL && ecamSize >= 0x100000UL then scanBus0 ecamBase ecamSize bootInfo
+            if ecamBase <> 0UL && ecamSize >= 0x100000UL && not (ecamBase >= 0x4000000000UL && ecamBase < 0x4040000000UL) then
+                scanBus0 ecamBase ecamSize bootInfo
             else 0UL
         let mutable inputOk = probeVirtioInput dtb bootInfo queuePage
         if inputOk = 0UL && pcieDevs >= 2UL && queuePage <> 0UL then

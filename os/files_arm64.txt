@@ -199,6 +199,7 @@ services/bluetooth/bt_hogp.fs
 services/bluetooth/bt_a2dp.fs
 services/bluetooth/bt_le_audio.fs
 services/bluetooth/bt_boot.fs
+os/arch/arm64/el2_hv.fs
 os/vmx.fs
 services/virtualization/hv_link_abi.fs
 services/virtualization/hv_link_guest.fs

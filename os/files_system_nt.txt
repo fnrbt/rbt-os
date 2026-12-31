@@ -204,6 +204,7 @@ user/packages/packages.fs
 # firmware service: ESP:/firmware/<path> to bufs (track V)
 services/storage/fwsvc.fs
 drivers/usb/bt_usb.fs
+os/arch/x64/hv_arch.fs
 os/vmx.fs
 services/virtualization/hv_link_abi.fs
 services/virtualization/hv_link_guest.fs

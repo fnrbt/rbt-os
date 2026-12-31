@@ -133,7 +133,7 @@ build() {
 
     # 6. Assemble EL1/EL0 vectors + linked objects into a single bootable ARM64 Linux Image.
     local src obj objects=()
-    for src in "$root"/os/arch/arm64/{virt,memory,userspace,user_task,interrupt,smp}.S \
+    for src in "$root"/os/arch/arm64/{virt,memory,userspace,user_task,interrupt,smp,el2_hv}.S \
         "$out"/{boot,user_image,managed}.S; do
         obj=$(basename "$src" .S).o
         step "clang-$obj" clang --target=aarch64-none-elf -c -I"$out" -o "$out/$obj" "$src"

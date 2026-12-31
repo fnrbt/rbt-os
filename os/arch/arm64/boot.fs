@@ -100,7 +100,8 @@ let archBootInit () : unit =
         timeSetTscPerUs (freqHz / 1000000L)
     let ecam = biRd 0xD60L
     let ecamSz = biRd 0xD68L
-    if ecam <> 0L && ecamSz >= 0x100000L then
+    let inUserSlot (a: int64) = a >= 0x4000000000L && a < 0x4040000000L
+    if ecam <> 0L && ecamSz >= 0x100000L && not (inUserSlot ecam) then
         let maxBus = min 255 (int ((ecamSz >>> 20) - 1L))
         hwSetEcam (paddrOf ecam) maxBus
     else
@@ -108,7 +109,7 @@ let archBootInit () : unit =
         if dtb <> 0UL then
             let e = ArmFdtRanges.pcieEcamBase dtb 0x200000UL
             let sz = ArmFdtRanges.pcieEcamSize dtb 0x200000UL
-            if e <> 0UL && sz >= 0x100000UL then
+            if e <> 0UL && sz >= 0x100000UL && not (inUserSlot (int64 e)) then
                 let busEnd = int (ArmFdtRanges.pcieBusEnd dtb 0x200000UL)
                 let maxBus = if busEnd > 0 then busEnd else int ((sz >>> 20) - 1UL)
                 hwSetEcam (paddrOf (int64 e)) (if maxBus > 255 then 255 else maxBus)
