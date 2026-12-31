@@ -410,6 +410,7 @@ user/nt/NtFileWire.fs
 user/nt/NtFileVolume.fs
 os/usermode.fs
 os/shm.fs
+os/mem_region_cap.fs
 os/chan.fs
 lib/ipc/RbtBatch.fs
 services/storage/block_cap.fs
@@ -463,6 +464,9 @@ services/virtualization/hv_viommu_dma.fs
 services/virtualization/hv_msi.fs
 services/virtualization/hv_pci.fs
 services/virtualization/hv_virtio.fs
+services/virtualization/hv_caps.fs
+services/virtualization/hv_virtio_pci.fs
+services/virtualization/hv_rng.fs
 lib/wayland/wire.fs
 lib/wayland/wayland.fs
 services/virtualization/hv_vsock.fs

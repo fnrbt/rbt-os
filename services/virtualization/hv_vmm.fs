@@ -1786,6 +1786,14 @@ let private vmAddSound vm (port: HvSoundPort) =
         true
     else false
 
+let private vmAddRng (vm: KPtr) =
+    let ramSize = kRd64 vm (VM_RAMSIZE * 1<bytes>)
+    if vmStartBackend vm HvRng.hvRngSlot HvRng.VIRTIO_ID_RNG HvRng.hvRngIrq 1 0L "hv-rng" ramSize
+            (fun (ring, up, maxRam) -> HvRng.hvRngProc ring up HvRng.hvRngSlot maxRam) then
+        putS "[HV] virtio-rng PCI slot=7 dev=0x1044\n"
+        true
+    else false
+
 let private vmInitViommu (vm: KPtr) desktop net =
     let mask = 3 ||| (if net then 4 else 0) ||| (if desktop then 56 else 0)
     viommuInit vm mask && hvGuestMemEnableIommu vm
@@ -6617,6 +6625,7 @@ let private vmRunGuest (boot: HvBootInput) (placement: int array) (disk: HvDiskP
                   (not desktop || vmAddDesktop vm graphics width height boot.PciProfile) &&
                   (not boot.Viommu || vmAddViommu vm) &&
                   (match sound with Some port -> vmAddSound vm port | None -> true) &&
+                  (not boot.PciProfile || boot.Viommu || Option.isSome sound || vmAddRng vm) &&
                   (boot.PciProfile || (match vsock with
                                       | Some spec -> hvVsockBootAllowed boot (not standalone) spec && vmAddVsock vm spec
                                       | None -> true)) &&
@@ -6747,6 +6756,15 @@ let private vmVirglGrantsAllowed (boot: HvBootInput) (disk: HvDiskPort option) (
 let private vmVirglRefused () : bool =
     putS "[HV] accelerated launch refused\n"
     false
+
+/// Non-special VmSpec builder: constructs an explicit MemBudgetCap + PciDeviceFactory
+/// description from HvBootInput without ambient host lookups.
+let hvBuildVmSpec (boot: HvBootInput) (vmId: int) (budget: MemRegionCap.MemBudgetCap) (devices: HvCaps.PciDeviceFactory list) : HvCaps.VmSpec =
+    { VmId = vmId
+      VcpuCount = boot.CpuCount
+      Budget = budget
+      UseVirtioPci = boot.PciProfile
+      Devices = devices }
 
 /// Run one guest until it stops, and tear it down. An accelerated boot consumes its
 /// worker port and its window, whether or not the guest starts.

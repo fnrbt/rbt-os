@@ -27,16 +27,18 @@ let private vpConfigSize (device: int) =
     if device = 1 then 6        // net MAC
     elif device = 2 then 8      // blk capacity
     elif device = 3 then 12     // console
+    elif device = HvRng.VIRTIO_ID_RNG then 0 // rng (no device-specific config)
     elif device = 16 then 16    // gpu
     elif device = 18 then 136   // input
     elif device = 23 then 40    // iommu
     elif device = hvSoundId then 12 // jacks, streams, channel maps (no control feature)
-    else 0
+    else -1
 
 let private vpClass (device: int) =
     if device = 1 then 0x020000
     elif device = 2 then 0x018000
     elif device = 3 then 0x078000
+    elif device = HvRng.VIRTIO_ID_RNG then HvRng.VIRTIO_RNG_PCI_CLASS
     elif device = 16 then 0x038000
     elif device = 23 then 0x080600
     elif device = hvSoundId then 0x040100
@@ -58,7 +60,7 @@ let vPciVirtioInit (vm: KPtr) (slot: int) =
     let s = vioSlot vm slot
     let device = int (kRd64 s (VIO_DEVID * 1<bytes>))
     let configSize = vpConfigSize device
-    if configSize <> 0 then
+    if configSize >= 0 then
         let nq = int (kRd64 s (VIO_NQ * 1<bytes>))
         let p = vpState vm slot
         kWr16 p 0<bytes> (nq + 1)
@@ -75,7 +77,7 @@ let vPciVirtioInit (vm: KPtr) (slot: int) =
         vpCapability vm slot 0xC0 20 2 VP_NOTIFY (nq * VP_NOTIFY_MULTIPLIER)
         pciCfgPut vm slot 0xD0 4 (int64 VP_NOTIFY_MULTIPLIER)
         vpCapability vm slot 0xD4 16 3 VP_ISR 1
-        vpCapability vm slot 0xE4 16 4 VP_CONFIG configSize
+        if configSize > 0 then vpCapability vm slot 0xE4 16 4 VP_CONFIG configSize
 
 let vPciVirtioSyncIntx (vm: KPtr) (slot: int) =
     if vpAttached vm slot then
