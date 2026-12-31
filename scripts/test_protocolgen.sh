@@ -196,4 +196,102 @@ reject $'type Unit = { V: int }\n[<Protocol>] type Bad = A of Channel<Unit>'
 grep -q 'Channel requires' "$work/error"
 reject '[<Protocol>] type Bad = A of Channel<unit> * SharedBuffer'
 reject '[<Protocol>] type Bad = A of int64 * int64 * int64 * int64 * int64 * int64 * Channel<unit>'
-echo 'schema rejection and ABI drift checks PASS'
+reject $'type BadEnum = A of int | B\n[<Protocol>] type Bad = X of BadEnum'
+reject $'type BadEnum = | [<WireId(-1)>] A | B\n[<Protocol>] type Bad = X of BadEnum'
+reject $'type BadEnum = | [<WireId(1)>] A | [<WireId(1)>] B\n[<Protocol>] type Bad = X of BadEnum'
+
+# Fieldless enum/tag DUs: direct args, inside records, capability params & replies,
+# sparse WireIds, out-of-range fail-closed rejection, and ABI fingerprint sensitivity.
+cat >"$work/EnumTest.protocol.fs" <<'FS'
+module EnumTest
+open Wire
+type PixelFormat = Bgra8 | Nv12 | P010
+type SparseTag =
+    | [<WireId(0)>] Zero
+    | [<WireId(4)>] Four
+    | [<WireId(9)>] Nine
+type FrameSpec = { Format: PixelFormat; Tag: SparseTag; Width: int }
+[<Protocol>]
+type Event =
+    | [<WireId(1)>] SetFormat of format: PixelFormat
+    | [<WireId(2)>] Present of spec: FrameSpec * fb: SharedBuffer
+[<Capability>]
+type IDisplay =
+    [<RequestReply>]
+    abstract member Probe: format: PixelFormat * tag: SparseTag -> PixelFormat
+FS
+generate "$work/EnumTest.protocol.fs"
+cat >"$work/enum_check.fsx" <<'FS'
+#load "Wire.fs"
+#load "EnumTest.protocol.g.fs"
+open EnumTest
+let check ok what = if not ok then failwith what
+for fmt, expectedWord in [Bgra8, 0; Nv12, 1; P010, 2] do
+    let f = EventCodec.encode (SetFormat fmt)
+    check (Wire.count f = 1 && Wire.word f 0 = expectedWord) "enum wire word"
+    check (EventCodec.tryDecode f = Some (SetFormat fmt)) "enum round trip"
+for bad in [-1; 3; 255; System.Int32.MinValue; System.Int32.MaxValue] do
+    let f = Wire.create EventCodec.abi 1 1
+    Wire.put f 0 bad
+    check ((EventCodec.tryDecode f).IsNone) "contiguous enum out-of-range"
+let spec = { Format = P010; Tag = Four; Width = 1920 }
+let present = EventCodec.encode (Present (spec, Wire.wrapBuffer 9))
+check (Wire.word present 0 = 2 && Wire.word present 1 = 4 && Wire.word present 2 = 1920) "record enum layout"
+match EventCodec.tryDecode present with
+| Some (Present (got, buf)) -> check (got = spec && Wire.handle buf = 9) "record enum + buffer"
+| _ -> failwith "record enum decode"
+// Sparse WireId gap must fail closed WITHOUT consuming the attached buffer.
+for badTag in [-1; 1; 2; 3; 5; 8; 10] do
+    Wire.put present 1 badTag
+    check ((EventCodec.tryDecode present).IsNone) "sparse enum gap rejected"
+    check (Wire.kind present = 1) "rejected enum consumed buffer"
+Wire.put present 1 9
+match EventCodec.tryDecode present with
+| Some (Present (got, _)) -> check (got.Tag = Nine) "sparse enum max valid"
+| _ -> failwith "sparse enum valid"
+// Capability dispatch with enum params & replies + out-of-range rejection.
+let mutable calls = 0
+let provider =
+    { new IDisplay with
+        member _.Probe (fmt, tag) =
+            calls <- calls + 1
+            match tag with Zero -> Bgra8 | Four -> fmt | Nine -> P010 }
+let dispatch = IDisplayCodec.dispatch provider
+let mutable discarded = 0
+let transport : Wire.Transport =
+    { Send = fun f -> match dispatch f with Wire.Delivered -> true | _ -> false
+      Request = fun f -> match dispatch f with Wire.Reply r -> Some r | _ -> None
+      Discard = fun _ -> discarded <- discarded + 1 }
+let client = IDisplayCodec.client transport
+check (client.Probe (Nv12, Four) = Nv12 && client.Probe (Bgra8, Nine) = P010 && calls = 2) "capability enum round trip"
+let badCall = Wire.create IDisplayCodec.abi 1 2
+Wire.put badCall 0 2
+Wire.put badCall 1 7
+match dispatch badCall with
+| Wire.Rejected -> check (calls = 2) "invalid enum invoked provider"
+| _ -> failwith "invalid enum call accepted"
+let badReply = Wire.create IDisplayCodec.abi (-1) 1
+Wire.put badReply 0 99
+let broken = IDisplayCodec.client { transport with Request = fun _ -> Some badReply }
+let failed = try broken.Probe (Bgra8, Zero) |> ignore; false with Failure _ -> true
+check (failed && discarded = 1) "invalid enum reply accepted or leaked"
+printfn "enum DU encoding, bounds/sparse rejection and capability dispatch PASS"
+FS
+dotnet fsi --exec "$work/enum_check.fsx"
+# ABI fingerprint sensitivity: adding, renaming, or reordering an enum case must change ABI.
+abi_base=$(grep 'let abi' "$work/EnumTest.protocol.g.fs" | head -1)
+mkdir -p "$work/enum_add" "$work/enum_rename" "$work/enum_reorder" "$work/enum_sparse_reorder"
+sed 's/P010/P010 | Rgba8/' "$work/EnumTest.protocol.fs" >"$work/enum_add/EnumTest.protocol.fs"
+dotnet "$gen" --out "$work/enum_add" "$work/enum_add/EnumTest.protocol.fs"
+[[ $(grep 'let abi' "$work/enum_add/EnumTest.protocol.g.fs" | head -1) != "$abi_base" ]]
+sed 's/Nv12/Yuv420/' "$work/EnumTest.protocol.fs" >"$work/enum_rename/EnumTest.protocol.fs"
+dotnet "$gen" --out "$work/enum_rename" "$work/enum_rename/EnumTest.protocol.fs"
+[[ $(grep 'let abi' "$work/enum_rename/EnumTest.protocol.g.fs" | head -1) != "$abi_base" ]]
+sed 's/Bgra8 | Nv12 | P010/Nv12 | Bgra8 | P010/' "$work/EnumTest.protocol.fs" >"$work/enum_reorder/EnumTest.protocol.fs"
+dotnet "$gen" --out "$work/enum_reorder" "$work/enum_reorder/EnumTest.protocol.fs"
+[[ $(grep 'let abi' "$work/enum_reorder/EnumTest.protocol.g.fs" | head -1) != "$abi_base" ]]
+# Reordering cases with explicit WireId preserves ABI (canonical tag sort).
+sed -e 's/\[<WireId(0)>\] Zero/TMP_ZERO/' -e 's/\[<WireId(9)>\] Nine/[<WireId(0)>] Zero/' -e 's/TMP_ZERO/[<WireId(9)>] Nine/' "$work/EnumTest.protocol.fs" >"$work/enum_sparse_reorder/EnumTest.protocol.fs"
+dotnet "$gen" --out "$work/enum_sparse_reorder" "$work/enum_sparse_reorder/EnumTest.protocol.fs"
+[[ $(grep 'let abi' "$work/enum_sparse_reorder/EnumTest.protocol.g.fs" | head -1) == "$abi_base" ]]
+echo 'schema rejection, enum DU and ABI drift checks PASS'

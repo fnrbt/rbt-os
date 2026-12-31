@@ -4,6 +4,7 @@ module Schema
 // are flattened in declaration order. Grant slots never contain handle bits.
 type Shape =
     | Scalar of string // int, uint32, int64, uint64, bool, byte, int16, uint16
+    | Enum of name:string * cases:(string * int) list
     | Record of name:string * fields:(string * Shape) list
     | Buffer
     | Channel of capabilityName:string
@@ -15,7 +16,7 @@ type File = { ModuleName: string; Contracts: Contract list }
 
 let rec private size = function
     | Scalar "int64" | Scalar "uint64" -> 2, 0
-    | Scalar _ -> 1, 0
+    | Scalar _ | Enum _ -> 1, 0
     | Buffer -> 0, 1
     | Channel _ | OpaqueChannel -> 2, 1
     | Record (_, fields) -> total (fields |> List.map snd)
@@ -45,6 +46,13 @@ let fingerprint file contract =
     let seen = System.Collections.Generic.HashSet<string>()
     let rec shape = function
         | Scalar name -> text name
+        | Enum (name, cases) ->
+            text "enum"
+            text name
+            number cases.Length
+            for caseName, tag in List.sortBy snd cases do
+                number tag
+                text caseName
         | Buffer -> text "buffer"
         | Channel name ->
             text "channel"

@@ -119,6 +119,7 @@ let read (wirePath: string) (schemaPath: string) : Schema.File =
     let buffer = wireType "SharedBuffer"
     let channel = wireType "Channel`1"
     let records = HashSet<FSharpEntity>()
+    let enums = HashSet<FSharpEntity>()
     let capabilities = HashSet<FSharpEntity>()
     let contracts = ResizeArray<FSharpEntity>()
     for entity in schema.NestedEntities do
@@ -144,7 +145,8 @@ let read (wirePath: string) (schemaPath: string) : Schema.File =
             capabilities.Add entity |> ignore
             contracts.Add entity
         | false, false when entity.IsFSharpRecord -> records.Add entity |> ignore
-        | _ -> failwithf "%s: expected a [<Protocol>] union, a [<Capability>] interface without inheritance, or an immutable record" name
+        | false, false when entity.IsFSharpUnion -> enums.Add entity |> ignore
+        | _ -> failwithf "%s: expected a [<Protocol>] union, a [<Capability>] interface without inheritance, a fieldless enum union, or an immutable record" name
     if contracts.Count = 0 then failwith "No [<Protocol>] or [<Capability>] contracts found"
 
     let resolved = Dictionary<FSharpEntity, Shape>()
@@ -163,11 +165,40 @@ let read (wirePath: string) (schemaPath: string) : Schema.File =
             else failwithf "%s: Channel requires unit or a [<Capability>] interface from this schema" where
         elif t.GenericArguments.Count <> 0 then unsupported ()
         elif entity = buffer then Buffer
+        elif enums.Contains entity then enumShape entity
         elif records.Contains entity then record entity
         else
             match scalar (frameworkName entity) with
             | Some name -> Scalar name
             | None -> unsupported ()
+    and enumShape (entity: FSharpEntity) =
+        match resolved.TryGetValue entity with
+        | true, value -> value
+        | _ ->
+            let name = entity.LogicalName
+            if entity.UnionCases.Count = 0 then failwithf "%s: empty enum union" name
+            let seenIds = HashSet<int>()
+            let cases =
+                entity.UnionCases
+                |> Seq.mapi (fun index u ->
+                    let caseName = identifier u.Name
+                    if u.Fields.Count <> 0 then
+                        failwithf "%s.%s: data-carrying unions must be marked [<Protocol>]; only fieldless enum unions are allowed as wire values" name caseName
+                    let attrs = attributes (name + "." + caseName) [wireId] u.Attributes
+                    let tag =
+                        match attrs.TryGetValue wireId with
+                        | false, _ -> index
+                        | true, attr ->
+                            match List.ofSeq attr.ConstructorArguments with
+                            | [_, (:? int as id)] when id >= 0 -> id
+                            | _ -> failwithf "%s.%s: enum WireId must be in 0..2147483647" name caseName
+                    if not (seenIds.Add tag) then
+                        failwithf "%s: duplicate enum WireId %d" name tag
+                    caseName, tag)
+                |> List.ofSeq
+            let value = Enum(name, cases)
+            resolved.Add(entity, value)
+            value
     and field where (f: FSharpField) =
         let path = where + "." + f.Name
         if f.IsMutable || f.IsStatic || not f.Accessibility.IsPublic then failwithf "%s: expected an immutable public field" path
@@ -183,6 +214,7 @@ let read (wirePath: string) (schemaPath: string) : Schema.File =
             visiting.Remove entity |> ignore
             resolved.Add(entity, value)
             value
+    for entity in enums do enumShape entity |> ignore
     for entity in records do record entity |> ignore
 
     let case index (u: FSharpUnionCase) =

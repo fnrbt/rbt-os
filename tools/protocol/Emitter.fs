@@ -45,6 +45,31 @@ let private layout qualify sources shapes =
                     let label = ident label
                     label + " = " + field (source + "." + label) shape)
             "({ " + String.concat "; " members + " } : " + qualify name + ")"
+        | Enum (name, cases) ->
+            let qualified = qualify name
+            let encodeCases =
+                cases
+                |> List.map (fun (caseName, tag) -> sprintf "| %s.%s -> %d" qualified (ident caseName) tag)
+                |> String.concat " "
+            let word = slot ("(match " + source + " with " + encodeCases + ")")
+            let tags = cases |> List.map snd |> List.sort
+            let contiguous =
+                match tags with
+                | [] -> false
+                | first :: _ -> tags |> List.mapi (fun i t -> t = first + i) |> List.forall id
+            if contiguous then
+                let lo = List.head tags
+                let hi = List.last tags
+                if lo = hi then checks.Add(sprintf "%s = %d" word lo)
+                else checks.Add(sprintf "%s >= %d && %s <= %d" word lo word hi)
+            else
+                let alts = tags |> List.map (sprintf "%s = %d" word) |> String.concat " || "
+                checks.Add("(" + alts + ")")
+            let decodeCases =
+                cases
+                |> List.map (fun (caseName, tag) -> sprintf "| %d -> %s.%s" tag qualified (ident caseName))
+                |> String.concat " "
+            sprintf "(match %s with %s | _ -> failwith \"invalid wire enum\")" word decodeCases
         | Scalar "int" -> slot source
         | Scalar "bool" ->
             let word = slot ("(if " + source + " then 1 else 0)")
