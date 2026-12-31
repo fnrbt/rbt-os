@@ -207,7 +207,12 @@ user/packages/packages.fs
 # screen recording (track E): encoder protocol, H.264 backends, capture stub, encoder service, MP4, recorder
 # firmware service: ESP:/firmware/<path> to bufs (track V)
 services/storage/fwsvc.fs
-drivers/usb/bt_usb.fs
+drivers/usb/bt_hci_usb.fs
+services/bluetooth/bt_link.fs
+services/bluetooth/bt_hogp.fs
+services/bluetooth/bt_a2dp.fs
+services/bluetooth/bt_le_audio.fs
+services/bluetooth/bt_boot.fs
 os/vmx.fs
 services/virtualization/hv_link_abi.fs
 services/virtualization/hv_link_guest.fs

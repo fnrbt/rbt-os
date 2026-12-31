@@ -556,8 +556,7 @@ let private usbBuses =
         let mutable store = 0<ringh>
         if i = btTestIndex then
             let struct (btNotice, btReceive) = usbClassOpen ()
-            let bindings = BtUsb.testBindings 1 2 btInput1.Tx btInput2.Tx (fwcfgFind "opt/fsc/bt_sco_test" <> 0)
-            store <- BtUsb.boot btReceive firmware.Bluetooth.[i] bindings
+            BtBoot.boot btReceive firmware.Bluetooth.[i] |> ignore
             classes <- { Class = 0xE0; Subclass = 1; Protocol = 1; NoticePort = btNotice } :: classes
         if i = uvcTestIndex then
             let struct (cameraNotice, cameraReceive) = usbClassOpen ()
@@ -1063,6 +1062,8 @@ for i = 0 to usbBuses.Length - 1 do
             let struct (server, _) = audioConnectionCreate ()
             Uac.uacBoot server rx
             currentProcIdentity ()
+        | UsbEnum.BluetoothHciWorker ->
+            BtBoot.boot rx fwNoPort
         | _ ->
             endpointCloseRecv rx |> ignore
             0L<procidentity>
@@ -1659,7 +1660,7 @@ let private storageBoot =
             if ctl = 0L<endpointctl> then kernelPanic "guest storage scan endpoint"
             struct (ctl, tx, rx)
         else struct (0L<endpointctl>, 0L<sendendpoint>, 0L<recvendpoint>)
-    let started = storageInitOutWiredAcpi eduReserved (BtUsb.storageHandoff recVfsRing btVfsRing) tx firmware.Storage bootAcpi.Nvme bootAcpi.Ahci bootAcpi.Sdhci
+    let started = storageInitOutWiredAcpi eduReserved (BtLink.storageHandoff recVfsRing btVfsRing) tx firmware.Storage bootAcpi.Nvme bootAcpi.Ahci bootAcpi.Sdhci
     if ntDisksRequested then
         if started = 0 then
             endpointRevoke ctl |> ignore

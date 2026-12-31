@@ -14,6 +14,7 @@
     <Compile Include="TouchpadWire.fs" />
     <Compile Include="UsbHidWire.fs" />
     <Compile Include="UsbDescWire.fs" />
+    <Compile Include="BtWire.fs" />
     <Compile Include="HdaWire.fs" />
     <Compile Include="NvmeWire.fs" />
     <Compile Include="VnetWire.fs" />
@@ -41,6 +42,7 @@
     <Protocol Include="ScopedBlock.protocol.fs" />
     <Protocol Include="Cpu.protocol.fs" />
     <Protocol Include="UsbEpPipe.protocol.fs" />
+    <Protocol Include="BtWire.protocol.fs" />
     <ProjectReference Include="$(Generator)" ReferenceOutputAssembly="false" Private="false" />
   </ItemGroup>
   <Target Name="GenerateContracts" BeforeTargets="CoreCompile" DependsOnTargets="ResolveProjectReferences">
