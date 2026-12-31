@@ -125,6 +125,55 @@ let private replyRequest port =
 
 let reply port = serial port (fun () -> replyRequest port)
 
+/// Pure-F# zero-Exchange-page CSR message processor used by the `rbt_ring`
+/// zero-syscall transport (replaces single-page `0x1006c` Exchange traps).
+/// Accepts the CSR_API_MESSAGE bytes and an optional CSR_CAPTURE_BUFFER slice
+/// directly from an `rbt_ring` slot (<= 4080 bytes total) and returns
+/// `(ntStatus, replyMsgBytes, updatedCaptureBytes option)`.
+let processMessage (port: Port) (wire: byte[]) (captureOpt: byte[] option) : struct (int<status> * byte[] * byte[] option) =
+    serial port (fun () ->
+        if isNull wire || not (validMessageLength (size wire)) then
+            struct (invalidParameter, [||], None)
+        else
+            match port.State with
+            | Disconnected -> struct (disconnectStatus, [||], None)
+            | Listening negotiated ->
+                let mutable sectionView : byte[] option = None
+                let grant =
+                    match captureOpt with
+                    | None -> Ok None
+                    | Some cap ->
+                        if isNull cap || not (validCaptureLength (size cap) captureCapacity) then
+                            Error invalidParameter
+                        else
+                            // Materialize a bounded capture window matching captureStart..captureStart+cap.Length+1
+                            let section = Array.zeroCreate<byte> (int captureStart + cap.Length + 1)
+                            for i = 0 to cap.Length - 1 do
+                                section.[int captureStart + i] <- cap.[i]
+                            sectionView <- Some section
+                            match grantCapture section captureStart (cap.Length * 1<bytes>) with
+                            | Ok bound -> Ok (Some bound)
+                            | Error code -> Error code
+                match grant with
+                | Error code -> struct (code, [||], None)
+                | Ok bound ->
+                    let submitted = enqueue port negotiated (receive bound wire)
+                    if submitted <> success then struct (submitted, [||], None)
+                    else
+                        match replyRequest port with
+                        | Error code -> struct (code, [||], None)
+                        | Ok response ->
+                            let outCap =
+                                match sectionView, captureOpt with
+                                | Some section, Some orig when readU32 response replyStatus = 0 ->
+                                    let updated = Array.zeroCreate<byte> orig.Length
+                                    for i = 0 to orig.Length - 1 do
+                                        updated.[i] <- section.[int captureStart + i]
+                                    Some updated
+                                | _ -> None
+                            struct (success, response, outCap)
+            | _ -> struct (invalidHandle, [||], None))
+
 #if RBT
 let private copyIn page offset length =
     let wire: byte[] = Array.zeroCreate (int length)
@@ -159,8 +208,8 @@ let private nativeRequest port page length negotiated =
             copyOut page 0<bytes> response
             success
 
-// Only this host's private exchange is addressable. The syscall takes op and
-// length, never a guest address. A complete reply replaces the request.
+// Cold legacy 0x1006c fallback for single-page Exchange mode. New direct NT
+// processes route CSR calls over `rbt_ring` via `processMessage` (0 syscalls).
 let nativeCall port (page: KPtr) op length =
     let code =
         match op, length with

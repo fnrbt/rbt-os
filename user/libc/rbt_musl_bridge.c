@@ -1939,7 +1939,39 @@ static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
     if ((flags & RBT_LX_MAP_ANONYMOUS) == 0U || fd >= 0) {
         rbt_posix_ctx_t *posix = rbt_posix_get_process_ctx();
         bool ro_shared = ((flags & RBT_LX_MAP_SHARED) != 0U) && ((prot & RBT_LX_PROT_WRITE) == 0U);
+        bool rw_shared = ((flags & RBT_LX_MAP_SHARED) != 0U) && ((prot & RBT_LX_PROT_EXEC) == 0U);
         bool is_priv = (flags & RBT_LX_MAP_PRIVATE) != 0U;
+        if (posix != NULL && fd >= 0 && (rw_shared || ro_shared)) {
+            void *shm_base = NULL;
+            size_t shm_bytes = 0U;
+            int64_t shm_handle = 0;
+            if (rbt_posix_fd_shm_region(posix, fd, &shm_base, &shm_bytes, &shm_handle) == 0) {
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+                if (shm_handle > 0 && pal == rbt_pal_default_backend()) {
+                    size_t off_pages = (size_t)(offset / RBT_LX_PAGE_SIZE);
+                    size_t map_pages = (length + (RBT_LX_PAGE_SIZE - 1U)) / RBT_LX_PAGE_SIZE;
+                    uint64_t hint_va = ((flags & RBT_LX_MAP_FIXED) != 0U) ? addr : 0ULL;
+                    uint64_t mapped_va = 0ULL;
+                    uint64_t saved = rbt_musl_save_fs8();
+                    int rc = rbt_pal_shm_map(shm_handle, hint_va, off_pages, map_pages, rbt_prot, &mapped_va);
+                    if (rc == 0) {
+                        rbt_musl_restore_fs8(saved);
+                        return finish_mapping(pal, mapped_va, addr, length, no_replace);
+                    }
+                    rbt_musl_restore_fs8(saved);
+                }
+#endif
+                /* Zero-copy direct view for shared bulk pipe / read-only virtfile mappings. */
+                if (shm_base != NULL &&
+                    (flags & RBT_LX_MAP_FIXED) == 0U &&
+                    !no_replace &&
+                    (offset <= (uint64_t)shm_bytes) &&
+                    (length <= shm_bytes - (size_t)offset) &&
+                    (ro_shared || shm_handle >= 0)) {
+                    return (long)((uintptr_t)shm_base + (size_t)offset);
+                }
+            }
+        }
         if (posix == NULL || fd < 0 || (!is_priv && !ro_shared)) {
             return -ENOSYS;
         }

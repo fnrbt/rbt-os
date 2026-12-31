@@ -1,5 +1,8 @@
 #include <stddef.h>
 #include <stdint.h>
+#ifdef RBT_CSR_RING_DIRECT
+#include "../../dotnet-pal/rbt_ring.h"
+#endif
 
 /* The amd64 ABI subset used by the selected, pinned CSR source. */
 typedef void VOID, *PVOID, *HANDLE;
@@ -62,9 +65,42 @@ C_ASSERT(FIELD_OFFSET(CSR_CLIENT_CONNECT, ConnectionInfoSize) == 16);
 C_ASSERT(sizeof(CSR_CLIENT_CONNECT) == 24);
 C_ASSERT(CAPTURE_START >= sizeof(CSR_API_MESSAGE) && CAPTURE_START + CAPTURE_CAPACITY < 4096);
 
-typedef struct { uint8_t *Exchange; } RbtCsr;
+typedef struct {
+    uint8_t *Exchange;
+#ifdef RBT_CSR_RING_DIRECT
+    rbt_ring Ring;
+#endif
+} RbtCsr;
 extern NTSTATUS CsrTrap(ULONG operation, ULONG length);
 __declspec(dllimport) void *memmove(void *, const void *, size_t);
+
+#ifdef RBT_CSR_RING_DIRECT
+#define RBT_CSR_TAG_OPEN  0x43530000U
+#define RBT_CSR_TAG_CALL  0x43530001U
+#define RBT_CSR_TAG_CLOSE 0x43530002U
+#define RBT_CSR_TAG_RESP  0x43530003U
+
+static NTSTATUS RbtCsrRingTransact(rbt_ring *ring, uint32_t tag, const void *tx, size_t tx_len,
+                                   uint8_t *rx, size_t rx_cap, size_t *rx_len)
+{
+    int64_t rc = rbt_ring_send(ring, tag, tx, tx_len);
+    while (rc == -RBT_RING_EAGAIN) {
+        if (rbt_ring_wait(ring, RBT_RING_WRITE) < 0) return STATUS_PORT_DISCONNECTED;
+        rc = rbt_ring_send(ring, tag, tx, tx_len);
+    }
+    if (rc < 0) return STATUS_PORT_DISCONNECTED;
+
+    uint32_t resp_tag = 0;
+    rc = rbt_ring_recv(ring, &resp_tag, rx, rx_cap);
+    while (rc == -RBT_RING_EAGAIN) {
+        if (rbt_ring_wait(ring, RBT_RING_READ) < 0) return STATUS_PORT_DISCONNECTED;
+        rc = rbt_ring_recv(ring, &resp_tag, rx, rx_cap);
+    }
+    if (rc < 12 || resp_tag != RBT_CSR_TAG_RESP) return STATUS_PORT_DISCONNECTED;
+    *rx_len = (size_t)rc;
+    return *(const NTSTATUS *)(const void *)rx;
+}
+#endif
 
 static void RtlZeroMemory(void *region, size_t size)
 {

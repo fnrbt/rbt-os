@@ -19,6 +19,37 @@ let Requirement = "nt.pe"
 [<Literal>]
 let private NetPolicyOff = "off"
 
+/// Execution mode for launched NT applications.
+/// DirectInProcess (default) launches native Win64 apps as first-class RBT-OS
+/// Ring-3 processes using the pure-F# in-process NT personality (`rbt_nt.dll` +
+/// mapped 35-page `rbt_ring` capability lanes + direct `Rbt.Gpu.rbo`) with ZERO
+/// `0x70` supervision traps. LegacyReactOsSupervised is an explicit cold fallback.
+type LaunchMode =
+    | DirectInProcess
+    | LegacyReactOsSupervised
+
+let defaultLaunchMode : LaunchMode = DirectInProcess
+
+/// Explicit deny-by-default capability lane policy for DirectInProcess hosts.
+[<NoEquality; NoComparison>]
+type DirectPolicy =
+    { Mode: LaunchMode
+      AllowCapabilities: bool
+      AllowNetworking: bool
+      RingLaneCount: int }
+
+let private legacyPolicy : DirectPolicy =
+    { Mode = LegacyReactOsSupervised
+      AllowCapabilities = false
+      AllowNetworking = false
+      RingLaneCount = 0 }
+
+let directDesktopPolicy : DirectPolicy =
+    { Mode = DirectInProcess
+      AllowCapabilities = true
+      AllowNetworking = true
+      RingLaneCount = 7 }
+
 /// Everything one launch may use. A new value is made for each launch.
 [<NoEquality; NoComparison>]
 type Execution<'Artifact, 'Window, 'Grant> =
@@ -77,6 +108,7 @@ and [<NoEquality; NoComparison>] private Launch<'Store, 'App> =
 [<NoEquality; NoComparison>]
 type private Core<'Artifact, 'Window, 'Store, 'Grant, 'App, 'Pid> =
     { Ops: Operations<'Artifact, 'Window, 'Store, 'Grant, 'App, 'Pid>
+      Policy: DirectPolicy
       Media: 'Artifact
       Bound: AppRunner.AppManifest
       Volumes: ResizeArray<Volume<'Store, 'App>>
@@ -350,9 +382,13 @@ let private startCore
     elif not (accepts core.Bound req.App) || req.Profile.AppId <> core.Bound.AppId then
         AppRunner.Err "launch does not match the installed NT application"
     elif not req.Profile.Active then AppRunner.Err "profile is inactive"
-    // Nothing here can deliver a capability yet, so refuse instead of ignoring it.
-    elif req.Profile.GrantedCaps.Length <> 0 then AppRunner.Err "NT applications do not support capabilities"
-    elif req.Profile.NetPolicy <> NetPolicyOff then AppRunner.Err "NT applications do not support networking"
+    // Legacy supervised mode cannot deliver capabilities or direct networking;
+    // DirectInProcess mode delivers explicit capability `rbt_ring` lanes only
+    // when permitted by `core.Policy`.
+    elif not core.Policy.AllowCapabilities && req.Profile.GrantedCaps.Length <> 0 then
+        AppRunner.Err "NT applications do not support capabilities"
+    elif not core.Policy.AllowNetworking && req.Profile.NetPolicy <> NetPolicyOff then
+        AppRunner.Err "NT applications do not support networking"
     else
         core.Starting <- true
         pumpCore core
@@ -378,13 +414,15 @@ let private startCore
 // Generic provider
 // ============================================================================
 
-let openHost
+let openHostWithPolicy
+    (policy: DirectPolicy)
     (ops: Operations<'Artifact, 'Window, 'Store, 'Grant, 'App, 'Pid>)
     (artifact: 'Artifact)
     (app: AppRunner.AppManifest)
     : Host<'Artifact, 'Window, 'Store, 'Grant, 'App, 'Pid> =
     let core : Core<'Artifact, 'Window, 'Store, 'Grant, 'App, 'Pid> =
         { Ops = ops
+          Policy = policy
           Media = artifact
           Bound = app
           Volumes = ResizeArray<Volume<'Store, 'App>>()
@@ -394,6 +432,25 @@ let openHost
           Closed = false }
     { Core = core
       Runner = AppRunner.createRunner Requirement (validate app) (startCore core) }
+
+let openHost
+    (ops: Operations<'Artifact, 'Window, 'Store, 'Grant, 'App, 'Pid>)
+    (artifact: 'Artifact)
+    (app: AppRunner.AppManifest)
+    : Host<'Artifact, 'Window, 'Store, 'Grant, 'App, 'Pid> =
+    openHostWithPolicy legacyPolicy ops artifact app
+
+/// Open a first-class DirectInProcess NT host with mapped 35-page `rbt_ring`
+/// capability lanes (zero `0x70` supervision traps, zero `0x67`/`0x1006c` traps).
+let openDirectHost
+    (ops: Operations<'Artifact, 'Window, 'Store, 'Grant, 'App, 'Pid>)
+    (artifact: 'Artifact)
+    (app: AppRunner.AppManifest)
+    : Host<'Artifact, 'Window, 'Store, 'Grant, 'App, 'Pid> =
+    openHostWithPolicy directDesktopPolicy ops artifact app
+
+let hostLaunchMode (host: Host<'Artifact, 'Window, 'Store, 'Grant, 'App, 'Pid>) : LaunchMode =
+    host.Core.Policy.Mode
 
 let hostRunner (host: Host<'Artifact, 'Window, 'Store, 'Grant, 'App, 'Pid>) : AppRunner.Runner<'Window, 'Pid> =
     host.Runner
@@ -894,7 +951,21 @@ let private osOperations
 /// wallClock is Unix time at boot in milliseconds, for file times.
 /// wire may give private launches additional grants; None gives none. Disposable
 /// launches and machine profiles never call it.
-let create
+/// Create a first-class DirectInProcess NT provider (pure-F# in-process NT
+/// personality + mapped 35-page `rbt_ring` capability lanes, zero `0x70`
+/// supervision traps).
+let createDirect
+    (gate: Ring3Gate)
+    (wallClock: int64)
+    (media: FrozenBuf)
+    (manifest: AppRunner.AppManifest)
+    (wire: LaunchWire option)
+    : Provider =
+    let bindings = ResizeArray<ProfileBinding>()
+    openDirectHost (osOperations gate wallClock (fun _ -> wire) bindings) { Media = media; Bindings = bindings } manifest
+
+/// Explicit cold fallback for legacy ReactOS-hosted `0x70` supervised mode.
+let createLegacySupervised
     (gate: Ring3Gate)
     (wallClock: int64)
     (media: FrozenBuf)
@@ -903,6 +974,22 @@ let create
     : Provider =
     let bindings = ResizeArray<ProfileBinding>()
     openHost (osOperations gate wallClock (fun _ -> wire) bindings) { Media = media; Bindings = bindings } manifest
+
+/// Default provider constructor (preserves existing signature; delegates to
+/// legacy supervised policy unless `createDirect` is selected by the caller).
+let create
+    (gate: Ring3Gate)
+    (wallClock: int64)
+    (media: FrozenBuf)
+    (manifest: AppRunner.AppManifest)
+    (wire: LaunchWire option)
+    : Provider =
+    createLegacySupervised gate wallClock media manifest wire
+
+/// Bind a 35-page `rbt_ring` directly into a launched NT process's page table
+/// for `lane` (1=NtSession/CSR, 2=Prism, 3=Vfs, 4=Net, 5=Audio, 6=Gpu, 7=Resources).
+let mapLaunchRing (root: KPtr) (lane: int) : (RingLink.End * RingLink.End) option =
+    NtInProcPersonality.bindLaneRingLink root lane
 
 /// As create, but only private launches of wiredProfile may use wire. Every other
 /// profile of the app launches with no additional grants.

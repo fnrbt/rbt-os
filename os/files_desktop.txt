@@ -335,6 +335,7 @@ harness/probes/operator_image.fs
 user/nt/status.fs
 user/nt/objects.fs
 user/nt/record.fs
+user/nt/nt_ring_transport.fs
 user/nt/csr/capture.fs
 user/nt/csr/endpoint.fs
 user/nt/service.fs
@@ -560,6 +561,7 @@ harness/probes/device_grant_probe.fs
 user/nt/NtCatalog.fs
 user/nt/NtProfile.fs
 user/nt/NtBranches.fs
+user/nt/nt_inproc_personality.fs
 user/nt/NtRunner.fs
 user/nt/NtGameGrant.fs
 user/home/RunnerMenu.fs

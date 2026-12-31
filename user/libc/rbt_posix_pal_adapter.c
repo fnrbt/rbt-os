@@ -1327,6 +1327,59 @@ int rbt_posix_setspecific(const rbt_pal_backend_t *pal,
     return 0;
 }
 
+/* --------------------------------------------------------------------------
+ * Zero-syscall Ring-3 <-> Ring-3 rbt_ring pipe ops over rbt_pal_ring_*
+ * -------------------------------------------------------------------------- */
+
+#ifndef RBT_PAL_HOST_MOCK
+static int64_t pal_ring_pipe_send(void *user, uint32_t tag, const void *buf, size_t len) {
+    const rbt_pal_ring_pipe_ctx_t *rc = (const rbt_pal_ring_pipe_ctx_t *)user;
+    if (!rc || rc->chan_cap == 0ULL) return -EINVAL;
+    int64_t n = rbt_pal_ring_send(rc->chan_cap, tag, buf, len);
+    if (n < 0) return -rbt_pal_err_to_posix(*rbt_pal_errno());
+    return n;
+}
+
+static int64_t pal_ring_pipe_recv(void *user, uint32_t *out_tag, void *buf, size_t cap) {
+    const rbt_pal_ring_pipe_ctx_t *rc = (const rbt_pal_ring_pipe_ctx_t *)user;
+    if (!rc || rc->chan_cap == 0ULL) return -EINVAL;
+    int64_t n = rbt_pal_ring_recv(rc->chan_cap, out_tag, buf, cap);
+    if (n < 0) return -rbt_pal_err_to_posix(*rbt_pal_errno());
+    return n;
+}
+
+static int64_t pal_ring_pipe_poll(void *user, uint32_t ev_mask, uint64_t timeout_ns) {
+    const rbt_pal_ring_pipe_ctx_t *rc = (const rbt_pal_ring_pipe_ctx_t *)user;
+    if (!rc || rc->chan_cap == 0ULL) return -EINVAL;
+    int64_t r = rbt_pal_ring_poll(rc->chan_cap, ev_mask, timeout_ns);
+    if (r < 0) return -rbt_pal_err_to_posix(*rbt_pal_errno());
+    return r;
+}
+
+static int pal_ring_pipe_close(void *user) {
+    const rbt_pal_ring_pipe_ctx_t *rc = (const rbt_pal_ring_pipe_ctx_t *)user;
+    if (!rc || rc->chan_cap == 0ULL) return -EINVAL;
+    int r = rbt_pal_ring_close(rc->chan_cap);
+    if (r < 0) return -rbt_pal_err_to_posix(*rbt_pal_errno());
+    return 0;
+}
+
+static const rbt_ring_pipe_ops_t g_pal_ring_pipe_ops = {
+    .send  = pal_ring_pipe_send,
+    .recv  = pal_ring_pipe_recv,
+    .poll  = pal_ring_pipe_poll,
+    .close = pal_ring_pipe_close,
+};
+
+const rbt_ring_pipe_ops_t *rbt_pal_ring_pipe_ops(void) {
+    return &g_pal_ring_pipe_ops;
+}
+#else
+const rbt_ring_pipe_ops_t *rbt_pal_ring_pipe_ops(void) {
+    return NULL;
+}
+#endif
+
 void rbt_posix_tls_run_dtors(const rbt_pal_backend_t *pal,
                              const rbt_posix_tls_table_t *table) {
     if (!table) return;

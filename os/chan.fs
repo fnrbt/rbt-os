@@ -442,12 +442,23 @@ let private rdRingU32LE (data: byte[]) (mask: int) (tail: int) : uint32 =
     ||| (uint32 data.[(tail + 2) &&& mask] <<< 16)
     ||| (uint32 data.[(tail + 3) &&& mask] <<< 24)
 
-/// Write a 16-byte CHN1 header + payload directly into `r.Data` under one lock.
-/// Zero temporary `hdr` or `combined` allocations; ONE payload blit total.
-let private ringWriteFrame (r: ByteRing) (tag: uint32) (flags: uint32) (src: byte[]) (srcOff: int) (chunkLen: int) : bool =
-    if chunkLen < 0 || (chunkLen > 0 && (srcOff < 0 || srcOff > src.Length - chunkLen)) then false
+/// Write a 16-byte CHN1 header + optional prefix header + payload slice directly
+/// into `r.Data` under one lock. Zero temporary concatenation allocations or extra blits.
+let private ringWriteFrameParts
+    (r: ByteRing)
+    (tag: uint32)
+    (flags: uint32)
+    (hdr: byte[])
+    (hdrLen: int)
+    (src: byte[])
+    (srcOff: int)
+    (chunkLen: int)
+    : bool =
+    if hdrLen < 0 || (hdrLen > 0 && hdrLen > hdr.Length) ||
+       chunkLen < 0 || (chunkLen > 0 && (srcOff < 0 || srcOff > src.Length - chunkLen)) then false
     else
-        let needed = FrameHeaderBytes + chunkLen
+        let payloadLen = hdrLen + chunkLen
+        let needed = FrameHeaderBytes + payloadLen
         lockRing r
         let cap = r.Data.Length
         let avail = cap - (r.Head - r.Tail)
@@ -458,10 +469,20 @@ let private ringWriteFrame (r: ByteRing) (tag: uint32) (flags: uint32) (src: byt
                 let mask = r.Mask
                 wrRingU32LE r.Data mask h FrameMagic
                 wrRingU32LE r.Data mask (h + 4) tag
-                wrRingU32LE r.Data mask (h + 8) (uint32 chunkLen)
+                wrRingU32LE r.Data mask (h + 8) (uint32 payloadLen)
                 wrRingU32LE r.Data mask (h + 12) flags
+                let mutable wPos = h + FrameHeaderBytes
+                if hdrLen > 0 then
+                    let pIdx = wPos &&& mask
+                    let first = cap - pIdx
+                    if hdrLen <= first then
+                        Array.blit hdr 0 r.Data pIdx hdrLen
+                    else
+                        Array.blit hdr 0 r.Data pIdx first
+                        Array.blit hdr first r.Data 0 (hdrLen - first)
+                    wPos <- wPos + hdrLen
                 if chunkLen > 0 then
-                    let pIdx = (h + FrameHeaderBytes) &&& mask
+                    let pIdx = wPos &&& mask
                     let first = cap - pIdx
                     if chunkLen <= first then
                         Array.blit src srcOff r.Data pIdx chunkLen
@@ -472,6 +493,11 @@ let private ringWriteFrame (r: ByteRing) (tag: uint32) (flags: uint32) (src: byt
                 true
         unlockRing r
         ok
+
+/// Write a 16-byte CHN1 header + payload directly into `r.Data` under one lock.
+/// Zero temporary `hdr` or `combined` allocations; ONE payload blit total.
+let private ringWriteFrame (r: ByteRing) (tag: uint32) (flags: uint32) (src: byte[]) (srcOff: int) (chunkLen: int) : bool =
+    ringWriteFrameParts r tag flags [||] 0 src srcOff chunkLen
 
 /// Atomically peek, validate, and pop one CHN1 frame directly from `r.Data` under one lock.
 /// Zero temporary `hdr` allocation; ONE payload blit directly into the final chunk array.
@@ -729,6 +755,10 @@ type ChanEnd = {
 #else
     SendLockPage: KPtr
     RecvLockPage: KPtr
+    /// Optional RingLink host end backing this channel for zero-syscall Ring-3 IPC.
+    /// Small messages (<= RingLink.maxData, no ShmCap) flow straight through the
+    /// 35-page SPSC shared ring with zero kernel-channel syscalls.
+    mutable RingEnd: RingLink.End option
 #endif
 }
 
@@ -835,6 +865,7 @@ let createPair (kindA: int) (kindB: int) (ringBytes: int) (capSlots: int) : Chan
 #else
           SendLockPage = sendLockA
           RecvLockPage = recvLockA
+          RingEnd = None
 #endif
         }
     let endB =
@@ -851,9 +882,27 @@ let createPair (kindA: int) (kindB: int) (ringBytes: int) (capSlots: int) : Chan
 #else
           SendLockPage = sendLockB
           RecvLockPage = recvLockB
+          RingEnd = None
 #endif
         }
     (endA, endB)
+
+#if !HOST_TEST
+/// Attach a host-side RingLink.End so messages <= RingLink.maxData flow directly
+/// over the 35-page zero-syscall SPSC ring instead of trapping per-call via ByteRing.
+let attachRing (ch: ChanEnd) (ring: RingLink.End) : unit =
+    ch.RingEnd <- Some ring
+
+/// Detach any RingLink.End from `ch` without closing it (caller owns RingLink.close).
+let detachRing (ch: ChanEnd) : unit =
+    ch.RingEnd <- None
+
+let tryRingEnd (ch: ChanEnd) : RingLink.End option =
+    ch.RingEnd
+
+let hasRing (ch: ChanEnd) : bool =
+    ch.RingEnd.IsSome
+#endif
 
 let private txRing (ch: ChanEnd) : ByteRing = if ch.IsB then ch.Core.BtoA else ch.Core.AtoB
 let private rxRing (ch: ChanEnd) : ByteRing = if ch.IsB then ch.Core.AtoB else ch.Core.BtoA
@@ -937,10 +986,21 @@ let private writeOneFrame (ch: ChanEnd) (tag: uint32) (flags: uint32) (src: byte
         else
             Ok false
 
+let private writeOneFrameParts (ch: ChanEnd) (tag: uint32) (flags: uint32) (hdr: byte[]) (hdrLen: int) (src: byte[]) (srcOff: int) (chunkLen: int) : Result<bool, string> =
+    let r = txRing ch
+    let needed = FrameHeaderBytes + hdrLen + chunkLen
+    if needed > ringCapacity r then Error "frame exceeds ring capacity"
+    else
+        if ringWriteFrameParts r tag flags hdr hdrLen src srcOff chunkLen then
+            waitCellSignal (peerRxSig ch) |> ignore
+            Ok true
+        else
+            Ok false
+
 /// Send a message of arbitrary length (chunked into CHN1 frames automatically)
 /// with an optional capability pushed strictly into the kernel sidecar queue.
-/// Serialized per ChanEnd so concurrent senders can never interleave frames
-/// or misalign sidecar capabilities with their owning message.
+/// When a RingLink is attached and the frame fits in a single SPSC slot (<= 4080 B)
+/// with no sidecar cap, sends directly over RingLink (zero ByteRing copy, zero guest syscall).
 let sendFramedWithCap (ch: ChanEnd) (tag: uint32) (payload: byte[]) (cap: SidecarCap) : Result<int, string> =
     if ch.Closed || isPeerClosed ch then Error "channel closed"
     elif payload.Length > ch.Core.MaxMessageBytes then Error "message exceeds MaxMessageBytes"
@@ -950,6 +1010,26 @@ let sendFramedWithCap (ch: ChanEnd) (tag: uint32) (payload: byte[]) (cap: Sideca
             if ch.Closed || isPeerClosed ch then Error "channel closed"
             else
                 let hasCap = match cap with NoCap -> false | _ -> true
+#if !HOST_TEST
+                let mutable ringHandled = false
+                let mutable ringRes : Result<int, string> = Ok 0
+                match ch.RingEnd with
+                | Some ring when not hasCap && payload.Length <= RingLink.maxData ->
+                    let sent = RingLink.trySend ring tag payload
+                    if sent >= 0 then
+                        ringHandled <- true
+                        ringRes <- Ok payload.Length
+                    elif sent = -32 then
+                        ringHandled <- true
+                        ringRes <- Error "channel closed"
+                    elif sent = -71 then
+                        ringHandled <- true
+                        ringRes <- Error "ring link protocol error"
+                    // On -11 (ring temporarily full), fall through to ByteRing so a single-thread host never stalls.
+                | _ -> ()
+                if ringHandled then ringRes
+                else
+#endif
                 if hasCap && not (capQueueTryPush (txCaps ch) cap) then
                     Error "sidecar cap queue full"
                 else
@@ -991,6 +1071,61 @@ let sendFramedWithCap (ch: ChanEnd) (tag: uint32) (payload: byte[]) (cap: Sideca
                         Ok total
         releaseEndSend ch
         res
+
+/// Send a framed message composed of a prefix header `hdr.[0..hdrLen-1]` and body
+/// `body.[bodyOff..bodyOff+bodyLen-1]` directly into the ring without allocating
+/// or blitting an intermediate combined byte[].
+let sendFramedWithHeader
+    (ch: ChanEnd)
+    (tag: uint32)
+    (hdr: byte[])
+    (hdrLen: int)
+    (body: byte[])
+    (bodyOff: int)
+    (bodyLen: int)
+    (cap: SidecarCap)
+    : Result<int, string> =
+    let total = hdrLen + bodyLen
+    if hdrLen < 0 || bodyLen < 0 || hdrLen > hdr.Length || bodyOff < 0 || bodyOff > body.Length - bodyLen then
+        Error "invalid header/body slice"
+    elif ch.Closed || isPeerClosed ch then Error "channel closed"
+    elif total > ch.Core.MaxMessageBytes then Error "message exceeds MaxMessageBytes"
+    elif total <= ch.Core.FrameChunkBytes then
+        acquireEndSend ch
+        let res =
+            if ch.Closed || isPeerClosed ch then Error "channel closed"
+            else
+                let hasCap = match cap with NoCap -> false | _ -> true
+                if hasCap && not (capQueueTryPush (txCaps ch) cap) then
+                    Error "sidecar cap queue full"
+                else
+                    let flags = FlagFirst ||| FlagLast ||| (if hasCap then FlagHasCap else 0u)
+                    let mutable pushed = false
+                    let mutable err = ""
+                    let deadline = channelDeadline 30000000
+                    while not pushed && err = "" do
+                        if ch.Closed || isPeerClosed ch then
+                            err <- "channel closed"
+                        else
+                            match writeOneFrameParts ch tag flags hdr hdrLen body bodyOff bodyLen with
+                            | Error e -> err <- e
+                            | Ok true -> pushed <- true
+                            | Ok false ->
+                                if not (awaitSignal (mySpaceSig ch) deadline) then
+                                    err <- "channel send backpressure timeout"
+                    if err <> "" then
+                        if hasCap then capQueueTryRollback (txCaps ch) |> ignore
+                        Error err
+                    else
+                        Ok total
+        releaseEndSend ch
+        res
+    else
+        // Multi-frame fallback: coalesce only when exceeding a single CHN1 chunk.
+        let combined = Array.zeroCreate<byte> total
+        if hdrLen > 0 then Array.blit hdr 0 combined 0 hdrLen
+        if bodyLen > 0 then Array.blit body bodyOff combined hdrLen bodyLen
+        sendFramedWithCap ch tag combined cap
 
 let sendFramed (ch: ChanEnd) (tag: uint32) (payload: byte[]) : Result<int, string> =
     sendFramedWithCap ch tag payload NoCap
@@ -1077,6 +1212,20 @@ let private pumpRecvFrames (ch: ChanEnd) : Result<unit, string> =
 let tryRecvFramedWithCap (ch: ChanEnd) : Result<(uint32 * byte[] * SidecarCap) option, string> =
     acquireEndRecv ch
     let res =
+#if !HOST_TEST
+        let mutable ringGot : Result<(uint32 * byte[] * SidecarCap) option, string> option = None
+        match ch.RingEnd with
+        | Some ring ->
+            match RingLink.tryRecv ring with
+            | Ok (Some (tag, payload)) ->
+                ringGot <- Some (Ok (Some (tag, payload, NoCap)))
+            | Ok None -> ()
+            | Error _ -> () // drain any queued ByteRing frames before reporting closed
+        | None -> ()
+        match ringGot with
+        | Some hit -> hit
+        | None ->
+#endif
         if ch.ReadyFrames.Count > 0 then
             let item = ch.ReadyFrames.[0]
             ch.ReadyFrames.RemoveAt 0
@@ -1138,6 +1287,17 @@ let poll (ch: ChanEnd) : int =
     if ch.Core.Locks.Disposed then PollClosed
     else
         let mutable mask = 0
+#if !HOST_TEST
+        match ch.RingEnd with
+        | Some ring ->
+            let rr = RingLink.ready ring 3
+            if rr > 0 then
+                if (rr &&& 1) <> 0 then mask <- mask ||| PollReadable
+                if (rr &&& 2) <> 0 then mask <- mask ||| PollWritable
+            elif rr = -32 then
+                mask <- mask ||| PollClosed
+        | None -> ()
+#endif
         if ch.ReadyFrames.Count > 0 || ringUsed (rxRing ch) >= FrameHeaderBytes then
             mask <- mask ||| PollReadable
         if ringFree (txRing ch) >= FrameHeaderBytes + 64 then

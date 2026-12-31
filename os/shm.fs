@@ -482,6 +482,17 @@ let framePtr (cap: ShmCap) (pageIndex: int) : ShmResult<byte[]> =
     elif not cap.Rights.CanRead then Err Denied
     elif pageIndex < 0 || pageIndex >= cap.Core.Pages then Err OutOfBounds
     else Ok cap.Core.Region.HostPages.[pageIndex]
+
+let writableFramePtr (cap: ShmCap) (pageIndex: int) : ShmResult<byte[]> =
+    lockCore cap.Core
+    let res =
+        if not (isLiveLocked cap) then Err Revoked
+        elif cap.Core.Sealed then Err Sealed
+        elif not cap.Rights.CanWrite then Err ReadOnly
+        elif pageIndex < 0 || pageIndex >= cap.Core.Pages then Err OutOfBounds
+        else Ok cap.Core.Region.HostPages.[pageIndex]
+    unlockCore cap.Core
+    res
 #else
 let framePtr (cap: ShmCap) (pageIndex: int) : ShmResult<KPtr> =
     if not (isLive cap) then Err Revoked
@@ -490,6 +501,51 @@ let framePtr (cap: ShmCap) (pageIndex: int) : ShmResult<KPtr> =
     else
         let p = cap.Core.Region.Frames.[pageIndex]
         if p = kptrNull then Err BackendError else Ok p
+
+/// Ring-0 writable raw page pointer access (enforces liveness, unsealed, CanWrite).
+let writableFramePtr (cap: ShmCap) (pageIndex: int) : ShmResult<KPtr> =
+    lockCore cap.Core
+    let res =
+        if not (isLiveLocked cap) then Err Revoked
+        elif cap.Core.Sealed then Err Sealed
+        elif not cap.Rights.CanWrite then Err ReadOnly
+        elif pageIndex < 0 || pageIndex >= cap.Core.Pages then Err OutOfBounds
+        else
+            let p = cap.Core.Region.Frames.[pageIndex]
+            if p = kptrNull then Err BackendError else Ok p
+    unlockCore cap.Core
+    res
+
+/// Ring-0 direct KPtr -> Shm copy (enforces liveness, unsealed, CanWrite; zero byte[] staging).
+let writeFromKPtr (cap: ShmCap) (offset: int64) (src: KPtr) (len: int) : ShmResult<unit> =
+    lockCore cap.Core
+    let res =
+        if not (isLiveLocked cap) then Err Revoked
+        elif cap.Core.Sealed then Err Sealed
+        elif not cap.Rights.CanWrite then Err ReadOnly
+        elif len < 0 || (len > 0 && kIsNull src) then Err InvalidArg
+        elif offset < 0L || offset > cap.Core.SizeBytes || int64 len > cap.Core.SizeBytes - offset then Err OutOfBounds
+        elif len = 0 then Ok ()
+        else
+            let mutable remBytes = len
+            let mutable curOff = offset
+            let mutable curSrc = 0
+            while remBytes > 0 do
+                let pageIdx = int (curOff / PageSize64)
+                let inPage = int (curOff % PageSize64)
+                let avail = PageSize - inPage
+                let chunk = if remBytes < avail then remBytes else avail
+                let pg = cap.Core.Region.Frames.[pageIdx]
+                let dstPtr = kAdd pg (inPage * 1<bytes>)
+                let srcPtr = kAdd src (curSrc * 1<bytes>)
+                if paddrOfKva dstPtr <> paddrOfKva srcPtr then
+                    kCopy dstPtr srcPtr (chunk * 1<bytes>)
+                curOff <- curOff + int64 chunk
+                curSrc <- curSrc + chunk
+                remBytes <- remBytes - chunk
+            Ok ()
+    unlockCore cap.Core
+    res
 #endif
 
 /// Ring-0 bounds-checked read from `[offset, offset + len)` into `dst[dstOff..]`.

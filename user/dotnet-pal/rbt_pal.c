@@ -9,6 +9,7 @@
  * inside an exported `rbt_pal_*` function (verified by build_musl_sysroot.sh).
  */
 #include "rbt_pal.h"
+#include "rbt_ring.h"
 
 #ifndef __x86_64__
 #error "user/dotnet-pal requires x86-64"
@@ -526,6 +527,355 @@ int rbt_pal_seal_code_rx(int64_t region_id) {
     return rbt_finish_int(rbt_syscall1(RBT_SYS_SEAL_CODE_RX, region_id));
 }
 
+/* ============================================================================
+ * Zero-syscall Ring-3 <-> Ring-3 rbt_ring fast-path registry & Rbt.Pipe bulk
+ * ============================================================================ */
+
+#define RBT_PAL_MAX_RINGS 8U
+
+typedef struct rbt_pal_ring_slot {
+    uint64_t chan_cap;
+    rbt_ring ring;
+    int      active;
+} rbt_pal_ring_slot_t;
+
+static rbt_pal_ring_slot_t g_pal_rings[RBT_PAL_MAX_RINGS];
+static rbt_pal_ring_stats_t g_pal_ring_stats;
+
+static rbt_pal_ring_slot_t *pal_ring_find(uint64_t chan_cap) {
+    if (chan_cap == 0ULL) return NULL;
+    for (uint32_t i = 0U; i < RBT_PAL_MAX_RINGS; i++) {
+        if (g_pal_rings[i].active && g_pal_rings[i].chan_cap == chan_cap) {
+            return &g_pal_rings[i];
+        }
+    }
+    return NULL;
+}
+
+static int pal_ring_err_to_errno(int64_t rc) {
+    switch (rc) {
+        case -RBT_RING_EAGAIN:   return RBT_EAGAIN;
+        case -RBT_RING_ENOMEM:   return RBT_ENOMEM;
+        case -RBT_RING_EMSGSIZE: return RBT_ENOMEM;
+        case -RBT_RING_EINVAL:   return RBT_EINVAL;
+        case -RBT_RING_EPIPE:    return RBT_EPERM;
+        case -RBT_RING_EPROTO:   return RBT_EPERM;
+        case -RBT_RING_EHASCAP:  return RBT_EINVAL;
+        default:                 return (rc < 0) ? (int)(-rc) : RBT_EINVAL;
+    }
+}
+
+int rbt_pal_chan_attach_ring(uint64_t chan_cap, void *ring_base) {
+    if (chan_cap == 0ULL || ring_base == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    rbt_pal_ring_slot_t *slot = pal_ring_find(chan_cap);
+    if (slot == NULL) {
+        for (uint32_t i = 0U; i < RBT_PAL_MAX_RINGS; i++) {
+            if (!g_pal_rings[i].active) {
+                slot = &g_pal_rings[i];
+                break;
+            }
+        }
+    }
+    if (slot == NULL) {
+        rbt_set_errno(RBT_ENOMEM);
+        return -1;
+    }
+    rbt_ring_init(&slot->ring, ring_base);
+    if (slot->ring.base == NULL || slot->ring.error != 0) {
+        slot->active = 0;
+        slot->chan_cap = 0ULL;
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    slot->chan_cap = chan_cap;
+    slot->active = 1;
+    return 0;
+}
+
+int rbt_pal_chan_detach_ring(uint64_t chan_cap) {
+    rbt_pal_ring_slot_t *slot = pal_ring_find(chan_cap);
+    if (slot == NULL) {
+        rbt_set_errno(RBT_ENOENT);
+        return -1;
+    }
+    slot->active = 0;
+    slot->chan_cap = 0ULL;
+    slot->ring.base = NULL;
+    return 0;
+}
+
+int rbt_pal_chan_has_ring(uint64_t chan_cap) {
+    return pal_ring_find(chan_cap) != NULL ? 1 : 0;
+}
+
+int64_t rbt_pal_ring_send(uint64_t chan_cap, uint32_t tag, const void *buf, size_t len) {
+    if (len > 0U && buf == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    rbt_pal_ring_slot_t *slot = pal_ring_find(chan_cap);
+    if (slot == NULL) {
+        rbt_set_errno(RBT_ENOENT);
+        return -1;
+    }
+    int peer_waiting = (rbt_ring_load(rbt_ring_word(&slot->ring, RBT_RING_PAGE_PEER, RBT_RING_OFF_WAITING)) != 0U);
+    int64_t rc = rbt_ring_send(&slot->ring, tag, buf, len);
+    if (rc < 0) {
+        rbt_set_errno(pal_ring_err_to_errno(rc));
+        return -1;
+    }
+    __atomic_add_fetch(&g_pal_ring_stats.ring_sends, 1ULL, __ATOMIC_RELAXED);
+    if (peer_waiting) {
+        __atomic_add_fetch(&g_pal_ring_stats.ring_doorbell_notifies, 1ULL, __ATOMIC_RELAXED);
+    }
+    return rc;
+}
+
+int64_t rbt_pal_ring_recv(uint64_t chan_cap, uint32_t *out_tag, void *buf, size_t cap) {
+    if (cap > 0U && buf == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    rbt_pal_ring_slot_t *slot = pal_ring_find(chan_cap);
+    if (slot == NULL) {
+        rbt_set_errno(RBT_ENOENT);
+        return -1;
+    }
+    uint32_t tag = 0U;
+    int peer_waiting = (rbt_ring_load(rbt_ring_word(&slot->ring, RBT_RING_PAGE_PEER, RBT_RING_OFF_WAITING)) != 0U);
+    int64_t rc = rbt_ring_recv(&slot->ring, &tag, buf, cap);
+    if (rc < 0) {
+        rbt_set_errno(pal_ring_err_to_errno(rc));
+        return -1;
+    }
+    if (out_tag != NULL) {
+        *out_tag = tag;
+    }
+    __atomic_add_fetch(&g_pal_ring_stats.ring_recvs, 1ULL, __ATOMIC_RELAXED);
+    if (peer_waiting) {
+        __atomic_add_fetch(&g_pal_ring_stats.ring_doorbell_notifies, 1ULL, __ATOMIC_RELAXED);
+    }
+    return rc;
+}
+
+int64_t rbt_pal_ring_poll(uint64_t chan_cap, uint32_t ev_mask, uint64_t timeout_ns) {
+    rbt_pal_ring_slot_t *slot = pal_ring_find(chan_cap);
+    if (slot == NULL) {
+        rbt_set_errno(RBT_ENOENT);
+        return -1;
+    }
+    int ring_ev = (int)(ev_mask & (uint32_t)(RBT_RING_READ | RBT_RING_WRITE));
+    if (ring_ev == 0) {
+        ring_ev = RBT_RING_READ | RBT_RING_WRITE;
+    }
+    __atomic_add_fetch(&g_pal_ring_stats.ring_polls, 1ULL, __ATOMIC_RELAXED);
+    int pr = rbt_ring_poll_events(&slot->ring, ring_ev);
+    if (pr == -RBT_RING_EPIPE) {
+        return 4L; /* OsChan PollClosed */
+    }
+    if (pr < 0) {
+        rbt_set_errno(pal_ring_err_to_errno(pr));
+        return -1;
+    }
+    if (pr > 0 || timeout_ns == 0ULL) {
+        return (int64_t)pr;
+    }
+    __atomic_add_fetch(&g_pal_ring_stats.ring_doorbell_waits, 1ULL, __ATOMIC_RELAXED);
+    int wr = rbt_ring_wait(&slot->ring, ring_ev);
+    if (wr == -RBT_RING_EPIPE) {
+        return 4L; /* OsChan PollClosed */
+    }
+    if (wr < 0) {
+        rbt_set_errno(pal_ring_err_to_errno(wr));
+        return -1;
+    }
+    return (int64_t)wr;
+}
+
+int64_t rbt_pal_ring_send_cap(
+    uint64_t chan_cap, uint32_t tag, const void *buf, size_t len,
+    const void *grant, size_t grant_len)
+{
+    rbt_pal_ring_slot_t *slot = pal_ring_find(chan_cap);
+    if (slot == NULL) {
+        rbt_set_errno(RBT_ENOENT);
+        return -1;
+    }
+    int64_t rc = rbt_ring_send_cap(&slot->ring, tag, buf, len, grant, grant_len);
+    if (rc < 0) {
+        rbt_set_errno(pal_ring_err_to_errno(rc));
+        return -1;
+    }
+    __atomic_add_fetch(&g_pal_ring_stats.ring_sends, 1ULL, __ATOMIC_RELAXED);
+    return rc;
+}
+
+int64_t rbt_pal_ring_recv_cap(
+    uint64_t chan_cap, uint32_t *out_tag, void *buf, size_t cap,
+    void *grant, size_t grant_cap, size_t *out_grant_len)
+{
+    rbt_pal_ring_slot_t *slot = pal_ring_find(chan_cap);
+    if (slot == NULL) {
+        rbt_set_errno(RBT_ENOENT);
+        return -1;
+    }
+    uint32_t tag = 0U;
+    size_t glen = 0U;
+    int64_t rc = rbt_ring_recv_cap(&slot->ring, &tag, buf, cap, grant, grant_cap, &glen);
+    if (out_grant_len != NULL) {
+        *out_grant_len = glen;
+    }
+    if (rc < 0) {
+        rbt_set_errno(pal_ring_err_to_errno(rc));
+        return -1;
+    }
+    if (out_tag != NULL) {
+        *out_tag = tag;
+    }
+    __atomic_add_fetch(&g_pal_ring_stats.ring_recvs, 1ULL, __ATOMIC_RELAXED);
+    return rc;
+}
+
+int rbt_pal_ring_close(uint64_t chan_cap) {
+    rbt_pal_ring_slot_t *slot = pal_ring_find(chan_cap);
+    if (slot == NULL) {
+        rbt_set_errno(RBT_ENOENT);
+        return -1;
+    }
+    int rc = rbt_ring_close(&slot->ring);
+    slot->active = 0;
+    slot->chan_cap = 0ULL;
+    if (rc < 0) {
+        rbt_set_errno(pal_ring_err_to_errno(rc));
+        return -1;
+    }
+    return 0;
+}
+
+int rbt_pal_bulk_pipe_init(
+    rbt_pal_bulk_pipe_t *pipe,
+    uint64_t chan_cap,
+    void *bulk_base,
+    size_t bulk_bytes,
+    int64_t shm_handle)
+{
+    if (pipe == NULL || chan_cap == 0ULL || bulk_base == NULL || bulk_bytes < 64U) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    pipe->chan_cap = chan_cap;
+    pipe->bulk_base = (uint8_t *)bulk_base;
+    pipe->bulk_bytes = bulk_bytes;
+    pipe->tx_cursor = 0U;
+    pipe->next_seq = 1U;
+    pipe->shm_handle = shm_handle;
+    return 0;
+}
+
+void *rbt_pal_bulk_pipe_alloc_tx(rbt_pal_bulk_pipe_t *pipe, size_t len, uint32_t *out_offset) {
+    if (pipe == NULL || pipe->bulk_base == NULL || len == 0U || len > pipe->bulk_bytes || out_offset == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return NULL;
+    }
+    /* Align slices to 64-byte cache lines to avoid false sharing across peers. */
+    size_t aligned = (len + 63U) & ~(size_t)63U;
+    if (aligned > pipe->bulk_bytes) {
+        aligned = len;
+    }
+    if (pipe->tx_cursor > pipe->bulk_bytes - aligned) {
+        pipe->tx_cursor = 0U;
+    }
+    uint32_t off = (uint32_t)pipe->tx_cursor;
+    pipe->tx_cursor += aligned;
+    if (pipe->tx_cursor >= pipe->bulk_bytes) {
+        pipe->tx_cursor = 0U;
+    }
+    *out_offset = off;
+    return pipe->bulk_base + off;
+}
+
+int64_t rbt_pal_bulk_pipe_commit_tx(
+    rbt_pal_bulk_pipe_t *pipe,
+    uint32_t tag,
+    uint32_t offset,
+    uint32_t length,
+    uint32_t flags)
+{
+    if (pipe == NULL || pipe->bulk_base == NULL ||
+        (size_t)offset > pipe->bulk_bytes ||
+        (size_t)length > pipe->bulk_bytes - (size_t)offset) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    rbt_pal_bulk_desc_t desc;
+    desc.offset = offset;
+    desc.length = length;
+    desc.seq = pipe->next_seq++;
+    desc.flags = flags;
+    /* Release fence ensures bulk payload stores are visible before descriptor publish. */
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    int64_t rc = rbt_pal_chan_send(pipe->chan_cap, tag, &desc, sizeof(desc));
+    if (rc < 0) {
+        return -1;
+    }
+    __atomic_add_fetch(&g_pal_ring_stats.ring_bulk_tx, 1ULL, __ATOMIC_RELAXED);
+    return (int64_t)length;
+}
+
+int64_t rbt_pal_bulk_pipe_recv_rx(
+    rbt_pal_bulk_pipe_t *pipe,
+    uint32_t *out_tag,
+    const void **out_ptr,
+    uint32_t *out_len,
+    uint32_t *out_seq,
+    uint32_t *out_flags)
+{
+    if (pipe == NULL || pipe->bulk_base == NULL || out_ptr == NULL || out_len == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    rbt_pal_bulk_desc_t desc;
+    uint32_t tag = 0U;
+    int64_t rc = rbt_pal_chan_recv(pipe->chan_cap, &tag, &desc, sizeof(desc));
+    if (rc < 0) {
+        return -1;
+    }
+    if ((size_t)rc != sizeof(desc) ||
+        (size_t)desc.offset > pipe->bulk_bytes ||
+        (size_t)desc.length > pipe->bulk_bytes - (size_t)desc.offset) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (out_tag != NULL) *out_tag = tag;
+    *out_ptr = pipe->bulk_base + desc.offset;
+    *out_len = desc.length;
+    if (out_seq != NULL) *out_seq = desc.seq;
+    if (out_flags != NULL) *out_flags = desc.flags;
+    __atomic_add_fetch(&g_pal_ring_stats.ring_bulk_rx, 1ULL, __ATOMIC_RELAXED);
+    return (int64_t)desc.length;
+}
+
+void rbt_pal_ring_get_stats(rbt_pal_ring_stats_t *out_stats) {
+    if (out_stats != NULL) {
+        *out_stats = g_pal_ring_stats;
+    }
+}
+
+void rbt_pal_ring_reset_stats(void) {
+    g_pal_ring_stats.ring_sends = 0ULL;
+    g_pal_ring_stats.ring_recvs = 0ULL;
+    g_pal_ring_stats.ring_polls = 0ULL;
+    g_pal_ring_stats.ring_doorbell_notifies = 0ULL;
+    g_pal_ring_stats.ring_doorbell_waits = 0ULL;
+    g_pal_ring_stats.ring_bulk_tx = 0ULL;
+    g_pal_ring_stats.ring_bulk_rx = 0ULL;
+    g_pal_ring_stats.legacy_chan_syscalls = 0ULL;
+}
+
 int rbt_pal_chan_create(uint32_t ring_bytes, uint64_t *out_a, uint64_t *out_b) {
     if (out_a == NULL || out_b == NULL) {
         rbt_set_errno(RBT_EINVAL);
@@ -543,6 +893,10 @@ __attribute__((noinline)) int64_t rbt_pal_chan_send(uint64_t chan_cap, uint32_t 
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
+    if (len <= RBT_RING_MAX_DATA && pal_ring_find(chan_cap) != NULL) {
+        return rbt_pal_ring_send(chan_cap, tag, buf, len);
+    }
+    __atomic_add_fetch(&g_pal_ring_stats.legacy_chan_syscalls, 1ULL, __ATOMIC_RELAXED);
     int64_t res = rbt_syscall4(
         RBT_SYS_CHAN_SEND,
         (int64_t)chan_cap,
@@ -561,6 +915,10 @@ __attribute__((noinline)) int64_t rbt_pal_chan_recv(uint64_t chan_cap, uint32_t 
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
+    if (pal_ring_find(chan_cap) != NULL) {
+        return rbt_pal_ring_recv(chan_cap, out_tag, buf, cap);
+    }
+    __atomic_add_fetch(&g_pal_ring_stats.legacy_chan_syscalls, 1ULL, __ATOMIC_RELAXED);
     int64_t res = rbt_syscall4(
         RBT_SYS_CHAN_RECV,
         (int64_t)chan_cap,
@@ -575,11 +933,41 @@ __attribute__((noinline)) int64_t rbt_pal_chan_recv(uint64_t chan_cap, uint32_t 
 }
 
 int64_t rbt_pal_chan_poll(uint64_t chan_cap, uint32_t ev_mask, uint64_t timeout_ns) {
+    if (pal_ring_find(chan_cap) != NULL) {
+        return rbt_pal_ring_poll(chan_cap, ev_mask, timeout_ns);
+    }
+    __atomic_add_fetch(&g_pal_ring_stats.legacy_chan_syscalls, 1ULL, __ATOMIC_RELAXED);
     int64_t res = rbt_syscall3(
         RBT_SYS_CHAN_POLL,
         (int64_t)chan_cap,
         (int64_t)ev_mask,
         (int64_t)timeout_ns);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int64_t rbt_pal_chan_poll_futex(
+    uint64_t chan_cap,
+    uint32_t ev_mask,
+    int64_t timeout_ns,
+    uint32_t *futex_word)
+{
+    if (pal_ring_find(chan_cap) != NULL) {
+        if (futex_word != NULL && __atomic_load_n(futex_word, __ATOMIC_ACQUIRE) != 0U) {
+            return 0;
+        }
+        return rbt_pal_ring_poll(chan_cap, ev_mask, (uint64_t)timeout_ns);
+    }
+    __atomic_add_fetch(&g_pal_ring_stats.legacy_chan_syscalls, 1ULL, __ATOMIC_RELAXED);
+    int64_t res = rbt_syscall4(
+        RBT_SYS_CHAN_POLL,
+        (int64_t)chan_cap,
+        (int64_t)ev_mask,
+        timeout_ns,
+        (int64_t)(uintptr_t)futex_word);
     if (res < 0) {
         rbt_set_errno((int)(-res));
         return -1;
@@ -781,8 +1169,8 @@ static inline void pal_unlock(void) {
 }
 
 static inline void pal_copy(uint8_t *dst, const uint8_t *src, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        dst[i] = src[i];
+    if (n != 0U) {
+        rbt_ring_copy(dst, src, n);
     }
 }
 

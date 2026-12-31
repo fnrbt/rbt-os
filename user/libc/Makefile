@@ -20,6 +20,7 @@ TEST_SIG_SRC := test_posix_sig.c
 TEST_HDR_SRC := test_posix_headers.c
 TEST_BRIDGE_SRC := test_musl_bridge.c
 TEST_MUSL_DL_SRC := test_musl_dl.c
+TEST_ZC_SRC := test_zerocopy_ring.c
 BIN := test_posix_libc
 BIN_SAN := test_posix_libc_asan
 BIN_NET := test_posix_net
@@ -38,6 +39,7 @@ BIN_BRIDGE := test_musl_bridge
 BIN_BRIDGE_SAN := test_musl_bridge_asan
 BIN_MUSL_DL := test_musl_dl
 BIN_MUSL_DL_SAN := test_musl_dl_asan
+BIN_ZC := test_zerocopy_ring
 ADAPTER_OBJ := rbt_posix_pal_adapter.o
 DL_PAL_OBJ := rbt_dl_pal.o
 SIG_OBJ := rbt_posix_sig.o
@@ -52,7 +54,7 @@ POSIX_HDRS := include/errno.h include/unistd.h include/fcntl.h include/sys/stat.
 
 .PHONY: all test test-asan test-pal-obj check clean
 
-all: $(BIN) $(BIN_NET) $(BIN_PAL) $(BIN_DL) $(BIN_DL_PAL) $(BIN_SIG) $(BIN_HDR) $(BIN_BRIDGE) $(BIN_MUSL_DL)
+all: $(BIN) $(BIN_NET) $(BIN_PAL) $(BIN_DL) $(BIN_DL_PAL) $(BIN_SIG) $(BIN_HDR) $(BIN_BRIDGE) $(BIN_MUSL_DL) $(BIN_ZC)
 
 $(BIN): $(LIB_SRC) $(TEST_SRC) rbt_posix.h
 	$(CC) $(CFLAGS) $(LIB_SRC) $(TEST_SRC) -o $(BIN)
@@ -114,6 +116,9 @@ $(BIN_MUSL_DL): $(LIB_SRC) $(ADAPTER_SRC) $(DL_SRC) $(DL_PAL_SRC) $(MUSL_DL_SRC)
 $(BIN_MUSL_DL_SAN): $(LIB_SRC) $(ADAPTER_SRC) $(DL_SRC) $(DL_PAL_SRC) $(MUSL_DL_SRC) $(TEST_MUSL_DL_SRC) rbt_posix.h rbt_posix_pal_adapter.h rbt_dl.h rbt_dl_pal.h rbt_musl_dl.h ../dotnet-pal/rbt_pal.h
 	$(CC) $(CFLAGS) $(SANFLAGS) -DRBT_PAL_HOST_MOCK $(LIB_SRC) $(ADAPTER_SRC) $(DL_SRC) $(DL_PAL_SRC) $(MUSL_DL_SRC) $(TEST_MUSL_DL_SRC) -o $(BIN_MUSL_DL_SAN)
 
+$(BIN_ZC): $(LIB_SRC) $(NET_SRC) $(ADAPTER_SRC) $(DL_SRC) $(SIG_SRC) $(GLOBAL_SRC) $(BRIDGE_SRC) ../dotnet-pal/rbt_pal.c ../avalonia/rbt_avalonia_shim.c $(TEST_ZC_SRC) rbt_posix.h rbt_posix_net.h ../dotnet-pal/rbt_pal.h ../dotnet-pal/rbt_ring.h ../caps/caps.h
+	$(CC) $(CFLAGS) -DRBT_PAL_HOST_MOCK -DRBT_PAL_USE_LIBC_ERRNO $(LIB_SRC) $(NET_SRC) $(ADAPTER_SRC) $(DL_SRC) $(SIG_SRC) $(GLOBAL_SRC) $(BRIDGE_SRC) ../dotnet-pal/rbt_pal.c ../avalonia/rbt_avalonia_shim.c $(TEST_ZC_SRC) -o $(BIN_ZC)
+
 test-pal-obj: $(ADAPTER_SRC) $(DL_PAL_SRC) $(MUSL_DL_SRC) $(SIG_SRC) $(GLOBAL_SRC) $(BRIDGE_SRC) rbt_posix.h rbt_posix_pal_adapter.h rbt_dl.h rbt_dl_pal.h rbt_musl_dl.h rbt_posix_sig.h rbt_posix_global.h rbt_musl_bridge.h ../dotnet-pal/rbt_pal.h
 	$(CC) $(CFLAGS) -c $(ADAPTER_SRC) -o $(ADAPTER_OBJ)
 	$(CC) $(CFLAGS) -c $(DL_PAL_SRC) -o $(DL_PAL_OBJ)
@@ -122,7 +127,7 @@ test-pal-obj: $(ADAPTER_SRC) $(DL_PAL_SRC) $(MUSL_DL_SRC) $(SIG_SRC) $(GLOBAL_SR
 	$(CC) $(CFLAGS) -c $(GLOBAL_SRC) -o $(GLOBAL_OBJ)
 	$(CC) $(CFLAGS) -c $(BRIDGE_SRC) -o $(BRIDGE_OBJ)
 
-test: $(BIN) $(BIN_NET) $(BIN_PAL) $(BIN_DL) $(BIN_DL_PAL) $(BIN_SIG) $(BIN_HDR) $(BIN_BRIDGE) $(BIN_MUSL_DL)
+test: $(BIN) $(BIN_NET) $(BIN_PAL) $(BIN_DL) $(BIN_DL_PAL) $(BIN_SIG) $(BIN_HDR) $(BIN_BRIDGE) $(BIN_MUSL_DL) $(BIN_ZC)
 	./$(BIN)
 	./$(BIN_NET)
 	./$(BIN_PAL)
@@ -132,6 +137,7 @@ test: $(BIN) $(BIN_NET) $(BIN_PAL) $(BIN_DL) $(BIN_DL_PAL) $(BIN_SIG) $(BIN_HDR)
 	./$(BIN_HDR)
 	./$(BIN_BRIDGE)
 	./$(BIN_MUSL_DL)
+	./$(BIN_ZC)
 
 test-asan: $(BIN_SAN) $(BIN_NET_SAN) $(BIN_PAL_SAN) $(BIN_DL_SAN) $(BIN_DL_PAL_SAN) $(BIN_SIG_SAN) $(BIN_HDR_SAN) $(BIN_BRIDGE_SAN) $(BIN_MUSL_DL_SAN)
 	./$(BIN_SAN)
@@ -147,4 +153,4 @@ test-asan: $(BIN_SAN) $(BIN_NET_SAN) $(BIN_PAL_SAN) $(BIN_DL_SAN) $(BIN_DL_PAL_S
 check: test test-asan test-pal-obj
 
 clean:
-	rm -f $(BIN) $(BIN_SAN) $(BIN_NET) $(BIN_NET_SAN) $(BIN_PAL) $(BIN_PAL_SAN) $(BIN_DL) $(BIN_DL_SAN) $(BIN_DL_PAL) $(BIN_DL_PAL_SAN) $(BIN_SIG) $(BIN_SIG_SAN) $(BIN_HDR) $(BIN_HDR_SAN) $(BIN_BRIDGE) $(BIN_BRIDGE_SAN) $(BIN_MUSL_DL) $(BIN_MUSL_DL_SAN) $(ADAPTER_OBJ) $(DL_PAL_OBJ) $(MUSL_DL_OBJ) $(SIG_OBJ) $(GLOBAL_OBJ) $(BRIDGE_OBJ) $(HDR_TEST_OBJ) $(HDR_TEST_SAN_OBJ)
+	rm -f $(BIN) $(BIN_SAN) $(BIN_NET) $(BIN_NET_SAN) $(BIN_PAL) $(BIN_PAL_SAN) $(BIN_DL) $(BIN_DL_SAN) $(BIN_DL_PAL) $(BIN_DL_PAL_SAN) $(BIN_SIG) $(BIN_SIG_SAN) $(BIN_HDR) $(BIN_HDR_SAN) $(BIN_BRIDGE) $(BIN_BRIDGE_SAN) $(BIN_MUSL_DL) $(BIN_MUSL_DL_SAN) $(BIN_ZC) $(ADAPTER_OBJ) $(DL_PAL_OBJ) $(MUSL_DL_OBJ) $(SIG_OBJ) $(GLOBAL_OBJ) $(BRIDGE_OBJ) $(HDR_TEST_OBJ) $(HDR_TEST_SAN_OBJ)

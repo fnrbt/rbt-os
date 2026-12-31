@@ -391,6 +391,31 @@ int  rbt_posix_net_getaddrinfo(rbt_posix_net_ctx_t *net,
                                rbt_addrinfo_t **out_res);
 void rbt_posix_net_freeaddrinfo(rbt_addrinfo_t *res);
 
+/* Zero-syscall Ring-3 <-> Ring-3 rbt_ring + shared bulk-memory socket transport.
+ * Routes POSIX send/recv/sendto/recvfrom/poll directly over rbt_ring_pipe_ops_t
+ * + pinned shared bulk pages with ZERO per-call syscalls when uncontended.
+ */
+typedef struct rbt_net_ring_transport {
+    const rbt_ring_pipe_ops_t *ops;
+    void                      *ops_user;
+    uint8_t                   *bulk_base;
+    size_t                     bulk_bytes;
+    size_t                     tx_cursor;
+    uint32_t                   next_seq;
+    int64_t                    next_handle;
+    uint64_t                   tx_count;
+    uint64_t                   rx_count;
+    uint64_t                   bulk_tx_count;
+    uint64_t                   bulk_rx_count;
+} rbt_net_ring_transport_t;
+
+int rbt_posix_net_ring_transport_init(rbt_net_ring_transport_t *t,
+                                      const rbt_ring_pipe_ops_t *ops,
+                                      void *ops_user,
+                                      void *bulk_base,
+                                      size_t bulk_bytes);
+const rbt_net_cap_ops_t *rbt_posix_net_ring_ops(void);
+
 #ifdef __cplusplus
 }
 #endif

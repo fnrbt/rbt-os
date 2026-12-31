@@ -202,6 +202,13 @@ typedef struct rbt_pal_log_sink {
 
 const rbt_stdio_ops_t *rbt_pal_log_stdio_ops(void);
 
+/* Zero-syscall Ring-3 <-> Ring-3 rbt_ring pipe adapter over rbt_pal_ring_*. */
+typedef struct rbt_pal_ring_pipe_ctx {
+    uint64_t chan_cap;
+} rbt_pal_ring_pipe_ctx_t;
+
+const rbt_ring_pipe_ops_t *rbt_pal_ring_pipe_ops(void);
+
 /* --------------------------------------------------------------------------
  * Strict pthread primitives over rbt_pal_* (POSIX positive errno returns)
  * -------------------------------------------------------------------------- */

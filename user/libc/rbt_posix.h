@@ -184,7 +184,8 @@ typedef enum rbt_fd_kind {
     RBT_FD_EVENTFD,
     RBT_FD_TIMERFD,
     RBT_FD_SOCKET,
-    RBT_FD_EPOLL
+    RBT_FD_EPOLL,
+    RBT_FD_RING_PIPE
 } rbt_fd_kind_t;
 
 /* Virtual filesystem mount kinds */
@@ -299,6 +300,27 @@ typedef struct rbt_socket_ops {
     int16_t (*poll)(void *user, int64_t sock_handle, int16_t requested_events);
     int     (*close)(void *user, int64_t sock_handle);
 } rbt_socket_ops_t;
+
+/* Zero-syscall Ring-3 <-> Ring-3 rbt_ring + shared bulk-memory pipe ops.
+ * Implementations route through rbt_pal_ring_* (0x10B0 doorbell ONLY when parked).
+ */
+#define RBT_RING_PIPE_TAG_INLINE  0x52425449U /* "RBTI" */
+#define RBT_RING_PIPE_TAG_BULK    0x52425450U /* "RBTP" */
+#define RBT_RING_PIPE_INLINE_MAX  4080U
+
+typedef struct rbt_ring_pipe_bulk_desc {
+    uint32_t offset;
+    uint32_t length;
+    uint32_t seq;
+    uint32_t flags;
+} rbt_ring_pipe_bulk_desc_t;
+
+typedef struct rbt_ring_pipe_ops {
+    int64_t (*send)(void *user, uint32_t tag, const void *buf, size_t len);
+    int64_t (*recv)(void *user, uint32_t *out_tag, void *buf, size_t cap);
+    int64_t (*poll)(void *user, uint32_t ev_mask, uint64_t timeout_ns);
+    int     (*close)(void *user);
+} rbt_ring_pipe_ops_t;
 
 typedef int (*rbt_clock_now_ns_fn)(void *user, uint64_t *out_ns);
 typedef void (*rbt_sleep_ns_fn)(void *user, uint64_t duration_ns);
@@ -521,6 +543,22 @@ rbt_fd_kind_t rbt_posix_fd_kind(const rbt_posix_ctx_t *ctx, int fd);
 /* Pipes, eventfd, timerfd */
 int rbt_posix_pipe(rbt_posix_ctx_t *ctx, int fds[2]);
 int rbt_posix_pipe2(rbt_posix_ctx_t *ctx, int fds[2], uint32_t flags);
+/* Attach a Ring-3 <-> Ring-3 rbt_ring + optional pinned shared bulk memory slice
+ * (Rbt.Pipe / Shm/1 pages) as a zero-syscall POSIX FD supporting read/write/poll/close
+ * and zero-copy bulk slice transfers. */
+int rbt_posix_attach_ring_pipe(rbt_posix_ctx_t *ctx,
+                               const rbt_ring_pipe_ops_t *ops,
+                               void *ops_user,
+                               void *bulk_base,
+                               size_t bulk_bytes,
+                               int64_t shm_handle,
+                               uint32_t status_flags,
+                               uint32_t fd_flags);
+void   *rbt_posix_ring_pipe_alloc_tx(rbt_posix_ctx_t *ctx, int fd, size_t len, uint32_t *out_offset);
+int64_t rbt_posix_ring_pipe_commit_tx(rbt_posix_ctx_t *ctx, int fd, uint32_t offset, uint32_t len, uint32_t flags);
+int64_t rbt_posix_ring_pipe_recv_zc(rbt_posix_ctx_t *ctx, int fd, const void **out_ptr, uint32_t *out_len, uint32_t *out_flags);
+int     rbt_posix_fd_shm_region(const rbt_posix_ctx_t *ctx, int fd,
+                                void **out_base, size_t *out_bytes, int64_t *out_shm_handle);
 int rbt_posix_eventfd(rbt_posix_ctx_t *ctx, uint32_t initval, uint32_t flags);
 int rbt_posix_timerfd_create(rbt_posix_ctx_t *ctx, int clockid, uint32_t flags);
 int rbt_posix_timerfd_settime(rbt_posix_ctx_t *ctx, int fd, uint32_t flags,

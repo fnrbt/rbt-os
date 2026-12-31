@@ -510,8 +510,85 @@ int rbt_pal_chan_create(uint32_t ring_bytes, uint64_t *out_a, uint64_t *out_b);
 int64_t rbt_pal_chan_send(uint64_t chan_cap, uint32_t tag, const void *buf, size_t len);
 int64_t rbt_pal_chan_recv(uint64_t chan_cap, uint32_t *out_tag, void *buf, size_t cap);
 int64_t rbt_pal_chan_poll(uint64_t chan_cap, uint32_t ev_mask, uint64_t timeout_ns);
+int64_t rbt_pal_chan_poll_futex(uint64_t chan_cap, uint32_t ev_mask, int64_t timeout_ns, uint32_t *futex_word);
 int64_t rbt_pal_chan_send_cap(uint64_t chan_cap, uint32_t tag, const void *buf, size_t len, int64_t shm_handle, uint32_t flags);
 int64_t rbt_pal_chan_recv_cap(uint64_t chan_cap, uint32_t *out_tag, void *buf, size_t cap, int64_t *out_shm_handle);
+
+/* Zero-syscall Ring-3 <-> Ring-3 rbt_ring fast-path attachment for channels.
+ * Once a 35-page RingLink view is attached to `chan_cap`, rbt_pal_chan_send,
+ * rbt_pal_chan_recv, and rbt_pal_chan_poll execute strictly in Ring-3 memory
+ * (doorbell 0x10B0 ONLY when the peer is parked). All raw `syscall` instructions
+ * stay strictly inside rbt_pal_* functions.
+ */
+int rbt_pal_chan_attach_ring(uint64_t chan_cap, void *ring_base);
+int rbt_pal_chan_detach_ring(uint64_t chan_cap);
+int rbt_pal_chan_has_ring(uint64_t chan_cap);
+
+/* Direct rbt_ring operations routed through rbt_pal_* (zero raw syscalls in callers). */
+int64_t rbt_pal_ring_send(uint64_t chan_cap, uint32_t tag, const void *buf, size_t len);
+int64_t rbt_pal_ring_recv(uint64_t chan_cap, uint32_t *out_tag, void *buf, size_t cap);
+int64_t rbt_pal_ring_poll(uint64_t chan_cap, uint32_t ev_mask, uint64_t timeout_ns);
+int64_t rbt_pal_ring_send_cap(
+    uint64_t chan_cap, uint32_t tag, const void *buf, size_t len,
+    const void *grant, size_t grant_len);
+int64_t rbt_pal_ring_recv_cap(
+    uint64_t chan_cap, uint32_t *out_tag, void *buf, size_t cap,
+    void *grant, size_t grant_cap, size_t *out_grant_len);
+int rbt_pal_ring_close(uint64_t chan_cap);
+
+/* Zero-copy shared bulk memory pipe (Rbt.Pipe / Shm/1 slice + rbt_ring descriptor). */
+#define RBT_PAL_BULK_TAG_SLICE        0x52425450U /* "RBTP" */
+
+typedef struct rbt_pal_bulk_desc {
+    uint32_t offset;
+    uint32_t length;
+    uint32_t seq;
+    uint32_t flags;
+} rbt_pal_bulk_desc_t;
+
+typedef struct rbt_pal_bulk_pipe {
+    uint64_t chan_cap;
+    uint8_t *bulk_base;
+    size_t   bulk_bytes;
+    size_t   tx_cursor;
+    uint32_t next_seq;
+    int64_t  shm_handle;
+} rbt_pal_bulk_pipe_t;
+
+typedef struct rbt_pal_ring_stats {
+    uint64_t ring_sends;
+    uint64_t ring_recvs;
+    uint64_t ring_polls;
+    uint64_t ring_doorbell_notifies;
+    uint64_t ring_doorbell_waits;
+    uint64_t ring_bulk_tx;
+    uint64_t ring_bulk_rx;
+    uint64_t legacy_chan_syscalls;
+} rbt_pal_ring_stats_t;
+
+int rbt_pal_bulk_pipe_init(
+    rbt_pal_bulk_pipe_t *pipe,
+    uint64_t chan_cap,
+    void *bulk_base,
+    size_t bulk_bytes,
+    int64_t shm_handle);
+void *rbt_pal_bulk_pipe_alloc_tx(rbt_pal_bulk_pipe_t *pipe, size_t len, uint32_t *out_offset);
+int64_t rbt_pal_bulk_pipe_commit_tx(
+    rbt_pal_bulk_pipe_t *pipe,
+    uint32_t tag,
+    uint32_t offset,
+    uint32_t length,
+    uint32_t flags);
+int64_t rbt_pal_bulk_pipe_recv_rx(
+    rbt_pal_bulk_pipe_t *pipe,
+    uint32_t *out_tag,
+    const void **out_ptr,
+    uint32_t *out_len,
+    uint32_t *out_seq,
+    uint32_t *out_flags);
+
+void rbt_pal_ring_get_stats(rbt_pal_ring_stats_t *out_stats);
+void rbt_pal_ring_reset_stats(void);
 
 int64_t rbt_pal_shm_create(size_t page_count, uint32_t rights_mask);
 int rbt_pal_shm_map(int64_t shm_handle, uint64_t hint_va, size_t offset_pages, size_t page_count, uint32_t prot, uint64_t *out_va);

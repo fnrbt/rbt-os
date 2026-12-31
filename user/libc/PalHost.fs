@@ -535,9 +535,11 @@ type ChanWorkerSession = {
     Close: unit -> unit
 }
 
-/// Reusable ring-3 GUI worker session backed by a Bgra8888 Surface/1 framebuffer and unified OsChan (CHN1).
+/// Reusable ring-3 GUI worker session backed by a Bgra8888 Surface/1 framebuffer and unified OsChan (CHN1) / RingLink.
 type SurfaceWorkerSession = {
     Channel: OsChan.ChanEnd
+    Ring: RingLink.End option
+    SurfacePages: KPtr[]
     Width: int
     Height: int
     Stride: int
@@ -549,6 +551,7 @@ type SurfaceWorkerSession = {
 
 // A snapshot may be scatter-backed. Each grant chunk is page aligned, so
 // the source page split is also a safe bound on each destination access.
+// Zero-copy fast-path: skips kCopy when target aliases the same backing frame.
 let private copySurfaceRect (pages: KPtr[]) width height handle x y w h =
     let stride = width * 4
     if x < 0 || y < 0 || w <= 0 || h <= 0 || w > width - x || h > height - y ||
@@ -568,7 +571,10 @@ let private copySurfaceRect (pages: KPtr[]) width height handle x y w h =
                 let n = min (int pageBytes - within) (stop - off)
                 let target = if contiguous then kAdd dst (off * 1<bytes>) else bufAtPtr handle off n
                 if kIsNull target then ok <- false
-                else kCopy target (kAdd pages.[off / int pageBytes] (within * 1<bytes>)) (n * 1<bytes>)
+                else
+                    let srcPtr = kAdd pages.[off / int pageBytes] (within * 1<bytes>)
+                    if paddrOfKva target <> paddrOfKva srcPtr then
+                        kCopy target srcPtr (n * 1<bytes>)
                 off <- off + n
             row <- row + 1
         ok
@@ -987,6 +993,8 @@ type private RingMode =
     // The session creates the link; the host drives the other end. Without grantGpu
     // the guest is translation-only: no Gpu/1, and no package or VFS services.
     | HostRing of grantGpu: bool
+    // Surface/Avalonia worker with a direct RingLink attached to hostCh for zero-syscall IPC.
+    | SurfaceRing
     // Another guest has the other end. The launcher decides whether this one gets
     // the render-only Gpu/1; without it the session has no Gpu/1 at all.
     | PeerRing of ring: OwnedRing * grantGpu: bool
@@ -1009,12 +1017,19 @@ type private WorkerResult =
     | SurfaceWorker of SurfaceWorkerSession
     | RingPeerWorker of RingPeer
 
-let private packPalChanReply (reqId: uint32) (flags: uint32) (resBytes: byte[]) : byte[] =
-    let out = Array.zeroCreate<byte> (8 + resBytes.Length)
-    putU32LE out 0 (int64 reqId)
-    putU32LE out 4 (int64 flags)
-    if resBytes.Length > 0 then Array.blit resBytes 0 out 8 resBytes.Length
-    out
+// Encode an RVal1 reply directly into an exact-size buffer with an 8-byte
+// [reqId, flags] header prefix — ZERO intermediate byte[] allocation or Array.blit.
+let private encodePalChanReply (reqId: uint32) (flags: uint32) (rv: CapRpc.RVal) : byte[] =
+    let frame =
+        match CapRpc.encodeRVal1WithPrefix 8 rv with
+        | Result.Ok bytes -> bytes
+        | Result.Error _ ->
+            match CapRpc.encodeRVal1WithPrefix 8 (CapRpc.RError CapRpc.exhausted) with
+            | Result.Ok bytes -> bytes
+            | Result.Error _ -> Array.zeroCreate<byte> 8
+    putU32LE frame 0 (int64 reqId)
+    putU32LE frame 4 (int64 flags)
+    frame
 
 /// Whether a framed send of `len` bytes would finish without waiting for the
 /// receiver: 0 if so, errAgain if it must drain first, errInval if the message can
@@ -1064,15 +1079,16 @@ let private runWithPkgCore
     (customMaxStepsOpt: int option)
     (ringMode: RingMode)
     : Result<WorkerResult option, string> =
-            let useRingLink = match ringMode with NoRing -> false | HostRing _ | PeerRing _ -> true
+            let useRingLink = match ringMode with NoRing -> false | HostRing _ | SurfaceRing | PeerRing _ -> true
+            let isSurfaceRing = match ringMode with SurfaceRing -> true | _ -> false
             // The untrusted translation-only guest: its pumps have a wall-clock limit.
             let isVirglWorker = match ringMode with HostRing false -> true | _ -> false
-            let isRingPeer = match ringMode with PeerRing _ -> true | NoRing | HostRing _ -> false
+            let isRingPeer = match ringMode with PeerRing _ -> true | NoRing | HostRing _ | SurfaceRing -> false
             let gpuGranted =
                 match ringMode with
                 | PeerRing (_, grantGpu) -> grantGpu
                 | HostRing grantGpu -> grantGpu
-                | NoRing -> true
+                | SurfaceRing | NoRing -> true
             let isSdkPeer = mode = SdkRenderGuest || mode = SdkRenderVirglGuest
             // Packages/1 and Vfs/1, by name and by fixed handle. Ring peers keep them
             // even without Gpu/1, except those of an SDK pair.
@@ -1402,10 +1418,16 @@ let private runWithPkgCore
                                             match ringMode with
                                             | NoRing -> None, None
                                             | PeerRing (ring, _) -> None, Some ring.RingEnd
-                                            | HostRing _ ->
+                                            | HostRing _ | SurfaceRing ->
                                                 match RingLink.create () with
                                                 | Some (hEnd, gEnd) -> Some hEnd, Some gEnd
                                                 | None -> None, None
+                                        // Attach host-side RingLink to SurfaceWorker OsChan so Avalonia
+                                        // frames & input flow over zero-syscall RingLink transparently.
+                                        if isSurfaceRing then
+                                            match workerHostChanOpt, ringHostOpt with
+                                            | Some hCh, Some hRing -> OsChan.attachRing hCh hRing
+                                            | _ -> ()
                                         // The guest has not run yet. Binding fails if any page is already mapped.
                                         let ringBound =
                                             match ringGuestOpt with
@@ -1865,10 +1887,10 @@ let private runWithPkgCore
                                             else bufFrozenBytes fb n
                                         // Channel and ring workers hold no display grant: they get caps and
                                         // submit3d only (ring workers also release_texture), never present,
-                                        // input, raw BOs or scanout.
-                                        let gpuRenderOnly = useRingLink || (chanRingBytes > 0 && surfaceCfg.IsNone)
+                                        // input, raw BOs or scanout. SurfaceRing keeps display grants.
+                                        let gpuRenderOnly = (useRingLink && not isSurfaceRing) || (chanRingBytes > 0 && surfaceCfg.IsNone)
                                         // Both sides are paged: a sidecar by frame, a buf over 16 MiB by
-                                        // 2 MiB chunk. Copy the pieces that are contiguous in both.
+                                        // 2 MiB chunk. Copy only non-aliased pieces that are contiguous in both.
                                         let gpuShmToBuf (sc: Shm.ShmCap) (off: int64) (buf: int) (len: int) : bool =
                                             let mutable ok = off >= 0L && int64 len <= Shm.sizeBytes sc - off
                                             let mutable pos = 0
@@ -1881,23 +1903,23 @@ let private runWithPkgCore
                                                     let dst = if n > 0 then bufAtPtr buf pos n else kptrNull
                                                     if kIsNull dst then ok <- false
                                                     else
-                                                        kCopy dst (kAdd page (inPage * 1<bytes>)) (n * 1<bytes>)
+                                                        let srcPtr = kAdd page (inPage * 1<bytes>)
+                                                        if paddrOfKva dst <> paddrOfKva srcPtr then
+                                                            kCopy dst srcPtr (n * 1<bytes>)
                                                         pos <- pos + n
                                                 | Shm.Err _ -> ok <- false
                                             ok
-                                        // Shm.writeBytes checks the write right and the seal for each piece.
+                                        // Direct KPtr -> Shm transfer via Shm.writeFromKPtr (checks write right
+                                        // & seal; zero 64 KiB tmp byte[] allocation and zero byte-by-byte loop).
                                         let gpuBufToShm (buf: int) (sc: Shm.ShmCap) (off: int64) (len: int) : bool =
-                                            let tmp = Array.zeroCreate<byte> (if len < 65536 then len else 65536)
                                             let mutable ok = true
                                             let mutable pos = 0
                                             while ok && pos < len do
-                                                let n = min (len - pos) (min tmp.Length (bufSpan buf pos))
+                                                let n = min (len - pos) (bufSpan buf pos)
                                                 let src = if n > 0 then bufAtPtr buf pos n else kptrNull
                                                 if kIsNull src then ok <- false
                                                 else
-                                                    for bi = 0 to n - 1 do
-                                                        tmp.[bi] <- byte (kRd8 src (bi * 1<bytes>))
-                                                    match Shm.writeBytes sc (off + int64 pos) tmp 0 n with
+                                                    match Shm.writeFromKPtr sc (off + int64 pos) src n with
                                                     | Shm.Ok () -> pos <- pos + n
                                                     | Shm.Err _ -> ok <- false
                                             ok
@@ -2305,8 +2327,6 @@ let private runWithPkgCore
                                                         let reqId = getU32LE frame 0
                                                         let target = getI64LE frame 4
                                                         let methodId = int (getU32LE frame 12)
-                                                        let argSlice = Array.zeroCreate<byte> (frame.Length - 20)
-                                                        if argSlice.Length > 0 then Array.blit frame 20 argSlice 0 argSlice.Length
                                                         incomingSidecarShm <- inShmOpt
                                                         pendingSidecarShm <- None
                                                         let slot = findPalSlot target
@@ -2319,7 +2339,8 @@ let private runWithPkgCore
                                                                 palExports.[slot] <- CapRpc.Empty
                                                                 CapRpc.Empty
                                                             else
-                                                                match CapRpc.decodeRVal1 argSlice with
+                                                                // Zero-copy in-place RVal1 decode directly from frame.[20..] (no Array.blit).
+                                                                match CapRpc.decodeRVal1Slice frame 20 (frame.Length - 20) with
                                                                 | Result.Error _ -> CapRpc.Error CapRpc.badType
                                                                 | Result.Ok rv ->
                                                                     let argVal = CapRpc.rvalToValue rv (fun h ->
@@ -2336,15 +2357,8 @@ let private runWithPkgCore
                                                             | Some _ -> uint32 CapRpc.chanFlagHasCap
                                                             | None -> 0u
                                                         let rv = CapRpc.valueToRVal result exportPalCap
-                                                        let encodeExhausted () : byte[] =
-                                                            match CapRpc.encodeRVal1 (CapRpc.RError CapRpc.exhausted) with
-                                                            | Result.Ok b -> b
-                                                            | Result.Error _ -> [||]
-                                                        let encoded =
-                                                            match CapRpc.encodeRVal1 rv with
-                                                            | Result.Ok bytes -> bytes
-                                                            | Result.Error _ -> encodeExhausted ()
-                                                        let replyFrame = packPalChanReply reqId outFlags encoded
+                                                        // Zero-copy in-place RVal1 encode with 8-byte reply prefix (no Array.blit).
+                                                        let replyFrame = encodePalChanReply reqId outFlags rv
                                                         let replyFits = ringSendRoom palHostChan replyFrame.Length outSidecar.IsSome = 0L
                                                         match outSidecar with
                                                         | _ when not replyFits ->
@@ -2353,7 +2367,7 @@ let private runWithPkgCore
                                                             match outSidecar with
                                                             | Some sc -> Shm.release sc
                                                             | None -> ()
-                                                            let errFrame = packPalChanReply reqId 0u (encodeExhausted ())
+                                                            let errFrame = encodePalChanReply reqId 0u (CapRpc.RError CapRpc.exhausted)
                                                             OsChan.sendFramed palHostChan (uint32 CapRpc.chanMsgReply) errFrame |> ignore
                                                         | Some sc ->
                                                             match OsChan.sendFramedWithCap palHostChan (uint32 CapRpc.chanMsgReply) replyFrame (OsChan.ShmCap sc) with
@@ -4016,7 +4030,7 @@ let private runWithPkgCore
                                                                     | Some (vec, err, cr2) ->
                                                                         Error ("surface worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2 + " rip=" + string faultRip + " lastSys=" + string lastSyscall)
                                                                     | None -> Ok (Some surfaceDue)
-                                                    Ok (Some (SurfaceWorker { Channel = hostCh; Width = surfW; Height = surfH; Stride = surfStride; PumpSlice = pumpSlice; CopySurfaceRect = copySurfaceRect; Close = closeFn }))
+                                                    Ok (Some (SurfaceWorker { Channel = hostCh; Ring = ringHostOpt; SurfacePages = surfBackingPages; Width = surfW; Height = surfH; Stride = surfStride; PumpSlice = pumpSlice; CopySurfaceRect = copySurfaceRect; Close = closeFn }))
                                             else
                                                 let takeImage ticket =
                                                     if closed || not gpuGranted || ticket <= 0 then 0 else gpuTakeImage ticket
@@ -4151,6 +4165,19 @@ let openSurfaceWorker (gate: Ring3Gate) (elfBytes: byte[]) (rpkBytesOpt: byte[] 
         Error "invalid surface dimensions"
     else
         match runWithPkgCore gate elfBytes rpkBytesOpt RuntimeGuest None ringBytes (Some (width, height)) None None None None None NoRing with
+        | Ok (Some (SurfaceWorker sess)) -> Ok sess
+        | Ok _ -> Error "surface worker did not return session"
+        | Error msg -> Error msg
+
+/// Like openSurfaceWorker, with a direct RingLink attached to Channel for zero-syscall
+/// Avalonia/GUI present, input, and CapRpc IPC (0x10B0 doorbell only when parked).
+let openRingSurfaceWorker (gate: Ring3Gate) (elfBytes: byte[]) (rpkBytesOpt: byte[] option) (width: int) (height: int) (ringBytes: int) : Result<SurfaceWorkerSession, string> =
+    if ringBytes < OsChan.MinRingBytes || ringBytes > OsChan.MaxRingBytes then
+        Error "invalid channel ring size"
+    elif width <= 0 || width > 4096 || height <= 0 || height > 4096 then
+        Error "invalid surface dimensions"
+    else
+        match runWithPkgCore gate elfBytes rpkBytesOpt RuntimeGuest None ringBytes (Some (width, height)) None None None None None SurfaceRing with
         | Ok (Some (SurfaceWorker sess)) -> Ok sess
         | Ok _ -> Error "surface worker did not return session"
         | Error msg -> Error msg

@@ -501,6 +501,16 @@ typedef struct rbt_epoll {
     rbt_epoll_entry_t entries[RBT_POSIX_MAX_EPOLL_EV];
 } rbt_epoll_t;
 
+typedef struct rbt_ring_pipe {
+    const rbt_ring_pipe_ops_t *ops;
+    void                      *ops_user;
+    uint8_t                   *bulk_base;
+    size_t                     bulk_bytes;
+    size_t                     tx_cursor;
+    uint32_t                   next_seq;
+    int64_t                    shm_handle;
+} rbt_ring_pipe_t;
+
 /* Open File Description (shared across dup/dup2/F_DUPFD). */
 struct rbt_ofd {
     uint64_t      id;
@@ -515,6 +525,7 @@ struct rbt_ofd {
     int64_t       backing_handle;
     int           stdio_slot;
     rbt_pipe_t   *pipe;
+    rbt_ring_pipe_t *ring_pipe;
     rbt_eventfd_t *eventfd;
     rbt_timerfd_t *timerfd;
     rbt_epoll_t  *epoll;
@@ -604,6 +615,14 @@ static void ofd_release(rbt_posix_ctx_t *ctx, rbt_ofd_t *ofd) {
             break;
         case RBT_FD_EPOLL:
             free(ofd->epoll);
+            break;
+        case RBT_FD_RING_PIPE:
+            if (ofd->ring_pipe) {
+                if (ofd->ring_pipe->ops && ofd->ring_pipe->ops->close) {
+                    (void)ofd->ring_pipe->ops->close(ofd->ring_pipe->ops_user);
+                }
+                free(ofd->ring_pipe);
+            }
             break;
         case RBT_FD_VIRTFILE:
         case RBT_FD_NONE:
@@ -1568,6 +1587,47 @@ int64_t rbt_posix_read(rbt_posix_ctx_t *ctx, int fd, void *buf, size_t count) {
             clear_err(ctx);
             return n;
         }
+        case RBT_FD_RING_PIPE: {
+            rbt_ring_pipe_t *rp = ofd->ring_pipe;
+            if (!rp || !rp->ops || !rp->ops->recv) return set_err64(ctx, ENOSYS);
+            if (count == 0) {
+                clear_err(ctx);
+                return 0;
+            }
+            uint32_t tag = 0U;
+            uint8_t desc_buf[sizeof(rbt_ring_pipe_bulk_desc_t)];
+            size_t cap = count;
+            void *dst = buf;
+            if (rp->bulk_base != NULL && count > RBT_RING_PIPE_INLINE_MAX) {
+                dst = desc_buf;
+                cap = sizeof(desc_buf);
+            }
+            int64_t rc = rp->ops->recv(rp->ops_user, &tag, dst, cap);
+            if (rc < 0) return set_err64(ctx, (int)(-rc));
+            if (tag == RBT_RING_PIPE_TAG_BULK && rp->bulk_base != NULL &&
+                (size_t)rc == sizeof(rbt_ring_pipe_bulk_desc_t)) {
+                rbt_ring_pipe_bulk_desc_t d;
+                memcpy(&d, dst, sizeof(d));
+                if ((size_t)d.offset > rp->bulk_bytes ||
+                    (size_t)d.length > rp->bulk_bytes - (size_t)d.offset) {
+                    return set_err64(ctx, EIO);
+                }
+                size_t take = (size_t)d.length < count ? (size_t)d.length : count;
+                if (take > 0) {
+                    memcpy(buf, rp->bulk_base + d.offset, take);
+                }
+                clear_err(ctx);
+                return (int64_t)take;
+            }
+            if (dst == desc_buf && rc > 0) {
+                size_t take = (size_t)rc < count ? (size_t)rc : count;
+                memcpy(buf, desc_buf, take);
+                clear_err(ctx);
+                return (int64_t)take;
+            }
+            clear_err(ctx);
+            return rc;
+        }
         case RBT_FD_PIPE_W:
             return set_err64(ctx, EBADF);
         case RBT_FD_EPOLL:
@@ -1652,6 +1712,40 @@ int64_t rbt_posix_write(rbt_posix_ctx_t *ctx, int fd, const void *buf, size_t co
             if (n < 0) return set_err64(ctx, (int)(-n));
             clear_err(ctx);
             return n;
+        }
+        case RBT_FD_RING_PIPE: {
+            rbt_ring_pipe_t *rp = ofd->ring_pipe;
+            if (!rp || !rp->ops || !rp->ops->send) return set_err64(ctx, ENOSYS);
+            if (count == 0) {
+                clear_err(ctx);
+                return 0;
+            }
+            if (count <= RBT_RING_PIPE_INLINE_MAX) {
+                int64_t rc = rp->ops->send(rp->ops_user, RBT_RING_PIPE_TAG_INLINE, buf, count);
+                if (rc < 0) return set_err64(ctx, (int)(-rc));
+                clear_err(ctx);
+                return rc;
+            }
+            if (rp->bulk_base == NULL || count > rp->bulk_bytes) {
+                return set_err64(ctx, EINVAL);
+            }
+            size_t aligned = (count + 63U) & ~(size_t)63U;
+            if (aligned > rp->bulk_bytes) aligned = count;
+            if (rp->tx_cursor > rp->bulk_bytes - aligned) rp->tx_cursor = 0U;
+            uint32_t off = (uint32_t)rp->tx_cursor;
+            rp->tx_cursor += aligned;
+            if (rp->tx_cursor >= rp->bulk_bytes) rp->tx_cursor = 0U;
+            memcpy(rp->bulk_base + off, buf, count);
+            rbt_ring_pipe_bulk_desc_t desc;
+            desc.offset = off;
+            desc.length = (uint32_t)count;
+            desc.seq = rp->next_seq++;
+            desc.flags = 0U;
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            int64_t rc = rp->ops->send(rp->ops_user, RBT_RING_PIPE_TAG_BULK, &desc, sizeof(desc));
+            if (rc < 0) return set_err64(ctx, (int)(-rc));
+            clear_err(ctx);
+            return (int64_t)count;
         }
         case RBT_FD_PIPE_R:
             return set_err64(ctx, EBADF);
@@ -1767,6 +1861,11 @@ int rbt_posix_fstat(rbt_posix_ctx_t *ctx, int fd, rbt_stat_t *out_stat) {
             out_stat->st_mode = RBT_S_IFIFO | 0600U;
             out_stat->st_nlink = 1;
             out_stat->st_size = ofd->pipe ? (int64_t)ofd->pipe->len : 0;
+            break;
+        case RBT_FD_RING_PIPE:
+            out_stat->st_mode = RBT_S_IFIFO | 0600U;
+            out_stat->st_nlink = 1;
+            out_stat->st_size = ofd->ring_pipe ? (int64_t)ofd->ring_pipe->bulk_bytes : 0;
             break;
         case RBT_FD_SOCKET:
             out_stat->st_mode = RBT_S_IFSOCK | 0600U;
@@ -2260,6 +2359,133 @@ int rbt_posix_pipe(rbt_posix_ctx_t *ctx, int fds[2]) {
     return rbt_posix_pipe2(ctx, fds, 0);
 }
 
+int rbt_posix_attach_ring_pipe(rbt_posix_ctx_t *ctx,
+                               const rbt_ring_pipe_ops_t *ops,
+                               void *ops_user,
+                               void *bulk_base,
+                               size_t bulk_bytes,
+                               int64_t shm_handle,
+                               uint32_t status_flags,
+                               uint32_t fd_flags) {
+    if (!ctx || !ctx->initialized || !ops || !ops->send || !ops->recv) {
+        return set_err(ctx, EINVAL);
+    }
+    if (bulk_bytes > 0U && bulk_base == NULL) {
+        return set_err(ctx, EINVAL);
+    }
+    rbt_ring_pipe_t *rp = (rbt_ring_pipe_t *)calloc(1, sizeof(*rp));
+    if (!rp) return set_err(ctx, ENOMEM);
+    rp->ops = ops;
+    rp->ops_user = ops_user;
+    rp->bulk_base = (uint8_t *)bulk_base;
+    rp->bulk_bytes = bulk_bytes;
+    rp->tx_cursor = 0U;
+    rp->next_seq = 1U;
+    rp->shm_handle = shm_handle;
+
+    rbt_ofd_t *ofd = ofd_alloc(ctx, RBT_FD_RING_PIPE, RBT_O_RDWR | (status_flags & RBT_O_NONBLOCK));
+    if (!ofd) {
+        free(rp);
+        return set_err(ctx, ENOMEM);
+    }
+    ofd->ring_pipe = rp;
+    int fd = fd_alloc_from(ctx, 0, ofd, fd_flags);
+    if (fd < 0) {
+        ofd_release(ctx, ofd);
+        return -1;
+    }
+    clear_err(ctx);
+    return fd;
+}
+
+void *rbt_posix_ring_pipe_alloc_tx(rbt_posix_ctx_t *ctx, int fd, size_t len, uint32_t *out_offset) {
+    rbt_ofd_t *ofd = fd_get(ctx, fd, NULL);
+    if (!ofd || ofd->kind != RBT_FD_RING_PIPE || !ofd->ring_pipe) {
+        (void)set_err(ctx, EBADF);
+        return NULL;
+    }
+    rbt_ring_pipe_t *rp = ofd->ring_pipe;
+    if (!rp->bulk_base || len == 0U || len > rp->bulk_bytes || !out_offset) {
+        (void)set_err(ctx, EINVAL);
+        return NULL;
+    }
+    size_t aligned = (len + 63U) & ~(size_t)63U;
+    if (aligned > rp->bulk_bytes) aligned = len;
+    if (rp->tx_cursor > rp->bulk_bytes - aligned) rp->tx_cursor = 0U;
+    uint32_t off = (uint32_t)rp->tx_cursor;
+    rp->tx_cursor += aligned;
+    if (rp->tx_cursor >= rp->bulk_bytes) rp->tx_cursor = 0U;
+    *out_offset = off;
+    clear_err(ctx);
+    return rp->bulk_base + off;
+}
+
+int64_t rbt_posix_ring_pipe_commit_tx(rbt_posix_ctx_t *ctx, int fd, uint32_t offset, uint32_t len, uint32_t flags) {
+    rbt_ofd_t *ofd = fd_get(ctx, fd, NULL);
+    if (!ofd || ofd->kind != RBT_FD_RING_PIPE || !ofd->ring_pipe) {
+        return set_err64(ctx, EBADF);
+    }
+    rbt_ring_pipe_t *rp = ofd->ring_pipe;
+    if (!rp->bulk_base || (size_t)offset > rp->bulk_bytes || (size_t)len > rp->bulk_bytes - (size_t)offset) {
+        return set_err64(ctx, EINVAL);
+    }
+    rbt_ring_pipe_bulk_desc_t desc;
+    desc.offset = offset;
+    desc.length = len;
+    desc.seq = rp->next_seq++;
+    desc.flags = flags;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    int64_t rc = rp->ops->send(rp->ops_user, RBT_RING_PIPE_TAG_BULK, &desc, sizeof(desc));
+    if (rc < 0) return set_err64(ctx, (int)(-rc));
+    clear_err(ctx);
+    return (int64_t)len;
+}
+
+int64_t rbt_posix_ring_pipe_recv_zc(rbt_posix_ctx_t *ctx, int fd, const void **out_ptr, uint32_t *out_len, uint32_t *out_flags) {
+    rbt_ofd_t *ofd = fd_get(ctx, fd, NULL);
+    if (!ofd || ofd->kind != RBT_FD_RING_PIPE || !ofd->ring_pipe) {
+        return set_err64(ctx, EBADF);
+    }
+    rbt_ring_pipe_t *rp = ofd->ring_pipe;
+    if (!rp->bulk_base || !out_ptr || !out_len) {
+        return set_err64(ctx, EINVAL);
+    }
+    rbt_ring_pipe_bulk_desc_t desc;
+    uint32_t tag = 0U;
+    int64_t rc = rp->ops->recv(rp->ops_user, &tag, &desc, sizeof(desc));
+    if (rc < 0) return set_err64(ctx, (int)(-rc));
+    if (tag != RBT_RING_PIPE_TAG_BULK || (size_t)rc != sizeof(desc) ||
+        (size_t)desc.offset > rp->bulk_bytes ||
+        (size_t)desc.length > rp->bulk_bytes - (size_t)desc.offset) {
+        return set_err64(ctx, EIO);
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    *out_ptr = rp->bulk_base + desc.offset;
+    *out_len = desc.length;
+    if (out_flags) *out_flags = desc.flags;
+    clear_err(ctx);
+    return (int64_t)desc.length;
+}
+
+int rbt_posix_fd_shm_region(const rbt_posix_ctx_t *ctx, int fd,
+                            void **out_base, size_t *out_bytes, int64_t *out_shm_handle) {
+    const rbt_ofd_t *ofd = fd_get(ctx, fd, NULL);
+    if (!ofd) return EBADF;
+    if (ofd->kind == RBT_FD_RING_PIPE && ofd->ring_pipe && ofd->ring_pipe->bulk_base) {
+        if (out_base) *out_base = ofd->ring_pipe->bulk_base;
+        if (out_bytes) *out_bytes = ofd->ring_pipe->bulk_bytes;
+        if (out_shm_handle) *out_shm_handle = ofd->ring_pipe->shm_handle;
+        return 0;
+    }
+    if (ofd->kind == RBT_FD_VIRTFILE && ofd->mount && ofd->mount->u.virtfile.data) {
+        if (out_base) *out_base = ofd->mount->u.virtfile.data;
+        if (out_bytes) *out_bytes = ofd->mount->u.virtfile.len;
+        if (out_shm_handle) *out_shm_handle = 0;
+        return 0;
+    }
+    return ENODEV;
+}
+
 int rbt_posix_eventfd(rbt_posix_ctx_t *ctx, uint32_t initval, uint32_t flags) {
     if (!ctx || !ctx->initialized) return set_err(ctx, EINVAL);
     if (flags & ~(RBT_EFD_SEMAPHORE | RBT_EFD_CLOEXEC | RBT_EFD_NONBLOCK)) {
@@ -2409,6 +2635,21 @@ static int16_t check_ofd_readiness(const rbt_posix_ctx_t *ctx, rbt_ofd_t *ofd, i
                 int16_t raw = ctx->cfg.socket_ops->poll(ctx->cfg.socket_user,
                                                         ofd->backing_handle, req);
                 rev = (int16_t)(raw & (req | RBT_POLLERR | RBT_POLLHUP | RBT_POLLRDHUP));
+            }
+            break;
+        case RBT_FD_RING_PIPE:
+            if (ofd->ring_pipe && ofd->ring_pipe->ops && ofd->ring_pipe->ops->poll) {
+                uint32_t mask = 0U;
+                if (req & RBT_POLLIN) mask |= 1U;
+                if (req & RBT_POLLOUT) mask |= 2U;
+                int64_t pr = ofd->ring_pipe->ops->poll(ofd->ring_pipe->ops_user, mask, 0ULL);
+                if (pr > 0) {
+                    if ((pr & 1L) && (req & RBT_POLLIN)) rev |= RBT_POLLIN;
+                    if ((pr & 2L) && (req & RBT_POLLOUT)) rev |= RBT_POLLOUT;
+                    if (pr & 4L) rev |= RBT_POLLHUP;
+                } else if (pr < 0) {
+                    rev |= RBT_POLLERR;
+                }
             }
             break;
         case RBT_FD_STDIO:

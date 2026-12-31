@@ -70,6 +70,33 @@ let mutable private scratchBase = 0L
 let mutable private scratchBytes = 0L
 let mutable private scratchLease = 0L
 
+// Registered zero-copy Rbt.Pipe / rbt_ring shared bulk slice. Zero pipeSliceBytes means none.
+let mutable private pipeSliceBase = 0L
+let mutable private pipeSliceBytes = 0L
+
+/// Registers a pinned shared bulk memory slice once for zero-copy POSIX/environment I/O.
+/// Must not overlap the render scratch region. Pure code gains no authority beyond the
+/// already-mapped shared region granted by the loader.
+[<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint = "rbt_env_pipe_slice")>]
+let startPipeSlice (baseAddr: int64) (bytes: int64) : int64 =
+    if pipeSliceBytes <> 0L || bytes < 4096L
+       || not (validRange baseAddr bytes)
+       || (scratchBytes <> 0L && overlaps baseAddr bytes scratchBase scratchBytes) then
+        -1L
+    else
+        pipeSliceBase <- baseAddr
+        pipeSliceBytes <- bytes
+        0L
+
+let pipeSliceCapacity () : int64 = pipeSliceBytes
+
+/// True when [address, address + bytes) lies strictly within the registered shared bulk slice.
+let inPipeSlice (address: int64) (bytes: int64) : bool =
+    pipeSliceBytes <> 0L
+    && validRange address bytes
+    && address >= pipeSliceBase
+    && address - pipeSliceBase <= pipeSliceBytes - bytes
+
 #if RBT_POSIX
 
 // The PAL path uses only these zeroed image-local cells, never module data or the heap.
@@ -284,7 +311,8 @@ let reserveGraphics (address: int64) (bytes: int64) : bool =
 
 let private registerRender (submitFn: int64) (scratch: int64) (bytes: int64) (exporter: bool) : int64 =
     if renderSubmit <> 0L || submitFn = 0L || bytes < 16L
-       || not (validRange scratch bytes) then
+       || not (validRange scratch bytes)
+       || (pipeSliceBytes <> 0L && overlaps scratch bytes pipeSliceBase pipeSliceBytes) then
         -1L
 #if RBT_NT
     elif overlapsFrame scratch bytes || overlaps scratch bytes graphicsBase graphicsBytes then

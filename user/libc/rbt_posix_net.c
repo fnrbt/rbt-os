@@ -1229,3 +1229,159 @@ void rbt_posix_net_freeaddrinfo(rbt_addrinfo_t *res) {
         res = next;
     }
 }
+
+/* --------------------------------------------------------------------------
+ * Zero-syscall rbt_ring + shared bulk-memory socket capability ops
+ * -------------------------------------------------------------------------- */
+
+static int64_t ring_net_socket(void *cap_ctx, int domain, int type, int protocol) {
+    (void)domain; (void)type; (void)protocol;
+    rbt_net_ring_transport_t *t = (rbt_net_ring_transport_t *)cap_ctx;
+    if (!t || !t->ops) return -EINVAL;
+    int64_t h = t->next_handle++;
+    if (h <= 0) {
+        t->next_handle = 2;
+        h = 1;
+    }
+    return h;
+}
+
+static int64_t ring_net_send(void *cap_ctx, int64_t handle,
+                             const void *buf, size_t len, int flags, bool nonblock) {
+    (void)handle; (void)flags; (void)nonblock;
+    rbt_net_ring_transport_t *t = (rbt_net_ring_transport_t *)cap_ctx;
+    if (!t || !t->ops || !t->ops->send) return -ENOSYS;
+    if (len == 0U) return 0;
+    if (len <= RBT_RING_PIPE_INLINE_MAX) {
+        int64_t rc = t->ops->send(t->ops_user, RBT_RING_PIPE_TAG_INLINE, buf, len);
+        if (rc >= 0) t->tx_count++;
+        return rc;
+    }
+    if (!t->bulk_base || len > t->bulk_bytes) return -EMSGSIZE;
+    size_t aligned = (len + 63U) & ~(size_t)63U;
+    if (aligned > t->bulk_bytes) aligned = len;
+    if (t->tx_cursor > t->bulk_bytes - aligned) t->tx_cursor = 0U;
+    uint32_t off = (uint32_t)t->tx_cursor;
+    t->tx_cursor += aligned;
+    if (t->tx_cursor >= t->bulk_bytes) t->tx_cursor = 0U;
+    memcpy(t->bulk_base + off, buf, len);
+    rbt_ring_pipe_bulk_desc_t desc;
+    desc.offset = off;
+    desc.length = (uint32_t)len;
+    desc.seq = t->next_seq++;
+    desc.flags = (uint32_t)flags;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    int64_t rc = t->ops->send(t->ops_user, RBT_RING_PIPE_TAG_BULK, &desc, sizeof(desc));
+    if (rc < 0) return rc;
+    t->tx_count++;
+    t->bulk_tx_count++;
+    return (int64_t)len;
+}
+
+static int64_t ring_net_recv(void *cap_ctx, int64_t handle,
+                             void *buf, size_t len, int flags, bool nonblock) {
+    (void)handle; (void)flags; (void)nonblock;
+    rbt_net_ring_transport_t *t = (rbt_net_ring_transport_t *)cap_ctx;
+    if (!t || !t->ops || !t->ops->recv) return -ENOSYS;
+    if (len == 0U) return 0;
+    uint32_t tag = 0U;
+    uint8_t desc_buf[sizeof(rbt_ring_pipe_bulk_desc_t)];
+    void *dst = buf;
+    size_t cap = len;
+    if (t->bulk_base != NULL && len > RBT_RING_PIPE_INLINE_MAX) {
+        dst = desc_buf;
+        cap = sizeof(desc_buf);
+    }
+    int64_t rc = t->ops->recv(t->ops_user, &tag, dst, cap);
+    if (rc < 0) return rc;
+    if (tag == RBT_RING_PIPE_TAG_BULK && t->bulk_base != NULL &&
+        (size_t)rc == sizeof(rbt_ring_pipe_bulk_desc_t)) {
+        rbt_ring_pipe_bulk_desc_t d;
+        memcpy(&d, dst, sizeof(d));
+        if ((size_t)d.offset > t->bulk_bytes ||
+            (size_t)d.length > t->bulk_bytes - (size_t)d.offset) {
+            return -EIO;
+        }
+        size_t take = (size_t)d.length < len ? (size_t)d.length : len;
+        if (take > 0U) memcpy(buf, t->bulk_base + d.offset, take);
+        t->rx_count++;
+        t->bulk_rx_count++;
+        return (int64_t)take;
+    }
+    if (dst == desc_buf && rc > 0) {
+        size_t take = (size_t)rc < len ? (size_t)rc : len;
+        memcpy(buf, desc_buf, take);
+        t->rx_count++;
+        return (int64_t)take;
+    }
+    t->rx_count++;
+    return rc;
+}
+
+static int64_t ring_net_sendto(void *cap_ctx, int64_t handle,
+                               const void *buf, size_t len, int flags,
+                               const rbt_sockaddr_t *dest_addr, rbt_socklen_t addrlen,
+                               bool nonblock) {
+    (void)dest_addr; (void)addrlen;
+    return ring_net_send(cap_ctx, handle, buf, len, flags, nonblock);
+}
+
+static int64_t ring_net_recvfrom(void *cap_ctx, int64_t handle,
+                                 void *buf, size_t len, int flags,
+                                 rbt_sockaddr_storage_t *out_src_addr, rbt_socklen_t *inout_addrlen,
+                                 bool nonblock) {
+    if (out_src_addr && inout_addrlen) *inout_addrlen = 0;
+    return ring_net_recv(cap_ctx, handle, buf, len, flags, nonblock);
+}
+
+static int16_t ring_net_poll(void *cap_ctx, int64_t handle, int16_t requested_events) {
+    (void)handle;
+    rbt_net_ring_transport_t *t = (rbt_net_ring_transport_t *)cap_ctx;
+    if (!t || !t->ops || !t->ops->poll) return RBT_POLLERR;
+    uint32_t mask = 0U;
+    if (requested_events & RBT_POLLIN) mask |= 1U;
+    if (requested_events & RBT_POLLOUT) mask |= 2U;
+    int64_t pr = t->ops->poll(t->ops_user, mask, 0ULL);
+    if (pr < 0) return RBT_POLLERR;
+    int16_t rev = 0;
+    if ((pr & 1L) && (requested_events & RBT_POLLIN)) rev |= RBT_POLLIN;
+    if ((pr & 2L) && (requested_events & RBT_POLLOUT)) rev |= RBT_POLLOUT;
+    if (pr & 4L) rev |= RBT_POLLHUP;
+    return rev;
+}
+
+static int ring_net_close(void *cap_ctx, int64_t handle) {
+    (void)cap_ctx; (void)handle;
+    return 0;
+}
+
+static const rbt_net_cap_ops_t k_ring_net_ops = {
+    .socket       = ring_net_socket,
+    .send         = ring_net_send,
+    .recv         = ring_net_recv,
+    .sendto       = ring_net_sendto,
+    .recvfrom     = ring_net_recvfrom,
+    .poll_revents = ring_net_poll,
+    .close        = ring_net_close,
+};
+
+int rbt_posix_net_ring_transport_init(rbt_net_ring_transport_t *t,
+                                      const rbt_ring_pipe_ops_t *ops,
+                                      void *ops_user,
+                                      void *bulk_base,
+                                      size_t bulk_bytes) {
+    if (!t || !ops || !ops->send || !ops->recv) return -EINVAL;
+    if (bulk_bytes > 0U && bulk_base == NULL) return -EINVAL;
+    memset(t, 0, sizeof(*t));
+    t->ops = ops;
+    t->ops_user = ops_user;
+    t->bulk_base = (uint8_t *)bulk_base;
+    t->bulk_bytes = bulk_bytes;
+    t->next_seq = 1U;
+    t->next_handle = 1;
+    return 0;
+}
+
+const rbt_net_cap_ops_t *rbt_posix_net_ring_ops(void) {
+    return &k_ring_net_ops;
+}
