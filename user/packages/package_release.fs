@@ -376,7 +376,7 @@ let MaxBootBytes = 268435456 // 256 MiB: 256 chunks
 let private MaxBootPackages = 128
 
 [<Literal>]
-let MaxBootObjectBytes = 9437184 // 9 MiB encoded: 8 MiB executable plus packaging
+let MaxBootObjectBytes = 13631488 // 13 MiB encoded: up to 12 MiB executable/Rbt.Gpu.rbo plus packaging
 
 type BootRelease = {
     Generation: int64
