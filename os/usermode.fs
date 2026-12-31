@@ -198,6 +198,7 @@ let private retryPage (h: UmHost) =
             match umCall port request with
             | 0L when mappedForFault h -> 1
             | 2L ->
+                fpuSyncToMemory h.State
                 kCopy (suspended h.State) h.State 688<bytes>
                 kWr64 h.State 128<bytes> (int64 umUserWindowBase + 0x20080L)
                 kWr64 h.State 136<bytes> 0x202L
@@ -305,9 +306,11 @@ let private ntChangePage root va protection =
     if entry &&& (umLoan ||| 5L) <> 5L then kernelPanic "NT missing private frame"
     if protection = 0 then
         kWr64 slot 0<bytes> 0L
+        pcidFlushSpaceVa root (int64 va)
         pageFreeK (kvaOfPaddr (paddrOf (entry &&& umPageAddressMask)))
     else
         kWr64 slot 0<bytes> (if protection = NtPrivate.pageReadWrite then entry ||| 2L else entry &&& ~~~2L)
+        pcidFlushSpaceVa root (int64 va)
 
 // A reservation need not have backing. Commit missing pages first; rollback
 // never tears down existing mappings on a repeated or partial commit.
@@ -456,6 +459,7 @@ let private ntProtectImage root page span writable address length old =
     let a = if kIsNull slot then 0L else kRd64 slot 0<bytes>
     let status = ntSetDataAccess root page span writable
     if status = 0 then
+        pcidFlushSpaceRange root page (int ((span + 4095L) / 4096L))
         kWr64 address 0<bytes> page
         kWr64 length 0<bytes> span
         kWr32 old 0<bytes> (if a &&& 2L <> 0L then 4 else 2)
@@ -606,6 +610,7 @@ let private sectionView (h: UmHost) (view: NtSession.View) nr arg arg2 =
             int64 NtStatus.invalidParameter
         else
             kWr64 slot 0<bytes> 0L
+            pcidFlushSpaceVa h.Root (int64 va)
             0L
 
 // Caller masks interrupts before computing the remaining slice. The CPU
@@ -615,7 +620,7 @@ let private sectionView (h: UmHost) (view: NtSession.View) nr arg arg2 =
 // stays undisturbed on every core.
 let private umResumeWithTls (gate: Ring3Gate) state (teb: UserVa) (fs: UserVa) remaining =
     let hasTeb = int64 teb <> 0L
-    kCopy gate.Ring3State state 688<bytes>
+    ring3EnterPrepared gate state
     let savedFs = hwReadMsr 0xC0000100
     hwWriteMsr 0xC0000100 (int64 fs)
     let savedKgs = hwReadMsr 0xC0000102
@@ -625,7 +630,7 @@ let private umResumeWithTls (gate: Ring3Gate) state (teb: UserVa) (fs: UserVa) r
     procTimerStop ()
     hwWriteMsr 0xC0000102 savedKgs
     hwWriteMsr 0xC0000100 savedFs
-    kCopy state gate.Ring3State 688<bytes>
+    ring3AfterDispatch gate state
     if reason = 3 then
         kWr64 state umNativeFaultOff (kRd64 gate.Ring3State umNativeFaultOff)
         kWr64 state faultAddress (kRd64 gate.Ring3State faultAddress)
@@ -1163,7 +1168,9 @@ let private appStopped (gate: Ring3Gate) (app: EngineApp) (thread: EngineThread)
         let vector = if reason = 3 then kRd64 state umNativeFaultOff else 0L
         let paging = vector = 14L
         kCopy frame state 144<bytes>
-        if desktop then kCopy (kAdd frame desktopFxOff) (kAdd state stateFxOff) 512<bytes>
+        if desktop then
+            fpuSyncToMemory state
+            kCopy (kAdd frame desktopFxOff) (kAdd state stateFxOff) 512<bytes>
         kWr64 frame 144<bytes> (int64 thread.ThreadGs)
         kWr64 frame 160<bytes> (int64 reason)
         kWr64 frame 168<bytes> (if reason = 3 then vector else stamp)
@@ -1202,6 +1209,7 @@ let private appLoad (gate: Ring3Gate) (app: EngineApp) (thread: EngineThread) fr
     if desktop || not entering then kWr64 state 136<bytes> (kRd64 frame 136<bytes>)
     thread.ThreadGs <- kRd64 frame 144<bytes> * 1L<userva>
     if desktop then
+        fpuDropOwner state
         kCopy (kAdd state stateFxOff) (kAdd frame desktopFxOff) 512<bytes>
         // FXRSTOR faults in the kernel on an unsupported MXCSR bit. The host
         // image saved by this gate holds the CPU's MXCSR_MASK; zero means the
@@ -2251,6 +2259,7 @@ let rec umNativeHostLoop (h: UmHost) =
                 running <- None
             | _ -> ()
             if Option.isSome running then waitSample trace deadline
+            ring3BeforeDispatch (if Option.isSome running then appState else h.State)
             // Do not let the one-shot expire in kernel mode before IRET enters ring 3.
             let wasEnabled = irqSaveDisable ()
             let remaining = deadline - cycles ()
@@ -2290,6 +2299,7 @@ let rec umNativeHostLoop (h: UmHost) =
                 elif reason = 1 && resolving && kRd64 h.State 0<bytes> = 0x6eL then
                     let result = kRd64 h.State 40<bytes>
                     if result = 0L && mappedForFault h then
+                        fpuDropOwner h.State
                         kCopy h.State (suspended h.State) 688<bytes>
                         resolving <- false
                     else
@@ -2521,6 +2531,7 @@ let rec umNativeHostLoop (h: UmHost) =
     if h.WorkerImage <> kptrNull then umFreeImage h.WorkerImage workerElfLen
     if h.OwnsRoot || kRd64 h.State 1240<bytes> = 1L then
         if Option.isNone pager then umFreeUserTable h.Root 4
+        fpuReleaseThread h.State
         pageFreeK h.State
     else
         // The latency observer still holds this baseline host's pages.
@@ -2631,6 +2642,7 @@ let umNativeLatency ((h, storm): UmHost * int) =
     if kRd64 h.State 1240<bytes> <> 2L then umNativeLatencyRun (h, storm)
     if kRd64 h.State 1240<bytes> = 2L then
         umFreeUserTable h.Root 4
+        fpuReleaseThread h.State
         pageFreeK h.State
     else
         kWr64 h.State 1240<bytes> 1L
@@ -2888,6 +2900,7 @@ let private pairWorker (root: AsyncWorkerRoot) =
     let placed = cpu > 0 && UserProcess.asyncMayDispatch root.WorkerCpu cpu (fun () -> supervisionGateLocal gate)
     kWr64 page asyncCpuOff (int64 cpu)
     let mutable reason = 0
+    ring3BeforeDispatch (kRdPtr page asyncStateOff)
     let wasEnabled = irqSaveDisable ()
     kXchg64 page asyncPhaseOff 1L |> ignore
     if placed && kRd64 page asyncWantOff = UserProcess.asyncHold && asyncDelegated page then
@@ -2910,6 +2923,7 @@ let private pairWorker (root: AsyncWorkerRoot) =
 // The host's half, once the worker is armed. Returns 0 if its thread did not run.
 let private pairHostSlice gate child first second page : int =
     let mutable reason = 0
+    ring3BeforeDispatch (UserProcess.delegatedThreadState first)
     let wasEnabled = irqSaveDisable ()
     kXchg64 page pairHostPhaseOff 1L |> ignore
     if UserProcess.delegatedPairRunnable child first second && asyncDelegated page then
@@ -3558,6 +3572,7 @@ let private callbackHost (h: CallbackHost) =
             else kernelPanic "unexpected ring-3 exit"
     if not submitted then callbackClose h.Port
     umFreeUserTable h.Instance.Root 4
+    fpuReleaseThread h.State
     pageFreeK h.State
     endpointTrySend h.Report status |> ignore
 
@@ -7345,6 +7360,7 @@ let private csrStart gate producer kernel peer (grants: int<bytes>[]) dispatcher
                        kRd64 frame 248<bytes> = entry then
                         let struct (status, _) = csrRun gate client 2 rip rsp system kernelState owner target
                         ok <- status = 0L
+                fpuReleaseThread kernelState
                 pageFreeK kernelState
                 UmSection.releaseTarget owner
                 UmSection.releaseTarget target

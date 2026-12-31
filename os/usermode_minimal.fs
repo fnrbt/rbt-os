@@ -138,6 +138,7 @@ let internal umPageFault state =
     else Some (struct (kRd64 state faultAddress, kRd64 state faultError))
 
 let internal umInitState (state: KPtr) (root: PAddr) (entry: UserVa) (sp: int64) (arg: int64) =
+    fpuDropOwner state
     kWr64 state 40<bytes> arg
     kWr64 state 56<bytes> sp
     kWr64 state 128<bytes> (int64 entry)
@@ -188,6 +189,7 @@ let rec internal releaseUserEntries (table: KPtr) (level: int) : int =
     freed
 
 let internal releaseUserPages (table: KPtr) (level: int) : int =
+    if level = 4 && table <> kptrNull then pcidFreeSpace (paddrOfKva table)
     let freed = releaseUserEntries table level
     if pageTryFreeK table then freed + 1 else freed
 
@@ -195,7 +197,7 @@ let umFreeUserTable table level = releaseUserPages table level |> ignore
 
 let private umResumeWithTls (gate: Ring3Gate) state (teb: UserVa) (fs: UserVa) remaining =
     let hasTeb = int64 teb <> 0L
-    kCopy gate.Ring3State state 688<bytes>
+    ring3EnterPrepared gate state
     let savedFs = hwReadMsr 0xC0000100
     hwWriteMsr 0xC0000100 (int64 fs)
     let savedKgs = hwReadMsr 0xC0000102
@@ -205,7 +207,7 @@ let private umResumeWithTls (gate: Ring3Gate) state (teb: UserVa) (fs: UserVa) r
     procTimerStop ()
     hwWriteMsr 0xC0000102 savedKgs
     hwWriteMsr 0xC0000100 savedFs
-    kCopy state gate.Ring3State 688<bytes>
+    ring3AfterDispatch gate state
     if reason = 3 then
         kWr64 state umNativeFaultOff (kRd64 gate.Ring3State umNativeFaultOff)
         kWr64 state faultAddress (kRd64 gate.Ring3State faultAddress)
@@ -220,6 +222,7 @@ let rec umNativeHostLoop (h: UmHost) =
         let deadline = cycles () + int64 tscPerUs * 500L * 1L<tsc>
         let mutable doneTurn = false
         while not doneTurn do
+            ring3BeforeDispatch h.State
             let wasEnabled = irqSaveDisable ()
             let remaining = deadline - cycles ()
             if remaining <= 0L<tsc> then
@@ -270,6 +273,7 @@ let rec umNativeHostLoop (h: UmHost) =
     putFlushRing3 ()
     if h.OwnsRoot then
         umFreeUserTable h.Root 4
+        fpuReleaseThread h.State
         pageFreeK h.State
     if int64 h.Report <> 0L then endpointTrySend h.Report status |> ignore
 

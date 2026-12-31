@@ -85,9 +85,9 @@ let apWriteTrampoline (tb: KPtr) (phys: PAddr) =
     kWr16 g 48<bytes> 0xFFFF; kWr8 g 53<bytes> 0x9A; kWr8 g 54<bytes> 0xCF
     kWr16 tb 0x240<bytes> 63
     kWr32 tb 0x242<bytes> (a + 0x200)
-    // The protected-mode stage disables PCIDE; do not load the BSP's PCID
-    // as reserved CR3 bits on the AP. Preserve PWT/PCD.
-    let cr3 = hwReadCr3 () &&& ~~~0xFE7L
+    // The protected-mode stage disables PCIDE; clear all low 12 bits of CR3
+    // (PCID=0) so the AP loads a clean PML4 before re-enabling CR4.PCIDE.
+    let cr3 = hwReadCr3 () &&& ~~~0xFFFL
     kWr64 tb 0x288<bytes> cr3
     let low =
         if cr3 < 0x100000000L then cr3
@@ -177,6 +177,10 @@ let private apInitLocal (tb: KPtr) =
     // The trampoline loaded the shared IDT; the TSS and xAPIC are now live too.
     rtPanicPeerSet cpu true
     if hwReadMsr 0x277 <> kRd64 tb 0x2A8<bytes> then kernelPanic "AP PAT mismatch"
+    // Enable CR4.PCIDE (if supported on BSP) and register per-CPU lazy FPU slot
+    // before building the private Ring-3 gate or enrolling in TLB shootdowns.
+    pcidEnableOnCurrentCpu cpu
+    fpuRegisterCpu cpu
     // Interrupts are still masked, and this CPU has not run a process.
     supervisionApPrepare cpu tss
     kWr32 tb (apStartupSlot cpu) apArrived
@@ -459,6 +463,8 @@ let private apSleepAwait (ctx: KPtr) (phase: int) (until: Deadline) =
 
 let private apSleepAtBoundary (ctx: KPtr) (park: CodePtr) =
     if kRd32 ctx cpuSleepPhase = cpuSleepRequest then
+        // Flush any lazily owned user FPU to memory before parking with IF=0.
+        fpuFlushCurrentCpu ()
         // Exit pageGuardState BEFORE masking interrupts so in-flight shootdowns
         // complete and no remote CPU spins on this parked AP with IF=0.
         pageGuardCpuOffline ()
@@ -473,6 +479,8 @@ let private apSleepAtBoundary (ctx: KPtr) (park: CodePtr) =
         if callCode2 park (int64 ctx) (int64 (kAdd ctx cpuSleepPhase)) <> 1L then
             kernelPanic "S3 AP returned without restart"
         cpuSleepRestore saved (kRd64 ctx cpuSleepFloor)
+        pcidEnableOnCurrentCpu cpu
+        pcidFlushLocalAll ()
         rtPanicPeerSet cpu true
         kWr32 ctx cpuSleepPhase cpuSleepRestored
         // No dispatch until all CPUs have acknowledged restart.

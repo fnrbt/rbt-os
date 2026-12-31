@@ -1633,6 +1633,7 @@ let private accountCell (sb: UserProc) : SupervisionCell =
 
 let private freeThreadState (th: UserThread) : unit =
     if th.HwState <> kptrNull then
+        fpuReleaseThread th.HwState
         if pageTryFreeK th.HwState then cellAdd (accountCell th.UserProc) cellPagesFreed 1
         th.HwState <- kptrNull
 #endif
@@ -1736,6 +1737,8 @@ let private reapProcessPages (sb: UserProc) : int =
         let sharedToDrop = ResizeArray<SharedRegion>()
         let deferredFrames = ResizeArray<KPtr>()
         if sb.Root <> kptrNull then
+            // Flush & release this address space's PCID before freeing any frames or tables.
+            pcidFreeSpace (paddrOfKva sb.Root)
             // Step 2: Unmap all PTEs (including non-present 0xC00L guard and 0x400L transitional
             // decommit leaves) BEFORE shooting down TLBs and BEFORE freeing any physical frame.
             for i = 0 to sb.Regions.Count - 1 do
@@ -1814,6 +1817,7 @@ let private reapProcessPages (sb: UserProc) : int =
             sb.Root <- kptrNull
             sb.Space.Root <- kptrNull
         if sb.State <> kptrNull then
+            fpuReleaseThread sb.State
             pageFreeK sb.State
             sb.State <- kptrNull
         if sb.Space.RawMeta <> kptrNull then
@@ -2305,6 +2309,7 @@ let private walkLazyLeaves (root: KPtr) (startVa: int64) (endVa: int64) (mode: i
                                 if isTransitionalDecommitLeaf pte then
                                     let frame = kvaOfPaddr (paddrOf (pte &&& umPageAddressMask))
                                     kWr64 pt off 0L
+                                    pcidFlushSpaceVa root (curVa + int64 (k - pti) * pageSize64)
                                     pageFreeK frame
                                     count <- count + 1
                             elif isOwnedLazyLeaf pte then
@@ -3104,6 +3109,11 @@ let protectVirtualRange (sb: UserProc) (userVa: int64) (pages: int) (perm: PageP
                     applyVa <- sliceEnd
                 Ok firstPrev
         spaceUnlock sb.Space
+#if !HOST_TEST
+        match res with
+        | Ok _ -> pcidFlushSpaceRange sb.Root userVa pages
+        | Error _ -> ()
+#endif
         if needShootdown then
             shootdownAddressSpace sb.Space |> ignore
         if phase3Slices.Count > 0 then
@@ -3757,7 +3767,11 @@ let unmapSharedRegion (sb: UserProc) (userVa: int64) : Result<unit, UserProcessE
         match removed with
         | None -> Error NotFound
         | Some r ->
-            // Synchronous cross-core TLB shootdown OUTSIDE spaceLock before dropping refcount.
+            // Synchronous cross-core TLB/PCID shootdown OUTSIDE spaceLock before dropping refcount.
+#if !HOST_TEST
+            if sb.Root <> kptrNull then
+                pcidFlushSpaceRange sb.Root r.UserVa r.Pages
+#endif
             shootdownAddressSpace sb.Space |> ignore
             match r.Shared with
             | Some sr ->
@@ -6022,9 +6036,10 @@ let private runProcess (singleSlice: bool) (sliceUs: int64<us>) (meter: int64[] 
                 let cpu = cpuIndex ()
                 let fs = sb.FsBase
                 let gs = sb.GsBase
+                ring3BeforeDispatch targetState
                 let wasEnabled = irqSaveDisable ()
                 enterAddressSpaceCpu sb.Space cpu
-                kCopy gate.Ring3State targetState 688<bytes>
+                ring3EnterPrepared gate targetState
                 let savedFs = hwReadMsr 0xC0000100
                 hwWriteMsr 0xC0000100 fs
                 let savedKgs = hwReadMsr 0xC0000102
@@ -6043,7 +6058,7 @@ let private runProcess (singleSlice: bool) (sliceUs: int64<us>) (meter: int64[] 
                 procTimerStop ()
                 hwWriteMsr 0xC0000102 savedKgs
                 hwWriteMsr 0xC0000100 savedFs
-                kCopy targetState gate.Ring3State 688<bytes>
+                ring3AfterDispatch gate targetState
                 if reason = 3 then
                     kWr64 targetState faultVectorOff (kRd64 gate.Ring3State faultVectorOff)
                     kWr64 targetState faultAddrOff (kRd64 gate.Ring3State faultAddrOff)
@@ -6212,10 +6227,11 @@ let private runThread (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHand
                         else
                             let fs = th.FsBase
                             let gs = th.GsBase
+                            ring3BeforeDispatch targetState
                             let wasEnabled = irqSaveDisable ()
                             enterAddressSpaceCpu sb.Space cpu
                             th.LastTlbGen <- addressSpaceTlbGen sb.Space
-                            kCopy gate.Ring3State targetState 688<bytes>
+                            ring3EnterPrepared gate targetState
                             let savedFs = hwReadMsr 0xC0000100
                             hwWriteMsr 0xC0000100 fs
                             let savedKgs = hwReadMsr 0xC0000102
@@ -6225,7 +6241,7 @@ let private runThread (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHand
                             procTimerStop ()
                             hwWriteMsr 0xC0000102 savedKgs
                             hwWriteMsr 0xC0000100 savedFs
-                            kCopy targetState gate.Ring3State 688<bytes>
+                            ring3AfterDispatch gate targetState
                             if reason = 3 then
                                 kWr64 targetState faultVectorOff (kRd64 gate.Ring3State faultVectorOff)
                                 kWr64 targetState faultAddrOff (kRd64 gate.Ring3State faultAddrOff)

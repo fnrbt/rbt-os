@@ -56,6 +56,7 @@ let umCreateAddressSpace () : KPtr =
     root
 
 let internal umInitState (state: KPtr) (root: PAddr) (entry: UserVa) (sp: int64) (arg: int64) =
+    fpuDropOwner state
     kWr64 state 40<bytes> arg // initial RDI, SysV first argument
     kWr64 state 56<bytes> sp
     kWr64 state 128<bytes> (int64 entry)
@@ -82,6 +83,7 @@ let rec internal releaseUserEntries (table: KPtr) (level: int) : int =
     freed
 
 let internal releaseUserPages (table: KPtr) (level: int) : int =
+    if level = 4 && table <> kptrNull then pcidFreeSpace (paddrOfKva table)
     let freed = releaseUserEntries table level
     if pageTryFreeK table then freed + 1 else freed
 
@@ -108,6 +110,7 @@ let private umPairEntry (entry: int64) (flags: int64) : bool =
 let internal umReleasePairRoot (borrow: KPtr) : unit =
     let upper = if borrow = kptrNull then 0L else kRd64 borrow 8<bytes>
     if not (umPairEntry upper 7L) then kernelPanic "ring-3 pair root changed"
+    pcidFreeSpace (paddrOfKva borrow)
     let pdpt = kvaOfPaddr (paddrOf (upper &&& umPageAddressMask))
     if not (pageTryFreeK pdpt) || not (pageTryFreeK borrow) then kernelPanic "ring-3 pair root ownership"
 

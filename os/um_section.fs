@@ -267,9 +267,12 @@ let private clearLeaves root va state offset length flags sparse copied =
             kernelPanic "shared section leaf changed"
         kWr64 leaf 0<bytes> 0L
         if own then
+            pcidFlushSpaceVa root (int64 (advance va i))
             pageFreeK (kvaOfPaddr (paddrOf (entry &&& umPageAddressMask)))
             freed <- freed + 1
         i <- i + pageBytes
+    if length > 0<bytes> then
+        pcidFlushSpaceRange root (int64 va) (int (length / pageBytes))
     freed
 
 // View: backing state, next view of that backing, target root, user VA,
@@ -488,6 +491,7 @@ let internal privatize (target: Target) (va: UserVa) allowed =
                 else
                     kCopy frame (frameAt state offset) pageBytes
                     kWr64 leaf 0<bytes> (int64 (paddrOfKva frame) ||| sectionFlags true ||| umPrivate)
+                    pcidFlushSpaceVa (kRdPtr cell 0<bytes>) (int64 va)
                     kWr32 state privateOffset (kRd32 state privateOffset + 1)
                     0
 

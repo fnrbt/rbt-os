@@ -156,6 +156,11 @@ if not nativeGuest then ioapicInit ()
 procInit (if nativeGuest then int (bootNativeTscHz () / 1000000L) else int (procPitTicks () / 10000L<tsc>))
 if logRingPosSlot <> kptrNull then kWr64 logRingPosSlot 24<bytes> lyrTimeTscPerUs
 rtConsoleInit ()
+pcidInit ()
+fpuLazyInit 0xF2<vector>
+putS "[CPU] pcid="; putd (if pcidEnabled () then 1 else 0)
+putS " invpcid="; putd (if invpcidEnabled () then 1 else 0)
+putS " lazy-fpu=1\n"
 #if !NETWORK_PROBE
 // The native guest ends here: everything below assumes fw_cfg or devices. Faults
 // keep the serial-only report, which halts instead of polling a PS/2 keyboard.

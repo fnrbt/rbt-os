@@ -431,23 +431,47 @@ let pageTableEnsureK (entry: KPtr) : KPtr =
             kWr64 entry 0<bytes> (int64 page ||| 0x3L)
             page
 
-/// Flush the whole TLB (CR3 reload): after changing live page-table entries.
-let pageTlbFlushAll () = Raw.writeCr3 (Raw.readCr3 ())
+// Boot-detected PCID / INVPCID capability flags (set once on BSP before AP startup).
+let mutable private pcidFeatureEnabled = false
+let mutable private invpcidFeatureEnabled = false
+let pcidEnabled () : bool = pcidFeatureEnabled
+let invpcidEnabled () : bool = invpcidFeatureEnabled
 
 // Shared by mapping updates and CPU enrollment; installed before AP heap copies.
 let mutable private pageGuardState = kptrNull
 let mutable pageGuardTablePages = 0
 
+/// Flush ALL TLB entries on the calling CPU across all PCIDs (0..4095) including globals.
+/// Uses INVPCID type 2 when available, else toggles CR4.PGE (bit 7) via XOR when PCIDE=1
+/// (guaranteed 0->1->0 or 1->0->1 transition per Intel SDM Vol 3A §4.10.4.1), else CR3 reload.
+let pageTlbFlushAll () =
+    if invpcidFeatureEnabled then
+        cpuInvpcid 2 0 0L
+    elif pcidFeatureEnabled then
+        let enabled = irqSaveDisable ()
+        let cr4 = Raw.readCr4 ()
+        Raw.writeCr4 (cr4 ^^^ (1L <<< 7))
+        Raw.writeCr4 cr4
+        irqRestore enabled
+    else
+        Raw.writeCr3 (Raw.readCr3 ())
+
 let private pageGuardCheckCpu () =
-    if Raw.readCr4 () &&& (1L <<< 17) <> 0L then
-        kernelPanic "[PAGE] guard shootdown requires PCIDE off"
+    let hasPcide = Raw.readCr4 () &&& (1L <<< 17) <> 0L
+    if hasPcide <> pcidFeatureEnabled then
+        kernelPanic "[PAGE] CPU CR4.PCIDE mismatch with boot policy"
 
 let private pageGuardFlushLocal () =
     let enabled = irqSaveDisable ()
-    let cr4 = Raw.readCr4 ()
-    Raw.writeCr4 (cr4 &&& ~~~(1L <<< 7))
-    Raw.writeCr4 cr4
-    pageTlbFlushAll ()
+    if invpcidFeatureEnabled then
+        cpuInvpcid 2 0 0L
+    else
+        let cr4 = Raw.readCr4 ()
+        // XOR bit 7 guarantees a PGE transition whether PGE started 0 or 1,
+        // flushing all PCIDs and global entries even when CR4.PCIDE=1.
+        Raw.writeCr4 (cr4 ^^^ (1L <<< 7))
+        Raw.writeCr4 cr4
+        if not pcidFeatureEnabled then Raw.writeCr3 (Raw.readCr3 ())
     irqRestore enabled
 
 [<NoPreempt>]
@@ -470,8 +494,10 @@ let private pageGuardIcrWait () =
         spins <- spins + 1
     if spins = 50000000 then kernelPanic "[PAGE] guard IPI delivery timeout"
 
-let private pageGuardShootdown (state: KPtr) =
-    pageGuardFlushLocal ()
+// Send the currently staged shootdown request in `state` (+64..+104) to all
+// online remote CPUs and wait synchronously for every acknowledgement.
+// Caller holds pageGuardLock state and has interrupts enabled.
+let private pageGuardSendRemoteIpis (state: KPtr) =
     let self = pageGuardApicId ()
     let mutable id = 0
     while id < 256 do
@@ -490,6 +516,17 @@ let private pageGuardShootdown (state: KPtr) =
                 spins <- spins + 1
             if kRd64 state 8<bytes> < target then kernelPanic "[PAGE] guard IPI acknowledgement timeout"
         id <- id + 1
+
+let private pageGuardShootdown (state: KPtr) =
+    // Mode 0: full all-PCID + global invalidation on local and all remote CPUs.
+    kWr32 state 64<bytes> 0
+    kWr64 state 72<bytes> 0L
+    kWr64 state 80<bytes> 0L
+    kWr64 state 88<bytes> 0L
+    kWr64 state 96<bytes> (if invpcidFeatureEnabled then 1L else 0L)
+    kWr64 state 104<bytes> (if pcidFeatureEnabled then 1L else 0L)
+    pageGuardFlushLocal ()
+    pageGuardSendRemoteIpis state
 
 // The state is null only on the BSP before SMP initialization.
 let private pageMappingLock () =
@@ -1345,8 +1382,10 @@ let pageWcSplit2M (entry: KPtr) =
         true
 
 // State layout: +0 lock, +8 ISR acknowledgements, +16 vector, +24 online
-// count, +32 kernel CR3, +256..511 one byte per xAPIC ID (online flag),
-// +512..767 one byte per xAPIC ID (cpuIndex + 1, 0 = unregistered).
+// count, +32 kernel CR3 (physical base), +64..+111 PCID shootdown request
+// block (reqMode/reqPcid/reqVa/reqCount/reqInvpcid/reqPcide), +256..511 one
+// byte per xAPIC ID (online flag), +512..767 one byte per xAPIC ID
+// (cpuIndex + 1, 0 = unregistered).
 /// Install on the BSP after stubsInit and LAPIC setup, before any guard or AP heap copy.
 let pageGuardShootdownInit (vector: int<vector>) =
     if pageGuardState <> kptrNull then kernelPanic "[PAGE] guard shootdown already initialized"
@@ -1356,11 +1395,13 @@ let pageGuardShootdownInit (vector: int<vector>) =
     kZero state 4096<bytes>
     kWr32 state 16<bytes> (int vector)
     kWr32 state 24<bytes> 1
-    kWr64 state 32<bytes> (Raw.readCr3 ())
+    kWr64 state 32<bytes> (Raw.readCr3 () &&& 0x000FFFFFFFFFF000L)
+    kWr64 state 96<bytes> (if invpcidFeatureEnabled then 1L else 0L)
+    kWr64 state 104<bytes> (if pcidFeatureEnabled then 1L else 0L)
     let self = pageGuardApicId ()
     kWr8 state ((256 + self) * 1<bytes>) 1
     kWr8 state ((512 + self) * 1<bytes>) 1
-    isrGuardTlbStub vector (kAdd state 8<bytes>)
+    isrGuardTlbStub vector state
     pageGuardState <- state
 
 /// Record the logical CPU index (0..63) for the calling CPU's xAPIC ID so
@@ -1392,6 +1433,9 @@ let pageTlbShootdownMask (targetCpuMask: int64) : int =
             irqRestore enabled
             if not enabled then kernelPanic "[PAGE] TLB shootdown requires interrupts"
             pageGuardLock state
+            kWr32 state 64<bytes> 0
+            kWr64 state 96<bytes> (if invpcidFeatureEnabled then 1L else 0L)
+            kWr64 state 104<bytes> (if pcidFeatureEnabled then 1L else 0L)
             let mutable acked = 0
             let mutable id = 0
             while id < 256 do
@@ -1823,3 +1867,746 @@ let pageDynUnmapSlot (va: KPtr) (totalBytes: int) : unit =
         pageKernelMapEpoch <- pageKernelMapEpoch + 1L
         pageWpRestore wp
         pageMappingUnlock state
+
+// ============================================================================
+// x86-64 CR4.PCIDE (12-bit PCID) + INVPCID Address-Space Tagging
+// ============================================================================
+// Raw non-moving shared pages (allocated on BSP before AP heap copies so every
+// CPU and every kernel process heap sees the exact same PCID tables):
+//
+// pcidState (1 page, 4096 bytes):
+//   +0   spinlock (IRQ-safe)     +8   pcidEnabled (0/1)     +16 invpcidEnabled (0/1)
+//   +24  globalGen (starts 1)    +32  nextPcid (1..4095)    +40 rolloverCount
+//   +48  allocCount              +56  freeCount             +64 flushSingleCount
+//   +72  flushVaCount            +80  flushAllCount         +88 slotsPtr (4096 * 16B)
+//   +96  hashPtr (8192 * 16B)    +104 hashUsedCount
+//   +256..+511   apicToCpu[256] (byte: cpuIdx + 1, 0 = unregistered)
+//   +1024..+3071 per-CPU slots[64] (32 bytes each):
+//                  +0 cpuGen, +8 activePcid (0 = kernel, 1..4095 = Ring-3), +16 cr4Pcide
+//
+// pcidSlots (16 pages = 65536 bytes): 4096 entries x 16 bytes:
+//   +0 rootPhys (0 = free), +8 gen (generation when assigned)
+//
+// pcidHash (32 pages = 131072 bytes): 8192 entries x 16 bytes:
+//   +0 key rootPhys (0 = empty, -1 = tombstone), +8 pcid (1..4095)
+
+let private pcidMaxCpus = 64
+let private pcidMin = 1
+let private pcidMax = 4095
+let private pcidHashCap = 8192
+let private pcidHashMask = pcidHashCap - 1
+let private pcidHashTombstone = -1L
+let private pcidNoFlushBit = 1L <<< 63
+let private pcidVaFlushThreshold = 32
+
+let mutable private pcidState = kptrNull
+
+let private pcidCpuSlot (st: KPtr) (cpu: int) : KPtr =
+    kAdd st ((1024 + cpu * 32) * 1<bytes>)
+
+let private pcidCurrentCpu (st: KPtr) : int =
+    let idx = kRd8 st ((256 + pageGuardApicId ()) * 1<bytes>) - 1
+    if idx >= 0 && idx < pcidMaxCpus then idx else 0
+
+let private pcidLock (st: KPtr) : bool =
+    let irqWas = irqSaveDisable ()
+    while kXchg64 st 0<bytes> 1L <> 0L do cpuRelax ()
+    irqWas
+
+let private pcidUnlock (st: KPtr) (irqWas: bool) : unit =
+    kXchg64 st 0<bytes> 0L |> ignore
+    irqRestore irqWas
+
+let private pcidHashIdx (rootPhys: int64) : int =
+    let h = ((rootPhys >>> 12) * 0x9E3779B97F4A7C15L) >>> 51
+    int (h &&& int64 pcidHashMask)
+
+let private pcidHashFindLocked (st: KPtr) (rootPhys: int64) : int =
+    let tbl = kRdPtr st 96<bytes>
+    let mutable idx = pcidHashIdx rootPhys
+    let mutable probed = 0
+    let mutable found = 0
+    while probed < pcidHashCap && found = 0 do
+        let e = kAdd tbl ((idx * 16) * 1<bytes>)
+        let k = kRd64 e 0<bytes>
+        if k = 0L then probed <- pcidHashCap
+        elif k = rootPhys then found <- int (kRd64 e 8<bytes>)
+        else
+            idx <- (idx + 1) &&& pcidHashMask
+            probed <- probed + 1
+    found
+
+let private pcidHashInsertLocked (st: KPtr) (rootPhys: int64) (pcid: int) : unit =
+    let tbl = kRdPtr st 96<bytes>
+    let mutable idx = pcidHashIdx rootPhys
+    let mutable firstTomb = -1
+    let mutable doneIns = false
+    let mutable probed = 0
+    while probed < pcidHashCap && not doneIns do
+        let e = kAdd tbl ((idx * 16) * 1<bytes>)
+        let k = kRd64 e 0<bytes>
+        if k = 0L then
+            let dstIdx = if firstTomb >= 0 then firstTomb else idx
+            let d = kAdd tbl ((dstIdx * 16) * 1<bytes>)
+            kWr64 d 0<bytes> rootPhys
+            kWr64 d 8<bytes> (int64 pcid)
+            if firstTomb < 0 then kWr64 st 104<bytes> (kRd64 st 104<bytes> + 1L)
+            doneIns <- true
+        elif k = rootPhys then
+            kWr64 e 8<bytes> (int64 pcid)
+            doneIns <- true
+        elif k = pcidHashTombstone && firstTomb < 0 then
+            firstTomb <- idx
+            idx <- (idx + 1) &&& pcidHashMask
+            probed <- probed + 1
+        else
+            idx <- (idx + 1) &&& pcidHashMask
+            probed <- probed + 1
+
+let private pcidHashRemoveLocked (st: KPtr) (rootPhys: int64) : int =
+    let tbl = kRdPtr st 96<bytes>
+    let mutable idx = pcidHashIdx rootPhys
+    let mutable probed = 0
+    let mutable removed = 0
+    while probed < pcidHashCap && removed = 0 do
+        let e = kAdd tbl ((idx * 16) * 1<bytes>)
+        let k = kRd64 e 0<bytes>
+        if k = 0L then probed <- pcidHashCap
+        elif k = rootPhys then
+            removed <- int (kRd64 e 8<bytes>)
+            kWr64 e 0<bytes> pcidHashTombstone
+            kWr64 e 8<bytes> 0L
+        else
+            idx <- (idx + 1) &&& pcidHashMask
+            probed <- probed + 1
+    removed
+
+let private pcidHashRebuildLocked (st: KPtr) (curGen: int64) : unit =
+    let slots = kRdPtr st 88<bytes>
+    let tbl = kRdPtr st 96<bytes>
+    kZero tbl (pcidHashCap * 16 * 1<bytes>)
+    kWr64 st 104<bytes> 0L
+    for p = pcidMin to pcidMax do
+        let s = kAdd slots ((p * 16) * 1<bytes>)
+        let r = kRd64 s 0<bytes>
+        let g = kRd64 s 8<bytes>
+        if r <> 0L && g = curGen then
+            pcidHashInsertLocked st r p
+
+let private pcidIsActiveOnAnyCpuLocked (st: KPtr) (pcid: int) : bool =
+    let p64 = int64 pcid
+    let mutable c = 0
+    let mutable hit = false
+    while c < pcidMaxCpus && not hit do
+        if kRd64 (pcidCpuSlot st c) 8<bytes> = p64 then hit <- true
+        c <- c + 1
+    hit
+
+/// Local single-context flush for `pcid` (`1..4095`) using INVPCID type 1 when
+/// supported, else CR3 reload without bit 63 (NOFLUSH=0) if `rootPhys <> 0`,
+/// else CR4.PGE toggle. Safe with interrupts disabled.
+let private pcidFlushLocalSingle (pcid: int) (rootPhys: int64) : unit =
+    if invpcidFeatureEnabled then
+        cpuInvpcid 1 pcid 0L
+    elif pcidFeatureEnabled then
+        let irqWas = irqSaveDisable ()
+        if rootPhys <> 0L then
+            let oldCr3 = Raw.readCr3 ()
+            Raw.writeCr3 ((rootPhys &&& 0x000FFFFFFFFFF000L) ||| int64 (pcid &&& 0xFFF))
+            Raw.writeCr3 (oldCr3 ||| pcidNoFlushBit)
+        else
+            let cr4 = Raw.readCr4 ()
+            Raw.writeCr4 (cr4 ^^^ (1L <<< 7))
+            Raw.writeCr4 cr4
+        irqRestore irqWas
+    else
+        Raw.writeCr3 (Raw.readCr3 ())
+
+/// Local VA-range flush for `pcid` (`1..4095`) and `pageCount` pages starting at `startVa`.
+let private pcidFlushLocalRange (pcid: int) (rootPhys: int64) (startVa: int64) (pageCount: int) : unit =
+    if invpcidFeatureEnabled then
+        if pageCount > 0 && pageCount <= pcidVaFlushThreshold then
+            let mutable va = startVa &&& ~~~4095L
+            let mutable n = pageCount
+            while n > 0 do
+                cpuInvpcid 0 pcid va
+                va <- va + 4096L
+                n <- n - 1
+        else
+            cpuInvpcid 1 pcid 0L
+    else
+        pcidFlushLocalSingle pcid rootPhys
+
+/// Local all-PCID flush (used after S3 resume or when a CPU's generation lags).
+let pcidFlushLocalAll () : unit =
+    pageGuardFlushLocal ()
+    let st = pcidState
+    if st <> kptrNull then
+        let cpu = pcidCurrentCpu st
+        kWr64 (pcidCpuSlot st cpu) 0<bytes> (kRd64 st 24<bytes>)
+
+// Issue a PCID-aware SMP TLB shootdown across local + all online remote CPUs.
+// mode: 0 = all+global, 1 = INVPCID single, 2 = INVPCID VA range, 3 = CR3 NOFLUSH=0 single.
+let private pcidShootdown (mode: int) (pcid: int) (vaOrRoot: int64) (pageCount: int) : unit =
+    let gs = pageGuardState
+    if gs = kptrNull || kRd32 gs 24<bytes> <= 1 then
+        match mode with
+        | 0 -> pageGuardFlushLocal ()
+        | 1 -> pcidFlushLocalSingle pcid 0L
+        | 2 -> pcidFlushLocalRange pcid 0L vaOrRoot pageCount
+        | 3 -> pcidFlushLocalSingle pcid vaOrRoot
+        | _ -> pageGuardFlushLocal ()
+    else
+        let enabled = irqSaveDisable ()
+        irqRestore enabled
+        if not enabled then
+            // Defensive: if called with IF=0 (only uniprocessor/early paths), flush local.
+            match mode with
+            | 0 -> pageGuardFlushLocal ()
+            | 1 -> pcidFlushLocalSingle pcid 0L
+            | 2 -> pcidFlushLocalRange pcid 0L vaOrRoot pageCount
+            | 3 -> pcidFlushLocalSingle pcid vaOrRoot
+            | _ -> pageGuardFlushLocal ()
+        else
+            pageGuardLock gs
+            kWr32 gs 64<bytes> mode
+            kWr64 gs 72<bytes> (int64 (pcid &&& 0xFFF))
+            kWr64 gs 80<bytes> vaOrRoot
+            kWr64 gs 88<bytes> (int64 pageCount)
+            kWr64 gs 96<bytes> (if invpcidFeatureEnabled then 1L else 0L)
+            kWr64 gs 104<bytes> (if pcidFeatureEnabled then 1L else 0L)
+            match mode with
+            | 0 -> pageGuardFlushLocal ()
+            | 1 -> pcidFlushLocalSingle pcid 0L
+            | 2 -> pcidFlushLocalRange pcid 0L vaOrRoot pageCount
+            | 3 -> pcidFlushLocalSingle pcid vaOrRoot
+            | _ -> pageGuardFlushLocal ()
+            pageGuardSendRemoteIpis gs
+            pageGuardUnlock gs
+
+// Detect PCID/INVPCID on the calling CPU via CPUID.
+let private pcidProbeCurrentCpu () : struct (bool * bool) =
+    let probe = cpuIdOpen ()
+    let leaf0 = cpuIdQuery probe 0u 0u
+    let leaf1 = cpuIdQuery probe 1u 0u
+    let hasPcid = (leaf1.Ecx &&& (1u <<< 17)) <> 0u
+    let hasInvpcid =
+        if leaf0.Eax >= 7u then
+            let leaf7 = cpuIdQuery probe 7u 0u
+            (leaf7.Ebx &&& (1u <<< 10)) <> 0u
+        else false
+    cpuIdClose probe
+    struct (hasPcid, hasInvpcid)
+
+/// Enable CR4.PCIDE on the calling CPU when PCID is active for this boot.
+/// Clears CR3[11:0] to 0 before setting CR4.PCIDE (Intel SDM Vol 3A §4.10.1),
+/// and registers `(apicId -> cpu)` in `pcidState`.
+let pcidEnableOnCurrentCpu (cpu: int) : unit =
+    let st = pcidState
+    if st <> kptrNull && cpu >= 0 && cpu < pcidMaxCpus then
+        let apicId = pageGuardApicId ()
+        kWr8 st ((256 + apicId) * 1<bytes>) (cpu + 1)
+        let slot = pcidCpuSlot st cpu
+        if pcidFeatureEnabled then
+            let struct (hasPcid, _) = pcidProbeCurrentCpu ()
+            if not hasPcid then kernelPanic "[PCID] AP lacks PCID feature enabled on BSP"
+            let irqWas = irqSaveDisable ()
+            let cr3 = Raw.readCr3 ()
+            if cr3 &&& 0xFFFL <> 0L then
+                Raw.writeCr3 (cr3 &&& 0x000FFFFFFFFFF000L)
+            let cr4 = Raw.readCr4 ()
+            if cr4 &&& (1L <<< 17) = 0L then
+                Raw.writeCr4 (cr4 ||| (1L <<< 17))
+            irqRestore irqWas
+            kWr64 slot 16<bytes> 1L
+        else
+            kWr64 slot 16<bytes> 0L
+        kWr64 slot 0<bytes> (kRd64 st 24<bytes>)
+        kWr64 slot 8<bytes> 0L
+
+/// Initialize PCID/INVPCID runtime detection and allocator on the BSP.
+/// Must be called after `stubsInit` + LAPIC init, before `usermodeInit`,
+/// `pageGuardShootdownInit`, and AP bring-up.
+let pcidInit () : unit =
+    if pcidState = kptrNull then
+        let struct (hasPcid, hasInvpcid) = pcidProbeCurrentCpu ()
+        let st = pageAllocK ()
+        let slots = pageAllocContiguousK 16
+        let hash = pageAllocContiguousK 32
+        if st = kptrNull || slots = kptrNull || hash = kptrNull then
+            kernelPanic "[PCID] allocator memory allocation failed"
+        kZero st pageBytes
+        kZero slots (16 * pageBytes)
+        kZero hash (32 * pageBytes)
+        pcidFeatureEnabled <- hasPcid
+        invpcidFeatureEnabled <- hasPcid && hasInvpcid
+        kWr64 st 8<bytes> (if pcidFeatureEnabled then 1L else 0L)
+        kWr64 st 16<bytes> (if invpcidFeatureEnabled then 1L else 0L)
+        kWr64 st 24<bytes> 1L    // globalGen = 1
+        kWr64 st 32<bytes> 1L    // nextPcid = 1 (0 reserved for kernel/idle)
+        kWrPtr st 88<bytes> slots
+        kWrPtr st 96<bytes> hash
+        pcidState <- st
+        pcidEnableOnCurrentCpu 0
+
+/// Look up the currently assigned 12-bit PCID (1..4095) for `rootPhys`, or 0 if none.
+let pcidLookup (rootPhys: PAddr) : int =
+    let st = pcidState
+    let root = int64 rootPhys &&& 0x000FFFFFFFFFF000L
+    if st = kptrNull || not pcidFeatureEnabled || root = 0L then 0
+    else
+        let irqWas = pcidLock st
+        let p = pcidHashFindLocked st root
+        let res =
+            if p >= pcidMin && p <= pcidMax then
+                let s = kAdd (kRdPtr st 88<bytes>) ((p * 16) * 1<bytes>)
+                if kRd64 s 0<bytes> = root && kRd64 s 8<bytes> = kRd64 st 24<bytes> then p else 0
+            else 0
+        pcidUnlock st irqWas
+        res
+
+/// Allocate or retrieve the 12-bit PCID (1..4095) for `rootPhys` in the current
+/// generation. On 12-bit rollover (>4095 spaces), increments `globalGen`, retains
+/// any in-flight CPU active PCIDs in the new generation so running CPUs never alias,
+/// and issues a synchronous all-CPU PCID flush before reusing any PCID!
+let pcidAllocOrGet (rootPhys: PAddr) (allowIpiRollover: bool) : int =
+    let st = pcidState
+    let root = int64 rootPhys &&& 0x000FFFFFFFFFF000L
+    if st = kptrNull || not pcidFeatureEnabled || root = 0L then 0
+    else
+        let irqWas = pcidLock st
+        let mutable curGen = kRd64 st 24<bytes>
+        let slots = kRdPtr st 88<bytes>
+        let existing = pcidHashFindLocked st root
+        let mutable result = 0
+        if existing >= pcidMin && existing <= pcidMax then
+            let s = kAdd slots ((existing * 16) * 1<bytes>)
+            if kRd64 s 0<bytes> = root && kRd64 s 8<bytes> = curGen then
+                result <- existing
+        let mutable needGlobalFlush = false
+        if result = 0 then
+            let mutable cand = int (kRd64 st 32<bytes>)
+            // Advance past any PCID currently pinned in-flight on an active CPU.
+            while cand <= pcidMax && kRd64 (kAdd slots ((cand * 16) * 1<bytes>)) 8<bytes> = curGen &&
+                  kRd64 (kAdd slots ((cand * 16) * 1<bytes>)) 0<bytes> <> 0L do
+                cand <- cand + 1
+            if cand > pcidMax then
+                if not allowIpiRollover then
+                    // Rare IF=0 race: caller falls back to NOFLUSH=0 without deadlocking.
+                    result <- 0
+                else
+                    // Generation rollover: advance globalGen, preserve only in-flight active
+                    // CPU PCIDs in the new generation, clear all others, rebuild hash cleanly.
+                    curGen <- curGen + 1L
+                    kWr64 st 24<bytes> curGen
+                    kWr64 st 40<bytes> (kRd64 st 40<bytes> + 1L)
+                    for p = pcidMin to pcidMax do
+                        let s = kAdd slots ((p * 16) * 1<bytes>)
+                        if kRd64 s 0<bytes> <> 0L && pcidIsActiveOnAnyCpuLocked st p then
+                            kWr64 s 8<bytes> curGen
+                        else
+                            kWr64 s 0<bytes> 0L
+                            kWr64 s 8<bytes> 0L
+                    pcidHashRebuildLocked st curGen
+                    cand <- pcidMin
+                    while cand <= pcidMax && kRd64 (kAdd slots ((cand * 16) * 1<bytes>)) 0<bytes> <> 0L do
+                        cand <- cand + 1
+                    needGlobalFlush <- true
+            if result = 0 && cand >= pcidMin && cand <= pcidMax then
+                if kRd64 st 104<bytes> >= 6144L then
+                    pcidHashRebuildLocked st curGen
+                let s = kAdd slots ((cand * 16) * 1<bytes>)
+                kWr64 s 0<bytes> root
+                kWr64 s 8<bytes> curGen
+                pcidHashInsertLocked st root cand
+                kWr64 st 32<bytes> (int64 (cand + 1))
+                kWr64 st 48<bytes> (kRd64 st 48<bytes> + 1L)
+                result <- cand
+        pcidUnlock st irqWas
+        if needGlobalFlush then
+            // Flush ALL PCIDs across ALL CPUs before returning the reused PCID!
+            kWr64 st 80<bytes> (kRd64 st 80<bytes> + 1L)
+            pcidShootdown 0 0 0L 0
+            // Synchronize every CPU's observed generation after synchronous shootdown.
+            for c = 0 to pcidMaxCpus - 1 do
+                kWr64 (pcidCpuSlot st c) 0<bytes> curGen
+        result
+
+/// Release a space's PCID and flush it from all CPUs BEFORE freeing its PML4 root.
+let pcidFreeSpace (rootPhys: PAddr) : unit =
+    let st = pcidState
+    let root = int64 rootPhys &&& 0x000FFFFFFFFFF000L
+    if st <> kptrNull && pcidFeatureEnabled && root <> 0L then
+        let irqWas = pcidLock st
+        let pcid = pcidHashRemoveLocked st root
+        if pcid >= pcidMin && pcid <= pcidMax then
+            let s = kAdd (kRdPtr st 88<bytes>) ((pcid * 16) * 1<bytes>)
+            if kRd64 s 0<bytes> = root then
+                kWr64 s 0<bytes> 0L
+                kWr64 s 8<bytes> 0L
+                kWr64 st 56<bytes> (kRd64 st 56<bytes> + 1L)
+        pcidUnlock st irqWas
+        if pcid >= pcidMin && pcid <= pcidMax then
+            kWr64 st 64<bytes> (kRd64 st 64<bytes> + 1L)
+            if invpcidFeatureEnabled then
+                pcidShootdown 1 pcid 0L 0
+            else
+                // Root is about to be freed: use mode 0 (CR4.PGE toggle) so no CPU
+                // loads a dying PML4 into CR3.
+                pcidShootdown 0 0 0L 0
+
+/// Invalidate a range of user VAs in `root`'s PCID across all CPUs (used on
+/// munmap / mprotect / PTE tear-down). Uses INVPCID type 0 (<=32 pages) or
+/// type 1 (>32 pages) when INVPCID is supported, else safe CR3 reload with
+/// NOFLUSH=0 + SMP shootdown IPI preserving other PCIDs.
+let pcidFlushSpaceRange (root: KPtr) (startVa: int64) (pageCount: int) : unit =
+    if root <> kptrNull && pageCount > 0 then
+        let rootPhys = paddrOfKva root
+        if not pcidFeatureEnabled then
+            // Without PCID, remote CPUs still need a TLB shootdown if SMP > 1.
+            let gs = pageGuardState
+            if gs <> kptrNull && kRd32 gs 24<bytes> > 1 then
+                pcidShootdown 0 0 0L 0
+            else
+                Raw.writeCr3 (Raw.readCr3 ())
+        else
+            let pcid = pcidLookup rootPhys
+            if pcid >= pcidMin && pcid <= pcidMax then
+                let st = pcidState
+                if invpcidFeatureEnabled then
+                    if pageCount <= pcidVaFlushThreshold then
+                        kWr64 st 72<bytes> (kRd64 st 72<bytes> + int64 pageCount)
+                        pcidShootdown 2 pcid (startVa &&& ~~~4095L) pageCount
+                    else
+                        kWr64 st 64<bytes> (kRd64 st 64<bytes> + 1L)
+                        pcidShootdown 1 pcid 0L 0
+                else
+                    kWr64 st 64<bytes> (kRd64 st 64<bytes> + 1L)
+                    pcidShootdown 3 pcid (int64 rootPhys &&& 0x000FFFFFFFFFF000L) 0
+
+/// Invalidate a single user VA in `root`'s PCID across all CPUs.
+let pcidFlushSpaceVa (root: KPtr) (va: int64) : unit =
+    pcidFlushSpaceRange root va 1
+
+/// Invalidate the entire user PCID context for `root` across all CPUs.
+let pcidFlushSpace (root: KPtr) : unit =
+    pcidFlushSpaceRange root 0L (pcidVaFlushThreshold + 1)
+
+// State page supervisor offsets (unused range 1280..1343 = 0x500..0x53F):
+let private stateCr3NoFlushOff = 1280<bytes>   // 0x500 in gate.Ring3State: 1<<63 when PCIDE=1
+let private stateFpuTidOff     = 1288<bytes>   // 0x508 in targetState: nonzero thread FPU ID
+let private stateFpuDirtyOff   = 1296<bytes>   // 0x510 in targetState: -1 or owning CPU index
+let private stateFpuSavedOff   = 1304<bytes>   // 0x518 in targetState: 1 = FXSAVE valid
+let private stateFpuLazyOff    = 1320<bytes>   // 0x528 in gate.Ring3State: 1 = lazy FPU active
+
+/// Prepare `gateState` CR3 (+160) and kernel NOFLUSH mask (+1280) with IF=0
+/// right before `ring3Dispatch`. Sets `activePcid` for the calling CPU.
+let private pcidPrepareGateCr3 (gateState: KPtr) : unit =
+    let st = pcidState
+    let rawRoot = kRd64 gateState 160<bytes> &&& 0x000FFFFFFFFFF000L
+    if st = kptrNull || not pcidFeatureEnabled || rawRoot = 0L then
+        kWr64 gateState 160<bytes> rawRoot
+        kWr64 gateState stateCr3NoFlushOff 0L
+    else
+        let cpu = pcidCurrentCpu st
+        let slot = pcidCpuSlot st cpu
+        let pcid = pcidAllocOrGet (paddrOf rawRoot) false
+        if pcid >= pcidMin && pcid <= pcidMax then
+            let curGen = kRd64 st 24<bytes>
+            if kRd64 slot 0<bytes> <> curGen then
+                pageGuardFlushLocal ()
+                kWr64 slot 0<bytes> curGen
+            kWr64 slot 8<bytes> (int64 pcid)
+            // Bit 63 (NOFLUSH=1) eliminates the TLB flush on BOTH user entry and kernel exit!
+            kWr64 gateState 160<bytes> (rawRoot ||| int64 pcid ||| pcidNoFlushBit)
+            kWr64 gateState stateCr3NoFlushOff pcidNoFlushBit
+        else
+            // Fallback if IF=0 rollover race prevented allocation: flush on load (NOFLUSH=0).
+            kWr64 slot 8<bytes> 0L
+            kWr64 gateState 160<bytes> rawRoot
+            kWr64 gateState stateCr3NoFlushOff pcidNoFlushBit
+
+let private pcidExitLocal () : unit =
+    let st = pcidState
+    if st <> kptrNull && pcidFeatureEnabled then
+        let cpu = pcidCurrentCpu st
+        kWr64 (pcidCpuSlot st cpu) 8<bytes> 0L
+
+// ============================================================================
+// Lazy FPU/SSE Save-Restore (CR0.TS + #NM Vector 7 + SMP Ownership)
+// ============================================================================
+// Raw non-moving shared pages (3 contiguous pages = 12 KiB):
+//   +0   ipiLock (8B)           +8   ipiAck (8B)             +16 ipiVector (4B)
+//   +24  reqTargetTid (8B)      +32  fpuLazyEnabled (8B)     +40 nextFpuTid (8B)
+//   +48  hostSaveBase (8B)      +56  tidAllocLock (8B)
+//   +256..+511  apicToCpu[256]  (byte: cpuIdx + 1, 0 = unregistered)
+//   +4096..+12287 per-CPU slots[64] (128 bytes each):
+//     +0  ownerThreadId    +8  ownerSaveBuf     +16 ownerStatePtr
+//     +24 activeThreadId   +32 activeSaveBuf    +40 activeStatePtr
+//     +48 hostSaveBuf      +56 hostDirty        +64 nmRing3Count
+//     +72 nmRing0Count     +80 ipiFlushCount    +88 cpuIndexVal
+//     +96 apicId           +104 online
+
+let mutable private fpuState = kptrNull
+
+let private fpuCpuSlot (st: KPtr) (cpu: int) : KPtr =
+    kAdd st ((4096 + cpu * 128) * 1<bytes>)
+
+let private fpuCurrentCpu (st: KPtr) : int =
+    let idx = kRd8 st ((256 + pageGuardApicId ()) * 1<bytes>) - 1
+    if idx >= 0 && idx < pcidMaxCpus then idx else 0
+
+let private fpuInitHostFx (buf: KPtr) : unit =
+    kZero buf 512<bytes>
+    kWr16 buf 0<bytes> 0x037F
+    kWr32 buf 24<bytes> 0x1F80
+
+let private fpuEnsureThreadId (targetState: KPtr) : int64 =
+    let st = fpuState
+    if st = kptrNull || targetState = kptrNull then 0L
+    else
+        let existing = kRd64 targetState stateFpuTidOff
+        if existing <> 0L then existing
+        else
+            let irqWas = irqSaveDisable ()
+            while kXchg64 st 56<bytes> 1L <> 0L do cpuRelax ()
+            let mutable tid = kRd64 targetState stateFpuTidOff
+            if tid = 0L then
+                tid <- kRd64 st 40<bytes> + 1L
+                kWr64 st 40<bytes> tid
+                kWr64 targetState stateFpuDirtyOff -1L
+                kWr64 targetState stateFpuSavedOff 1L
+                kWr64 targetState stateFpuTidOff tid
+            kXchg64 st 56<bytes> 0L |> ignore
+            irqRestore irqWas
+            tid
+
+// Send synchronous SMP FPU-Flush IPI to logical CPU `targetCpu` for `targetTid` (0 = any).
+// Must be called with interrupts enabled so mutually-waiting CPUs never deadlock.
+let private fpuSendRemoteFlushIpi (st: KPtr) (targetCpu: int) (targetTid: int64) : unit =
+    if targetCpu >= 0 && targetCpu < pcidMaxCpus then
+        let slot = fpuCpuSlot st targetCpu
+        if kRd64 slot 104<bytes> <> 0L then
+            let targetApic = int (kRd64 slot 96<bytes>)
+            let selfApic = pageGuardApicId ()
+            if targetApic <> selfApic then
+                let enabled = irqSaveDisable ()
+                irqRestore enabled
+                if not enabled then kernelPanic "[FPU] remote FPU flush IPI requires interrupts"
+                while kXchg64 st 0<bytes> 1L <> 0L do cpuRelax ()
+                kWr64 st 24<bytes> targetTid
+                let ackTarget = kRd64 st 8<bytes> + 1L
+                let irqWas = irqSaveDisable ()
+                pageGuardIcrWait ()
+                regWr32 lapicMmio 0x310<regoff> (targetApic <<< 24)
+                regWr32 lapicMmio 0x300<regoff> (kRd32 st 16<bytes>)
+                irqRestore irqWas
+                let mutable spins = 0
+                while kRd64 st 8<bytes> < ackTarget && spins < 50000000 do
+                    cpuRelax ()
+                    spins <- spins + 1
+                kXchg64 st 0<bytes> 0L |> ignore
+                if spins = 50000000 then kernelPanic "[FPU] remote FPU flush IPI timeout"
+
+/// Register the calling CPU's xAPIC ID and host FXSAVE buffer in `fpuState`.
+let fpuRegisterCpu (cpu: int) : unit =
+    let st = fpuState
+    if st <> kptrNull && cpu >= 0 && cpu < pcidMaxCpus then
+        let apicId = pageGuardApicId ()
+        let slot = fpuCpuSlot st cpu
+        let hostBuf = kRdPtr slot 48<bytes>
+        let irqWas = irqSaveDisable ()
+        cpuClts ()
+        fpuInitHostFx hostBuf
+        cpuFxsave hostBuf
+        kWr64 slot 0<bytes> 0L
+        kWr64 slot 8<bytes> 0L
+        kWr64 slot 16<bytes> 0L
+        kWr64 slot 24<bytes> 0L
+        kWr64 slot 32<bytes> 0L
+        kWr64 slot 40<bytes> 0L
+        kWr64 slot 56<bytes> 0L
+        kWr64 slot 88<bytes> (int64 cpu)
+        kWr64 slot 96<bytes> (int64 apicId)
+        kWr64 slot 104<bytes> 1L
+        kWr8 st ((256 + apicId) * 1<bytes>) (cpu + 1)
+        irqRestore irqWas
+
+/// Initialize lazy FPU/SSE ownership (`CR0.TS` + `#NM` vector 7 + SMP flush IPI) on BSP.
+/// Must be called after `stubsInit` + LAPIC setup and BEFORE `usermodeInit` / AP bring-up.
+let fpuLazyInit (flushIpiVector: int<vector>) : unit =
+    if fpuState = kptrNull then
+        let st = pageAllocContiguousK 3
+        let hostBufs = pageAllocContiguousK 8
+        if st = kptrNull || hostBufs = kptrNull then
+            kernelPanic "[FPU] lazy FPU state allocation failed"
+        kZero st (3 * pageBytes)
+        kZero hostBufs (8 * pageBytes)
+        kWr32 st 16<bytes> (int flushIpiVector)
+        kWr64 st 32<bytes> 1L
+        kWr64 st 40<bytes> 0L
+        kWrPtr st 48<bytes> hostBufs
+        for c = 0 to pcidMaxCpus - 1 do
+            let slot = fpuCpuSlot st c
+            let hostBuf = kAdd hostBufs ((c * 512) * 1<bytes>)
+            fpuInitHostFx hostBuf
+            kWrPtr slot 48<bytes> hostBuf
+            kWr64 slot 88<bytes> (int64 c)
+        fpuState <- st
+        fpuRegisterCpu 0
+        isrNmStub st
+        isrFpuFlushIpiStub flushIpiVector st
+
+/// Flush any live user FPU owned by the calling CPU to its save buffer and
+/// restore kernel FPU with CR0.TS=0 (required before S3 suspend / CPU park).
+let fpuFlushCurrentCpu () : unit =
+    let st = fpuState
+    if st <> kptrNull then
+        let irqWas = irqSaveDisable ()
+        let cpu = fpuCurrentCpu st
+        let slot = fpuCpuSlot st cpu
+        cpuClts ()
+        let ownerTid = kRd64 slot 0<bytes>
+        if ownerTid <> 0L then
+            let saveBuf = kRdPtr slot 8<bytes>
+            let statePtr = kRdPtr slot 16<bytes>
+            if saveBuf <> kptrNull then cpuFxsave saveBuf
+            if statePtr <> kptrNull then
+                kWr64 statePtr stateFpuDirtyOff -1L
+                kWr64 statePtr stateFpuSavedOff 1L
+            kWr64 slot 0<bytes> 0L
+            kWr64 slot 8<bytes> 0L
+            kWr64 slot 16<bytes> 0L
+            let hostBuf = kRdPtr slot 48<bytes>
+            if hostBuf <> kptrNull then cpuFxrstor hostBuf
+        irqRestore irqWas
+
+/// Ensure `targetState`'s FPU is NOT live on any remote CPU before entering Ring 3
+/// on the current CPU. Must be called with interrupts enabled (before `irqSaveDisable`).
+let fpuMigrateIfNeeded (targetState: KPtr) : unit =
+    let st = fpuState
+    if st <> kptrNull && targetState <> kptrNull then
+        let tid = fpuEnsureThreadId targetState
+        let dirtyCpu = int (kRd64 targetState stateFpuDirtyOff)
+        if dirtyCpu >= 0 && dirtyCpu < pcidMaxCpus then
+            let selfCpu = fpuCurrentCpu st
+            if dirtyCpu <> selfCpu then
+                fpuSendRemoteFlushIpi st dirtyCpu tid
+
+/// Flush `targetState`'s live FPU state (whether on the local CPU or a remote CPU)
+/// into `targetState + 176..687` so callers reading FXSAVE memory see up-to-date state.
+let fpuSyncToMemory (targetState: KPtr) : unit =
+    let st = fpuState
+    if st <> kptrNull && targetState <> kptrNull then
+        let tid = kRd64 targetState stateFpuTidOff
+        if tid <> 0L then
+            let dirtyCpu = int (kRd64 targetState stateFpuDirtyOff)
+            if dirtyCpu >= 0 && dirtyCpu < pcidMaxCpus then
+                let selfCpu = fpuCurrentCpu st
+                if dirtyCpu = selfCpu then
+                    let irqWas = irqSaveDisable ()
+                    let slot = fpuCpuSlot st selfCpu
+                    if kRd64 slot 0<bytes> = tid then
+                        cpuClts ()
+                        let saveBuf = kRdPtr slot 8<bytes>
+                        if saveBuf <> kptrNull then cpuFxsave saveBuf
+                        kWr64 targetState stateFpuDirtyOff -1L
+                        kWr64 targetState stateFpuSavedOff 1L
+                        kWr64 slot 0<bytes> 0L
+                        kWr64 slot 8<bytes> 0L
+                        kWr64 slot 16<bytes> 0L
+                        let hostBuf = kRdPtr slot 48<bytes>
+                        if hostBuf <> kptrNull then cpuFxrstor hostBuf
+                    irqRestore irqWas
+                else
+                    fpuSendRemoteFlushIpi st dirtyCpu tid
+
+/// Drop any CPU's FPU ownership of `targetState` WITHOUT overwriting `targetState + 176..687`
+/// (called after kernel overwrites `targetState + 176..687` via `umInitState`/`appLoad`/signal).
+let fpuDropOwner (targetState: KPtr) : unit =
+    let st = fpuState
+    if st <> kptrNull && targetState <> kptrNull then
+        let tid = kRd64 targetState stateFpuTidOff
+        if tid <> 0L then
+            let dirtyCpu = int (kRd64 targetState stateFpuDirtyOff)
+            if dirtyCpu >= 0 && dirtyCpu < pcidMaxCpus then
+                let selfCpu = fpuCurrentCpu st
+                if dirtyCpu = selfCpu then
+                    let irqWas = irqSaveDisable ()
+                    let slot = fpuCpuSlot st selfCpu
+                    if kRd64 slot 0<bytes> = tid then
+                        cpuClts ()
+                        kWr64 slot 0<bytes> 0L
+                        kWr64 slot 8<bytes> 0L
+                        kWr64 slot 16<bytes> 0L
+                        let hostBuf = kRdPtr slot 48<bytes>
+                        if hostBuf <> kptrNull then cpuFxrstor hostBuf
+                    kWr64 targetState stateFpuDirtyOff -1L
+                    irqRestore irqWas
+                else
+                    // Remote CPU: flush first so remote CPU clears ownerThreadId safely,
+                    // then reset dirtyCpu=-1 (caller writes new FXSAVE after this call).
+                    fpuSendRemoteFlushIpi st dirtyCpu tid
+                    kWr64 targetState stateFpuDirtyOff -1L
+
+/// Release all FPU ownership references to `targetState` BEFORE freeing the state page
+/// (guarantees zero stale `ownerSaveBuf`/`ownerStatePtr` UAF on any CPU!).
+let fpuReleaseThread (targetState: KPtr) : unit =
+    if targetState <> kptrNull then
+        fpuDropOwner targetState
+        kWr64 targetState stateFpuTidOff 0L
+        kWr64 targetState stateFpuDirtyOff -1L
+        kWr64 targetState stateFpuSavedOff 0L
+
+// ---- Unified Ring-3 Dispatch Glue (PCID + Lazy FPU) ------------------------
+
+/// Called with interrupts ENABLED before `irqSaveDisable ()` around `ring3Dispatch`:
+/// 1) Pre-allocates the 12-bit PCID for `targetState`'s PML4 (allows SMP rollover IPI).
+/// 2) Migrates `targetState`'s FPU from any remote CPU via SMP FPU-flush IPI.
+let ring3BeforeDispatch (targetState: KPtr) : unit =
+    if targetState <> kptrNull then
+        if pcidFeatureEnabled then
+            let rootPhys = paddrOf (kRd64 targetState 160<bytes> &&& 0x000FFFFFFFFFF000L)
+            if int64 rootPhys <> 0L then pcidAllocOrGet rootPhys true |> ignore
+        fpuMigrateIfNeeded targetState
+
+/// Called with interrupts DISABLED immediately before `ring3Dispatch gate`:
+/// Copies ONLY the 176-byte GPR/IRET/CR3 frame (skipping the 512-byte FXSAVE copy),
+/// attaches PCID + NOFLUSH bit 63 to CR3, and configures CR0.TS lazily.
+let ring3EnterPrepared (gate: Ring3Gate) (targetState: KPtr) : unit =
+    kCopy gate.Ring3State targetState 176<bytes>
+    pcidPrepareGateCr3 gate.Ring3State
+    let st = fpuState
+    if st <> kptrNull && targetState <> kptrNull then
+        let tid = fpuEnsureThreadId targetState
+        let cpu = fpuCurrentCpu st
+        let slot = fpuCpuSlot st cpu
+        kWr64 slot 24<bytes> tid
+        kWrPtr slot 32<bytes> (kAdd targetState 176<bytes>)
+        kWrPtr slot 40<bytes> targetState
+        kWr64 gate.Ring3State stateFpuLazyOff 1L
+        if kRd64 slot 0<bytes> = tid then
+            // Same user thread STILL owns hardware FPU on this CPU: CLTS -> zero #NM, zero FXRSTOR!
+            cpuClts ()
+        else
+            // Different owner (kernel or another user thread): set CR0.TS=1 -> lazy #NM only on FPU use!
+            cpuSetCr0Ts ()
+    else
+        kWr64 gate.Ring3State stateFpuLazyOff 0L
+
+/// Called with interrupts DISABLED immediately after `ring3Dispatch gate`:
+/// Clears active Ring-3 PCID/FPU tracking, restores CR0.TS=0 if kernel still owns FPU,
+/// and copies ONLY the 160-byte GPR/IRET frame back (preserving clean physical CR3 at +160).
+let ring3AfterDispatch (gate: Ring3Gate) (targetState: KPtr) : unit =
+    let st = fpuState
+    if st <> kptrNull then
+        let cpu = fpuCurrentCpu st
+        let slot = fpuCpuSlot st cpu
+        kWr64 slot 24<bytes> 0L
+        kWr64 slot 32<bytes> 0L
+        kWr64 slot 40<bytes> 0L
+        if kRd64 slot 0<bytes> = 0L then
+            // Kernel still owns hardware FPU (user never touched FPU): clear TS so kernel never #NMs.
+            cpuClts ()
+    pcidExitLocal ()
+    kCopy targetState gate.Ring3State 160<bytes>

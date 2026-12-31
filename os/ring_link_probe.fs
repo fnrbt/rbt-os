@@ -300,12 +300,13 @@ let private closeLink peer =
 // One bounded turn. Interrupts stay off from arming the one-shot until IRET,
 // and until the shared gate state has been copied out again.
 let private runSlice (gate: Ring3Gate) peer =
+    ring3BeforeDispatch peer.State
     let enabled = irqSaveDisable ()
-    kCopy gate.Ring3State peer.State 688<bytes>
+    ring3EnterPrepared gate peer.State
     procTimerArm (usToCycles 500L<us>)
     let reason = ring3Dispatch gate
     procTimerStop ()
-    kCopy peer.State gate.Ring3State 688<bytes>
+    ring3AfterDispatch gate peer.State
     let vector = int (kRd64 gate.Ring3State 1232<bytes>)
     let faultVa = kRd64 gate.Ring3State 1248<bytes>
     let faultError = kRd64 gate.Ring3State 1256<bytes>
@@ -507,7 +508,9 @@ let run (gate: Ring3Gate) (createRoot: unit -> KPtr) (freeRoot: KPtr -> int -> u
     let retire peer =
         closeLink peer
         if peer.Root <> kptrNull then freeRoot peer.Root 4
-        if peer.State <> kptrNull then pageFreeK peer.State
+        if peer.State <> kptrNull then
+            fpuReleaseThread peer.State
+            pageFreeK peer.State
     let hostSnapshots () =
         match RingLink.create () with
         | None ->

@@ -211,12 +211,15 @@ let private visit (space: Space) first finish state prune =
                             if leaf &&& umLoan <> 0L then kernelPanic "NT sparse leaf changed"
                             if state = reserved then
                                 kWr64 leaves (entryAt i) 0L
+                                pcidFlushSpaceVa space.Tables (pageSparseBase + int64 ((page &&& ~~~511) + i) * 4096L)
                                 pageFreeK (tableOf leaf)
                             else kWr64 leaves (entryAt i) ((leaf &&& umPageAddressMask) ||| leafBits state)
                 if prune && not kept then
                     kWr64 directory at 0L
                     pageFreeK leaves
             page <- next
+    if table <> kptrNull && state <> reserved && finish > first then
+        pcidFlushSpaceRange space.Tables (pageSparseBase + int64 first * 4096L) (finish - first)
 
 // Allocate everything first, so a failure leaves no partial table behind.
 let private populate (space: Space) page state =
