@@ -33,16 +33,16 @@ type BtIsoPipe =
 // Powerbox pairing approval gate (deny-by-default; explicit user consent).
 [<Protocol>]
 type BtPowerboxPair =
-    | [<WireId(1)>] PairPrompt   of peerAddrLo: int * peerAddrHi: int * numericCode: int * requestedCaps: int
+    | [<WireId(1)>] PairPrompt   of peerBdLo: int * peerBdHi: int * numericCode: int * requestedCaps: int
     | [<WireId(2)>] PairDecision of approved: bool * grantedCaps: int
-    | [<WireId(3)>] PairRevoke   of peerAddrLo: int * peerAddrHi: int
+    | [<WireId(3)>] PairRevoke   of peerBdLo: int * peerBdHi: int
 
 // Encrypted LTK/IRK bond vault (keys NEVER leave bt-link / bt-bond-vault).
 [<Protocol>]
 type BtBondVault =
-    | [<WireId(1)>] StoreSealed  of peerAddrLo: int * peerAddrHi: int * capMask: int * sealedBlob: SharedBuffer
-    | [<WireId(2)>] LookupSealed of peerAddrLo: int * peerAddrHi: int
-    | [<WireId(3)>] DeleteSealed of peerAddrLo: int * peerAddrHi: int
+    | [<WireId(1)>] StoreSealed  of peerBdLo: int * peerBdHi: int * capMask: int * sealedBlob: SharedBuffer
+    | [<WireId(2)>] LookupSealed of peerBdLo: int * peerBdHi: int
+    | [<WireId(3)>] DeleteSealed of peerBdLo: int * peerBdHi: int
     | [<WireId(4)>] VaultFound   of capMask: int * sealedBlob: SharedBuffer
     | [<WireId(5)>] VaultMissing
     | [<WireId(6)>] VaultAck     of ok: bool

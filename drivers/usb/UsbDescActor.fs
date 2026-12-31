@@ -26,10 +26,10 @@ let private classifyInterface vid pid cls sub proto =
     elif cls = 0xFF && sub = 0x5D && proto = 0x01 then fnGamepad
     else fnUnknown
 
-let private epAddrToDci (addr: int) : int =
-    let num = addr &&& 0x0F
+let private epAddrToDci (epByte: int) : int =
+    let num = epByte &&& 0x0F
     if num = 0 then 1
-    elif (addr &&& 0x80) <> 0 then num * 2 + 1
+    elif (epByte &&& 0x80) <> 0 then num * 2 + 1
     else num * 2
 
 let create () : (int64 -> int64) =

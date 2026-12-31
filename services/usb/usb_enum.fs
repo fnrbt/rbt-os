@@ -37,7 +37,7 @@ type UsbWorkerKind =
     | UnknownWorker
 
 type UsbEpSpec = {
-    Address: int
+    EpByte: int
     Attributes: int
     MaxPacket: int
     Interval: int
@@ -141,7 +141,7 @@ let parseConfigWithActor (call: int64 -> int64 option) (vid: int) (pid: int) (de
                         let epCount = UsbDescWire.funcEpCount fw
                         let eps = Array.init epCount (fun ei ->
                             let ew = match call (UsbDescWire.packGetEp fi ei) with | Some w -> w | None -> 0L
-                            { Address = UsbDescWire.epAddr ew
+                            { EpByte = UsbDescWire.epAddr ew
                               Attributes = UsbDescWire.epAttr ew
                               MaxPacket = UsbDescWire.epMaxPacket ew
                               Interval = UsbDescWire.epInterval ew
