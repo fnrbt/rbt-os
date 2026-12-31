@@ -1,5 +1,6 @@
 module Uvc
 
+#if !HOST_TEST
 // The bus registration is a composition input. Each ATTACH creates a camera
 // worker; clients receive only the two directional ports for one VS interface.
 // The capture port consumes a 32-byte buffer (fourcc, width, height, interval
@@ -1046,3 +1047,705 @@ let bootCameraTest (notices: RecvEndpoint) count cutPort =
             let started = startClass notices tx client
             if not started then endpointRevoke ctl |> ignore
             started
+#endif
+
+// ============================================================================
+// Pure-F# USB UVC 1.5 Video Class Driver Core (Zero-Copy Rbt.Pipe Capture)
+// ============================================================================
+// Parses real USB Configuration / IAD (0x0B, class 0x0E) / VC (0x01) / VS (0x02)
+// descriptor trees, encodes/decodes UVC 1.0/1.1/1.5 (26/34/48-byte) VS_PROBE /
+// VS_COMMIT control payloads, and parses UVC payload headers (FID/EOF/PTS/SCR/ERR)
+// directly into shared zero-copy Rbt.Pipe ring slots with 0 intermediate copies.
+
+// ---- USB / UVC 1.5 descriptor constants ------------------------------------
+
+[<Literal>]
+let USB_DESC_CONFIG = 0x02
+[<Literal>]
+let USB_DESC_INTERFACE = 0x04
+[<Literal>]
+let USB_DESC_ENDPOINT = 0x05
+[<Literal>]
+let USB_DESC_IAD = 0x0B
+[<Literal>]
+let USB_DESC_CS_INTERFACE = 0x24
+[<Literal>]
+let USB_DESC_SS_EP_COMP = 0x30
+
+[<Literal>]
+let USB_CLASS_VIDEO = 0x0E
+[<Literal>]
+let UVC_SUBCLASS_VIDEOCONTROL = 0x01
+[<Literal>]
+let UVC_SUBCLASS_VIDEOSTREAMING = 0x02
+[<Literal>]
+let UVC_SUBCLASS_INTERFACE_COLLECTION = 0x03
+
+// Class-specific VC interface descriptor subtypes
+[<Literal>]
+let UVC_VC_HEADER = 0x01
+[<Literal>]
+let UVC_VC_INPUT_TERMINAL = 0x02
+[<Literal>]
+let UVC_VC_OUTPUT_TERMINAL = 0x03
+[<Literal>]
+let UVC_VC_SELECTOR_UNIT = 0x04
+[<Literal>]
+let UVC_VC_PROCESSING_UNIT = 0x05
+
+// Class-specific VS interface descriptor subtypes
+[<Literal>]
+let UVC_VS_INPUT_HEADER = 0x01
+[<Literal>]
+let UVC_VS_FORMAT_UNCOMPRESSED = 0x04
+[<Literal>]
+let UVC_VS_FRAME_UNCOMPRESSED = 0x05
+[<Literal>]
+let UVC_VS_FORMAT_MJPEG = 0x06
+[<Literal>]
+let UVC_VS_FRAME_MJPEG = 0x07
+
+// UVC terminal types
+[<Literal>]
+let UVC_TT_STREAMING = 0x0101
+[<Literal>]
+let UVC_ITT_CAMERA = 0x0201
+
+// UVC request & control selectors
+[<Literal>]
+let UVC_REQ_SET_CUR = 0x01
+[<Literal>]
+let UVC_REQ_GET_CUR = 0x81
+[<Literal>]
+let UVC_REQ_GET_MIN = 0x82
+[<Literal>]
+let UVC_REQ_GET_MAX = 0x83
+[<Literal>]
+let UVC_REQ_GET_DEF = 0x87
+
+[<Literal>]
+let UVC_VS_PROBE_CONTROL = 0x01
+[<Literal>]
+let UVC_VS_COMMIT_CONTROL = 0x02
+
+// UVC payload header bmHeaderInfo bits (UVC 1.5 §2.4.3.3)
+[<Literal>]
+let UVC_HDR_FID = 0x01
+[<Literal>]
+let UVC_HDR_EOF = 0x02
+[<Literal>]
+let UVC_HDR_PTS = 0x04
+[<Literal>]
+let UVC_HDR_SCR = 0x08
+[<Literal>]
+let UVC_HDR_RES = 0x10
+[<Literal>]
+let UVC_HDR_STI = 0x20
+[<Literal>]
+let UVC_HDR_ERR = 0x40
+[<Literal>]
+let UVC_HDR_EOH = 0x80
+
+// Canonical FourCC values
+[<Literal>]
+let UVC_FOURCC_YUY2 = 0x32595559
+[<Literal>]
+let UVC_FOURCC_NV12 = 0x3231564E
+[<Literal>]
+let UVC_FOURCC_MJPEG = 0x47504A4D
+
+// ---- Parsed UVC 1.5 descriptor model ---------------------------------------
+
+type UvcIadDesc =
+    { FirstInterface: int
+      InterfaceCount: int
+      FunctionClass: int
+      FunctionSubClass: int
+      FunctionProtocol: int }
+
+type UvcTerminalDesc =
+    { TerminalId: int
+      TerminalType: int
+      AssocTerminal: int
+      SourceId: int
+      IsInput: bool
+      HasPrivacyControl: bool }
+
+type UvcProcessingUnitDesc =
+    { UnitId: int
+      SourceId: int
+      MaxMultiplier: int
+      ControlsMask: int }
+
+type UvcFormatDesc =
+    { FormatIndex: int
+      Fourcc: int
+      BitsPerPixel: int
+      IsMjpeg: bool
+      NumFrames: int }
+
+type UvcFrameDesc =
+    { FormatIndex: int
+      FrameIndex: int
+      Fourcc: int
+      Width: int
+      Height: int
+      MaxFrameBytes: int
+      DefaultInterval100ns: int
+      Fps: int }
+
+type UvcAltEndpoint =
+    { AltSetting: int
+      EndpointNum: int
+      IsBulk: bool
+      MaxPacketBytes: int }
+
+type UvcDeviceDesc =
+    { Valid: bool
+      BcdUvc: int
+      ClockFrequency: int
+      VcInterface: int
+      VsInterface: int
+      EndpointNum: int
+      TerminalLink: int
+      Iad: UvcIadDesc option
+      Terminals: UvcTerminalDesc[]
+      ProcessingUnits: UvcProcessingUnitDesc[]
+      Formats: UvcFormatDesc[]
+      Frames: UvcFrameDesc[]
+      Alts: UvcAltEndpoint[] }
+
+let private appendArray (arr: 'T[]) (item: 'T) : 'T[] =
+    let n = arr.Length
+    let next = Array.zeroCreate<'T> (n + 1)
+    for i = 0 to n - 1 do next.[i] <- arr.[i]
+    next.[n] <- item
+    next
+
+let private guidFourcc (p: KPtr) (bpp: int) : int =
+    // Standard Microsoft/UVC Media Subtype GUID tail:
+    //   0000-0010-8000-00AA00389B71 => d1=fourcc, d2=0x00100000, d3+d4=0x719B3800AA000080L
+    let d1 = kRd32 p 5<bytes>
+    let d2 = kRd32 p 9<bytes>
+    let tail = kRd64 p 13<bytes>
+    if d2 <> 0x00100000 || tail <> 0x719B3800AA000080L then 0
+    elif d1 = UVC_FOURCC_YUY2 && bpp = 16 then UVC_FOURCC_YUY2
+    elif d1 = UVC_FOURCC_NV12 && bpp = 12 then UVC_FOURCC_NV12
+    else 0
+
+/// Parse a real USB Configuration descriptor buffer containing IAD (class 0x0E),
+/// Video Control (VC 0x01: header, input/output terminals, processing unit),
+/// Video Streaming (VS 0x02: input header, uncompressed YUY2/NV12 & MJPEG
+/// format/frame descriptors, and isoch/bulk endpoints).
+let parseConfigDescriptors (buf: KPtr) (totalLen: int) : UvcDeviceDesc =
+    let mutable iad : UvcIadDesc option = None
+    let mutable bcdUvc = 0
+    let mutable clockFreq = 0
+    let mutable vcIf = -1
+    let mutable vsIf = -1
+    let mutable vsEp = 0
+    let mutable vsTermLink = 0
+    let mutable terminals : UvcTerminalDesc[] = [||]
+    let mutable pus : UvcProcessingUnitDesc[] = [||]
+    let mutable formats : UvcFormatDesc[] = [||]
+    let mutable frames : UvcFrameDesc[] = [||]
+    let mutable alts : UvcAltEndpoint[] = [||]
+
+    let mutable curIf = -1
+    let mutable curAlt = 0
+    let mutable curClass = 0
+    let mutable curSubClass = 0
+    let mutable curFmtIdx = 0
+    let mutable curFourcc = 0
+    let mutable lastAltIdx = -1
+
+    let mutable pos = 0
+    while not (kIsNull buf) && pos + 2 <= totalLen do
+        let p = kAdd buf (pos * 1<bytes>)
+        let dLen = kRd8 p 0<bytes>
+        let dType = kRd8 p 1<bytes>
+        if dLen < 2 || pos + dLen > totalLen then
+            pos <- totalLen
+        else
+            if dType <> USB_DESC_SS_EP_COMP then lastAltIdx <- -1
+            if dType = USB_DESC_IAD && dLen >= 8 then
+                let fnCls = kRd8 p 4<bytes>
+                let fnSub = kRd8 p 5<bytes>
+                if fnCls = USB_CLASS_VIDEO then
+                    iad <- Some
+                        { FirstInterface = kRd8 p 2<bytes>
+                          InterfaceCount = kRd8 p 3<bytes>
+                          FunctionClass = fnCls
+                          FunctionSubClass = fnSub
+                          FunctionProtocol = kRd8 p 6<bytes> }
+            elif dType = USB_DESC_INTERFACE && dLen >= 9 then
+                curIf <- kRd8 p 2<bytes>
+                curAlt <- kRd8 p 3<bytes>
+                curClass <- kRd8 p 5<bytes>
+                curSubClass <- kRd8 p 6<bytes>
+                curFmtIdx <- 0
+                curFourcc <- 0
+                if curClass = USB_CLASS_VIDEO && curSubClass = UVC_SUBCLASS_VIDEOCONTROL && vcIf < 0 then
+                    vcIf <- curIf
+                elif curClass = USB_CLASS_VIDEO && curSubClass = UVC_SUBCLASS_VIDEOSTREAMING && vsIf < 0 then
+                    vsIf <- curIf
+            elif dType = USB_DESC_CS_INTERFACE && dLen >= 3 && curClass = USB_CLASS_VIDEO then
+                let sub = kRd8 p 2<bytes>
+                if curSubClass = UVC_SUBCLASS_VIDEOCONTROL then
+                    if sub = UVC_VC_HEADER && dLen >= 12 then
+                        bcdUvc <- kRd16 p 3<bytes>
+                        clockFreq <- kRd32 p 7<bytes>
+                        let nVs = kRd8 p 11<bytes>
+                        if nVs > 0 && dLen >= 12 + nVs && vsIf < 0 then
+                            vsIf <- kRd8 p 12<bytes>
+                    elif sub = UVC_VC_INPUT_TERMINAL && dLen >= 8 then
+                        let tid = kRd8 p 3<bytes>
+                        let ttype = kRd16 p 4<bytes>
+                        let assoc = kRd8 p 6<bytes>
+                        let mutable hasPrivacy = false
+                        if ttype = UVC_ITT_CAMERA && dLen >= 18 then
+                            let ctlSize = kRd8 p 14<bytes>
+                            if ctlSize >= 3 && 15 + ctlSize <= dLen then
+                                // CT_PRIVACY_CONTROL is bit 18 -> byte 2 bit 2 (offset 17, mask 0x04)
+                                hasPrivacy <- (kRd8 p 17<bytes> &&& 0x04) <> 0
+                        terminals <- appendArray terminals
+                            { TerminalId = tid; TerminalType = ttype; AssocTerminal = assoc
+                              SourceId = 0; IsInput = true; HasPrivacyControl = hasPrivacy }
+                    elif sub = UVC_VC_OUTPUT_TERMINAL && dLen >= 9 then
+                        let tid = kRd8 p 3<bytes>
+                        let ttype = kRd16 p 4<bytes>
+                        let assoc = kRd8 p 6<bytes>
+                        let srcId = kRd8 p 7<bytes>
+                        terminals <- appendArray terminals
+                            { TerminalId = tid; TerminalType = ttype; AssocTerminal = assoc
+                              SourceId = srcId; IsInput = false; HasPrivacyControl = false }
+                    elif sub = UVC_VC_PROCESSING_UNIT && dLen >= 10 then
+                        let uid = kRd8 p 3<bytes>
+                        let srcId = kRd8 p 4<bytes>
+                        let maxMul = kRd16 p 5<bytes>
+                        let ctlSize = kRd8 p 7<bytes>
+                        let mutable mask = 0
+                        if ctlSize >= 1 && dLen >= 9 then mask <- kRd8 p 8<bytes>
+                        if ctlSize >= 2 && dLen >= 10 then mask <- mask ||| (kRd8 p 9<bytes> <<< 8)
+                        pus <- appendArray pus
+                            { UnitId = uid; SourceId = srcId; MaxMultiplier = maxMul; ControlsMask = mask }
+                elif curSubClass = UVC_SUBCLASS_VIDEOSTREAMING && curAlt = 0 then
+                    if sub = UVC_VS_INPUT_HEADER && dLen >= 13 then
+                        vsEp <- kRd8 p 6<bytes>
+                        vsTermLink <- kRd8 p 8<bytes>
+                    elif sub = UVC_VS_FORMAT_UNCOMPRESSED && dLen >= 27 then
+                        let fmtIdx = kRd8 p 3<bytes>
+                        let numFrames = kRd8 p 4<bytes>
+                        let bpp = kRd8 p 21<bytes>
+                        let fourcc = guidFourcc p bpp
+                        if fmtIdx > 0 && fourcc <> 0 then
+                            curFmtIdx <- fmtIdx
+                            curFourcc <- fourcc
+                            formats <- appendArray formats
+                                { FormatIndex = fmtIdx; Fourcc = fourcc; BitsPerPixel = bpp
+                                  IsMjpeg = false; NumFrames = numFrames }
+                        else
+                            curFmtIdx <- 0
+                            curFourcc <- 0
+                    elif sub = UVC_VS_FORMAT_MJPEG && dLen >= 11 then
+                        let fmtIdx = kRd8 p 3<bytes>
+                        let numFrames = kRd8 p 4<bytes>
+                        if fmtIdx > 0 then
+                            curFmtIdx <- fmtIdx
+                            curFourcc <- UVC_FOURCC_MJPEG
+                            formats <- appendArray formats
+                                { FormatIndex = fmtIdx; Fourcc = UVC_FOURCC_MJPEG; BitsPerPixel = 0
+                                  IsMjpeg = true; NumFrames = numFrames }
+                    elif (sub = UVC_VS_FRAME_UNCOMPRESSED || sub = UVC_VS_FRAME_MJPEG) && dLen >= 26 && curFmtIdx > 0 then
+                        let frameIdx = kRd8 p 3<bytes>
+                        let w = kRd16 p 5<bytes>
+                        let h = kRd16 p 7<bytes>
+                        let maxBuf = kRd32 p 17<bytes>
+                        let defInterval = kRd32 p 21<bytes>
+                        if frameIdx > 0 && w > 0 && h > 0 && defInterval > 0 then
+                            let fps = 10000000 / defInterval
+                            let frameBytes =
+                                if maxBuf > 0 then maxBuf
+                                elif curFourcc = UVC_FOURCC_NV12 then w * h * 3 / 2
+                                else w * h * 2
+                            frames <- appendArray frames
+                                { FormatIndex = curFmtIdx; FrameIndex = frameIdx; Fourcc = curFourcc
+                                  Width = w; Height = h; MaxFrameBytes = frameBytes
+                                  DefaultInterval100ns = defInterval; Fps = fps }
+            elif dType = USB_DESC_ENDPOINT && dLen >= 7 && curClass = USB_CLASS_VIDEO && curSubClass = UVC_SUBCLASS_VIDEOSTREAMING then
+                let epAddr = kRd8 p 2<bytes>
+                let attr = kRd8 p 3<bytes> &&& 0x03
+                let rawMaxPkt = kRd16 p 4<bytes>
+                let mult = ((rawMaxPkt >>> 11) &&& 0x03) + 1
+                let maxPkt = (rawMaxPkt &&& 0x07FF) * mult
+                if (epAddr &&& 0x80) <> 0 && (attr = 1 || attr = 2) then
+                    if vsEp = 0 then vsEp <- epAddr
+                    alts <- appendArray alts
+                        { AltSetting = curAlt; EndpointNum = epAddr
+                          IsBulk = (attr = 2); MaxPacketBytes = maxPkt }
+                    lastAltIdx <- alts.Length - 1
+            elif dType = USB_DESC_SS_EP_COMP && dLen >= 6 && lastAltIdx >= 0 then
+                let ssBytes = kRd16 p 4<bytes>
+                if ssBytes > 0 then
+                    let prev = alts.[lastAltIdx]
+                    alts.[lastAltIdx] <- { prev with MaxPacketBytes = ssBytes }
+                lastAltIdx <- -1
+            pos <- pos + dLen
+
+    let valid = bcdUvc >= 0x0100 && vcIf >= 0 && vsIf >= 0 && formats.Length > 0 && frames.Length > 0
+    { Valid = valid
+      BcdUvc = bcdUvc
+      ClockFrequency = clockFreq
+      VcInterface = vcIf
+      VsInterface = vsIf
+      EndpointNum = vsEp
+      TerminalLink = vsTermLink
+      Iad = iad
+      Terminals = terminals
+      ProcessingUnits = pus
+      Formats = formats
+      Frames = frames
+      Alts = alts }
+
+let findFrameMode (desc: UvcDeviceDesc) (fourcc: int) (width: int) (height: int) : UvcFrameDesc option =
+    let mutable found = None
+    let mutable i = 0
+    while i < desc.Frames.Length && Option.isNone found do
+        let f = desc.Frames.[i]
+        if f.Fourcc = fourcc && f.Width = width && f.Height = height then
+            found <- Some f
+        i <- i + 1
+    found
+
+// ---- UVC 1.0 / 1.1 / 1.5 VS_PROBE_CONTROL & VS_COMMIT_CONTROL --------------
+
+type UvcStreamControl =
+    { BmHint: int
+      FormatIndex: int
+      FrameIndex: int
+      FrameInterval: int
+      KeyFrameRate: int
+      PFrameRate: int
+      CompQuality: int
+      CompWindowSize: int
+      Delay: int
+      MaxVideoFrameSize: int
+      MaxPayloadTransferSize: int
+      // UVC 1.1+ (bytes 26..33)
+      ClockFrequency: int
+      FramingInfo: int
+      PreferedVersion: int
+      MinVersion: int
+      MaxVersion: int
+      // UVC 1.5+ (bytes 34..47)
+      Usage: int
+      BitDepthLuma: int
+      Settings: int
+      MaxNumberOfRefFramesPlus1: int
+      RateControlModes: int
+      LayoutPerStream: int64 }
+
+let uvcControlStructSize (bcdUvc: int) : int =
+    if bcdUvc >= 0x0150 then 48
+    elif bcdUvc >= 0x0110 then 34
+    else 26
+
+let defaultStreamControl (fmtIdx: int) (frameIdx: int) (interval100ns: int) (maxFrameSize: int) (maxPayloadSize: int) : UvcStreamControl =
+    { BmHint = 0x0001 // dwFrameInterval hint
+      FormatIndex = fmtIdx
+      FrameIndex = frameIdx
+      FrameInterval = interval100ns
+      KeyFrameRate = 0
+      PFrameRate = 0
+      CompQuality = 0
+      CompWindowSize = 0
+      Delay = 0
+      MaxVideoFrameSize = maxFrameSize
+      MaxPayloadTransferSize = maxPayloadSize
+      ClockFrequency = 48000000
+      FramingInfo = 0x03 // FID + EOF required
+      PreferedVersion = 1
+      MinVersion = 1
+      MaxVersion = 1
+      Usage = 0
+      BitDepthLuma = 8
+      Settings = 0
+      MaxNumberOfRefFramesPlus1 = 0
+      RateControlModes = 0
+      LayoutPerStream = 0L }
+
+let encodeProbeCommit (dst: KPtr) (bcdUvc: int) (c: UvcStreamControl) : int =
+    let sz = uvcControlStructSize bcdUvc
+    if kIsNull dst then 0
+    else
+        kZero dst (sz * 1<bytes>)
+        kWr16 dst 0<bytes> c.BmHint
+        kWr8 dst 2<bytes> c.FormatIndex
+        kWr8 dst 3<bytes> c.FrameIndex
+        kWr32 dst 4<bytes> c.FrameInterval
+        kWr16 dst 8<bytes> c.KeyFrameRate
+        kWr16 dst 10<bytes> c.PFrameRate
+        kWr16 dst 12<bytes> c.CompQuality
+        kWr16 dst 14<bytes> c.CompWindowSize
+        kWr16 dst 16<bytes> c.Delay
+        kWr32 dst 18<bytes> c.MaxVideoFrameSize
+        kWr32 dst 22<bytes> c.MaxPayloadTransferSize
+        if sz >= 34 then
+            kWr32 dst 26<bytes> c.ClockFrequency
+            kWr8 dst 30<bytes> c.FramingInfo
+            kWr8 dst 31<bytes> c.PreferedVersion
+            kWr8 dst 32<bytes> c.MinVersion
+            kWr8 dst 33<bytes> c.MaxVersion
+        if sz >= 48 then
+            kWr8 dst 34<bytes> c.Usage
+            kWr8 dst 35<bytes> c.BitDepthLuma
+            kWr8 dst 36<bytes> c.Settings
+            kWr8 dst 37<bytes> c.MaxNumberOfRefFramesPlus1
+            kWr16 dst 38<bytes> c.RateControlModes
+            kWr64 dst 40<bytes> c.LayoutPerStream
+        sz
+
+let decodeProbeCommit (src: KPtr) (bcdUvc: int) (len: int) : UvcStreamControl option =
+    let need = uvcControlStructSize bcdUvc
+    if kIsNull src || len < need then None
+    else
+        let clockFreq = if need >= 34 then kRd32 src 26<bytes> else 0
+        let framingInfo = if need >= 34 then kRd8 src 30<bytes> else 0
+        let prefVer = if need >= 34 then kRd8 src 31<bytes> else 0
+        let minVer = if need >= 34 then kRd8 src 32<bytes> else 0
+        let maxVer = if need >= 34 then kRd8 src 33<bytes> else 0
+        let usage = if need >= 48 then kRd8 src 34<bytes> else 0
+        let bitDepth = if need >= 48 then kRd8 src 35<bytes> else 0
+        let settings = if need >= 48 then kRd8 src 36<bytes> else 0
+        let maxRef = if need >= 48 then kRd8 src 37<bytes> else 0
+        let rcModes = if need >= 48 then kRd16 src 38<bytes> else 0
+        let layout = if need >= 48 then kRd64 src 40<bytes> else 0L
+        Some
+            { BmHint = kRd16 src 0<bytes>
+              FormatIndex = kRd8 src 2<bytes>
+              FrameIndex = kRd8 src 3<bytes>
+              FrameInterval = kRd32 src 4<bytes>
+              KeyFrameRate = kRd16 src 8<bytes>
+              PFrameRate = kRd16 src 10<bytes>
+              CompQuality = kRd16 src 12<bytes>
+              CompWindowSize = kRd16 src 14<bytes>
+              Delay = kRd16 src 16<bytes>
+              MaxVideoFrameSize = kRd32 src 18<bytes>
+              MaxPayloadTransferSize = kRd32 src 22<bytes>
+              ClockFrequency = clockFreq
+              FramingInfo = framingInfo
+              PreferedVersion = prefVer
+              MinVersion = minVer
+              MaxVersion = maxVer
+              Usage = usage
+              BitDepthLuma = bitDepth
+              Settings = settings
+              MaxNumberOfRefFramesPlus1 = maxRef
+              RateControlModes = rcModes
+              LayoutPerStream = layout }
+
+/// Execute standard UVC VS_PROBE (SET_CUR -> GET_CUR) followed by VS_COMMIT (SET_CUR).
+/// `xferFn` signature: (bRequest, wValue, wIndex, bufKva, len) -> status (0 = ok).
+let negotiateProbeCommit
+    (bcdUvc: int)
+    (vsInterface: int)
+    (req: UvcStreamControl)
+    (ioBuf: KPtr)
+    (xferFn: int -> int -> int -> KPtr -> int -> int)
+    : UvcStreamControl option =
+    let sz = encodeProbeCommit ioBuf bcdUvc req
+    if sz <= 0 then None
+    else
+        let probeVal = UVC_VS_PROBE_CONTROL <<< 8
+        let commitVal = UVC_VS_COMMIT_CONTROL <<< 8
+        if xferFn UVC_REQ_SET_CUR probeVal vsInterface ioBuf sz <> 0 then None
+        elif xferFn UVC_REQ_GET_CUR probeVal vsInterface ioBuf sz <> 0 then None
+        else
+            match decodeProbeCommit ioBuf bcdUvc sz with
+            | None -> None
+            | Some negotiated ->
+                if negotiated.FormatIndex <> req.FormatIndex ||
+                   negotiated.FrameIndex <> req.FrameIndex ||
+                   negotiated.MaxVideoFrameSize <= 0 ||
+                   negotiated.MaxPayloadTransferSize <= 2 then
+                    None
+                else
+                    let _ = encodeProbeCommit ioBuf bcdUvc negotiated
+                    if xferFn UVC_REQ_SET_CUR commitVal vsInterface ioBuf sz <> 0 then None
+                    else Some negotiated
+
+// ---- Zero-copy UVC payload header parser & direct-to-ring frame assembler --
+
+type UvcPayloadHeader =
+    { HeaderLen: int
+      Flags: int
+      Fid: int
+      Eof: bool
+      HasPts: bool
+      HasScr: bool
+      HasErr: bool
+      Pts: int64
+      ScrStc: int64
+      ScrSof: int
+      PayloadOffset: int
+      PayloadLen: int }
+
+let parsePayloadHeader (pkt: KPtr) (pktLen: int) : UvcPayloadHeader option =
+    if kIsNull pkt || pktLen < 2 then None
+    else
+        let hLen = kRd8 pkt 0<bytes>
+        let flags = kRd8 pkt 1<bytes>
+        let hasPts = (flags &&& UVC_HDR_PTS) <> 0
+        let hasScr = (flags &&& UVC_HDR_SCR) <> 0
+        let minLen = 2 + (if hasPts then 4 else 0) + (if hasScr then 6 else 0)
+        if hLen < minLen || hLen > pktLen then None
+        else
+            let mutable off = 2
+            let pts =
+                if hasPts then
+                    let v = int64 (kRd32 pkt (off * 1<bytes>)) &&& 0xFFFFFFFFL
+                    off <- off + 4
+                    v
+                else 0L
+            let struct (scrStc, scrSof) =
+                if hasScr then
+                    let stc = int64 (kRd32 pkt (off * 1<bytes>)) &&& 0xFFFFFFFFL
+                    let sof = kRd16 pkt ((off + 4) * 1<bytes>)
+                    struct (stc, sof)
+                else struct (0L, 0)
+            Some
+                { HeaderLen = hLen
+                  Flags = flags
+                  Fid = flags &&& UVC_HDR_FID
+                  Eof = (flags &&& UVC_HDR_EOF) <> 0
+                  HasPts = hasPts
+                  HasScr = hasScr
+                  HasErr = (flags &&& UVC_HDR_ERR) <> 0
+                  Pts = pts
+                  ScrStc = scrStc
+                  ScrSof = scrSof
+                  PayloadOffset = hLen
+                  PayloadLen = pktLen - hLen }
+
+type UvcRingTarget =
+    { AcquireSlot: unit -> struct (int * KPtr * PAddr * int)
+      CommitSlot: int -> int -> int64 -> int64 -> int64 -> bool }
+
+type UvcZeroCopyAssembler =
+    { Target: UvcRingTarget
+      MaxFrameBytes: int
+      mutable ActiveSlotIdx: int
+      mutable ActiveSlotKva: KPtr
+      mutable ActiveSlotPaddr: PAddr
+      mutable ActiveSlotCap: int
+      mutable CurrentFill: int
+      mutable CurrentFid: int
+      mutable CurrentPts: int64
+      mutable CurrentScr: int64
+      mutable Broken: bool
+      mutable FrameEnded: bool
+      mutable NextSeq: int64
+      mutable CompletedFrames: int64
+      mutable DroppedErrorFrames: int64
+      mutable DroppedOverflowFrames: int64
+      mutable IntermediateCopyCount: int64 }
+
+let createZeroCopyAssembler (target: UvcRingTarget) (maxFrameBytes: int) : UvcZeroCopyAssembler =
+    { Target = target
+      MaxFrameBytes = maxFrameBytes
+      ActiveSlotIdx = -1
+      ActiveSlotKva = kptrNull
+      ActiveSlotPaddr = paddrOf 0L
+      ActiveSlotCap = 0
+      CurrentFill = 0
+      CurrentFid = -1
+      CurrentPts = 0L
+      CurrentScr = 0L
+      Broken = false
+      FrameEnded = false
+      NextSeq = 1L
+      CompletedFrames = 0L
+      DroppedErrorFrames = 0L
+      DroppedOverflowFrames = 0L
+      IntermediateCopyCount = 0L }
+
+let private resetFrameSlot (a: UvcZeroCopyAssembler) : unit =
+    a.ActiveSlotIdx <- -1
+    a.ActiveSlotKva <- kptrNull
+    a.ActiveSlotPaddr <- paddrOf 0L
+    a.ActiveSlotCap <- 0
+    a.CurrentFill <- 0
+
+let private finalizeCurrentFrame (a: UvcZeroCopyAssembler) : bool =
+    let committed =
+        if not a.Broken && a.ActiveSlotIdx >= 0 && a.CurrentFill > 0 then
+            let ok = a.Target.CommitSlot a.ActiveSlotIdx a.CurrentFill a.NextSeq a.CurrentPts a.CurrentScr
+            if ok then
+                a.NextSeq <- a.NextSeq + 1L
+                a.CompletedFrames <- a.CompletedFrames + 1L
+            ok
+        else false
+    resetFrameSlot a
+    a.FrameEnded <- true
+    committed
+
+/// Ingest one USB UVC isoch/bulk packet directly into the active shared Rbt.Pipe
+/// ring slot (0 intermediate staging copies). Returns true if a frame completed.
+let ingestPacket (a: UvcZeroCopyAssembler) (pkt: KPtr) (pktLen: int) : bool =
+    match parsePayloadHeader pkt pktLen with
+    | None ->
+        if not a.Broken then
+            a.Broken <- true
+            a.DroppedErrorFrames <- a.DroppedErrorFrames + 1L
+        false
+    | Some hdr ->
+        let mutable completed = false
+        if hdr.Fid <> a.CurrentFid then
+            if a.CurrentFid >= 0 && not a.FrameEnded then
+                if finalizeCurrentFrame a then completed <- true
+            a.CurrentFid <- hdr.Fid
+            a.CurrentPts <- hdr.Pts
+            a.CurrentScr <- hdr.ScrStc
+            a.Broken <- false
+            a.FrameEnded <- false
+            resetFrameSlot a
+        elif hdr.HasPts && a.CurrentPts = 0L then
+            a.CurrentPts <- hdr.Pts
+        if hdr.HasScr && a.CurrentScr = 0L then
+            a.CurrentScr <- hdr.ScrStc
+
+        if not a.FrameEnded then
+            if hdr.HasErr then
+                if not a.Broken then
+                    a.Broken <- true
+                    a.DroppedErrorFrames <- a.DroppedErrorFrames + 1L
+                if a.ActiveSlotIdx >= 0 && a.CurrentFill > 0 then
+                    kZero a.ActiveSlotKva (a.CurrentFill * 1<bytes>)
+                resetFrameSlot a
+            elif not a.Broken && hdr.PayloadLen > 0 then
+                if a.ActiveSlotIdx < 0 then
+                    let struct (idx, kva, paddr, cap) = a.Target.AcquireSlot ()
+                    if idx < 0 || kIsNull kva || cap <= 0 then
+                        a.Broken <- true
+                        a.DroppedOverflowFrames <- a.DroppedOverflowFrames + 1L
+                    else
+                        a.ActiveSlotIdx <- idx
+                        a.ActiveSlotKva <- kva
+                        a.ActiveSlotPaddr <- paddr
+                        a.ActiveSlotCap <- if a.MaxFrameBytes > 0 && a.MaxFrameBytes < cap then a.MaxFrameBytes else cap
+                if not a.Broken && a.ActiveSlotIdx >= 0 then
+                    if a.CurrentFill + hdr.PayloadLen > a.ActiveSlotCap then
+                        a.Broken <- true
+                        a.DroppedOverflowFrames <- a.DroppedOverflowFrames + 1L
+                        kZero a.ActiveSlotKva (a.CurrentFill * 1<bytes>)
+                        resetFrameSlot a
+                    else
+                        // Direct write from USB packet payload straight into shared Rbt.Pipe ring slot.
+                        let dst = kAdd a.ActiveSlotKva (a.CurrentFill * 1<bytes>)
+                        let src = kAdd pkt (hdr.PayloadOffset * 1<bytes>)
+                        kCopy dst src (hdr.PayloadLen * 1<bytes>)
+                        a.CurrentFill <- a.CurrentFill + hdr.PayloadLen
+            if hdr.Eof then
+                if finalizeCurrentFrame a then completed <- true
+        completed
+
