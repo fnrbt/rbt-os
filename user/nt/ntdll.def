@@ -22,7 +22,19 @@ EXPORTS
     NtFreeVirtualMemory
     NtProtectVirtualMemory
     NtQueryInformationProcess
+    NtQueryPerformanceCounter
     NtTerminateProcess
+    QueryPerformanceCounter
+    QueryPerformanceFrequency
+    GetTickCount64
+    RtlQueryPerformanceCounter
+    RtlQueryPerformanceFrequency
+    RtlInitializeCriticalSection
+    RtlInitializeCriticalSectionAndSpinCount
+    RtlEnterCriticalSection
+    RtlTryEnterCriticalSection
+    RtlLeaveCriticalSection
+    RtlDeleteCriticalSection
     RtlUpcaseUnicodeChar
     RtlInitializeBitMap
     RtlClearAllBits

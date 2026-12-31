@@ -340,10 +340,99 @@ int rbt_pal_thread_signal(int64_t target_tid, int32_t sig) {
         (int64_t)sig));
 }
 
-int rbt_pal_clock_now_ns(uint64_t *out_ns) {
+static const volatile rbt_clock_page_t *g_rbt_clock_override = NULL;
+static uint64_t g_rbt_mono_floor_ns = 0ULL;
+
+void rbt_pal_set_clock_page_override(const volatile rbt_clock_page_t *page) {
+    g_rbt_clock_override = page;
+    __atomic_store_n(&g_rbt_mono_floor_ns, 0ULL, __ATOMIC_RELEASE);
+}
+
+static inline uint64_t rbt_pal_rdtsc_ordered(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static inline const volatile rbt_clock_page_t *rbt_pal_clock_page_ptr(void) {
+    const volatile rbt_clock_page_t *p = g_rbt_clock_override;
+    if (p != NULL) {
+        return p;
+    }
+#ifdef RBT_PAL_HOST_UNIT_TEST
+    return NULL;
+#else
+    return (const volatile rbt_clock_page_t *)(uintptr_t)RBT_CLOCK_PAGE_VA;
+#endif
+}
+
+static int rbt_pal_clock_read_seqlock(uint64_t *out_mono_ns, uint64_t *out_wall_ns, uint64_t *out_tick_ms) {
+    const volatile rbt_clock_page_t *cp = rbt_pal_clock_page_ptr();
+    if (cp == NULL) {
+        return 0;
+    }
+    for (;;) {
+        uint32_t v1 = __atomic_load_n(&cp->version, __ATOMIC_ACQUIRE);
+        if ((v1 & 1U) != 0U) {
+            __asm__ volatile("pause" ::: "memory");
+            continue;
+        }
+        if (cp->magic != RBT_CLOCK_MAGIC || (cp->flags & RBT_CLOCK_FLAG_VALID) == 0U) {
+            return 0;
+        }
+        uint64_t tsc_base = cp->tsc_base;
+        uint64_t mono_base = cp->mono_ns_base;
+        uint64_t wall_base = cp->wall_unix_ns_base;
+        uint64_t tick_ms = cp->tick_count_ms;
+        uint32_t mult = cp->tsc_mult;
+        uint32_t shift = cp->tsc_shift;
+        uint32_t flags = cp->flags;
+
+        uint64_t now_tsc = ((flags & RBT_CLOCK_FLAG_TSC_INVARIANT) != 0U && mult != 0U)
+            ? rbt_pal_rdtsc_ordered()
+            : tsc_base;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t v2 = __atomic_load_n(&cp->version, __ATOMIC_RELAXED);
+        if (v1 != v2) {
+            __asm__ volatile("pause" ::: "memory");
+            continue;
+        }
+
+        uint64_t delta_ns = 0ULL;
+        if ((flags & RBT_CLOCK_FLAG_TSC_INVARIANT) != 0U && mult != 0U && shift < 64U) {
+            uint64_t delta = (now_tsc >= tsc_base) ? (now_tsc - tsc_base) : 0ULL;
+            delta_ns = (uint64_t)(((__uint128_t)delta * (uint64_t)mult) >> shift);
+        }
+        uint64_t mono_ns = mono_base + delta_ns;
+        /* Enforce cross-call monotonicity without a lock-prefixed CAS on the hot path. */
+        uint64_t prev = __atomic_load_n(&g_rbt_mono_floor_ns, __ATOMIC_RELAXED);
+        if (mono_ns < prev) {
+            mono_ns = prev;
+        } else {
+            __atomic_store_n(&g_rbt_mono_floor_ns, mono_ns, __ATOMIC_RELAXED);
+        }
+
+        if (out_mono_ns != NULL) {
+            *out_mono_ns = mono_ns;
+        }
+        if (out_wall_ns != NULL) {
+            *out_wall_ns = ((flags & RBT_CLOCK_FLAG_WALL_VALID) != 0U) ? (wall_base + delta_ns) : 0ULL;
+        }
+        if (out_tick_ms != NULL) {
+            uint64_t calc_ms = mono_ns / UINT64_C(1000000);
+            *out_tick_ms = (calc_ms >= tick_ms) ? calc_ms : tick_ms;
+        }
+        return 1;
+    }
+}
+
+int rbt_pal_clock_monotonic_ns(uint64_t *out_ns) {
     if (out_ns == NULL) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
+    }
+    if (rbt_pal_clock_read_seqlock(out_ns, NULL, NULL)) {
+        return 0;
     }
     int64_t res = rbt_syscall1(RBT_SYS_CLOCK_NOW_NS, (int64_t)(uintptr_t)out_ns);
     if (res < 0) {
@@ -351,6 +440,35 @@ int rbt_pal_clock_now_ns(uint64_t *out_ns) {
         return -1;
     }
     return 0;
+}
+
+int rbt_pal_clock_wall_unix_ns(uint64_t *out_ns) {
+    if (out_ns == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    uint64_t wall = 0ULL;
+    if (rbt_pal_clock_read_seqlock(NULL, &wall, NULL) && wall > 0ULL) {
+        *out_ns = wall;
+        return 0;
+    }
+    return rbt_pal_clock_monotonic_ns(out_ns);
+}
+
+uint64_t rbt_pal_clock_tick_ms(void) {
+    uint64_t ms = 0ULL;
+    if (rbt_pal_clock_read_seqlock(NULL, NULL, &ms)) {
+        return ms;
+    }
+    uint64_t ns = 0ULL;
+    if (rbt_pal_clock_monotonic_ns(&ns) == 0) {
+        return ns / UINT64_C(1000000);
+    }
+    return 0ULL;
+}
+
+int rbt_pal_clock_now_ns(uint64_t *out_ns) {
+    return rbt_pal_clock_monotonic_ns(out_ns);
 }
 
 int rbt_pal_get_random(void *buf, size_t len) {

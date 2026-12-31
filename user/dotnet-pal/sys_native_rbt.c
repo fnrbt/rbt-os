@@ -172,7 +172,7 @@ int32_t SystemNative_GetCryptographicallySecureRandomBytes(uint8_t *buffer, int3
 
 int64_t SystemNative_GetTimestamp(void) {
     uint64_t ns = 0;
-    if (rbt_pal_clock_now_ns(&ns) != 0) {
+    if (rbt_pal_clock_monotonic_ns(&ns) != 0) {
         return 0;
     }
     if (ns > (uint64_t)INT64_MAX) {

@@ -5,16 +5,23 @@
 #include <stdint.h>
 
 // Win64 native API declarations for SDK-free builds.
+#ifdef NT_HOST_UNIT_TEST
+#define NTAPI
+#define NTSYSAPI
+typedef int32_t LONG;
+typedef uint32_t ULONG;
+#else
 #define NTAPI __stdcall
 #ifdef BUILD_NTDLL
 #define NTSYSAPI
 #else
 #define NTSYSAPI __declspec(dllimport)
 #endif
-
-typedef void *HANDLE;
 typedef long LONG;
 typedef unsigned long ULONG;
+#endif
+
+typedef void *HANDLE;
 typedef LONG NTSTATUS;
 typedef ULONG ACCESS_MASK;
 typedef unsigned short USHORT;
@@ -143,6 +150,78 @@ NTSYSAPI NTSTATUS NTAPI NtQueryInformationProcess(HANDLE ProcessHandle,
 NTSYSAPI NTSTATUS NTAPI NtTerminateProcess(HANDLE ProcessHandle, NTSTATUS ExitStatus);
 
 typedef struct { ULONG SizeOfBitMap; ULONG *Buffer; } RTL_BITMAP;
+
+/* Canonical RBT-OS mapped Read-Only kernel clock & per-process status pages.
+ * Matches os/clock_page.fs, user/dotnet-pal/rbt_pal.h, and user/win/win_protocol.h. */
+#define RBT_CLOCK_PAGE_VA         UINT64_C(0x803FFFE000)
+#define RBT_PROC_STATUS_PAGE_VA   UINT64_C(0x803FFFF000)
+#define RBT_CLOCK_MAGIC           UINT64_C(0x524254434C4B3031)
+#define RBT_STATUS_MAGIC          UINT64_C(0x5242545354413031)
+#define RBT_CLOCK_FLAG_VALID      1U
+#define RBT_CLOCK_FLAG_TSC_INV    2U
+#define RBT_CLOCK_FLAG_WALL_VALID 4U
+#define RBT_STATUS_FLAG_WIN32_SEQ 1U
+
+#define RBT_FUTEX_WAIT            0U
+#define RBT_FUTEX_WAKE            1U
+
+typedef struct {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t flags;
+    uint64_t tsc_freq_hz;
+    uint32_t tsc_mult;
+    uint32_t tsc_shift;
+    uint64_t tsc_base;
+    uint64_t mono_ns_base;
+    uint64_t wall_unix_ns_base;
+    uint64_t tick_count_ms;
+    uint64_t qpc_freq_hz;
+    uint64_t irq_ticks;
+    uint64_t reserved[6];
+    uint32_t kusd_tick_low;
+    uint32_t kusd_reserved;
+    uint64_t kusd_interrupt_100ns;
+    uint64_t kusd_system_100ns;
+    uint64_t kusd_tick_count_quad;
+} RBT_CLOCK_PAGE;
+
+typedef struct {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t flags;
+    uint32_t win32_msg_seq;
+    uint32_t win32_pending;
+    uint64_t process_id;
+    uint32_t thread_msg_seq[64];
+} RBT_PROC_STATUS_PAGE;
+
+/* Win64 RTL_CRITICAL_SECTION (40 bytes). */
+typedef struct {
+    void *DebugInfo;
+    LONG LockCount;
+    LONG RecursionCount;
+    HANDLE OwningThread;
+    HANDLE LockSemaphore;
+    ULONG_PTR SpinCount;
+} RTL_CRITICAL_SECTION;
+
+NTSYSAPI NTSTATUS NTAPI NtQueryPerformanceCounter(LARGE_INTEGER *PerformanceCounter,
+    LARGE_INTEGER *PerformanceFrequency);
+NTSYSAPI BOOLEAN NTAPI RtlQueryPerformanceCounter(LARGE_INTEGER *PerformanceCounter);
+NTSYSAPI BOOLEAN NTAPI RtlQueryPerformanceFrequency(LARGE_INTEGER *PerformanceFrequency);
+NTSYSAPI int NTAPI QueryPerformanceCounter(LARGE_INTEGER *PerformanceCounter);
+NTSYSAPI int NTAPI QueryPerformanceFrequency(LARGE_INTEGER *PerformanceFrequency);
+NTSYSAPI uint64_t NTAPI GetTickCount64(void);
+
+NTSYSAPI NTSTATUS NTAPI RtlInitializeCriticalSection(RTL_CRITICAL_SECTION *CriticalSection);
+NTSYSAPI NTSTATUS NTAPI RtlInitializeCriticalSectionAndSpinCount(
+    RTL_CRITICAL_SECTION *CriticalSection, ULONG SpinCount);
+NTSYSAPI NTSTATUS NTAPI RtlEnterCriticalSection(RTL_CRITICAL_SECTION *CriticalSection);
+NTSYSAPI BOOLEAN NTAPI RtlTryEnterCriticalSection(RTL_CRITICAL_SECTION *CriticalSection);
+NTSYSAPI NTSTATUS NTAPI RtlLeaveCriticalSection(RTL_CRITICAL_SECTION *CriticalSection);
+NTSYSAPI NTSTATUS NTAPI RtlDeleteCriticalSection(RTL_CRITICAL_SECTION *CriticalSection);
+
 NTSYSAPI void NTAPI RtlInitializeBitMap(RTL_BITMAP *, ULONG *, ULONG);
 NTSYSAPI void NTAPI RtlClearAllBits(RTL_BITMAP *);
 NTSYSAPI void NTAPI RtlSetAllBits(RTL_BITMAP *);

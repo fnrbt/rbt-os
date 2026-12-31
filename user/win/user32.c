@@ -58,6 +58,8 @@ static struct {
     UINT classStyle, held; // held: MK_* buttons and modifiers.
     POINT cursor;
     MSG character;  // Posted by TranslateMessage; empty when message is 0.
+    uint32_t lastMsgSeq; // Last observed win32_msg_seq on confirmed empty poll.
+    BOOL msgSeqSynced;   // TRUE after an empty poll while win32_pending == 0.
 #endif
 } session;
 
@@ -106,6 +108,7 @@ static BOOL openHost(void)
     if ((uint32_t)opened != 1 || !(opened >> 32)) return FALSE;
     session.grant = (uint32_t)(opened >> 32);
     session.visible = session.hostPaint = TRUE;
+    session.msgSeqSynced = FALSE;
     return TRUE;
 }
 
@@ -114,6 +117,7 @@ static void forgetHost(void)
     session.grant = session.reserved = 0;
     session.visible = session.hostPaint = session.dirty = FALSE;
     session.held = 0;
+    session.msgSeqSynced = FALSE;
 }
 
 static BOOL closeHost(void)
@@ -420,8 +424,36 @@ BOOL WINAPI PeekMessageW(LPMSG msg, HWND window, UINT first, UINT last, UINT rem
     }
     int64_t response = 0;
     if (!session.quitting && session.visible) {
-        response = request(WinPoll, session.window, 0, 0, 0, 0, 0);
-        if (response == -1) loseHost();
+        /* Zero-syscall empty-poll fast-path: check atomic win32_msg_seq & win32_pending
+         * on the kernel-mapped RO status page before touching the host/CSR. */
+        const volatile RbtProcStatusPage *st =
+            (const volatile RbtProcStatusPage *)(uintptr_t)RBT_PROC_STATUS_PAGE_VA;
+        int skip_poll = 0;
+        if (st->magic == RBT_STATUS_MAGIC && (st->flags & RBT_STATUS_FLAG_WIN32_SEQ)) {
+            uint32_t seq = __atomic_load_n(&st->win32_msg_seq, __ATOMIC_ACQUIRE);
+            uint32_t pending = __atomic_load_n(&st->win32_pending, __ATOMIC_ACQUIRE);
+            if (session.msgSeqSynced && pending == 0U && seq == session.lastMsgSeq) {
+                skip_poll = 1;
+            }
+        }
+        if (!skip_poll) {
+            response = request(WinPoll, session.window, 0, 0, 0, 0, 0);
+            if (response == -1) {
+                loseHost();
+            } else if (response == 0 && st->magic == RBT_STATUS_MAGIC &&
+                       (st->flags & RBT_STATUS_FLAG_WIN32_SEQ)) {
+                uint32_t seq = __atomic_load_n(&st->win32_msg_seq, __ATOMIC_ACQUIRE);
+                uint32_t pending = __atomic_load_n(&st->win32_pending, __ATOMIC_ACQUIRE);
+                if (pending == 0U) {
+                    session.lastMsgSeq = seq;
+                    session.msgSeqSynced = TRUE;
+                } else {
+                    session.msgSeqSynced = FALSE;
+                }
+            } else if (response != 0) {
+                session.msgSeqSynced = FALSE;
+            }
+        }
     }
     if (session.quitting) {
         session.quitting = FALSE;
@@ -432,7 +464,12 @@ BOOL WINAPI PeekMessageW(LPMSG msg, HWND window, UINT first, UINT last, UINT rem
     if (!response && !(session.visible && session.dirty)) return FALSE;
     MSG next = {.hwnd = session.window, .message = WM_PAINT};
     if (response) decodeMessage(&next, (uint64_t)response);
-    next.time = (DWORD)request(WinTicks, session.window, 0, 0, 0, 0, 0);
+    uint64_t now_ns = 0;
+    if (rbt_win_clock_read_ns((const volatile RbtClockPage *)(uintptr_t)RBT_CLOCK_PAGE_VA, &now_ns, NULL)) {
+        next.time = (DWORD)(now_ns / UINT64_C(1000000));
+    } else {
+        next.time = (DWORD)request(WinTicks, session.window, 0, 0, 0, 0, 0);
+    }
     next.pt = session.cursor;
     *msg = next;
     return TRUE;

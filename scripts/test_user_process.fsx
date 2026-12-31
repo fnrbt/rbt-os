@@ -1139,6 +1139,74 @@ let testSharedRegionDualVa () =
     check "sr3 freed once when holderSb dies" (sr3.RefCount = 0 && sr3.Freed && sr3.FreeCount = 2 && root.UsedPages = 0)
     revokeDomain root
 
+// ---------------------------------------------------------------------------
+// 18. Mapped Read-Only Kernel Clock Page & Per-Process Status Page (NT-Z1)
+// ---------------------------------------------------------------------------
+let testClockAndStatusPages () =
+    let root = createRoot 16 4
+    let code = { UserVa = codeBase; Pages = 1; Kind = CodeRx; InitialBytes = Some [| 0x90uy; 0xC3uy |] }
+    let sb1 = expectOk "spawn sb1 for clock page" (spawn root [| code |] codeBase defaultStackVa)
+    let sb2 = expectOk "spawn sb2 for clock page" (spawn root [| code |] codeBase defaultStackVa)
+
+    // Strict RO + USER + PRESENT + NX PTE enforcement on both fixed canonical pages
+    let clkPte = clockPageLeafPte sb1
+    let stPte = procStatusLeafPte sb1
+    check "clockPageVa is 0x803FFFE000L" (clockPageVa = 0x803FFFE000L)
+    check "procStatusPageVa is 0x803FFFF000L" (procStatusPageVa = 0x803FFFF000L)
+    check "clock page PTE is strict RO+USER+NX" (isStrictReadOnlyUserNxPte clkPte)
+    check "status page PTE is strict RO+USER+NX" (isStrictReadOnlyUserNxPte stPte)
+    check "writable PTE rejected by strict RO checker" (not (isStrictReadOnlyUserNxPte (clkPte ||| 2L)))
+    check "executable PTE rejected by strict RO checker" (not (isStrictReadOnlyUserNxPte (clkPte &&& ~~~(1L <<< 63))))
+    check "supervisor PTE rejected by strict RO checker" (not (isStrictReadOnlyUserNxPte (clkPte &&& ~~~4L)))
+    // Userspace alloc/remap cannot target clockPageVa or procStatusPageVa
+    check "clockPageVa excluded from user VA alloc range" (not (isAllowedUserVaRange 0n clockPageVa 1))
+    check "procStatusPageVa excluded from user VA alloc range" (not (isAllowedUserVaRange 0n procStatusPageVa 1))
+
+    // Guest read succeeds, guest write strictly fails with Denied (RO write-fault)
+    let hdr = Array.zeroCreate<byte> 80
+    expectOk "readGuest clock page header" (readGuest sb1 clockPageVa hdr 0 80)
+    let rdU32 (b: byte[]) o = (uint32 b.[o]) ||| (uint32 b.[o+1] <<< 8) ||| (uint32 b.[o+2] <<< 16) ||| (uint32 b.[o+3] <<< 24)
+    let rdI64 (b: byte[]) o = (int64 (rdU32 b o)) ||| ((int64 (rdU32 b (o+4))) <<< 32)
+    check "clock page magic is RBTCLK01" (rdI64 hdr 0 = 0x524254434C4B3031L)
+    let v0 = rdU32 hdr 8
+    check "clock seqlock version is even" ((v0 &&& 1u) = 0u && v0 >= 2u)
+    check "clock flags VALID|TSC_INV" ((rdU32 hdr 12 &&& 3u) = 3u)
+    check "clock qpc_freq_hz is 1 MHz" (rdI64 hdr 64 = 1000000L)
+    expectErr "writeGuest to RO clock page denied" Denied (writeGuest sb1 clockPageVa [| 0uy; 0uy; 0uy; 0uy |] 0 4)
+    expectErr "writeGuest to RO status page denied" Denied (writeGuest sb1 procStatusPageVa [| 0uy; 0uy; 0uy; 0uy |] 0 4)
+
+    // Advance clock and verify seqlock bump + monotonicity across both processes
+    hostAdvanceClock 24000000L 1L // +10 ms at 2.4 GHz
+    let hdr1 = Array.zeroCreate<byte> 80
+    let hdr2 = Array.zeroCreate<byte> 80
+    expectOk "readGuest sb1 clock after tick" (readGuest sb1 clockPageVa hdr1 0 80)
+    expectOk "readGuest sb2 sees same global clock" (readGuest sb2 clockPageVa hdr2 0 80)
+    let v1 = rdU32 hdr1 8
+    let mono1 = rdI64 hdr1 40
+    let tick1 = rdI64 hdr1 56
+    check "seqlock version advanced by 2 (even)" (v1 = v0 + 2u && (v1 &&& 1u) = 0u)
+    check "mono_ns_base = 10_000_000 ns" (mono1 = 10000000L)
+    check "tick_count_ms = 10 ms" (tick1 = 10L)
+    check "irq_ticks = 1" (rdI64 hdr1 72 = 1L)
+    check "sb1 and sb2 share identical global clock page" (hdr1 = hdr2)
+
+    // Per-process status page win32_msg_seq isolation between sb1 and sb2
+    let st1 = Array.zeroCreate<byte> 32
+    let st2 = Array.zeroCreate<byte> 32
+    notifyWin32Msg sb1
+    expectOk "readGuest sb1 status page" (readGuest sb1 procStatusPageVa st1 0 32)
+    expectOk "readGuest sb2 status page" (readGuest sb2 procStatusPageVa st2 0 32)
+    check "status page magic is RBTSTA01" (rdI64 st1 0 = 0x5242545354413031L)
+    check "sb1 win32_msg_seq = 1 and pending = 1" (rdU32 st1 16 = 1u && rdU32 st1 20 = 1u)
+    check "sb2 status page isolated (seq = 0, pending = 0)" (rdU32 st2 16 = 0u && rdU32 st2 20 = 0u)
+    clearWin32Pending sb1
+    expectOk "readGuest sb1 after clearWin32Pending" (readGuest sb1 procStatusPageVa st1 0 32)
+    check "sb1 seq preserved (1) and pending cleared (0)" (rdU32 st1 16 = 1u && rdU32 st1 20 = 0u)
+
+    kill sb1
+    kill sb2
+    revokeDomain root
+
 testDeriveAndBudget ()
 testSpawnValidation ()
 testDualCodeAndGuestMemory ()
@@ -1156,6 +1224,7 @@ testThreadFsBaseAndCleanup ()
 testInSyscallGuestAccess ()
 testLazyVirtualReservations ()
 testSharedRegionDualVa ()
+testClockAndStatusPages ()
 
 printfn "PASS=%d FAIL=%d" passed failed
 if failed > 0 then exit 1

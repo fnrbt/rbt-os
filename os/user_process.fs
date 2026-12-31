@@ -163,6 +163,94 @@ let private rxPteFlags : int64 = 5L
 let private roNxPteFlags : int64 = nxFlag ||| 5L
 let private rwNxPteFlags : int64 = nxFlag ||| 7L
 
+// Canonical fixed Ring-3 RO kernel clock page and per-process RO status page
+// (matching os/clock_page.fs, user/dotnet-pal/rbt_pal.h, user/nt/native.h,
+// and user/win/win_protocol.h byte-for-byte).
+[<Literal>]
+let clockPageVa : int64 = 0x803FFFE000L
+[<Literal>]
+let procStatusPageVa : int64 = 0x803FFFF000L
+let clockPagePteFlags : int64 = roNxPteFlags
+
+/// Verify strict Read-Only + User + Present + NX leaf PTE permissions
+/// (Present=1, Write=0, User=1, NX=1).
+let isStrictReadOnlyUserNxPte (pte: int64) : bool =
+    (pte &&& 1L <> 0L) &&
+    (pte &&& 2L = 0L) &&
+    (pte &&& 4L <> 0L) &&
+    (pte &&& nxFlag <> 0L)
+
+#if HOST_TEST
+[<Literal>]
+let private hostClockMagic : int64 = 0x524254434C4B3031L // "RBTCLK01"
+[<Literal>]
+let private hostStatusMagic : int64 = 0x5242545354413031L // "RBTSTA01"
+
+let private hostWr32 (buf: byte[]) (off: int) (v: int) : unit =
+    buf.[off]     <- byte (v &&& 0xFF)
+    buf.[off + 1] <- byte ((v >>> 8) &&& 0xFF)
+    buf.[off + 2] <- byte ((v >>> 16) &&& 0xFF)
+    buf.[off + 3] <- byte ((v >>> 24) &&& 0xFF)
+
+let private hostRd32 (buf: byte[]) (off: int) : int =
+    (int buf.[off]) ||| (int buf.[off + 1] <<< 8) ||| (int buf.[off + 2] <<< 16) ||| (int buf.[off + 3] <<< 24)
+
+let private hostWr64 (buf: byte[]) (off: int) (v: int64) : unit =
+    hostWr32 buf off (int (v &&& 0xFFFFFFFFL))
+    hostWr32 buf (off + 4) (int ((v >>> 32) &&& 0xFFFFFFFFL))
+
+let private hostInitClockPage () : byte[] =
+    let page = Array.zeroCreate<byte> pageSize
+    // 2.4 GHz reference TSC: mult = 1789569707, shift = 32
+    hostWr64 page 0 hostClockMagic
+    hostWr32 page 8 2 // even seqlock version
+    hostWr32 page 12 3 // VALID | TSC_INVARIANT
+    hostWr64 page 16 2400000000L
+    hostWr32 page 24 1789569707
+    hostWr32 page 28 32
+    hostWr64 page 32 0L // tsc_base
+    hostWr64 page 40 0L // mono_ns_base
+    hostWr64 page 48 0L // wall_unix_ns_base
+    hostWr64 page 56 0L // tick_count_ms
+    hostWr64 page 64 1000000L // qpc_freq_hz (1 MHz)
+    hostWr64 page 72 0L // irq_ticks
+    page
+
+let private hostClockPage : byte[] = hostInitClockPage ()
+let mutable private hostClockTsc : int64 = 0L
+let mutable private hostClockMonoNs : int64 = 0L
+
+/// Host-test helper: advance the mapped RO clock page seqlock snapshot.
+let hostAdvanceClock (deltaTsc: int64) (irqTicks: int64) : unit =
+    if deltaTsc >= 0L then
+        let ver = hostRd32 hostClockPage 8
+        hostWr32 hostClockPage 8 (ver + 1)
+        hostClockTsc <- hostClockTsc + deltaTsc
+        // At 2.4 GHz: ns = delta * 1000 / 2400
+        let rawNs = (hostClockTsc * 1000L) / 2400L
+        let monoNs = if rawNs > hostClockMonoNs then rawNs else hostClockMonoNs
+        hostClockMonoNs <- monoNs
+        let tickMs = monoNs / 1000000L
+        hostWr64 hostClockPage 32 hostClockTsc
+        hostWr64 hostClockPage 40 monoNs
+        hostWr64 hostClockPage 56 tickMs
+        hostWr64 hostClockPage 72 irqTicks
+        hostWr32 hostClockPage 128 (int (tickMs &&& 0xFFFFFFFFL))
+        hostWr64 hostClockPage 136 (monoNs / 100L)
+        hostWr64 hostClockPage 152 tickMs
+        hostWr32 hostClockPage 8 (ver + 2)
+
+let private hostInitStatusPage (pid: int64) : byte[] =
+    let page = Array.zeroCreate<byte> pageSize
+    hostWr64 page 0 hostStatusMagic
+    hostWr32 page 8 1
+    hostWr32 page 12 1 // WIN32_MSG_SEQ_ACTIVE
+    hostWr32 page 16 0 // win32_msg_seq
+    hostWr32 page 20 0 // win32_pending
+    hostWr64 page 24 pid
+    page
+#endif
+
 type UserProcessError =
     | Revoked
     | Denied
@@ -677,9 +765,12 @@ and UserProc = {
     mutable SupvPending: SupervisedCall option
     /// Endpoints this process owns as a broker.
     SupvEndpoints: ResizeArray<SupervisorEndpoint>
-#if !HOST_TEST
+#if HOST_TEST
+    HostStatusPage: byte[]
+#else
     mutable Root: KPtr
     mutable State: KPtr
+    mutable StatusPage: KPtr
     mutable Gate: Ring3Gate option
     mutable SyncedSupervisorEpoch: int64
 #endif
@@ -1823,6 +1914,9 @@ let private reapProcessPages (sb: UserProc) : int =
         if sb.Space.RawMeta <> kptrNull then
             pageFreeK sb.Space.RawMeta
             sb.Space.RawMeta <- kptrNull
+        if sb.StatusPage <> kptrNull then
+            ClockPage.freeProcStatusPage sb.StatusPage
+            sb.StatusPage <- kptrNull
         for i = 0 to sb.Regions.Count - 1 do
             let frames = sb.Regions.[i].Frames
             for p = 0 to frames.Length - 1 do
@@ -2480,9 +2574,12 @@ let private publishProcessWithMeta (d: Domain) (regions: ResizeArray<Region>) (e
         SupvSubjectId = supvNextSubjectId d.Supervision
         SupvPending = None
         SupvEndpoints = ResizeArray<SupervisorEndpoint>()
-#if !HOST_TEST
+#if HOST_TEST
+        HostStatusPage = hostInitStatusPage space.Id
+#else
         Root = root
         State = state
+        StatusPage = kptrNull
         Gate = d.Gate
         SyncedSupervisorEpoch = pageKernelMapEpoch
 #endif
@@ -2652,9 +2749,26 @@ let spawn
                                 pageFreeK state
                                 Error BackendError
                             else
-                                let sp = stackVa + pageSize64 - 8L
-                                umInitState state (paddrOfKva root) (entryVa * 1L<userva>) sp 0L
-                                Ok (publishProcessWithMeta d regions entryVa stackVa totalPages root state rawMeta)
+                                // Map canonical global RO clock page and per-process RO status page
+                                // (strictly USER=1, WRITE=0, NX=1).
+                                let clockOk = if ClockPage.isReady () then umMapClockPage root else true
+                                let statusPage = ClockPage.allocProcStatusPage 0L
+                                let statusOk =
+                                    if statusPage <> kptrNull then umMapProcStatusPage root statusPage
+                                    else false
+                                if not clockOk || not statusOk then
+                                    if statusPage <> kptrNull then ClockPage.freeProcStatusPage statusPage
+                                    umFreeUserTable root 4
+                                    pageFreeK state
+                                    pageFreeK rawMeta
+                                    Error BackendError
+                                else
+                                    let sp = stackVa + pageSize64 - 8L
+                                    umInitState state (paddrOfKva root) (entryVa * 1L<userva>) sp 0L
+                                    let sb = publishProcessWithMeta d regions entryVa stackVa totalPages root state rawMeta
+                                    sb.StatusPage <- statusPage
+                                    kWr64 statusPage (ClockPage.statusOffProcessId * 1<bytes>) sb.Space.Id
+                                    Ok sb
 #endif
 
 // ---- Region & guest memory access ------------------------------------------
@@ -4213,11 +4327,73 @@ let futexWake (sb: UserProc) (wordVa: int64) (maxWake: int) : Result<int, UserPr
     else
         futexWakeEx sb wordVa maxWake 0xFFFFFFFFu
 
+/// Notify a process's per-process RO status page that a Win32/Prism surface event arrived.
+let notifyWin32Msg (sb: UserProc) : unit =
+    if sb.Alive then
+#if HOST_TEST
+        let next = hostRd32 sb.HostStatusPage 16 + 1
+        hostWr32 sb.HostStatusPage 20 1
+        hostWr32 sb.HostStatusPage 16 next
+#else
+        ClockPage.notifyWin32Msg sb.StatusPage
+#endif
+
+/// Clear the pending flag on a process's per-process RO status page after confirming empty queue.
+let clearWin32Pending (sb: UserProc) : unit =
+    if sb.Alive then
+#if HOST_TEST
+        hostWr32 sb.HostStatusPage 20 0
+#else
+        ClockPage.clearWin32Pending sb.StatusPage
+#endif
+
+/// Inspect the actual leaf PTE flags of the mapped RO clock page (`0x803FFFE000L`).
+let clockPageLeafPte (sb: UserProc) : int64 =
+    if not sb.Alive then 0L
+    else
+#if HOST_TEST
+        clockPagePteFlags
+#else
+        if sb.Root = kptrNull then 0L
+        else
+            let slot = umLeafSlot sb.Root (clockPageVa * 1L<userva>)
+            if slot = kptrNull then 0L else kRd64 slot 0<bytes>
+#endif
+
+/// Inspect the actual leaf PTE flags of the mapped RO per-process status page (`0x803FFFF000L`).
+let procStatusLeafPte (sb: UserProc) : int64 =
+    if not sb.Alive then 0L
+    else
+#if HOST_TEST
+        clockPagePteFlags
+#else
+        if sb.Root = kptrNull then 0L
+        else
+            let slot = umLeafSlot sb.Root (procStatusPageVa * 1L<userva>)
+            if slot = kptrNull then 0L else kRd64 slot 0<bytes>
+#endif
+
 /// Read guest memory from a stopped user process with full bounds and mapping validation.
 let readGuest (sb: UserProc) (userVa: int64) (dst: byte[]) (dstOff: int) (len: int) : Result<unit, UserProcessError> =
     if not sb.Alive then Error Revoked
     elif sb.Running && not sb.InSyscall then Error Denied
     elif len < 0 || dstOff < 0 || dstOff > dst.Length - len then Error InvalidAddress
+    elif len > 0 && userVa >= clockPageVa && userVa <= clockPageVa + pageSize64 - int64 len then
+        let off = int (userVa - clockPageVa)
+#if HOST_TEST
+        Array.blit hostClockPage off dst dstOff len
+        Ok ()
+#else
+        if ClockPage.copyClockBytes off dst dstOff len then Ok () else Error InvalidAddress
+#endif
+    elif len > 0 && userVa >= procStatusPageVa && userVa <= procStatusPageVa + pageSize64 - int64 len then
+        let off = int (userVa - procStatusPageVa)
+#if HOST_TEST
+        Array.blit sb.HostStatusPage off dst dstOff len
+        Ok ()
+#else
+        if ClockPage.copyStatusBytes sb.StatusPage off dst dstOff len then Ok () else Error InvalidAddress
+#endif
     else
         match validateGuestRange sb userVa len false with
         | Error e -> Error e
@@ -4259,12 +4435,16 @@ let readGuest (sb: UserProc) (userVa: int64) (dst: byte[]) (dstOff: int) (len: i
             Ok ()
 
 /// Write guest memory into a stopped user process's `PrivateRwNx` or `LazyRwNx` regions only.
-/// Rejects writes to `CodeRx` and `DualCodeWx` regions to preserve W^X.
+/// Rejects writes to `CodeRx`, `DualCodeWx`, and the canonical RO clock/status pages.
 /// Lazily commits zero-filled pages on write into `LazyRwNx`.
 let writeGuest (sb: UserProc) (userVa: int64) (src: byte[]) (srcOff: int) (len: int) : Result<unit, UserProcessError> =
     if not sb.Alive then Error Revoked
     elif sb.Running && not sb.InSyscall then Error Denied
     elif len < 0 || srcOff < 0 || srcOff > src.Length - len then Error InvalidAddress
+    elif len > 0 && ((userVa >= clockPageVa && userVa < clockPageVa + pageSize64) ||
+                     (userVa >= procStatusPageVa && userVa < procStatusPageVa + pageSize64)) then
+        // Strictly RO mapped kernel clock/status pages: ring-3 writes fault (#PF).
+        Error Denied
     else
         match validateGuestRange sb userVa len true with
         | Error e -> Error e
@@ -6329,6 +6509,7 @@ let private runThread (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHand
 /// Resume a single `UserThread` on the current CPU using an explicitly supplied CPU-local gate;
 /// supervised threads behave as described on `resumeWithGate`, each with its own continuation.
 let resumeThreadWithGate (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHandler) : UserProcessStop =
+    if cpuIndex () = 0 then ClockPage.refresh procTimerCounter
     let sb = th.UserProc
     if not sb.Alive || th.Generation <> sb.Generation || th.HwState = kptrNull || th.RunningCpu >= 0 then
         runThread gate th onSyscall

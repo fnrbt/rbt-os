@@ -229,6 +229,7 @@ let private dinahShellProbe = fwcfgFind "opt/fsc/dinah-shell-probe" <> 0
 let private dinahRboProbe = fwcfgFind "opt/fsc/dinah-rbo-probe" <> 0
 let private sshfsProbe = fwcfgFind "opt/fsc/sshfs-probe" <> 0
 let private wallClock = if bareMetalDesktop || home || web || dualGpuDemo then BootExt.bootClock (ioPortOf 0x70) else 0L
+if wallClock > 0L then ClockPage.setWallUnixNs (wallClock * 1000000000L)
 let private bootTests = stormLevel > 0 || fwcfgFind "opt/fsc/boot-tests" <> 0 || fwcfgFind "opt/fsc/user-divide" <> 0
 let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || userProcessProbe || palProbe || dualGpuDemo || vmProbe || vmLiveUrl || pwaUrl || capBench || installedDesktop) stormLevel bootTests
 let private hvInput = hvBoot ()

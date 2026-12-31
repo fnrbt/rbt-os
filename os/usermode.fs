@@ -1004,6 +1004,10 @@ let private appCreate supervisor child (metrics: NtExecMetrics option) =
                 // From here the root owns the directory page.
                 let pdpt = kvaOfPaddr (paddrOf (kRd64 root 8<bytes> &&& umPageAddressMask))
                 kWr64 pdpt 0<bytes> (int64 (paddrOfKva directory) ||| 7L)
+                // Lend the shared RO kernel clock page table into PD[511] (0 owned pages).
+                let clockPde = ClockPage.sharedClockPdeEntry ()
+                if clockPde <> 0L then
+                    kWr64 directory ((ClockPage.clockPagePdIndex * 8) * 1<bytes>) clockPde
                 ok <- RingLink.bind appEnd root appLinkVa && RingLink.bind engineEnd child engineLinkVa
                 // A failed bind can still have added the link's page table.
                 let tables = if kRd64 directory (appLinkIndex * 8<bytes>) &&& 1L <> 0L then 1 else 0
@@ -2215,6 +2219,20 @@ let rec umNativeHostLoop (h: UmHost) =
             let mailbox () = grant WinSurface.clipboardBase WinSurface.clipboardPages
             Some (WinSurface.create slots.Graphics slots.Renderer (int (selfPid ())) frames ensure mailbox)
         | _ -> None
+    // Map canonical RO clock page and per-process RO status page into this Ring-3 root.
+    if Option.isNone pager && ClockPage.isReady () then
+        umMapClockPage h.Root |> ignore
+    let procStatusPage =
+        if Option.isNone pager && (Option.isSome window || Option.isSome native) then
+            let sp = ClockPage.allocProcStatusPage (int64 (selfPid ()))
+            if sp <> kptrNull && umMapProcStatusPage h.Root sp then sp
+            else
+                if sp <> kptrNull then ClockPage.freeProcStatusPage sp
+                kptrNull
+        else kptrNull
+    match window with
+    | Some session when procStatusPage <> kptrNull -> WinSurface.bindStatusPage session procStatusPage
+    | _ -> ()
     // At most one application per child the owner delegates.
     let supervisor =
         match h.Slots with
@@ -2238,6 +2256,10 @@ let rec umNativeHostLoop (h: UmHost) =
     let mutable status = 0
     let mutable finished = false
     while not finished do
+        ClockPage.refresh procTimerCounter
+        match window with
+        | Some session -> WinSurface.syncStatus session
+        | None -> ()
         waitSyncRoot trace (currentRoot h)
         turn <- turn + 1L
         match running with
@@ -2413,6 +2435,35 @@ let rec umNativeHostLoop (h: UmHost) =
                         | Some { Call = Some port; Native = Some view; Exchange = page } ->
                             result <- NtSession.call view port.Send port.Receive page arg (kRd64 h.State 32<bytes>) (kAdd h.State 1344<bytes>)
                         | _ -> result <- -1L
+                    | 0x64L when Option.isSome native ->
+                        // SYS_FUTEX doorbell for userspace atomic sync fast-path:
+                        // RDI=op (0=WAIT, 1=WAKE), RSI=uaddr, RDX=arg2, R10=timeoutNs.
+                        let uaddr = kRd64 h.State 32<bytes>
+                        let arg2 = kRd64 h.State 24<bytes>
+                        let timeoutNs = kRd64 h.State 80<bytes>
+                        if uaddr < int64 umUserWindowBase || uaddr >= int64 umStackVa + int64 pageBytes || (uaddr &&& 3L) <> 0L then
+                            result <- -22L // EINVAL
+                        elif arg = 0L then
+                            let leaf = umLeafSlot h.Root (uaddr * 1L<userva>)
+                            if leaf = kptrNull || kRd64 leaf 0<bytes> &&& 5L <> 5L then
+                                result <- -14L // EFAULT
+                            else
+                                let frame = kvaOfPaddr (paddrOf (kRd64 leaf 0<bytes> &&& umPageAddressMask))
+                                let cur = kRd32 frame (int (uaddr &&& 4095L) * 1<bytes>)
+                                if cur <> int arg2 then
+                                    result <- -11L // EAGAIN (value already changed)
+                                else
+                                    if timeoutNs > 0L then
+                                        let us = max 1L ((timeoutNs + 999L) / 1000L)
+                                        syncUntil Never (deadlineInUs (us * 1L<us>)) |> ignore
+                                    else
+                                        yield_ ()
+                                    result <- 0L
+                                    doneTurn <- true
+                        elif arg = 1L then
+                            result <- 0L
+                        else
+                            result <- -38L // ENOSYS
                     | 0x68L | 0x69L ->
                         match native with
                         | Some view -> result <- sectionView h view nr arg (kRd64 h.State 32<bytes>)
@@ -2468,6 +2519,7 @@ let rec umNativeHostLoop (h: UmHost) =
                     waitCharge trace waitProbe probing
                     kWr64 h.State 0<bytes> result
                 elif reason = 2 then
+                    ClockPage.refresh procTimerCounter
                     let n = kRd64 h.State umNativePreemptsOff + 1L
                     kWr64 h.State umNativePreemptsOff n
                     if n = 3L && h.WorkerImage <> kptrNull then signalLatencyObserver ()
@@ -2521,6 +2573,8 @@ let rec umNativeHostLoop (h: UmHost) =
     match window with
     | Some session -> WinSurface.retire session
     | None -> ()
+    if procStatusPage <> kptrNull then
+        ClockPage.freeProcStatusPage procStatusPage
     match h.Slots with
     | Some { Sections = Some target } ->
         // A pager retains the issuer's lease and reaps the whole root
@@ -2708,7 +2762,9 @@ let private instantiatePages skipExtended (image: LoadedImage) =
                 let frame = image.Frames.[i]
                 ok <- frame <> kptrNull && umTryMapUserPage root va (paddrOfKva frame) (flags ||| umLoan)
             i <- i + 1
-        if ok then Some { Root = root; Exchange = exchange; Stack = stack; RenderPage = kptrNull }
+        if ok then
+            if ClockPage.isReady () then umMapClockPage root |> ignore
+            Some { Root = root; Exchange = exchange; Stack = stack; RenderPage = kptrNull }
         else
             umFreeUserTable root 4
             None

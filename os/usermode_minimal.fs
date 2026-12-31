@@ -15,6 +15,34 @@ let umNewTable () : KPtr =
 let umMapUserPage (root: KPtr) (va: UserVa) (page: PAddr) (flags: int64) : unit =
     if not (umTryMapUserPage root va page flags) then kernelPanic "ring-3 page mapping failed"
 
+/// Map the canonical global RO kernel clock page at `ClockPage.clockPageVa`
+/// with strict RO+USER+NX+LOAN permissions (Present=1, Write=0, User=1, NX=1).
+let umMapClockPage (root: KPtr) : bool =
+    if root = kptrNull || not (ClockPage.isReady ()) then false
+    else
+        let va = ClockPage.clockPageVa * 1L<userva>
+        let existing = umLeafSlot root va
+        if existing <> kptrNull && kRd64 existing 0<bytes> &&& 1L <> 0L then
+            ClockPage.isStrictReadOnlyUserNxPte (kRd64 existing 0<bytes>)
+        else
+            let ok = umTryMapUserPage root va (ClockPage.framePaddr ()) ClockPage.clockRoNxFlags
+            if not ok then false
+            else
+                let slot = umLeafSlot root va
+                slot <> kptrNull && ClockPage.isStrictReadOnlyUserNxPte (kRd64 slot 0<bytes>)
+
+/// Map a per-process RO status page (`win32_msg_seq`) at `ClockPage.procStatusPageVa`
+/// with strict RO+USER+NX+LOAN permissions (freed explicitly on process teardown).
+let umMapProcStatusPage (root: KPtr) (statusPage: KPtr) : bool =
+    if root = kptrNull || statusPage = kptrNull then false
+    else
+        let va = ClockPage.procStatusPageVa * 1L<userva>
+        let ok = umTryMapUserPage root va (paddrOfKva statusPage) ClockPage.clockRoNxFlags
+        if not ok then false
+        else
+            let slot = umLeafSlot root va
+            slot <> kptrNull && ClockPage.isStrictReadOnlyUserNxPte (kRd64 slot 0<bytes>)
+
 // Copy only supervisor mappings. PML4[1] remains private, so its user
 // entries can coexist with kernel mappings in the rest of that PDPT.
 let umSyncSupervisorMappings (kernel: KPtr) (user: KPtr) : unit =
@@ -215,9 +243,11 @@ let private umResumeWithTls (gate: Ring3Gate) state (teb: UserVa) (fs: UserVa) r
     reason
 
 let rec umNativeHostLoop (h: UmHost) =
+    if ClockPage.isReady () then umMapClockPage h.Root |> ignore
     let mutable status = 0
     let mutable finished = false
     while not finished do
+        ClockPage.refresh procTimerCounter
         umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) h.Root
         let deadline = cycles () + int64 tscPerUs * 500L * 1L<tsc>
         let mutable doneTurn = false
@@ -252,6 +282,7 @@ let rec umNativeHostLoop (h: UmHost) =
                     | _ -> result <- -38L
                     kWr64 h.State 0<bytes> result
                 elif reason = 2 then
+                    ClockPage.refresh procTimerCounter
                     let n = kRd64 h.State umNativePreemptsOff + 1L
                     kWr64 h.State umNativePreemptsOff n
                     doneTurn <- true

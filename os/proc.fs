@@ -72,6 +72,7 @@ let procTimerInit () =
 let procInit (rate: int) =
     if rate <= 0 then kernelPanic "TSC rate"
     timeSetTscPerUs (int64 rate)
+    ClockPage.init (int64 rate * 1000000L) lyrTimeTsc0
     tscPerUs <- rate
     bspLapicId <- getLapicId ()
     cpuIndex () |> ignore
@@ -343,6 +344,7 @@ let procScheduleWith (cpu: int) (atBoundary: unit -> unit) =
     let mutable cursor = 1
     while true do
         atBoundary ()
+        if cpu = 0 then ClockPage.refresh procTimerCounter
         let first = kRd32 head 0<bytes>
         let urgent = first <> 0 && deadlinePassed (procDeadline first) && procDispatchResident cpu (first * 1<pid>) true
         let skip = if urgent then first else 0

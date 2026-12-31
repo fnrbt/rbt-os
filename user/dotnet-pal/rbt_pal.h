@@ -331,7 +331,74 @@ int rbt_pal_memfd_map(
     uint32_t prot,
     uint64_t *out_va);
 
-/* Monotonic clock and cryptographic entropy from host capability. */
+/* Canonical mapped Read-Only kernel clock page & per-process status page ABI.
+ * Mapped read-only (USER=1, WRITE=0, NX=1) into every Ring-3 process at fixed VAs.
+ * Matches os/clock_page.fs, user/nt/native.h, and user/win/win_protocol.h byte-for-byte. */
+#define RBT_CLOCK_PAGE_VA             UINT64_C(0x803FFFE000)
+#define RBT_PROC_STATUS_PAGE_VA       UINT64_C(0x803FFFF000)
+#define RBT_CLOCK_MAGIC               UINT64_C(0x524254434C4B3031) /* "RBTCLK01" */
+#define RBT_STATUS_MAGIC              UINT64_C(0x5242545354413031) /* "RBTSTA01" */
+#define RBT_CLOCK_FLAG_VALID          1U
+#define RBT_CLOCK_FLAG_TSC_INVARIANT  2U
+#define RBT_CLOCK_FLAG_WALL_VALID     4U
+#define RBT_STATUS_FLAG_WIN32_MSG_SEQ 1U
+
+typedef struct rbt_clock_page {
+    uint64_t magic;                /* offset   0 (0x00) */
+    uint32_t version;              /* offset   8 (0x08): seqlock (even=stable, odd=updating) */
+    uint32_t flags;                /* offset  12 (0x0C) */
+    uint64_t tsc_freq_hz;          /* offset  16 (0x10) */
+    uint32_t tsc_mult;             /* offset  24 (0x18) */
+    uint32_t tsc_shift;            /* offset  28 (0x1C) */
+    uint64_t tsc_base;             /* offset  32 (0x20) */
+    uint64_t mono_ns_base;         /* offset  40 (0x28) */
+    uint64_t wall_unix_ns_base;    /* offset  48 (0x30) */
+    uint64_t tick_count_ms;        /* offset  56 (0x38) */
+    uint64_t qpc_freq_hz;          /* offset  64 (0x40) */
+    uint64_t irq_ticks;            /* offset  72 (0x48) */
+    uint64_t reserved[6];          /* offset  80..127 */
+    uint32_t kusd_tick_low;        /* offset 128 (0x80) */
+    uint32_t kusd_reserved;        /* offset 132 (0x84) */
+    uint64_t kusd_interrupt_100ns; /* offset 136 (0x88) */
+    uint64_t kusd_system_100ns;    /* offset 144 (0x90) */
+    uint64_t kusd_tick_count_quad; /* offset 152 (0x98) */
+} rbt_clock_page_t;
+
+typedef struct rbt_proc_status_page {
+    uint64_t magic;                /* offset  0 (0x00) */
+    uint32_t version;              /* offset  8 (0x08) */
+    uint32_t flags;                /* offset 12 (0x0C) */
+    uint32_t win32_msg_seq;        /* offset 16 (0x10) */
+    uint32_t win32_pending;        /* offset 20 (0x14) */
+    uint64_t process_id;           /* offset 24 (0x18) */
+    uint32_t thread_msg_seq[64];   /* offset 32..287 */
+} rbt_proc_status_page_t;
+
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(offsetof(rbt_clock_page_t, magic) == 0U, "clock magic offset");
+_Static_assert(offsetof(rbt_clock_page_t, version) == 8U, "clock version offset");
+_Static_assert(offsetof(rbt_clock_page_t, flags) == 12U, "clock flags offset");
+_Static_assert(offsetof(rbt_clock_page_t, tsc_freq_hz) == 16U, "clock tsc_freq_hz offset");
+_Static_assert(offsetof(rbt_clock_page_t, tsc_mult) == 24U, "clock tsc_mult offset");
+_Static_assert(offsetof(rbt_clock_page_t, tsc_shift) == 28U, "clock tsc_shift offset");
+_Static_assert(offsetof(rbt_clock_page_t, tsc_base) == 32U, "clock tsc_base offset");
+_Static_assert(offsetof(rbt_clock_page_t, mono_ns_base) == 40U, "clock mono_ns_base offset");
+_Static_assert(offsetof(rbt_clock_page_t, wall_unix_ns_base) == 48U, "clock wall_unix_ns_base offset");
+_Static_assert(offsetof(rbt_clock_page_t, tick_count_ms) == 56U, "clock tick_count_ms offset");
+_Static_assert(offsetof(rbt_clock_page_t, qpc_freq_hz) == 64U, "clock qpc_freq_hz offset");
+_Static_assert(offsetof(rbt_clock_page_t, irq_ticks) == 72U, "clock irq_ticks offset");
+_Static_assert(offsetof(rbt_proc_status_page_t, win32_msg_seq) == 16U, "status win32_msg_seq offset");
+_Static_assert(offsetof(rbt_proc_status_page_t, win32_pending) == 20U, "status win32_pending offset");
+#endif
+
+/* Monotonic clock and cryptographic entropy from host capability.
+ * rbt_pal_clock_monotonic_ns and rbt_pal_clock_now_ns use the zero-syscall
+ * RO mapped clock page + rdtsc seqlock, falling back to RBT_SYS_CLOCK_NOW_NS
+ * only if the clock page is unmapped or invalid. */
+int rbt_pal_clock_monotonic_ns(uint64_t *out_ns);
+int rbt_pal_clock_wall_unix_ns(uint64_t *out_ns);
+uint64_t rbt_pal_clock_tick_ms(void);
+void rbt_pal_set_clock_page_override(const volatile rbt_clock_page_t *page);
 int rbt_pal_clock_now_ns(uint64_t *out_ns);
 int rbt_pal_get_random(void *buf, size_t len);
 

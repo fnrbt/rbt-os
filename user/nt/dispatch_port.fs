@@ -6,11 +6,167 @@ open Units
 
 let private capacity = 8
 let private handleBase = 0x71000000<handle>
+let private fastHandleBase = 0x72000000<handle>
 let private multipleWait = -1<handle>
 let private delayWait = -2<handle>
 let private mutantQuery = 1<access>
 let private headerSize = 12<bytes>
 let private recordLimit = 64<bytes>
+// Userspace atomic fast-path futex doorbell opcodes (invoked ONLY on contention).
+let opFutexWait = 17
+let opFutexWake = 18
+
+// ============================================================================
+// Userspace Atomic Sync Fast-Path Model (CriticalSection, Event, Mutant, Semaphore).
+// Mirrors user/nt/ntdll.c lock-free CAS/XADD state transitions:
+//   - Uncontended acquire/release execute purely in userspace (0 syscalls).
+//   - Contended acquire/release invoke SYS_FUTEX (0x64) doorbell ONLY when
+//     a thread must park or wake parked waiters.
+// ============================================================================
+
+type FastSyncKind =
+    | FastCriticalSection = 1
+    | FastManualEvent = 2
+    | FastAutoEvent = 3
+    | FastMutant = 4
+    | FastSemaphore = 5
+
+type FastSyncCell = {
+    Kind: FastSyncKind
+    Limit: int
+    mutable State: int         // CS/Mutant: 0=free,1=uncontended,2=contended; Event: 0/1; Sem: count
+    mutable Waiters: int       // count of threads parked on SYS_FUTEX(0x64)
+    mutable OwnerTid: int64    // owning thread for CS / Mutant
+    mutable Recursion: int     // recursion depth for CS / Mutant
+    mutable FastOps: int64     // counter of 0-syscall atomic fast-path ops
+    mutable FutexWaits: int64  // counter of SYS_FUTEX WAIT doorbells
+    mutable FutexWakes: int64  // counter of SYS_FUTEX WAKE doorbells
+}
+
+let newFastCriticalSection () : FastSyncCell =
+    { Kind = FastSyncKind.FastCriticalSection; Limit = 1; State = 0; Waiters = 0
+      OwnerTid = 0L; Recursion = 0; FastOps = 0L; FutexWaits = 0L; FutexWakes = 0L }
+
+let newFastEvent (manual: bool) (signaled: bool) : FastSyncCell =
+    { Kind = if manual then FastSyncKind.FastManualEvent else FastSyncKind.FastAutoEvent
+      Limit = 1; State = (if signaled then 1 else 0); Waiters = 0
+      OwnerTid = 0L; Recursion = 0; FastOps = 0L; FutexWaits = 0L; FutexWakes = 0L }
+
+let newFastMutant (initialOwnerTid: int64) : FastSyncCell =
+    { Kind = FastSyncKind.FastMutant; Limit = 1
+      State = (if initialOwnerTid <> 0L then 1 else 0); Waiters = 0
+      OwnerTid = initialOwnerTid; Recursion = (if initialOwnerTid <> 0L then 1 else 0)
+      FastOps = 0L; FutexWaits = 0L; FutexWakes = 0L }
+
+let newFastSemaphore (initial: int) (limit: int) : FastSyncCell =
+    { Kind = FastSyncKind.FastSemaphore; Limit = limit; State = initial; Waiters = 0
+      OwnerTid = 0L; Recursion = 0; FastOps = 0L; FutexWaits = 0L; FutexWakes = 0L }
+
+/// Attempt uncontended userspace atomic acquire. Returns `struct (status, needFutexWait)`.
+/// When `needFutexWait = false`, zero syscalls were issued.
+let tryAcquireFast (cell: FastSyncCell) (tid: int64) : struct (int<status> * bool) =
+    match cell.Kind with
+    | FastSyncKind.FastCriticalSection | FastSyncKind.FastMutant ->
+        if cell.OwnerTid = tid && tid <> 0L then
+            cell.Recursion <- cell.Recursion + 1
+            cell.FastOps <- cell.FastOps + 1L
+            struct (success, false)
+        elif cell.State = 0 then
+            // Uncontended CAS 0 -> 1: 0 syscalls!
+            cell.State <- 1
+            cell.OwnerTid <- tid
+            cell.Recursion <- 1
+            cell.FastOps <- cell.FastOps + 1L
+            struct (success, false)
+        else
+            // Contended: escalate state to 2 and signal caller to invoke SYS_FUTEX(WAIT).
+            cell.State <- 2
+            cell.Waiters <- cell.Waiters + 1
+            cell.FutexWaits <- cell.FutexWaits + 1L
+            struct (pending, true)
+    | FastSyncKind.FastManualEvent ->
+        if cell.State <> 0 then
+            cell.FastOps <- cell.FastOps + 1L
+            struct (success, false)
+        else
+            cell.Waiters <- cell.Waiters + 1
+            cell.FutexWaits <- cell.FutexWaits + 1L
+            struct (pending, true)
+    | FastSyncKind.FastAutoEvent ->
+        if cell.State <> 0 then
+            // Uncontended CAS 1 -> 0: 0 syscalls!
+            cell.State <- 0
+            cell.FastOps <- cell.FastOps + 1L
+            struct (success, false)
+        else
+            cell.Waiters <- cell.Waiters + 1
+            cell.FutexWaits <- cell.FutexWaits + 1L
+            struct (pending, true)
+    | FastSyncKind.FastSemaphore ->
+        if cell.State > 0 then
+            // Uncontended CAS count -> count - 1: 0 syscalls!
+            cell.State <- cell.State - 1
+            cell.FastOps <- cell.FastOps + 1L
+            struct (success, false)
+        else
+            cell.Waiters <- cell.Waiters + 1
+            cell.FutexWaits <- cell.FutexWaits + 1L
+            struct (pending, true)
+    | _ -> struct (invalidParameter, false)
+
+/// Attempt userspace atomic release. Returns `struct (status, previousCount, wakeCount)`.
+/// When `wakeCount = 0`, zero syscalls are needed; when `wakeCount > 0`, invoke SYS_FUTEX(WAKE).
+let tryReleaseFast (cell: FastSyncCell) (tid: int64) (count: int) : struct (int<status> * int * int) =
+    match cell.Kind with
+    | FastSyncKind.FastCriticalSection | FastSyncKind.FastMutant ->
+        if cell.OwnerTid <> tid || cell.Recursion <= 0 then struct (mutantNotOwned, 0, 0)
+        else
+            let prev = 1 - cell.Recursion
+            cell.Recursion <- cell.Recursion - 1
+            if cell.Recursion > 0 then
+                cell.FastOps <- cell.FastOps + 1L
+                struct (success, prev, 0)
+            else
+                cell.OwnerTid <- 0L
+                let prevState = cell.State
+                cell.State <- 0
+                if prevState = 1 && cell.Waiters = 0 then
+                    // Pure uncontended release: 0 syscalls!
+                    cell.FastOps <- cell.FastOps + 1L
+                    struct (success, prev, 0)
+                else
+                    let woken = if cell.Waiters > 0 then 1 else 0
+                    if woken > 0 then cell.Waiters <- cell.Waiters - 1
+                    cell.FutexWakes <- cell.FutexWakes + 1L
+                    struct (success, prev, 1)
+    | FastSyncKind.FastManualEvent | FastSyncKind.FastAutoEvent ->
+        let prev = cell.State
+        cell.State <- 1
+        if cell.Waiters = 0 then
+            cell.FastOps <- cell.FastOps + 1L
+            struct (success, prev, 0)
+        else
+            let wakeCount =
+                if cell.Kind = FastSyncKind.FastManualEvent then cell.Waiters
+                else 1
+            cell.Waiters <- cell.Waiters - wakeCount
+            cell.FutexWakes <- cell.FutexWakes + 1L
+            struct (success, prev, wakeCount)
+    | FastSyncKind.FastSemaphore ->
+        if count <= 0 then struct (invalidParameter, 0, 0)
+        elif count > cell.Limit - cell.State then struct (semaphoreLimitExceeded, 0, 0)
+        else
+            let prev = cell.State
+            cell.State <- prev + count
+            if cell.Waiters = 0 then
+                cell.FastOps <- cell.FastOps + 1L
+                struct (success, prev, 0)
+            else
+                let wakeCount = min count cell.Waiters
+                cell.Waiters <- cell.Waiters - wakeCount
+                cell.FutexWakes <- cell.FutexWakes + 1L
+                struct (success, prev, wakeCount)
+    | _ -> struct (invalidParameter, 0, 0)
 
 [<Struct>]
 type private HandleEntry =
@@ -192,6 +348,17 @@ let dispatch (port: Port) (session: NtObjects.Session) (data: byte[]) (length: i
             else
                 port.DelayUntil <- now + msToUs (int64 argument * 1L<ms>)
                 withPending pending delayWait
+        | 17 ->
+            // opFutexWait: contended userspace sync doorbell (argument = bounded wait ms)
+            if not fixedSize || flags <> 0 || not (validDuration argument) then statusOnly invalidParameter
+            elif argument = 0 then statusOnly timeout
+            else
+                port.DelayUntil <- now + msToUs (int64 argument * 1L<ms>)
+                withPending pending delayWait
+        | 18 ->
+            // opFutexWake: wake doorbell acknowledgement (value = handle/token, argument = wakeCount)
+            if not fixedSize || flags <> 0 || argument < 0 then statusOnly invalidParameter
+            else struct (success, argument)
         | _ ->
             let result = NtService.dispatch session data 0<bytes> length
             struct (result.Status, int result.Handle)
@@ -352,6 +519,46 @@ module Tests =
                     elif send 11 0 0 <> struct (invalidHandle, 0) then 40
                     else 0
 
+    let private fastSyncFastPath () =
+        // Verify uncontended CS, Event, Mutant, Semaphore execute with 0 futex syscalls,
+        // and genuinely contended acquire/release trigger SYS_FUTEX wait + wake.
+        let cs = newFastCriticalSection ()
+        let struct (s1, w1) = tryAcquireFast cs 10L
+        let struct (s2, w2) = tryAcquireFast cs 10L // recursive
+        let struct (r1, p1, k1) = tryReleaseFast cs 10L 0
+        let struct (r2, p2, k2) = tryReleaseFast cs 10L 0
+        if s1 <> success || w1 || s2 <> success || w2 || r1 <> success || p1 <> -1 || k1 <> 0 ||
+           r2 <> success || p2 <> 0 || k2 <> 0 || cs.FutexWaits <> 0L || cs.FutexWakes <> 0L || cs.FastOps <> 4L then 48
+        else
+            // Contended CS: thread 10 holds lock, thread 20 contends -> SYS_FUTEX WAIT, thread 10 releases -> SYS_FUTEX WAKE
+            let struct (ca1, cw1) = tryAcquireFast cs 10L
+            let struct (ca2, cw2) = tryAcquireFast cs 20L
+            let struct (cr1, _, ck1) = tryReleaseFast cs 10L 0
+            let struct (ca3, cw3) = tryAcquireFast cs 20L
+            let struct (cr2, _, ck2) = tryReleaseFast cs 20L 0
+            if ca1 <> success || cw1 || ca2 <> pending || not cw2 || cr1 <> success || ck1 <> 1 ||
+               ca3 <> success || cw3 || cr2 <> success || ck2 <> 0 ||
+               cs.FutexWaits <> 1L || cs.FutexWakes <> 1L then 49
+            else
+                // Uncontended AutoEvent + Semaphore + Mutant (0 syscalls) + contended wakeup
+                let ev = newFastEvent false true
+                let struct (ea1, ew1) = tryAcquireFast ev 1L
+                let struct (ea2, ew2) = tryAcquireFast ev 2L // now unsignaled -> wait
+                let struct (er1, _, ek1) = tryReleaseFast ev 1L 0 // wakes 1 waiter
+                let sem = newFastSemaphore 1 2
+                let struct (sa1, sw1) = tryAcquireFast sem 1L
+                let struct (sr1, sp1, sk1) = tryReleaseFast sem 1L 2
+                let struct (sr2, _, _) = tryReleaseFast sem 1L 1 // exceeds limit
+                let mut = newFastMutant 1L
+                let struct (mrBad, _, _) = tryReleaseFast mut 2L 0
+                let struct (mrOk, mp0, mk0) = tryReleaseFast mut 1L 0
+                if ea1 <> success || ew1 || ea2 <> pending || not ew2 || er1 <> success || ek1 <> 1 ||
+                   sa1 <> success || sw1 || sr1 <> success || sp1 <> 0 || sk1 <> 0 || sr2 <> semaphoreLimitExceeded ||
+                   sem.FutexWaits <> 0L || sem.FutexWakes <> 0L ||
+                   mrBad <> mutantNotOwned || mrOk <> success || mp0 <> 0 || mk0 <> 0 ||
+                   mut.FutexWaits <> 0L || mut.FutexWakes <> 0L then 50
+                else 0
+
     let check () =
         let result = events ()
         if result <> 0 then result
@@ -363,5 +570,8 @@ module Tests =
                 if result <> 0 then result
                 else
                     let result = wireWidth ()
-                    if result <> 0 then result else tokens ()
+                    if result <> 0 then result
+                    else
+                        let result = tokens ()
+                        if result <> 0 then result else fastSyncFastPath ()
 #endif

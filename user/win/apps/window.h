@@ -43,12 +43,17 @@ int AppOriginX(void) { return (WinWidth - session.width) / 2; }
 int AppOriginY(void) { return (WinHeight - session.height) / (session.menuId ? 1 : 2); }
 void AppInvalidate(void) { session.dirty = TRUE; }
 uint64_t AppMillis(void) {
+    uint64_t ns = 0;
+    if (rbt_win_clock_read_ns((const volatile RbtClockPage *)(uintptr_t)RBT_CLOCK_PAGE_VA, &ns, NULL)) {
+        return ns / UINT64_C(1000000);
+    }
     return request(WinTicks, session.window, 0, 0, 0, 0, 0);
 }
 uint64_t AppEpochMillis(void) {
     return *(const uint64_t *)UINT64_C(0x8000030040) + AppMillis();
 }
 DWORD WINAPI GetTickCount(void) { return (DWORD)AppMillis(); }
+ULONGLONG WINAPI GetTickCount64(void) { return (ULONGLONG)AppMillis(); }
 
 void AppFill(int x, int y, int w, int h, unsigned color) {
     if (w <= 0 || h <= 0 || x >= WinWidth || y >= WinHeight) return;

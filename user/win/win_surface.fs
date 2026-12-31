@@ -60,6 +60,7 @@ type private Surface =
       Present: PixelGrant -> int64
       Render: PixelGrant -> int -> int64
       ReadEvent: unit -> SurfaceEvent
+      HasPending: unit -> bool
       Ready: Event
       DestroyWindow: unit -> bool
       Dispose: unit -> unit }
@@ -104,7 +105,8 @@ module private CompositorSurface =
           mutable Sid: int; mutable Serial: int
           mutable ViewW: int; mutable ViewH: int
           BackingPool: int[]
-          mutable BackingLen: int }
+          mutable BackingLen: int
+          mutable Peeked: SurfaceEvent option }
 
     let private releasePool s =
         for i = 0 to s.BackingPool.Length - 1 do
@@ -274,7 +276,7 @@ module private CompositorSurface =
             e
         else event SurfaceEventKind.Ignored
 
-    let private readEvent s =
+    let private readEventRaw s =
         if not (gpuClientAvailable s.Client) then event SurfaceEventKind.Disconnected
         else
             let n = trySync s.Events
@@ -288,6 +290,28 @@ module private CompositorSurface =
                     let e = decodeEvent s.Sid (msgPayloadK m) (msgSize m)
                     msgRelease m
                     if e.Kind = SurfaceEventKind.Configure then configure s e else e
+
+    let private readEvent s =
+        match s.Peeked with
+        | Some e ->
+            s.Peeked <- None
+            e
+        | None -> readEventRaw s
+
+    let private hasPending s =
+        match s.Peeked with
+        | Some _ -> true
+        | None ->
+            let mutable tries = 8
+            let mutable pending = false
+            while tries > 0 && not pending do
+                tries <- tries - 1
+                let e = readEventRaw s
+                if e.Kind = SurfaceEventKind.Empty then tries <- 0
+                elif e.Kind <> SurfaceEventKind.Ignored then
+                    s.Peeked <- Some e
+                    pending <- true
+            pending
 
     // Without a paste channel the mailbox grant is never even created.
     let private clipboard client (mailbox: unit -> struct (KPtr[] * (int -> bool))) =
@@ -306,10 +330,12 @@ module private CompositorSurface =
         let client = gpuOpen port
         let s =
             { Client = client; Events = gpuFrameEvents client; Sid = -1; Serial = 0
-              ViewW = 0; ViewH = 0; BackingPool = Array.zeroCreate backingPoolSlots; BackingLen = 0 }
+              ViewW = 0; ViewH = 0; BackingPool = Array.zeroCreate backingPoolSlots; BackingLen = 0
+              Peeked = None }
         { Clipboard = clipboard client mailbox
           OpenWindow = openWindow s; Present = present s; Render = render s renderer
-          ReadEvent = (fun () -> readEvent s); DestroyWindow = (fun () -> destroyWindow s)
+          ReadEvent = (fun () -> readEvent s); HasPending = (fun () -> hasPending s)
+          DestroyWindow = (fun () -> destroyWindow s)
           Ready = Readable s.Events
           Dispose = (fun () -> dispose s) }
 
@@ -369,7 +395,8 @@ type State = private {
     // The host consumed the current V press as a paste; the guest never saw it.
     mutable PasteHeld: bool
     mutable MouseX: int; mutable MouseY: int; mutable Buttons: int
-    mutable ClickButton: int; mutable ClickX: int; mutable ClickY: int; mutable ClickAt: int64<tsc> }
+    mutable ClickButton: int; mutable ClickX: int; mutable ClickY: int; mutable ClickAt: int64<tsc>
+    mutable StatusPage: KPtr }
 
 let private withSurface surface token frames ensure =
     { Surface = surface; Grant = { Token = token; Frames = frames }
@@ -378,15 +405,29 @@ let private withSurface surface token frames ensure =
       Keys = Array.zeroCreate (194 / 32 + 1); Focused = false; AltMenuTap = false
       PasteHeld = false
       MouseX = -1; MouseY = -1; Buttons = 0
-      ClickButton = 0; ClickX = 0; ClickY = 0; ClickAt = 0L<tsc> }
+      ClickButton = 0; ClickX = 0; ClickY = 0; ClickAt = 0L<tsc>
+      StatusPage = kptrNull }
 
 let create (port: GpuPort) renderer token frames ensure mailbox =
     withSurface (CompositorSurface.create port renderer mailbox) token frames ensure
+
+/// Bind this window session to the process's mapped RO status page so Prism/compositor
+/// events atomically update `win32_msg_seq` for zero-syscall empty PeekMessageW polls.
+let bindStatusPage state (statusPage: KPtr) =
+    state.StatusPage <- statusPage
+    if state.Paint || state.Retired then ClockPage.notifyWin32Msg statusPage
+
+/// Synchronize the mapped RO status page with any newly arrived Prism/compositor events.
+let syncStatus state =
+    if state.StatusPage <> kptrNull && state.Open then
+        if state.Paint || state.Retired || state.Surface.HasPending () then
+            ClockPage.notifyWin32Msg state.StatusPage
 
 let retire state =
     if not state.Retired then
         state.Retired <- true
         state.Open <- false
+        ClockPage.notifyWin32Msg state.StatusPage
         state.Surface.Dispose ()
 
 let private resetInput state =
@@ -539,6 +580,7 @@ let private dispatch state op hwnd a b c d e reserved : int64 =
             state.Open <- true
             state.Paint <- true
             resetInput state
+            ClockPage.notifyWin32Msg state.StatusPage
             putS "[WIN] created hwnd=1\n"
             (int64 state.Grant.Token <<< 32) ||| 1L
     elif not state.Open || hwnd <> 1 then -1L
@@ -570,6 +612,10 @@ let private dispatch state op hwnd a b c d e reserved : int64 =
         let mutable value = poll state
         while value = 0L && a <> 0 && not (deadlinePassed deadline) && syncUntil state.Surface.Ready deadline <> NOT_READY do
             value <- poll state
+        if value = 0L && not state.Paint && not state.Retired && not (state.Surface.HasPending ()) then
+            ClockPage.clearWin32Pending state.StatusPage
+        elif value <> 0L || state.Paint || state.Retired then
+            ClockPage.notifyWin32Msg state.StatusPage
         value
     elif a <> 0 then -1L
     elif op = 6 then int64 (nowMs ())
@@ -578,6 +624,7 @@ let private dispatch state op hwnd a b c d e reserved : int64 =
         state.Open <- false
         state.Reserved <- 0
         resetInput state
+        ClockPage.notifyWin32Msg state.StatusPage
         if closed then
             putS "[WIN] closed hwnd=1\n"
             1L
@@ -652,6 +699,7 @@ let checkOffscreen () =
                       renderedTail <- kRd32 page 0<bytes>
                       1L)
                   ReadEvent = readEvent
+                  HasPending = (fun () -> eventBytes <> 0)
                   Ready = Never
                   DestroyWindow = (fun () -> true)
                   Dispose = (fun () -> disposed <- disposed + 1) }
