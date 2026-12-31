@@ -951,5 +951,70 @@ match PvgReplayer.replayBinary bootTraceBlob bootReplayFe with
     checkEq "E2E boot PVG-TRACE replay matches live" (Seq.toList bootPvgLiveLog) (Seq.toList bootReplayLog)
 | TraceErr e -> check (sprintf "E2E boot PVG-TRACE replay failed: %A" e) false
 
+// ============================================================================
+// 6. Live-Verified Apple `_PGDevice` (0x1000..0x1234) & `PGIOSurfaceHostDevice`
+//    (0x1000..0x1030) MMIO Register & Handshake Alignment Tests
+// ============================================================================
+let pgTestRam, pgTestDma = createMockGuestRam 0x70000000UL 0x10000
+let pgTestLog, pgTestFe = createRecordingFrontend ()
+let pgTestRec = PvgMmio.createRecorder (PvgMmio.createMemoryByteStore 32768)
+let mutable pgTestClk = 5000UL
+let pgTestDev =
+    PvgMmio.create {
+        Dma = pgTestDma
+        RaiseIrq = fun () -> ()
+        ReadClock = fun () -> pgTestClk <- pgTestClk + 10UL; pgTestClk
+        Frontend = pgTestFe
+        TraceRecorder = Some pgTestRec
+        DisplayWidth = 1920u
+        DisplayHeight = 1080u
+        DisplayScale = 2u
+    }
+
+// Real Apple _PGDevice binaryVersion negotiation (1..6 -> bit 31 ACK; 0 / >=10 rejected)
+PvgMmio.mmioWrite pgTestDev PG_REG_BINARY_VERSION 4 6UL
+checkEq "PGDevice binaryVersion=6 ACKed with bit 31" 0x80000006UL (PvgMmio.mmioRead pgTestDev PG_REG_BINARY_VERSION 4)
+PvgMmio.mmioWrite pgTestDev PG_REG_BINARY_VERSION 4 10UL
+checkEq "PGDevice binaryVersion=10 rejected (no bit 31)" 10UL (PvgMmio.mmioRead pgTestDev PG_REG_BINARY_VERSION 4)
+PvgMmio.mmioWrite pgTestDev PG_REG_BINARY_VERSION 4 1UL
+checkEq "PGDevice binaryVersion=1 ACKed with bit 31" 0x80000001UL (PvgMmio.mmioRead pgTestDev PG_REG_BINARY_VERSION 4)
+
+// Real Apple _PGDevice RootPage + FIFO setup + Display / EFI registers
+PvgMmio.mmioWrite pgTestDev PG_REG_ROOT_PAGE 4 0x70000UL
+checkEq "PGDevice RootPage latches PFN" 0x70000UL (PvgMmio.mmioRead pgTestDev PG_REG_ROOT_PAGE 4)
+PvgMmio.mmioWrite pgTestDev PG_REG_FIFO_BASE_PAGE 4 0x70010UL
+PvgMmio.mmioWrite pgTestDev PG_REG_FIFO_LENGTH 4 0x4000UL
+PvgMmio.mmioWrite pgTestDev PG_REG_FIFO_START 4 0UL
+PvgMmio.mmioWrite pgTestDev PG_REG_ENABLE_FIFO 4 1UL
+check "PGDevice enableFifo enables FIFO" pgTestDev.PgFifoEnabled
+PvgMmio.mmioWrite pgTestDev PG_REG_FIFO_WRITTEN 4 0x100UL
+PvgMmio.mmioWrite pgTestDev PG_REG_WAKE_FIFO 4 0UL
+checkEq "PGDevice wakeFifo count=1" 1u pgTestDev.PgFifoWakeCount
+checkEq "PGDevice readInterruptFault clean=0" 0UL (PvgMmio.mmioRead pgTestDev PG_REG_READ_INT_FAULT 4)
+checkEq "PGDevice fifoFaultOffset clean=0" 0UL (PvgMmio.mmioRead pgTestDev PG_REG_FIFO_FAULT_OFFSET 4)
+checkEq "PGDevice guestDisplayPortCount=1" 1UL (PvgMmio.mmioRead pgTestDev PG_REG_GUEST_DISPLAY_PORT_COUNT 4)
+PvgMmio.mmioWrite pgTestDev PG_REG_EFI_DISPLAY 4 0UL
+PvgMmio.mmioWrite pgTestDev PG_REG_EFI_FB_START 4 0x70020000UL
+PvgMmio.mmioWrite pgTestDev PG_REG_EFI_FB_STRIDE 4 7680UL
+checkEq "PGDevice EFI FB start readback" 0x70020000UL (PvgMmio.mmioRead pgTestDev PG_REG_EFI_FB_START 4)
+checkEq "PGDevice EFI FB stride readback" 7680UL (PvgMmio.mmioRead pgTestDev PG_REG_EFI_FB_STRIDE 4)
+PvgMmio.mmioWrite pgTestDev PG_REG_RING_DISPLAY_DOORBELL 4 0UL
+checkEq "PGDevice display doorbell fired present" 1u pgTestDev.PgDisplayDoorbellCount
+
+// Real Apple PGIOSurfaceHostDevice Region 1 MMIO (0x1000..0x1030, unmapped = ~0ULL)
+checkEq "PGIOSFC status/ver = 1" 1UL (PvgMmio.iosfcMmioRead pgTestDev PGIOSFC_REG_STATUS_VER 8)
+checkEq "PGIOSFC unmapped offset = ~0ULL" 0xFFFFFFFFFFFFFFFFUL (PvgMmio.iosfcMmioRead pgTestDev 0x1038 8)
+PvgMmio.iosfcMmioWrite pgTestDev PGIOSFC_REG_RING_BASE 8 0x70000000UL
+PvgMmio.iosfcMmioWrite pgTestDev PGIOSFC_REG_RING_SIZE 8 0x1000UL
+PvgMmio.iosfcMmioWrite pgTestDev PGIOSFC_REG_DESC_BASE 8 0x70004000UL
+PvgMmio.iosfcMmioWrite pgTestDev PGIOSFC_REG_RING_HEAD 8 0UL
+PvgMmio.iosfcMmioWrite pgTestDev PGIOSFC_REG_RING_TAIL 8 4UL
+PvgMmio.iosfcMmioWrite pgTestDev PGIOSFC_REG_WAKE_DOORBELL 8 1UL
+checkEq "PGIOSFC RingBase readback" 0x70000000UL (PvgMmio.iosfcMmioRead pgTestDev PGIOSFC_REG_RING_BASE 8)
+checkEq "PGIOSFC RingSize readback" 0x1000UL (PvgMmio.iosfcMmioRead pgTestDev PGIOSFC_REG_RING_SIZE 8)
+checkEq "PGIOSFC DescBase readback" 0x70004000UL (PvgMmio.iosfcMmioRead pgTestDev PGIOSFC_REG_DESC_BASE 8)
+checkEq "PGIOSFC RingTail readback" 4UL (PvgMmio.iosfcMmioRead pgTestDev PGIOSFC_REG_RING_TAIL 8)
+checkEq "PGIOSFC WakeCount = 1" 1UL pgTestDev.IosfcWakeCount
+
 printfn "test_macos_vmapple_pvg: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

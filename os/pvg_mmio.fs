@@ -125,6 +125,80 @@ let OFF_TRACE_EVENTS = 0x0080
 [<Literal>]
 let OFF_TRACE_BYTES = 0x0084
 
+// Real Apple ParavirtualizedGraphics.framework (`_PGDevice`) MMIO offsets (32-bit LE, verified live on Apple M1 macOS 27.2.1)
+[<Literal>]
+let PG_REG_ENABLE_FIFO              = 0x1000 // W:  -[_PGDevice enableFifo]
+[<Literal>]
+let PG_REG_FIFO_LENGTH              = 0x1004 // W:  -[_PGDevice setFifoLength:]
+[<Literal>]
+let PG_REG_FIFO_WRITTEN             = 0x1008 // W:  -[_PGDevice setFifoWritten:]
+[<Literal>]
+let PG_REG_FIFO_START               = 0x1010 // W:  -[_PGDevice setFifoStart:]
+[<Literal>]
+let PG_REG_ROOT_PAGE                = 0x101C // RW: -[_PGDevice setRootPage:] (4KiB PFN)
+[<Literal>]
+let PG_REG_WAKE_FIFO                = 0x1020 // W:  -[_PGDevice wakeFifo:]
+[<Literal>]
+let PG_REG_RESUME_FIFO              = 0x1024 // W:  -[_PGDevice resumeFifo]
+[<Literal>]
+let PG_REG_RESUME_CHILD_FIFO        = 0x1028 // W:  -[_PGDevice resumeChildFifo:]
+[<Literal>]
+let PG_REG_READ_INT_FAULT           = 0x102C // R:  -[_PGDevice readInterruptFault]
+[<Literal>]
+let PG_REG_FIFO_BASE_PAGE           = 0x1030 // W:  -[_PGDevice setFifoBasePage:]
+[<Literal>]
+let PG_REG_BINARY_VERSION           = 0x1034 // RW: -[_PGDevice setBinaryVersion:] (1..6 -> 0x80000000|ver)
+[<Literal>]
+let PG_REG_FIFO_FAULT_OFFSET        = 0x103C // R:  -[_PGDevice fifoFaultOffset]
+[<Literal>]
+let PG_BINARY_VERSION_ACK_BIT       = 0x80000000u
+[<Literal>]
+let PG_BINARY_VERSION_MIN           = 1u
+[<Literal>]
+let PG_BINARY_VERSION_MAX           = 6u
+[<Literal>]
+let PG_REG_EFI_DISPLAY              = 0x1200 // RW: -[_PGDevice setEFIDisplay:]
+[<Literal>]
+let PG_REG_EFI_MODE_COUNT           = 0x1204 // R:  -[_PGDevice getEFIModeCount]
+[<Literal>]
+let PG_REG_EFI_MODE_SELECT          = 0x1208 // W:  -[_PGDevice setEFIModeSelect:]
+[<Literal>]
+let PG_REG_EFI_MODE_VALUE           = 0x120C // R:  -[_PGDevice getEFIModeValue]
+[<Literal>]
+let PG_REG_EFI_FB_START             = 0x1210 // RW: -[_PGDevice setEFIFramebufferStart:]
+[<Literal>]
+let PG_REG_EFI_FB_LENGTH            = 0x1214 // RW: -[_PGDevice setEFIFramebufferLength:]
+[<Literal>]
+let PG_REG_EFI_FB_DEPTH             = 0x1218 // RW: -[_PGDevice setEFIFramebufferDepth:]
+[<Literal>]
+let PG_REG_EFI_FB_MODE              = 0x121C // RW: -[_PGDevice setEFIFramebufferMode:]
+[<Literal>]
+let PG_REG_RING_DISPLAY_DOORBELL    = 0x1220 // W:  -[_PGDevice ringDisplayDoorbellAtPort:]
+[<Literal>]
+let PG_REG_EFI_STRIDE_ALIGN         = 0x1224 // R:  -[_PGDevice getEFIStrideAlignment]
+[<Literal>]
+let PG_REG_EFI_FB_STRIDE            = 0x1228 // RW: -[_PGDevice setEFIFramebufferStride:]
+[<Literal>]
+let PG_REG_GUEST_DISPLAY_PORT_COUNT = 0x122C // R:  -[_PGDevice guestDisplayPortCount]
+[<Literal>]
+let PG_REG_GUEST_DISPLAY_PORT_CONN  = 0x1234 // R:  -[_PGDevice guestDisplayPortConnectionTypes]
+
+// Real Apple `PGIOSurfaceHostDevice` MMIO offsets (Region 1 @ 0x3021_0000, 64-bit LE, unmapped = ~0ULL)
+[<Literal>]
+let PGIOSFC_REG_RING_BASE           = 0x1000 // RW: -[PGIOSurfaceHostDevice setRingBase:]
+[<Literal>]
+let PGIOSFC_REG_RING_SIZE           = 0x1008 // RW: -[PGIOSurfaceHostDevice setRingSize:]
+[<Literal>]
+let PGIOSFC_REG_DESC_BASE           = 0x1010 // RW: -[PGIOSurfaceHostDevice setDescriptorBase:]
+[<Literal>]
+let PGIOSFC_REG_RING_HEAD           = 0x1018 // RW: ring head / consumer slot
+[<Literal>]
+let PGIOSFC_REG_RING_TAIL           = 0x1020 // RW: ring tail / producer slot
+[<Literal>]
+let PGIOSFC_REG_STATUS_VER          = 0x1028 // R:  status / version (1)
+[<Literal>]
+let PGIOSFC_REG_WAKE_DOORBELL       = 0x1030 // W:  setDescriptorEnable: + wakeDevice
+
 // Submission Ring Opcodes
 [<Literal>]
 let OP_NOP = 0u
@@ -1000,7 +1074,34 @@ type State =
       mutable ActiveSurfaces: int
       mutable ActiveTaskMems: int
       mutable CommandsProcessed: int64
-      mutable ShadersCaptured: int64 }
+      mutable ShadersCaptured: int64
+      // Live-verified Apple `_PGDevice` MMIO bank (0x1000..0x1234)
+      mutable PgBinaryVersionReg: uint32
+      mutable PgRootPage: uint32
+      mutable PgFifoBasePage: uint32
+      mutable PgFifoLength: uint32
+      mutable PgFifoStart: uint32
+      mutable PgFifoWritten: uint32
+      mutable PgFifoEnabled: bool
+      mutable PgFifoWakeCount: uint32
+      mutable PgInterruptFault: uint32
+      mutable PgFifoFaultOffset: uint32
+      mutable PgEfiDisplay: uint32
+      mutable PgEfiModeSelect: uint32
+      mutable PgEfiFbStart: uint32
+      mutable PgEfiFbLength: uint32
+      mutable PgEfiFbDepth: uint32
+      mutable PgEfiFbMode: uint32
+      mutable PgEfiFbStride: uint32
+      mutable PgDisplayDoorbellCount: uint32
+      mutable PgGuestDisplayPortCount: uint32
+      // Live-verified Apple `PGIOSurfaceHostDevice` Region 1 MMIO bank (0x1000..0x1030, 64-bit LE)
+      mutable IosfcRingBase: uint64
+      mutable IosfcRingSize: uint64
+      mutable IosfcDescBase: uint64
+      mutable IosfcRingHead: uint64
+      mutable IosfcRingTail: uint64
+      mutable IosfcWakeCount: uint64 }
 
 let create (init: PvgInit) : State =
     { Dma = init.Dma
@@ -1031,7 +1132,32 @@ let create (init: PvgInit) : State =
       ActiveSurfaces = 0
       ActiveTaskMems = 0
       CommandsProcessed = 0L
-      ShadersCaptured = 0L }
+      ShadersCaptured = 0L
+      PgBinaryVersionReg = 0u
+      PgRootPage = 0u
+      PgFifoBasePage = 0u
+      PgFifoLength = 0u
+      PgFifoStart = 0u
+      PgFifoWritten = 0u
+      PgFifoEnabled = false
+      PgFifoWakeCount = 0u
+      PgInterruptFault = 0u
+      PgFifoFaultOffset = 0u
+      PgEfiDisplay = 0u
+      PgEfiModeSelect = 0u
+      PgEfiFbStart = 0u
+      PgEfiFbLength = 0u
+      PgEfiFbDepth = 0u
+      PgEfiFbMode = 0u
+      PgEfiFbStride = 0u
+      PgDisplayDoorbellCount = 0u
+      PgGuestDisplayPortCount = 1u
+      IosfcRingBase = 0UL
+      IosfcRingSize = 0UL
+      IosfcDescBase = 0UL
+      IosfcRingHead = 0UL
+      IosfcRingTail = 0UL
+      IosfcWakeCount = 0UL }
 
 let private emitTrace (st: State) (pc: uint64) (payload: PvgTracePayload) : unit =
     match st.Trace with
@@ -1065,6 +1191,15 @@ let private resetDevice (st: State) (pc: uint64) : unit =
         i <- i + 1
     st.ActiveSurfaces <- 0
     st.ActiveTaskMems <- 0
+    st.PgBinaryVersionReg <- 0u
+    st.PgRootPage <- 0u
+    st.PgFifoBasePage <- 0u
+    st.PgFifoLength <- 0u
+    st.PgFifoStart <- 0u
+    st.PgFifoWritten <- 0u
+    st.PgFifoEnabled <- false
+    st.PgInterruptFault <- 0u
+    st.PgFifoFaultOffset <- 0u
     st.Frontend.OnDeviceReset ()
     emitTrace st pc EvDeviceReset
 
@@ -1294,6 +1429,22 @@ let mmioReadAtPc (st: State) (pc: uint64) (off: int) (size: int) : uint64 =
             match st.Trace with Some r -> uint64 r.EventCount | None -> 0UL
         elif off = OFF_TRACE_BYTES then
             match st.Trace with Some r -> uint64 (r.Store.Length ()) | None -> 0UL
+        // Live-verified Apple `_PGDevice` MMIO bank (0x1000..0x1234)
+        elif off = PG_REG_ROOT_PAGE then uint64 st.PgRootPage
+        elif off = PG_REG_READ_INT_FAULT then uint64 st.PgInterruptFault
+        elif off = PG_REG_BINARY_VERSION then uint64 st.PgBinaryVersionReg
+        elif off = PG_REG_FIFO_FAULT_OFFSET then uint64 st.PgFifoFaultOffset
+        elif off = PG_REG_EFI_DISPLAY then uint64 st.PgEfiDisplay
+        elif off = PG_REG_EFI_MODE_COUNT then 1UL
+        elif off = PG_REG_EFI_MODE_VALUE then (uint64 st.DisplayWidth <<< 16) ||| uint64 st.DisplayHeight
+        elif off = PG_REG_EFI_FB_START then uint64 st.PgEfiFbStart
+        elif off = PG_REG_EFI_FB_LENGTH then uint64 st.PgEfiFbLength
+        elif off = PG_REG_EFI_FB_DEPTH then uint64 st.PgEfiFbDepth
+        elif off = PG_REG_EFI_FB_MODE then uint64 st.PgEfiFbMode
+        elif off = PG_REG_EFI_STRIDE_ALIGN then 64UL
+        elif off = PG_REG_EFI_FB_STRIDE then uint64 st.PgEfiFbStride
+        elif off = PG_REG_GUEST_DISPLAY_PORT_COUNT then uint64 st.PgGuestDisplayPortCount
+        elif off = PG_REG_GUEST_DISPLAY_PORT_CONN then 0UL
         else 0UL
     emitTrace st pc (EvMmioRead (uint32 off, uint32 sz, v))
     v
@@ -1336,9 +1487,72 @@ let mmioWriteAtPc (st: State) (pc: uint64) (off: int) (size: int) (value: uint64
     elif off = OFF_COMP_RING_HEAD then st.CompRingHead <- v32
     elif off = OFF_DOORBELL then
         ringDoorbell st pc
+    // Live-verified Apple `_PGDevice` MMIO bank (0x1000..0x1234)
+    elif off = PG_REG_ENABLE_FIFO then
+        st.PgFifoEnabled <- v32 <> 0u
+        if st.PgFifoEnabled then st.Status <- st.Status ||| PVG_STATUS_RING_ENABLED
+        else st.Status <- st.Status &&& ~~~PVG_STATUS_RING_ENABLED
+    elif off = PG_REG_FIFO_LENGTH then st.PgFifoLength <- v32
+    elif off = PG_REG_FIFO_WRITTEN then st.PgFifoWritten <- v32
+    elif off = PG_REG_FIFO_START then st.PgFifoStart <- v32
+    elif off = PG_REG_ROOT_PAGE then st.PgRootPage <- v32
+    elif off = PG_REG_WAKE_FIFO then
+        st.PgFifoWakeCount <- st.PgFifoWakeCount + 1u
+        if (st.Ctrl &&& PVG_CTRL_ENABLE_RING) <> 0u then ringDoorbell st pc
+    elif off = PG_REG_RESUME_FIFO || off = PG_REG_RESUME_CHILD_FIFO then
+        st.PgInterruptFault <- 0u
+    elif off = PG_REG_FIFO_BASE_PAGE then st.PgFifoBasePage <- v32
+    elif off = PG_REG_BINARY_VERSION then
+        if v32 >= PG_BINARY_VERSION_MIN && v32 <= PG_BINARY_VERSION_MAX then
+            st.PgBinaryVersionReg <- PG_BINARY_VERSION_ACK_BIT ||| v32
+        else
+            st.PgBinaryVersionReg <- v32
+    elif off = PG_REG_EFI_DISPLAY then st.PgEfiDisplay <- v32
+    elif off = PG_REG_EFI_MODE_SELECT then st.PgEfiModeSelect <- v32
+    elif off = PG_REG_EFI_FB_START then st.PgEfiFbStart <- v32
+    elif off = PG_REG_EFI_FB_LENGTH then st.PgEfiFbLength <- v32
+    elif off = PG_REG_EFI_FB_DEPTH then st.PgEfiFbDepth <- v32
+    elif off = PG_REG_EFI_FB_MODE then st.PgEfiFbMode <- v32
+    elif off = PG_REG_RING_DISPLAY_DOORBELL then
+        st.PgDisplayDoorbellCount <- st.PgDisplayDoorbellCount + 1u
+        st.Frontend.OnPresent 0u v32 (uint64 st.PgDisplayDoorbellCount)
+        emitTrace st pc (EvPresent (0u, v32, uint64 st.PgDisplayDoorbellCount))
+    elif off = PG_REG_EFI_FB_STRIDE then st.PgEfiFbStride <- v32
 
 let mmioWrite (st: State) (off: int) (size: int) (value: uint64) : unit =
     mmioWriteAtPc st 0UL off size value
+
+/// Real Apple `PGIOSurfaceHostDevice` Region 1 MMIO read (0x3021_0000, 64-bit LE, unmapped = ~0ULL).
+let iosfcMmioReadAtPc (st: State) (pc: uint64) (off: int) (size: int) : uint64 =
+    let sz = if size < 1 then 1 elif size > 8 then 8 else size
+    let v =
+        if off = PGIOSFC_REG_RING_BASE then st.IosfcRingBase
+        elif off = PGIOSFC_REG_RING_SIZE then st.IosfcRingSize
+        elif off = PGIOSFC_REG_DESC_BASE then st.IosfcDescBase
+        elif off = PGIOSFC_REG_RING_HEAD then st.IosfcRingHead
+        elif off = PGIOSFC_REG_RING_TAIL then st.IosfcRingTail
+        elif off = PGIOSFC_REG_STATUS_VER then 1UL
+        elif off = PGIOSFC_REG_WAKE_DOORBELL then 0UL
+        else 0xFFFFFFFFFFFFFFFFUL
+    emitTrace st pc (EvMmioRead (0x10000u + uint32 off, uint32 sz, v))
+    v
+
+let iosfcMmioRead (st: State) (off: int) (size: int) : uint64 =
+    iosfcMmioReadAtPc st 0UL off size
+
+/// Real Apple `PGIOSurfaceHostDevice` Region 1 MMIO write (0x3021_0000, 64-bit LE).
+let iosfcMmioWriteAtPc (st: State) (pc: uint64) (off: int) (size: int) (value: uint64) : unit =
+    let sz = if size < 1 then 1 elif size > 8 then 8 else size
+    emitTrace st pc (EvMmioWrite (0x10000u + uint32 off, uint32 sz, value))
+    if off = PGIOSFC_REG_RING_BASE then st.IosfcRingBase <- value
+    elif off = PGIOSFC_REG_RING_SIZE then st.IosfcRingSize <- value
+    elif off = PGIOSFC_REG_DESC_BASE then st.IosfcDescBase <- value
+    elif off = PGIOSFC_REG_RING_HEAD then st.IosfcRingHead <- value
+    elif off = PGIOSFC_REG_RING_TAIL then st.IosfcRingTail <- value
+    elif off = PGIOSFC_REG_WAKE_DOORBELL then st.IosfcWakeCount <- st.IosfcWakeCount + 1UL
+
+let iosfcMmioWrite (st: State) (off: int) (size: int) (value: uint64) : unit =
+    iosfcMmioWriteAtPc st 0UL off size value
 
 // ---- Deterministic Offline PVG-TRACE Replayer ------------------------------
 
