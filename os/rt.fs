@@ -527,6 +527,8 @@ let ioapicUnbindIntx route w = intxAck route w true
 // Default 1 MiB (spawnProc's stackBytes; 0 = this default). Native process stacks
 // have a non-present guard page and retain the floor canary as an additional check.
 let rtDefaultStackBytes : int64<bytes> = 1048576L<bytes>
+let rtTinyStackBytes : int64<bytes> = 32768L<bytes>
+let rtMinStackBytes : int64<bytes> = 16384L<bytes>
 let rtStackBytesOr (b: int64<bytes>) : int64<bytes> = if int64 b <= 0L then rtDefaultStackBytes else b
 /// Check the floor canary (addr.fs rtStackCanarySet); on a broken one panic naming the pid (no return).
 [<NoPreempt>]
@@ -940,10 +942,14 @@ let private rtWindowInit win (hs: HeapSize) (hpages: int<pages>) =
     Raw.wr64 (ctx + int64 rtHostBootInfo) (Raw.ctxRead64 rtHostBootInfo)
     ctx
 
-// A process may always commit the first 1 MiB of its window (all of a default
-// one) and its literals. A larger window grows while free frames last.
+// A process may always commit up to 1 MiB + literals + 1 page, capped to its
+// actual window size `hpages` so tiny 64-256 KiB processes never force a 1 MiB
+// commit floor. A larger window grows while free frames last.
 let private rtHeapGuarantee () =
     bytesToPagesCeil ((1048576L + Raw.ctxRead64 rtHostPermEnd - Raw.ctxRead64 rtHostPermStart) * 1L<bytes>) + 1<pages>
+
+let private rtHeapGuaranteeFor (hpages: int<pages>) =
+    min hpages (rtHeapGuarantee ())
 
 let private rtHeapReserve area pool (count: int<pages>) (guaranteed: int<pages>) =
     let first = pageHeapReserve pool count guaranteed
@@ -954,22 +960,26 @@ let private rtHeapReserve area pool (count: int<pages>) (guaranteed: int<pages>)
 // A virtual heap window and a physically contiguous stack.
 let private rtWindowNew area pool (hs: HeapSize) hpages spages =
     let stack = int64 (rtPagesTry area pool spages)
-    let win = if stack = 0L then 0L else int64 (rtHeapReserve area pool hpages (rtHeapGuarantee ()))
+    let win = if stack = 0L then 0L else int64 (rtHeapReserve area pool hpages (rtHeapGuaranteeFor hpages))
     if win = 0L then
         if stack <> 0L then rtFreePages pool stack spages
         struct (0L, 0L, 0L)
     else struct (rtWindowInit win hs hpages, win, stack)
 
 // Give back the idle semispace of a heap beyond its first `keep` bytes. The
-// collector left nothing there. Keep a little slack so that a process near its
-// budget does not interrupt every CPU after each collection.
+// collector left nothing there. Keep a little slack on large heaps so that a
+// process near its budget does not interrupt every CPU after each collection;
+// on tiny heaps (<= 256 KiB semispace) unmap the entire idle half cleanly.
 // On no-MMU staggered heaps YoungTo is 0 between collections (no-op).
 let private rtHeapTrim pool ctx (keep: int64) =
     let idle = Raw.rd64 (ctx + int64 rtCtxYoungTo)
     if idle <> 0L then
+        let youngSize = Raw.rd64 (ctx + int64 rtCtxYoungSize)
         let first = pageAlignUp (idle + keep)
-        let count = (pageAlignDown (idle + Raw.rd64 (ctx + int64 rtCtxYoungSize)) - first) / pageSizeL
-        if count > 0L then pageHeapDecommit pool (kptrOf first) (int count * 1<pages>) 32<pages> |> ignore
+        let count = (pageAlignDown (idle + youngSize) - first) / pageSizeL
+        if count > 0L then
+            let slack = if youngSize <= 262144L then 0<pages> else 32<pages>
+            pageHeapDecommit pool (kptrOf first) (int count * 1<pages>) slack |> ignore
 
 /// ArchHeap seam: read the effective heap base (R14) of context `ctx`.
 /// Preserves the exact MMU fast path (`ctx + rtCtxBytes`) when `Context.HeapBase`
@@ -990,20 +1000,23 @@ let rtSetGcHooks (ctx: int64) (acquireHook: int64) (releaseHook: int64) : unit =
 // by what this heap can hold (at least 8 bytes per object, so it cannot fill), or
 // a large reservation would be committed just to start. Guarantee everything
 // the copy can touch, so that it cannot run out of memory in a page fault.
-let private rtCopyRoot pool (run: unit -> unit) win ctx slots =
+let private rtCopyRoot pool (run: unit -> unit) win ctx hpages slots =
     // A native call writes the allocation pointer back to the context.
     irqRestore (irqSaveDisable ())
     let used = Raw.ctxRead64 rtCtxAllocPtr - Raw.ctxRead64 rtCtxYoungFrom + 4096L
     let extra = bytesToPagesCeil (3L * used * 1L<bytes>) + 2<pages>
-    if not (pageHeapGuarantee pool win (rtHeapGuarantee () + extra)) then 0L
+    let baseGuar = rtHeapGuaranteeFor hpages
+    if not (pageHeapGuarantee pool win (min hpages (baseGuar + extra))) then 0L
     else
         let sizeAt = ctx + int64 rtCtxYoungSize
         let size = Raw.rd64 sizeAt
         Raw.wr64 sizeAt (min size (2L * used + 32L))
         let cref = Raw.copyGraph run ctx slots
         Raw.wr64 sizeAt size
-        if cref <> 0L then rtHeapTrim pool ctx 65536L
-        pageHeapGuarantee pool win (rtHeapGuarantee ()) |> ignore
+        if cref <> 0L then
+            let trimKeep = if size <= 262144L then 0L else 65536L
+            rtHeapTrim pool ctx trimKeep
+        pageHeapGuarantee pool win baseGuar |> ignore
         cref
 
 /// A virtual window for a separately linked managed image (rt_heap.fs).
@@ -1156,7 +1169,7 @@ let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) 
                     kWrPtr (rtWaitCell (pid * 1<pid>)) 24<bytes> (rtIdleDoorbell target)
                 ipcSetProcSerial pid serial
                 match makeRun identity with
-                | Some run -> rtCopyRoot pool run (kptrOf win) ctx slots
+                | Some run -> rtCopyRoot pool run (kptrOf win) ctx hpages slots
                 | None -> 0L
         if cref = 0L || not (rtGuardTry a pool stack) then
             if stack <> 0L then
@@ -1806,7 +1819,16 @@ let gcCollectionBudgetBytes () : int64<bytes> =
     else min 65536L (int64 (gcSemispaceBytes ())) * 1L<bytes>
 
 let private rtGcTrim () =
-    rtHeapTrim (rtPagePool (kptrOf (rtProcAreaGet ()))) (Raw.ctxBase ()) (int64 (gcCollectionBudgetBytes ()))
+    let cap = int64 (gcSemispaceBytes ())
+    let keep = if cap <= 262144L then 0L else int64 (gcCollectionBudgetBytes ())
+    rtHeapTrim (rtPagePool (kptrOf (rtProcAreaGet ()))) (Raw.ctxBase ()) keep
+
+/// Hint to the next `rtGcSafePoint` that a cleaner-backed off-heap handle
+/// (such as an `OwnedBuf`) was dropped or transferred at a work-unit boundary,
+/// so post-drop off-heap pages are reclaimed promptly without spin-collecting.
+let rtGcMarkDrop () : unit =
+    let b = rtHeapBlock ()
+    Raw.wr64 (b + 1152L) 1L
 
 let rtGcAdaptBudget (b: int64) : unit =
     let capacity = int64 (gcSemispaceBytes ())
@@ -1840,6 +1862,7 @@ let rtGcCollectMeasured (idle: bool) : unit =
     Raw.wr64 (b + 32L) (Raw.ctxRead64 rtHostGcCount)
     Raw.wr64 (b + 40L) (Raw.rd64 (b + 24L))
     Raw.wr64 (b + 96L) (int64 (gcLiveBytes ()))
+    Raw.wr64 (b + 1152L) 0L
     rtGcAdaptBudget b
     rtGcTrim ()
     cleanersDrain () |> ignore
@@ -1848,10 +1871,11 @@ let rtGcCollectMeasured (idle: bool) : unit =
 let gcCollect () : unit = rtGcCollectMeasured false
 
 /// Collect at a blocking/yield safe point after half the remaining budget has
-/// been allocated, or after 1 MiB of new off-heap pressure. Compare against
-/// the last live set, so a large permanent live set does not collect on every
-/// wake. An explicit rtGcPolicy overrides the adaptive heap threshold; zero
-/// disables voluntary collection.
+/// been allocated, after new off-heap pressure crosses the heap-scaled
+/// watermark (32 KiB..1 MiB), or when a cleaner-backed handle drop was marked
+/// at a work-unit boundary. Compare against the last live set, so a large
+/// permanent live set does not collect on every wake. An explicit rtGcPolicy
+/// overrides the adaptive heap threshold; zero disables voluntary collection.
 [<NoPreempt>]
 let rtGcSafePoint () : unit =
     let b = rtHeapBlock ()
@@ -1861,6 +1885,8 @@ let rtGcSafePoint () : unit =
     if count <> Raw.rd64 (b + 32L) then
         Raw.wr64 (b + 32L) count
         Raw.wr64 (b + 96L) (int64 (gcLiveBytes ()))
+        Raw.wr64 (b + 40L) (min (Raw.rd64 (b + 40L)) (Raw.rd64 (b + 24L)))
+        Raw.wr64 (b + 1152L) 0L
         rtGcAdaptBudget b
         rtGcTrim ()
         // The collector does not tell us when the automatic collection
@@ -1870,14 +1896,20 @@ let rtGcSafePoint () : unit =
         let used = int64 (gcUsedBytes ())
         let live = Raw.rd64 (b + 96L)
         let budget = int64 (gcCollectionBudgetBytes ())
+        let capacity = int64 (gcSemispaceBytes ())
         let override_ = Raw.rd64 (b + 88L) <> 0L
         let threshold = if override_ then Raw.rd64 (b + 16L) else max 1L ((budget - live) / 2L)
+        // Scale pressure watermark to heap size (32 KiB..1 MiB) so tiny processes
+        // promptly reclaim off-heap OwnedBufs instead of hoarding up to 1 MiB.
+        let pressureLimit = min 1048576L (max 32768L (capacity * 2L))
         let pressure = max 0L (Raw.rd64 (b + 24L) - Raw.rd64 (b + 40L))
+        let dropHint = Raw.rd64 (b + 1152L) <> 0L && (rtGcPressure () > 0L || gcCleanersLive () > 0)
         let heapWants = if override_ then used + pressure > threshold else used - live >= threshold
         let pressureWants =
-            not override_ && (pressure >= 1048576L ||
+            not override_ && (pressure >= pressureLimit || dropHint ||
                 (rtGcPressure () > 0L && Raw.rd64 (b + 120L) <> rtGcPressureEpoch ()))
         if threshold > 0L && (heapWants || pressureWants) then
+            Raw.wr64 (b + 1152L) 0L
             if pressureWants then Raw.wr64 (b + 104L) (Raw.rd64 (b + 104L) + 1L)
             rtGcCollectMeasured true
 

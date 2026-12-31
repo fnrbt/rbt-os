@@ -48,6 +48,7 @@ os/proc.fs
 os/log_crash.fs
 # Typed twins of the core address APIs (track RC): after page/ipc/proc
 os/addr_k.fs
+os/owned_buf.fs
 os/pci_slots.fs
 # Firmware protocol and client, used by drivers before the storage service.
 lib/protocols/Rbt.Contracts.fsproj

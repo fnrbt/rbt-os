@@ -93,6 +93,55 @@ let s = "fwsvcRing () // msgPayloadK"
             for token in forbidden:
                 self.assertNotIn(token, text, f'os/{path.name} must not reference {token}')
 
+    def test_memory_model_enforcement_rules(self):
+        with tempfile.TemporaryDirectory(dir=HERE) as d:
+            root = Path(d)
+            (root / 'drivers' / 'usb').mkdir(parents=True)
+            (root / 'services' / 'bluetooth').mkdir(parents=True)
+            (root / 'os').mkdir(parents=True)
+            bad_usb = root / 'drivers' / 'usb' / 'bad_drv.fs'
+            bad_usb.write_text(
+                'module BadUsb\n'
+                '[<NoAlloc>]\n'
+                'let rx () =\n'
+                '    let payload = Array.zeroCreate<byte> 16384\n'
+                '    bufRelease 1\n'
+                '    pageFreeK kptrNull\n'
+                '    payload\n',
+                encoding='utf-8',
+            )
+            bad_bt = root / 'services' / 'bluetooth' / 'bad_bt.fs'
+            bad_bt.write_text(
+                'module BadBt\n'
+                'let rx () = Array.zeroCreate<int> 4096\n',
+                encoding='utf-8',
+            )
+            clean_usb = root / 'drivers' / 'usb' / 'good_drv.fs'
+            clean_usb.write_text(
+                'module GoodUsb\n'
+                'let smallMeta () = Array.zeroCreate<byte> 256\n'
+                'let rx () = OwnedBuf.alloc 4096<bytes>\n',
+                encoding='utf-8',
+            )
+            ok_os = root / 'os' / 'isr_ok.fs'
+            ok_os.write_text('[<NoAlloc>]\nlet isr () = ()\n', encoding='utf-8')
+
+            m_bad = lint.scan_memory_model(bad_usb.read_text(), 'drivers/usb/bad_drv.fs')
+            rules = [r for r, _, _ in m_bad]
+            self.assertIn('forbidden-noalloc', rules)
+            self.assertIn('large-managed-payload', rules)
+            self.assertEqual(rules.count('manual-buf-free'), 2)
+
+            m_bt = lint.scan_memory_model(bad_bt.read_text(), 'services/bluetooth/bad_bt.fs')
+            self.assertEqual([r for r, _, _ in m_bt], ['large-managed-payload'])
+
+            self.assertEqual(lint.scan_memory_model(clean_usb.read_text(), 'drivers/usb/good_drv.fs'), [])
+            self.assertEqual(lint.scan_memory_model(ok_os.read_text(), 'os/isr_ok.fs'), [])
+
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(lint.main(['--enforce-memory-model', str(root), 'drivers/usb/bad_drv.fs']), 1)
+                self.assertEqual(lint.main(['--enforce-memory-model', str(root), 'drivers/usb/good_drv.fs']), 0)
+
 
 if __name__ == '__main__':
     unittest.main()

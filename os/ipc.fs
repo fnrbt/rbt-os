@@ -1555,6 +1555,7 @@ let mutable bufCapLogMax = 64
 let mutable bufGenSeed = 0L
 let bufBearer = -1             // pending grant anyone may take (ring w/o reader)
 let private bufHeldKey = -2
+let private bufDmaOwner = -3   // hardware DMA pin owner (immune to proc bufCapSweep)
 
 let bufHEntBytes = 32<bytes>
 let bufHR (i: int) : KPtr = kAdd bufHTab (i * bufHEntBytes)
@@ -2280,6 +2281,57 @@ let bufRelease (h: int) =
     if kIsNull e then bufBadHandle <- bufBadHandle + 1
     else bufReleaseLocked h e
     ipcUnlock bufLock
+
+/// Current total reference count of a live buffer handle (0 if freed/invalid).
+let bufRefCount (h: int) : int =
+    ipcLock bufLock
+    let e = bufCheck h
+    let rc = if kIsNull e then 0 else (bufEnt e).Refs
+    ipcUnlock bufLock
+    rc
+
+/// Pin a buffer for active hardware DMA. Takes a dedicated hardware-owned
+/// reference (`bufDmaOwner`) that is NOT swept by `bufCapSweep` if the
+/// submitting driver process exits while DMA is in flight.
+let bufDmaPin (h: int) : bool =
+    ipcLock bufLock
+    let e = bufCheck h
+    let ok =
+        if kIsNull e || bufCanUse e h = 0 then false
+        else
+            let a = bufHGet e bufDmaOwner bufHeldKey
+            if kIsNull a then false
+            else
+                bufHSetHeld a (bufHeld a + 1)
+                bufRcAdd e 1
+                true
+    ipcUnlock bufLock
+    ok
+
+/// Release one hardware DMA pin after transfer completion or DMA quiescence.
+/// If the submitting process already died, this final decrement safely frees
+/// the buffer's physical pages once DMA has stopped touching them.
+let bufDmaUnpin (h: int) : unit =
+    ipcLock bufLock
+    let e = bufCheck h
+    if not (kIsNull e) then
+        let a = bufHFind e bufDmaOwner bufHeldKey
+        if not (kIsNull a) && bufHeld a > 0 then
+            bufHDec e a
+            bufRcDec e
+    ipcUnlock bufLock
+
+/// Number of active hardware DMA pins currently holding `h` alive.
+let bufDmaPinCount (h: int) : int =
+    ipcLock bufLock
+    let e = bufCheck h
+    let n =
+        if kIsNull e then 0
+        else
+            let a = bufHFind e bufDmaOwner bufHeldKey
+            if kIsNull a then 0 else bufHeld a
+    ipcUnlock bufLock
+    n
 
 // A sole owner may freeze its completed buffer; any borrowed writable address
 // (including DMA) must already be quiescent. On failure it still owns h.

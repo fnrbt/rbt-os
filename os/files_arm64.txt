@@ -39,6 +39,7 @@ os/rt_heap.fs
 os/proc.fs
 os/log_crash.fs
 os/addr_k.fs
+os/owned_buf.fs
 os/pci_slots.fs
 lib/protocols/Rbt.Contracts.fsproj
 lib/protocols/WireIpc.fs

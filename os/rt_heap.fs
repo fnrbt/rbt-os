@@ -23,8 +23,10 @@ let private rtManagedPages (semispace: int) (literalSize: int) : int =
 
 let rtManagedOpenSized semispace code literalBase literalSize (initializers: int[]) =
     let pages = rtManagedPages semispace literalSize
-    // Its first 1 MiB is guaranteed, like a process heap's.
-    let window = rtHeapWindowAlloc (pages * 1<pages>) (bytesToPagesCeil ((1048576L + int64 literalSize) * 1L<bytes>))
+    // Cap guaranteed pages to the actual window size so tiny 16-64 KiB actors
+    // do not reserve a 1 MiB commit floor.
+    let guaranteed = min (pages * 1<pages>) (bytesToPagesCeil ((1048576L + int64 literalSize) * 1L<bytes>))
+    let window = rtHeapWindowAlloc (pages * 1<pages>) guaranteed
     if kIsNull window then None
     else
         let size = int64 pages * 4096L - 16L
@@ -78,31 +80,39 @@ let private rtActorFind (id: int) : int64 =
 // The word before the literals holds their size.
 let private rtActorLiteralSize (literals: int64) : int = int (Raw.rd64 (literals - 8L))
 
-/// The most pages that one open instance of an actor can hold, page tables
-/// included. 0 if the image has no such actor: then it cannot be opened either.
-let rtActorPageCost (id: int) : int =
+/// The most pages that one open instance of an actor with a custom semispace
+/// can hold, page tables included. 0 if the image has no such actor.
+let rtActorPageCostSized (id: int) (semispace: int) : int =
     let p = rtActorFind id
-    if p = 0L then 0
+    if p = 0L || semispace < 4096 then 0
     else
         let size = rtActorLiteralSize (Raw.rd64 (p + 24L))
-        pageHeapWindowCost (rtManagedPages rtActorSemispace size * 1<pages>)
+        pageHeapWindowCost (rtManagedPages semispace size * 1<pages>)
 
-let rtActorOpen (id: int) =
+/// The most pages that one open instance of an actor can hold, page tables
+/// included. 0 if the image has no such actor: then it cannot be opened either.
+let rtActorPageCost (id: int) : int = rtActorPageCostSized id rtActorSemispace
+
+/// Open a separately compiled actor with an explicit semispace size (e.g.
+/// 16-64 KiB for small protocol/HID actors instead of the 512 KiB default).
+let rtActorOpenSized (id: int) (semispace: int) =
     let p = rtActorFind id
-    if p = 0L then None
+    if p = 0L || semispace < 4096 then None
     else
         let init = Raw.rd64 (p + 8L)
         let entry = Raw.rd64 (p + 16L)
         let literals = Raw.rd64 (p + 24L)
         // Both symbols belong to the same PE image. Offsets, not absolute
         // addresses, fit the initializer ABI even when UEFI rebases it.
-        match rtManagedOpenSized rtActorSemispace init (int (literals - init)) (rtActorLiteralSize literals) [| 0 |] with
+        match rtManagedOpenSized semispace init (int (literals - init)) (rtActorLiteralSize literals) [| 0 |] with
         | Some heap when rtManagedRoot heap 0 <> 0L ->
             Some { Window = heap; Entry = entry }
         | Some heap ->
             rtManagedClose heap
             None
         | None -> None
+
+let rtActorOpen (id: int) = rtActorOpenSized id rtActorSemispace
 
 let rtActorCall instance word = rtManagedCall instance.Window instance.Entry word
 let rtActorClose instance = rtManagedClose instance.Window

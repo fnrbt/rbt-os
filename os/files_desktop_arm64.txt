@@ -45,6 +45,7 @@ harness/probes/buf_region_test.fs
 harness/probes/facet_lab.fs
 harness/probes/app_probe.fs
 os/addr_k.fs
+os/owned_buf.fs
 os/pci_slots.fs
 lib/protocols/Rbt.Contracts.fsproj
 lib/protocols/WireIpc.fs
