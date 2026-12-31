@@ -291,3 +291,11 @@ let vdEncode (s: KPtr) (idr: int) =
                 if idr = 1 then eSet e ENC_IDRID ((eGet e ENC_IDRID + 1) &&& 0xFFFF)
                 eSet e ENC_FNUM ((eGet e ENC_FNUM + 1) &&& 15)
                 b
+
+// Zero-copy VDBOX encode batch hook: delegates directly to IntelVdboxDecode's
+// zero-copy VDEnc batch builder referencing off-heap NV12 input & output BufH
+// GttVas directly without CPU staging copies.
+let vdBuildZeroCopyBatch (deviceId: int) (batchKva: KPtr) (batchCap: int<bytes>) (job: IntelVdboxDecode.VdboxEncodeJob) =
+    match IntelVdboxDecode.vdboxPlatformForDevice deviceId with
+    | None -> VideoCodecWire.CodecErr VideoCodecWire.HardwareUnsupported
+    | Some plat -> IntelVdboxDecode.buildAvcEncodeBatchZeroCopy plat batchKva batchCap job

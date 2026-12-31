@@ -43,6 +43,7 @@
     <Protocol Include="Cpu.protocol.fs" />
     <Protocol Include="UsbEpPipe.protocol.fs" />
     <Protocol Include="BtWire.protocol.fs" />
+    <Protocol Include="VideoCodec.protocol.fs" />
     <ProjectReference Include="$(Generator)" ReferenceOutputAssembly="false" Private="false" />
   </ItemGroup>
   <Target Name="GenerateContracts" BeforeTargets="CoreCompile" DependsOnTargets="ResolveProjectReferences">

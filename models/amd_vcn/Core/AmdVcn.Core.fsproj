@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Executable pure-F# hardware oracle model for AMD VCN 2.2 (Cezanne 1002:1638)
+       and VCN 3.0 (Navi 22 1002:73DF) decode + encode rings, IBs, message buffers,
+       DPB ownership, zero-copy NV12/P010 DMA targets, and fences. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>AmdVcn.Core</AssemblyName>
+    <RootNamespace>AmdVcn</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="VcnOracle.fs" />
+  </ItemGroup>
+</Project>

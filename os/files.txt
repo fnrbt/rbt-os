@@ -116,6 +116,10 @@ lib/graphics/gt_client.fs
 drivers/graphics/intel/gt_compute.fs
 drivers/graphics/amd/tonga_native.fs
 drivers/graphics/amd/gpu_amd.fs
+lib/protocols/VideoCodecWire.fs
+drivers/graphics/intel/vdbox_decode.fs
+drivers/graphics/amd/vcn_codec.fs
+services/media/VideoCodecSvc.fs
 lib/protocols/comp_proto.fs
 lib/protocols/InputSession.fs
 lib/graphics/gpu_frames.fs
