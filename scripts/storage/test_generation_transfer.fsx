@@ -155,14 +155,14 @@ let realSource (dir: string) : Source =
     let art = [ for name in [ "prism"; "sumi"; "solstice" ] -> "rbt-art-" + name, name + ".rbta", file $"art/{name}.rbta" ]
     { Efi = file "BOOTX64.EFI"
       Options =
-        [ "--notes-rbo"; notes; "--userspace"; userspace; "--compositor"; compositor; "--gpu-worker"; worker
+        [ "--notes-rbo"; notes; "--userspace"; userspace; "--compositor"; compositor; "--gpu-rbo"; worker
           "--desktop-fonts"; fonts; "--desktop-art"; Path.Combine(dir, "art") ]
         @ appOption "pkg-editor" "Editor:960:620:mono" editor
       Assets =
         [ "pkg-notes", "app.rbo", notes
           "rbt-init", "init.rbu", userspace
           "rbt-compositor", "Composit.rbo", compositor
-          "rbt-gpu-worker", "worker.elf", worker
+          "rbt-gpu", "Rbt.Gpu.rbo", worker
           "rbt-fonts", "fonts.rbtf", fonts
           "pkg-editor", "app.rbo", editor ] @ art
       Write = file "write.rbo"

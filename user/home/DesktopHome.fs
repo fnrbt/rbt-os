@@ -432,35 +432,33 @@ let private notesWire (srv: AppManager.Server) (imageUnit: int) : NtRunner.Launc
                       SharedGroup = 0 }
                 [| grant |]
 
-/// Send the running generation's GPU worker to the host Render provider, at most
-/// once. Always closes the lane, so the receiver sees EOF if nothing was sent.
-/// Only a verified signed generation can supply the worker; there is no fallback.
-let private installRenderWorker (tx: SendEndpoint) (storeOpt: Packages.PackageStore option) : unit =
+/// Deliver the running generation's optional pure-code `Rbt.Gpu.rbo` package to the
+/// direct shared-.text render host, or close the channel so built-in `Rbt.Gpu` activates.
+/// Pure code carries no authority; capabilities come strictly from kernel endpoints.
+let private installRenderRbo (tx: SendEndpoint) (storeOpt: Packages.PackageStore option) : unit =
     if int64 tx <> 0L then
         try
-            let worker : (Packages.PackageRef * byte[]) option =
+            let rboPkg : (Packages.PackageRef * byte[]) option =
                 match storeOpt with
                 | Some store when PackageDeployment.requiresGeneration () ->
                     match PackageDeployment.runningGeneration store with
                     | None -> None
                     | Some os ->
-                        // The bytes are a private copy, so the lease can end here.
                         try
-                            GenerationLoader.gpuWorker os
+                            GenerationLoader.gpuRbo os
                         finally
                             InstalledDeployment.closeGeneration os
                 | Some _ | None -> None
-            match worker with
-            | None -> putS "[RENDER-INSTALL] no signed worker\n"
+            match rboPkg with
+            | None -> putS "[RENDER-INSTALL] using built-in shared-.text Rbt.Gpu\n"
             | Some (package, bytes) ->
                 let image = CapRpc.freezeBytes bytes
-                // A queued frame holds its own reference.
                 let sent = image <> noFrozenBuf && bufFrozenSend4 tx 1 0 image 0
                 if image <> noFrozenBuf then bufFrozenRelease image
                 if sent then
-                    putS "[RENDER-INSTALL] worker version="; putS package.Version
+                    putS "[RENDER-INSTALL] Rbt.Gpu.rbo version="; putS package.Version
                     putS " bytes="; putd bytes.Length; nl ()
-                else putS "[RENDER-INSTALL] WARN worker not delivered\n"
+                else putS "[RENDER-INSTALL] WARN Rbt.Gpu.rbo not delivered\n"
         finally
             endpointCloseSend tx |> ignore
 
@@ -609,7 +607,7 @@ let private providerRun (st: ProviderState) =
     // Root Packages/1 store backing dynamic .rbo apps (trusted provenance gate).
     // Only the local seed is trusted here; imports get no automatic trust.
     let pkgStoreOpt, closePackages = PackageDeployment.openStore st.NetFactory
-    installRenderWorker st.RenderInstall pkgStoreOpt
+    installRenderRbo st.RenderInstall pkgStoreOpt
     // Signed OS generations carry their own Notes, so a seed is never staged.
     let seedNotesRef =
         if PackageDeployment.requiresGeneration () then None

@@ -193,13 +193,11 @@ The older `user/components/operator.fsx` experiment accepts one text page with n
 
 Run from the composed tree with KVM. The application check uses `image.map` beside the EFI. The 2D control uses pinned QEMU. For VirGL the pinned build here lacks the GL device, so the test explicitly selects stock QEMU, an isolated Xvfb display and Mesa software GL. This checks the command path, not physical GPU acceleration or performance. The SDL capture checks the visible window instead of assuming a GL texture is mirrored into QEMU's software screendump.
 
-The `GL=1` run also needs the ring-3 render worker. `GPU_WORKER` must be the absolute path of an ELF that `user/gpu-worker/build.sh` made from the same tree as the EFI. The test passes it as `opt/fsc/gpu-worker` and looks for no other copy. A signed installed desktop is separate: it takes its worker only from its running generation and ignores that file.
+The `GL=1` run uses the built-in direct shared-`.text` `Rbt.Gpu` path (`DirectGpuContext`, zero external proxy worker ELFs).
 
 ```sh
 B_PINS='efi qemu nonative' tools/build/b run bash scripts/test_app_probe.sh
 GL=0 B_PINS='efi qemu nonative' tools/build/b run bash scripts/test_render_probe.sh
-export GPU_WORKER=$PWD/.cache/gpu-worker.elf
-bash user/gpu-worker/build.sh "$GPU_WORKER"
 GL=1 GL_DISPLAY=sdl,gl=on QEMU_BIN=/usr/bin/qemu-system-x86_64 \
   B_PINS='efi nonative' tools/build/b run bash scripts/test_render_probe.sh
 ```

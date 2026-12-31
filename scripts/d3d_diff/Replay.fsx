@@ -13,7 +13,7 @@
 #load "../../../rbt-gpu/src/Software/Memory.fs" "../../../rbt-gpu/src/Software/Shader.fs" "../../../rbt-gpu/src/Software/Execution.fs" "../../../rbt-gpu/src/Software/Raster.fs" "../../../rbt-gpu/src/Software/SoftwareDevice.fs"
 #load "../../../rbt-gpu/src/Render/Protocol.fs" "../../../rbt-gpu/src/Render/Codec.fs" "../../../rbt-gpu/src/Render/Client.fs" "../../../rbt-gpu/src/Render/Provider.fs" "../../../rbt-gpu/src/Render/Service.fs"
 #load "../../../rbt-gpu/src/Backends/Virgl.fs" "../../../rbt-gpu/src/Backends/VirglDevice.fs" "../../../rbt-gpu/src/Backends/VirglGpu1.fs"
-#load "../../user/gpu-worker/Dxbc.fs" "../../services/graphics/gpu_render_seam.fs"
+#load "../../services/graphics/DirectDxbc.fs" "../../services/graphics/gpu_render_seam.fs"
 
 open System
 open System.IO
@@ -189,7 +189,7 @@ let replay (stream: FileStream) (outDir: string) (index: StreamWriter) =
             File.WriteAllText(rendererPath, line + "\n")
 
     use software =
-        new Service.Session(unwrap (Rbt.Gpu.Software.SoftwareDevice.create ()), Option.None, decodeDxbc = Dxbc.decode)
+        new Service.Session(unwrap (Rbt.Gpu.Software.SoftwareDevice.create ()), Option.None, decodeDxbc = DirectDxbc.decode)
     // The last exported image's pixels, width and height.
     let exported = ref (struct (Array.empty<byte>, 0u, 0u))
     let device = new VirglDevice(createTransport reportRenderer)
@@ -199,7 +199,7 @@ let replay (stream: FileStream) (outDir: string) (index: StreamWriter) =
             exported.Value <- struct (readImage image descriptor, descriptor.Width, descriptor.Height)
             Ok(uint64 image)
         with error -> Error error.Message
-    use virgl = new Service.Session(device, Some exportImage, decodeDxbc = Dxbc.decode)
+    use virgl = new Service.Session(device, Some exportImage, decodeDxbc = DirectDxbc.decode)
     use reader = new BinaryReader(stream, Text.Encoding.UTF8, true)
     let mutable serial = 0UL
     let mutable presents = 0

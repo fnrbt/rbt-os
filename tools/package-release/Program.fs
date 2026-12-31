@@ -14,7 +14,7 @@ open System.Threading
 
 let private usage = """Usage:
   package-release publish DIR PRIVATE.pem TARGET GENERATION NAME:VERSION:FILE [NAME:VERSION:FILE ...]
-  package-release publish-boot DIR PACKAGE_PRIVATE.pem BOOT_PRIVATE.pem desktop-dev GENERATION EFI [--legacy-boot] [--package-version NAME:VERSION ...] [--app ID:LABEL:WIDTH:HEIGHT:mono|sans[+render]:FILE ...] [--notes-rbo FILE] [--compositor FILE] [--gpu-worker FILE] [--userspace FILE] [--desktop-art DIR] [--desktop-fonts FILE] [NAME:VERSION:FILE ...]
+  package-release publish-boot DIR PACKAGE_PRIVATE.pem BOOT_PRIVATE.pem desktop-dev GENERATION EFI [--legacy-boot] [--package-version NAME:VERSION ...] [--app ID:LABEL:WIDTH:HEIGHT:mono|sans[+render]:FILE ...] [--notes-rbo FILE] [--compositor FILE] [--gpu-rbo FILE] [--userspace FILE] [--desktop-art DIR] [--desktop-fonts FILE] [NAME:VERSION:FILE ...]
   package-release pull IMAGE PUBLIC.pem TARGET BASE_URL
   package-release status IMAGE TARGET
   package-release rollback IMAGE TARGET
@@ -53,9 +53,9 @@ publish-boot  Also publish EFI (at most 256 MiB), bound to the release by a
               Likewise authorize FILE, an RMC1 compositor image, as
               rbt-compositor, with the single asset and entrypoint
               Composit.rbo.
-  --gpu-worker FILE
-              Likewise authorize FILE, a static x86-64 ELF64 executable, as
-              rbt-gpu-worker, with the single asset and entrypoint worker.elf.
+  --gpu-rbo FILE
+              Likewise authorize FILE, a Pure-PIC RBTAOTM1 (.rbo) shared-.text GPU
+              module, as rbt-gpu, with the single asset and entrypoint Rbt.Gpu.rbo.
   --userspace FILE
               Likewise authorize FILE, an RBU1 userspace image, as rbt-init,
               with the single asset and entrypoint init.rbu.
@@ -322,7 +322,7 @@ let private BootTarget = "desktop-dev"
 let private MaxBootPackages = 128
 
 // Raw and encoded limit of every boot package but an --app, an authorized
-// compositor or GPU worker, and the desktop art.
+// compositor or GPU RBO, and the desktop art.
 let private MaxBootObjectBytes = 2 * 1024 * 1024
 
 // Mirrors the raw limit in GenerationLoader. The encoded limit is the guest's
@@ -330,7 +330,7 @@ let private MaxBootObjectBytes = 2 * 1024 * 1024
 let private MaxCompositorBytes = 8 * 1024 * 1024
 
 // Raw limit; the encoded one is again PackageRelease.MaxBootObjectBytes.
-let private MaxGpuWorkerBytes = 8 * 1024 * 1024
+let private MaxGpuRboBytes = 8 * 1024 * 1024
 
 /// The outer checks of PkgAppHost.plan (RBP1) and CompositImage.plan (RMC1): the
 /// magic, then three positive segment lengths that exactly cover the rest of the file.
@@ -351,40 +351,12 @@ let private isUserspaceImage (bytes: byte[]) : bool =
     && word 8 = bytes.Length - 16
     && word 12 >= 0 && word 12 < word 8
 
-/// A static ELF64 little-endian x86-64 ET_EXEC. As in RbtPkg.ElfAudit, but for
-/// every program header: file ranges are in bounds and none is both writable and
-/// executable. PT_DYNAMIC and PT_INTERP are refused, and the entry must be in the
-/// file-backed part of an executable PT_LOAD.
-let private isStaticElf (bytes: byte[]) : bool =
-    let u16 (at: int) = BinaryPrimitives.ReadUInt16LittleEndian(ReadOnlySpan<byte>(bytes, at, 2))
-    let u32 (at: int) = BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan<byte>(bytes, at, 4))
-    let u64 (at: int) = BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan<byte>(bytes, at, 8))
-    let inFile (offset: uint64) (size: uint64) =
-        let length = uint64 bytes.Length
-        offset <= length && size <= length - offset
-    let isHeaderValid =
-        bytes.Length >= 64
-        && u32 0 = 0x464C457Fu // 7F "ELF"
-        && bytes.[4] = 2uy && bytes.[5] = 1uy && bytes.[6] = 1uy // 64-bit, little-endian, version 1
-        && u16 16 = 2us && u16 18 = 62us && u32 20 = 1u // ET_EXEC, EM_X86_64, version 1
-        && u16 54 = 56us && u16 56 >= 1us && u16 56 <= 128us
-        && u64 32 >= 64UL && inFile (u64 32) (uint64 (u16 56) * 56UL)
-    if not isHeaderValid then false
-    else
-        let entry = u64 24
-        let headers = List.init (int (u16 56)) (fun i -> int (u64 32) + i * 56)
-        let isLoad (at: int) = (u32 at = 1u)
-        let isAllowed (at: int) =
-            let address, fileSize, memorySize = u64 (at + 16), u64 (at + 32), u64 (at + 40)
-            u32 at <> 2u && u32 at <> 3u // PT_DYNAMIC, PT_INTERP
-            && (u32 (at + 4) &&& 3u) <> 3u // PF_W and PF_X
-            && inFile (u64 (at + 8)) fileSize
-            && (not (isLoad at) || (fileSize <= memorySize && memorySize <= UInt64.MaxValue - address))
-        let holdsEntry (at: int) =
-            let address = u64 (at + 16)
-            isLoad at && (u32 (at + 4) &&& 1u) <> 0u
-            && entry >= address && entry - address < u64 (at + 32)
-        List.forall isAllowed headers && List.exists holdsEntry headers
+/// Pure-PIC RBTAOTM1 (.rbo) shared-.text GPU module check.
+let private isGpuRbo (bytes: byte[]) : bool =
+    let word = Rbo.wordAt bytes
+    bytes.Length > 16
+    && word 0 = 0x41544252 // "RBTA"
+    && word 4 = 0x314D544F // "OTM1"
 
 /// An option that authorizes its FILE to run, as the one asset and entrypoint
 /// of a reserved package.
@@ -415,13 +387,13 @@ let private executableKinds : ExecutableKind list =
         MaxFileBytes = MaxCompositorBytes
         MaxObjectBytes = PackageRelease.MaxBootObjectBytes
         IsValid = isSegmented 0x31434D52 } // "RMC1"
-      { Flag = "--gpu-worker"
-        Package = "rbt-gpu-worker"
-        Entrypoint = "worker.elf"
-        Format = "ELF64 static x86-64 executable"
-        MaxFileBytes = MaxGpuWorkerBytes
+      { Flag = "--gpu-rbo"
+        Package = "rbt-gpu"
+        Entrypoint = "Rbt.Gpu.rbo"
+        Format = "RBTAOTM1 (.rbo) shared-.text GPU module"
+        MaxFileBytes = MaxGpuRboBytes
         MaxObjectBytes = PackageRelease.MaxBootObjectBytes
-        IsValid = isStaticElf }
+        IsValid = isGpuRbo }
       { Flag = "--userspace"
         Package = "rbt-init"
         Entrypoint = "init.rbu"

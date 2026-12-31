@@ -2,9 +2,8 @@
 # RBT render probe under tools/build/b run. GL=0 is the no-VirGL control.
 # Standalone KVM with a prepared image (also needs hostfiles.sh and render_probe_qmp.py):
 # OS_EFI=BOOTX64.EFI QEMU_BIN=qemu-system-x86_64 GL=0 RENDER_DEPTH=2 bash scripts/test_render_probe.sh
-# GL=1 requires GPU_WORKER=/absolute/path/gpu-worker.elf, built from this tree
-# by user/gpu-worker/build.sh. No installed worker is looked up. The EGL run reads
-# its scanout over a private VNC socket, using d3d9_check.py and what it imports.
+# GL=1 uses the built-in direct shared-.text Rbt.Gpu path (no external worker ELF).
+# The EGL run reads its scanout over a private VNC socket, using d3d9_check.py and what it imports.
 # GL_DISPLAY=sdl,gl=on uses a private Xvfb and software GL for hosts where
 # the EGL render node is unavailable; otherwise the GL run uses egl-headless.
 set -euo pipefail
@@ -28,12 +27,8 @@ extra=()
 case "${GL:-1}" in
     1)
         mode=virgl
-        worker="${GPU_WORKER:?GL=1 requires GPU_WORKER=/absolute/path from user/gpu-worker/build.sh}"
-        [[ $worker == /* ]] || fail "GPU_WORKER must be an absolute path: $worker"
-        [[ -f $worker && -r $worker && -s $worker ]] || fail "missing GPU_WORKER: $worker"
-        extra+=(-fw_cfg "name=opt/fsc/gpu-worker,file=${worker//,/,,}")
-        # The PAL host has a 768 MiB heap, besides native scene scratch.
-        memory=3072
+        # Direct shared-.text Rbt.Gpu host runs in-OS with a 256 MiB heap.
+        memory=2048
         device=virtio-gpu-gl-pci
         display="${GL_DISPLAY:-egl-headless,rendernode=/dev/dri/renderD128}"
         case "$display" in

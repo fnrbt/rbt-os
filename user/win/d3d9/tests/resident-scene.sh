@@ -53,7 +53,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 [[ -f $here/$fixture ]] || usage "$here/$fixture is missing"
 root=$(cd "$here/../../../.." && pwd)
 d3d9=${D3D9_SOURCE:-$(dirname "$here")}
-[[ $d3d9 == /* && -f $d3d9/d3d9.c && -f $d3d9/../win_protocol.h && -f $d3d9/../../gpu-worker/Dxbc.fs ]] ||
+[[ $d3d9 == /* && -f $d3d9/d3d9.c && -f $d3d9/../win_protocol.h && -f $root/services/graphics/DirectDxbc.fs ]] ||
     usage "D3D9_SOURCE must be an absolute user/win/d3d9 in its source tree, not $d3d9"
 gpu=${RBT_GPU:-$root/../rbt-gpu}
 [[ $gpu == /* && -f $gpu/src/Render/Service.fs ]] || usage "RBT_GPU must be an absolute rbt-gpu checkout, not $gpu"
@@ -76,11 +76,11 @@ mkdir "$out" "$out/reference" "$out/engine"
 
 # The scripts load rbt-gpu by relative path, so copy them to a tree where it is a sibling.
 stage=$work/tree/rbt-os/user
-mkdir -p "$stage/win/d3d9/tests" "$stage/gpu-worker"
+mkdir -p "$stage/win/d3d9/tests" "$work/tree/rbt-os/services/graphics"
 ln -s "$gpu" "$work/tree/rbt-gpu"
 cp "$d3d9/texture-commands.fsx" "$stage/win/d3d9/"
 cp "$here/resident-scene-replay.fsx" "$stage/win/d3d9/tests/"
-cp "$d3d9/../../gpu-worker/Dxbc.fs" "$stage/gpu-worker/"
+cp "$root/services/graphics/DirectDxbc.fs" "$work/tree/rbt-os/services/graphics/"
 
 # As build-client.sh --d3d9-engine, but with the system's MinGW-w64 headers and import libraries.
 cc=(clang --target=x86_64-w64-windows-gnu -std=gnu2x -Wall -Wextra -Werror -O2 -ffreestanding -fms-extensions

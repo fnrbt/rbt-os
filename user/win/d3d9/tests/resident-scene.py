@@ -3,7 +3,7 @@
 
 CRYSIS_DRIVER=$PWD/user/win/d3d9/tests/resident-scene.py D3D_REFERENCE=/abs/dir GL=0 \\
     WORKDIR=/fresh/dir OS_EFI=... ENGINE_PAGES=... \\
-    WIN_GPU_WORKER=/abs/gpu-worker.elf bash scripts/crysis_vm.sh
+    bash scripts/crysis_vm.sh
 
 By default ENGINE_PAGES must launch the keyed build: 3 frames, 320x200, on one surface.
 Each must equal its reference (0.bgra to 2.bgra) before Space is sent, as described in

@@ -3,7 +3,7 @@
 #load "Core/Ir.fs" "Core/IrBinary.fs" "Core/Device.fs" "Backends/SpirV.fs" "Vulkan/VkNative.fs" "Vulkan/VulkanDevice.fs" "Render/Protocol.fs" "Render/Codec.fs" "Render/Client.fs" "Render/Provider.fs" "Render/Service.fs"
 #if RBT_VULKAN
 #load "Frontends/SpirVReader.fs"
-#load "SpirV.fs"
+#load "DirectSpirV.fs"
 #endif
 
 open System
@@ -98,7 +98,7 @@ let private openSession () =
     let device = openDevice ()
     try
 #if RBT_VULKAN
-        new Rbt.Gpu.Render.Service.Session(device, Option.None, decodeSpirV = SpirV.decode)
+        new Rbt.Gpu.Render.Service.Session(device, Option.None, decodeSpirV = DirectSpirV.decode)
 #else
         new Rbt.Gpu.Render.Service.Session(device, Option.None)
 #endif

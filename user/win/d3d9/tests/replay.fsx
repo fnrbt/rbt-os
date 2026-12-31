@@ -9,7 +9,7 @@
 #load "../../../../../rbt-gpu/src/Frontends/D3D9Format.fs" "../../../../../rbt-gpu/src/Frontends/D3D9Alu.fs" "../../../../../rbt-gpu/src/Frontends/D3D9Reader.fs"
 #load "../../../../../rbt-gpu/src/Software/Memory.fs" "../../../../../rbt-gpu/src/Software/Shader.fs" "../../../../../rbt-gpu/src/Software/Execution.fs" "../../../../../rbt-gpu/src/Software/Raster.fs" "../../../../../rbt-gpu/src/Software/SoftwareDevice.fs"
 #load "../../../../../rbt-gpu/src/Render/Protocol.fs" "../../../../../rbt-gpu/src/Render/Codec.fs" "../../../../../rbt-gpu/src/Render/Client.fs" "../../../../../rbt-gpu/src/Render/Provider.fs" "../../../../../rbt-gpu/src/Render/Service.fs"
-#load "../../../gpu-worker/Dxbc.fs"
+#load "../../../../services/graphics/DirectDxbc.fs"
 
 open System
 open System.IO
@@ -31,7 +31,7 @@ let readFrames (path: string) : byte[] list =
 let replay (frames: byte[] list) : byte[] list =
     let device = Rbt.Gpu.Software.SoftwareDevice.create () |> unwrap "software device"
     // The worker's decoder: D3D9Reader, then D3D's +Y up turned to the devices' +Y down.
-    use session = new Service.Session(device, None, decodeDxbc = Dxbc.decode)
+    use session = new Service.Session(device, None, decodeDxbc = DirectDxbc.decode)
     frames
     |> List.mapi (fun i frame ->
         let serial = uint64 (i + 1)

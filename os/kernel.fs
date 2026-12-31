@@ -230,7 +230,7 @@ let private dinahRboProbe = fwcfgFind "opt/fsc/dinah-rbo-probe" <> 0
 let private sshfsProbe = fwcfgFind "opt/fsc/sshfs-probe" <> 0
 let private wallClock = if bareMetalDesktop || home || web || dualGpuDemo then BootExt.bootClock (ioPortOf 0x70) else 0L
 let private bootTests = stormLevel > 0 || fwcfgFind "opt/fsc/boot-tests" <> 0 || fwcfgFind "opt/fsc/user-divide" <> 0
-let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || userProcessProbe || palProbe || dualGpuDemo || vmProbe || vmLiveUrl || pwaUrl || capBench || installedDesktop || fwcfgFind "opt/fsc/gpu-worker" <> 0) stormLevel bootTests
+let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || userProcessProbe || palProbe || dualGpuDemo || vmProbe || vmLiveUrl || pwaUrl || capBench || installedDesktop) stormLevel bootTests
 let private hvInput = hvBoot ()
 let private mixedDesktop =
     match hvInput with
@@ -1101,7 +1101,7 @@ let private vsockDisplayPlan = VsockDisplay.prepare (Option.isSome (BootExt.recC
 let private rootDisplayLane = wireWindow "Desktop Home" 0 0 (desktopHome || dualGpuDemo)
 // Opt-in graphics lane for one trusted NT desktop client, apart from the guest scanouts.
 let private ntClientEnabled =
-    engineScreen && fwcfgFind "opt/fsc/engine-rootless" <> 0 && fwcfgFind "opt/fsc/gpu-worker" <> 0
+    engineScreen && fwcfgFind "opt/fsc/engine-rootless" <> 0
 let private ntClientLane = wireWindowFactory "NT client" 100 80 ntClientEnabled
 let private widgetLane =
     wireWindow "Dinah" (if mixedDesktop then 1384 else 0) (if mixedDesktop then 610 else 0) widget

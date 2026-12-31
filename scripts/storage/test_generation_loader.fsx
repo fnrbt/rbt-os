@@ -130,34 +130,10 @@ let userspaceImage seed = envelope "RBU1" [ 1; 4500; 16 ] (pattern 4500 seed)
 let put (bytes: byte[]) (at: int) (width: int) (value: int64) =
     for i in 0 .. width - 1 do bytes.[at + i] <- byte (value >>> (8 * i))
 
-/// Offset of program header `index` in a workerImage.
-let programHeader index = 64 + 56 * index
-
-/// A static ELF64 of `size` > 4128 bytes with RX and RW PT_LOADs, PT_TLS and
-/// PT_GNU_EH_FRAME.
+/// A Pure-PIC RBTAOTM1 (.rbo) shared-.text GPU module of `size` > 16 bytes.
 let workerImage (size: int) (seed: int) : byte[] =
     let image = pattern size seed
-    Array.fill image 0 (programHeader 4) 0uy
-    Array.blit [| 0x7Fuy; byte 'E'; byte 'L'; byte 'F'; 2uy; 1uy; 1uy |] 0 image 0 7
-    put image 16 2 2L // ET_EXEC
-    put image 18 2 62L // EM_X86_64
-    put image 20 4 1L
-    put image 24 8 0x8000010200L // entry
-    put image 32 8 64L // program header table
-    put image 52 2 64L
-    put image 54 2 56L
-    put image 56 2 4L
-    let header index (kind: int64) (flags: int64) (offset: int) (fileSize: int) (memorySize: int) (align: int64) =
-        let at = programHeader index
-        let address = 0x8000010000L + int64 offset
-        put image at 4 kind
-        put image (at + 4) 4 flags
-        [ int64 offset; address; address; int64 fileSize; int64 memorySize; align ]
-        |> List.iteri (fun i value -> put image (at + 8 + 8 * i) 8 value)
-    header 0 1L 5L 0 4096 4096 4096L // PT_LOAD, RX
-    header 1 1L 6L 4096 (size - 4096) (size + 4096) 4096L // PT_LOAD, RW, with .bss
-    header 2 7L 4L 4096 16 32 8L // PT_TLS
-    header 3 0x6474E550L 4L 4112 16 16 4L // PT_GNU_EH_FRAME
+    Array.blit "RBTAOTM1"B 0 image 0 8
     image
 
 let artNames = [ "prism"; "sumi"; "solstice" ]
@@ -168,7 +144,7 @@ let painting seed =
 
 let artPackage art = "rbt-art-" + art
 
-let imagePackages = [ "pkg-notes"; "rbt-compositor"; "rbt-init"; "rbt-gpu-worker" ]
+let imagePackages = [ "pkg-notes"; "rbt-compositor"; "rbt-init"; "rbt-gpu" ]
 let dataPackages = "rbt-fonts" :: List.map artPackage artNames
 
 /// An RBTF pack of 25 + `size` bytes: one face with a one-letter family and `size`
@@ -241,14 +217,14 @@ let publishContents (cli: string) (packagePem: string) (bootPem: string) (releas
     let entrypoints = [ "--notes-rbo"; notes; "--compositor"; compositor; "--userspace"; userspace ]
     let code =
         match release.Style with
-        | Full -> entrypoints @ [ "--gpu-worker"; file "worker.elf" release.Worker ]
+        | Full -> entrypoints @ [ "--gpu-rbo"; file "Rbt.Gpu.rbo" release.Worker ]
         | Legacy -> "--legacy-boot" :: entrypoints
         | Plain ->
-            let worker = file "worker.elf" release.Worker
+            let worker = file "Rbt.Gpu.rbo" release.Worker
             [ $"pkg-notes:{number}:{notes}"
               $"rbt-compositor:{number}:{compositor}"
               $"rbt-init:{number}:{userspace}"
-              $"rbt-gpu-worker:{number}:{worker}" ]
+              $"rbt-gpu:{number}:{worker}" ]
     let art =
         if release.Art.IsEmpty then []
         else
@@ -444,7 +420,7 @@ let expectApps what (os: InstalledDeployment.OsGeneration) (hasCatalog: bool) (e
         require (catalog = Some installed) $"{what}: wrong ref of the catalog"
     else require catalog.IsNone $"{what}: unexpected catalog"
     // Everything else in the generation, and names of nothing at all.
-    for name in [ "stable"; "rbt-apps"; "rbt-init"; "rbt-compositor"; "rbt-gpu-worker"; "rbt-fonts"; "nothing"; "" ] do
+    for name in [ "stable"; "rbt-apps"; "rbt-init"; "rbt-compositor"; "rbt-gpu"; "rbt-fonts"; "nothing"; "" ] do
         require (GenerationLoader.app os name |> Option.isNone) $"{what}: {name} admitted as an app"
 
 let expectNoApps what (os: InstalledDeployment.OsGeneration) =
@@ -468,8 +444,8 @@ let expectLoads what (os: InstalledDeployment.OsGeneration) (release: Release) =
     expectApps what os (release.Style <> Legacy) [ entryOf notes "Notes" 540 380 false, release.Notes ]
     check "rbt-compositor" "Composit.rbo" release.Compositor GenerationLoader.compositor
     check "rbt-init" "init.rbu" release.Userspace GenerationLoader.userspace
-    if release.Worker.Length > 0 then check "rbt-gpu-worker" "worker.elf" release.Worker GenerationLoader.gpuWorker
-    else require (GenerationLoader.gpuWorker os |> Option.isNone) $"{what}: absent worker admitted"
+    if release.Worker.Length > 0 then check "rbt-gpu" "Rbt.Gpu.rbo" release.Worker GenerationLoader.gpuRbo
+    else require (GenerationLoader.gpuRbo os |> Option.isNone) $"{what}: absent gpu rbo admitted"
     expectArt what os release
     expectFonts what os release
 
@@ -477,7 +453,7 @@ let expectNoCode what (os: InstalledDeployment.OsGeneration) =
     expectNoApps what os
     require (GenerationLoader.compositor os |> Option.isNone) $"{what}: compositor admitted"
     require (GenerationLoader.userspace os |> Option.isNone) $"{what}: userspace admitted"
-    require (GenerationLoader.gpuWorker os |> Option.isNone) $"{what}: worker admitted"
+    require (GenerationLoader.gpuRbo os |> Option.isNone) $"{what}: gpu rbo admitted"
 
 let expectDenied what os =
     expectNoCode what os
@@ -655,7 +631,7 @@ let run () =
               "slash in version", "invalid package", [ "--package-version"; "pkg-notes:1/2" ]
               "long version", "invalid package", [ "--package-version"; "pkg-notes:" + String('1', 33) ]
               "unknown package", "no option given here", [ "--package-version"; "nothing:1" ]
-              "package of an absent option", "no option given here", [ "--package-version"; "rbt-gpu-worker:1" ]
+              "package of an absent option", "no option given here", [ "--package-version"; "rbt-gpu:1" ]
               "positional package", "no option given here", [ "--package-version"; "stable:2" ]
               "override with v1", "cannot be used with", [ "--package-version"; "pkg-notes:1"; "--legacy-boot" ]
               "v1 with override", "cannot be used with", [ "--legacy-boot"; "--package-version"; "pkg-notes:1" ]
@@ -712,7 +688,7 @@ let run () =
         expectPackage "plain" os "1" "pkg-notes" "app.rbo" plain.Notes [||] |> ignore
         expectPackage "plain" os "1" "rbt-compositor" "Composit.rbo" plain.Compositor [||] |> ignore
         expectPackage "plain" os "1" "rbt-init" "init.rbu" plain.Userspace [||] |> ignore
-        expectPackage "plain" os "1" "rbt-gpu-worker" "worker.elf" plain.Worker [||] |> ignore
+        expectPackage "plain" os "1" "rbt-gpu" "Rbt.Gpu.rbo" plain.Worker [||] |> ignore
         expectNoCode "plain" os
         expectArt "plain" os plain // paintings and fonts need no entrypoint
         expectFonts "plain" os plain
@@ -736,7 +712,7 @@ let run () =
                 Art = s1.Art |> List.map (fun (art, pixels) -> art, (if art = "solstice" then painting 29 else pixels)) }
         for release in [ s1; s2 ] do publishContents cli packagePem bootPem release
         let refsOf what (os: InstalledDeployment.OsGeneration) : (string * Packages.PackageRef) list =
-            [ "worker", GenerationLoader.gpuWorker os |> Option.map fst
+            [ "worker", GenerationLoader.gpuRbo os |> Option.map fst
               "fonts", GenerationLoader.fontPackRef os
               "prism", GenerationLoader.paintingRef os "prism.rbta"
               "sumi", GenerationLoader.paintingRef os "sumi.rbta"
@@ -807,24 +783,23 @@ let run () =
 
     // Correctly signed, but not exactly the worker package.
     let image = workerImage 6000 7
-    let worker = { part "rbt-gpu-worker" "1" [ "worker.elf", image ] with Runs = [ "worker.elf" ] }
-    let workerOf bytes = { worker with Files = [ "worker.elf", bytes ] }
-    for what, bytes in [ "small worker", image; "largest worker", workerImage (8 * 1024 * 1024) 8 ] do
+    let worker = { part "rbt-gpu" "1" [ "Rbt.Gpu.rbo", image ] with Runs = [ "Rbt.Gpu.rbo" ] }
+    let workerOf bytes = { worker with Files = [ "Rbt.Gpu.rbo", bytes ] }
+    for what, bytes in [ "small gpu rbo", image; "largest gpu rbo", workerImage (8 * 1024 * 1024) 8 ] do
         withParts what [ workerOf bytes ] (fun os ->
-            let _, loaded = GenerationLoader.gpuWorker os |> some what
+            let _, loaded = GenerationLoader.gpuRbo os |> some what
             require (loaded = bytes) $"{what}: wrong bytes")
     for what, wrong in
-        [ "other package", { worker with Package = "rbt-worker" }
+        [ "other package", { worker with Package = "rbt-gpu-other" }
           "compositor role", { worker with Package = "rbt-compositor"; Files = [ "Composit.rbo", image ]; Runs = [ "Composit.rbo" ] }
-          "other path", { worker with Files = [ "Worker.elf", image ]; Runs = [ "Worker.elf" ] }
+          "other path", { worker with Files = [ "other.rbo", image ]; Runs = [ "other.rbo" ] }
           "no entrypoint", { worker with Runs = [] }
           "dependency", { worker with Needs = [ "stable" ] }
-          "second asset", { worker with Files = [ "worker.elf", image; "extra", [| 1uy |] ] }
+          "second asset", { worker with Files = [ "Rbt.Gpu.rbo", image; "extra", [| 1uy |] ] }
           "oversized", workerOf (workerImage (8 * 1024 * 1024 + 1) 8)
           "compositor image", workerOf (compositorImage 4000 9)
           "userspace image", workerOf (userspaceImage 9)
-          "truncated header", workerOf (Array.sub image 0 63)
-          "truncated segment", workerOf (Array.sub image 0 5999) ] do
+          "truncated header", workerOf (Array.sub image 0 16) ] do
         for version, isIndexed in envelopes do
             let what = $"{version} worker, {what}"
             withEnvelope isIndexed what [ wrong ] (expectNoCode what)
@@ -840,7 +815,7 @@ let run () =
     withEnvelope false "v1, other versions" otherVersions (expectDenied "v1, other versions")
     withEnvelope true "v2, other versions" (withCatalog [ "pkg-notes" ] otherVersions) (fun os ->
         let refs =
-            [ GenerationLoader.gpuWorker os |> Option.map fst
+            [ GenerationLoader.gpuRbo os |> Option.map fst
               GenerationLoader.notes os |> Option.map fst
               GenerationLoader.compositor os |> Option.map fst
               GenerationLoader.userspace os |> Option.map fst
@@ -960,36 +935,14 @@ let run () =
             let what = $"{version} fonts, {what}"
             withEnvelope isIndexed what [ wrong ] (expectDenied what)
 
-    // The right package, but not a static W^X executable.
-    let text, data, tls = programHeader 0, programHeader 1, programHeader 2
+    // The right package, but not a valid RBTAOTM1 (.rbo) shared-.text GPU module.
     for what, at, width, value in
-        [ "magic", 0, 1, 0L
-          "32-bit", 4, 1, 1L
-          "big-endian", 5, 1, 2L
-          "ET_DYN", 16, 2, 3L
-          "other machine", 18, 2, 183L
-          "entry in data", 24, 8, 0x8000011000L
-          "entry nowhere", 24, 8, 0L
-          "table at end", 32, 8, 6000L
-          "table past end", 32, 8, 5777L
-          "negative table", 32, 8, -1L
-          "header size", 54, 2, 64L
-          "no headers", 56, 2, 0L
-          "too many headers", 56, 2, 33L
-          "PT_DYNAMIC", tls, 4, 2L
-          "PT_INTERP", tls, 4, 3L
-          "writable text", text + 4, 4, 7L
-          "no executable segment", text + 4, 4, 4L
-          "segment past end", data + 8, 8, 4097L
-          "negative offset", data + 8, 8, -1L
-          "negative file size", data + 32, 8, -1L
-          "huge file size", data + 32, 8, Int64.MaxValue
-          "memory below file size", data + 40, 8, 100L
-          "memory wraps", data + 40, 8, Int64.MaxValue
-          "TLS past end", tls + 8, 8, 5999L ] do
+        [ "bad magic0", 0, 1, 0L
+          "bad magic1", 4, 1, 0L
+          "ELF rejected", 0, 4, 0x464C457FL ] do
         let broken = Array.copy image
         put broken at width value
-        withParts $"worker, {what}" [ workerOf broken ] (expectNoCode $"worker, {what}")
+        withParts $"gpu rbo, {what}" [ workerOf broken ] (expectNoCode $"gpu rbo, {what}")
 
     // Correctly signed, but not exactly the paintings.
     let pixels = painting 3

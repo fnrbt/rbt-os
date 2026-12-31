@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # WORKDIR=/fresh/dir OS_EFI=... ENGINE_PAGES=... CRYSIS_DISK=game.raw \
-#   WIN_GPU_WORKER=/abs/gpu-worker.elf bash scripts/crysis_vm.sh
+#   bash scripts/crysis_vm.sh
 # Boots one isolated rootless NT game guest; the driver owns QEMU and all input.
 # WORKDIR must not exist, but its parent must. CRYSIS_DISK is a raw GPT image,
 # attached writable as NVMe. TIMEOUT defaults to 180 seconds, MEMORY to 2048 MiB.
 # Guest HDA output is captured in WORKDIR/movie.wav. CRYSIS_* reaches the driver.
 # CRYSIS_DRIVER=/abs/driver.py substitutes a diagnostic driver taking the same
-# WORKDIR SECONDS QEMU ARGS...; only then are CRYSIS_DISK and WIN_GPU_WORKER optional.
-# WIN_GPU_WORKER is the prebuilt output of user/gpu-worker/build.sh.
+# WORKDIR SECONDS QEMU ARGS...; only then is CRYSIS_DISK optional.
+# Uses built-in direct shared-.text Rbt.Gpu (no external worker ELF).
 # GL=0 (default) uses the software GPU. GL=1 uses VirGL on the render node in
 # GL_DISPLAY (default egl-headless,rendernode=/dev/dri/renderD128).
 # CRYSIS_NT_METRICS=1 (default off) makes the guest print [NT-METRIC] counters.
@@ -40,15 +40,9 @@ if [[ -n ${CRYSIS_DRIVER:-} ]]; then
     driver=$(regular CRYSIS_DRIVER "$CRYSIS_DRIVER")
 else
     : "${CRYSIS_DISK:?set CRYSIS_DISK to the raw GPT game disk}"
-    : "${WIN_GPU_WORKER:?set WIN_GPU_WORKER to the prebuilt user/gpu-worker/build.sh output}"
     driver=$(regular driver "$ROOT/scripts/crysis_guest.py")
 fi
 gpu=()
-if [[ -n ${WIN_GPU_WORKER:-} ]]; then
-    [[ $WIN_GPU_WORKER == /* ]] || die "WIN_GPU_WORKER must be an absolute path: $WIN_GPU_WORKER"
-    worker=$(regular WIN_GPU_WORKER "$WIN_GPU_WORKER")
-    gpu=(-fw_cfg "name=opt/fsc/gpu-worker,file=${worker//,/,,}")
-fi
 device=virtio-gpu-pci
 display=none
 case ${GL:-0} in

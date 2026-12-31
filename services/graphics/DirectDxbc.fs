@@ -1,7 +1,7 @@
-/// Raw FXC shaders assume D3D clip space, where +Y is up. The devices use a
+/// Raw FXC/D3D9 shaders assume D3D clip space, where +Y is up. The devices use a
 /// positive-height viewport with +Y down, so vertex positions are negated in Y.
 /// RGIR shaders already follow the device convention and never come through here.
-module Dxbc
+module DirectDxbc
 
 open Gpu.Ir
 
@@ -34,7 +34,10 @@ let private flipPosition (kernel: Kernel) : Kernel =
     { kernel with Body = body; NextId = nextId }
 
 let private word (bytes: byte[]) (offset: int) : uint32 =
-    System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(System.ReadOnlySpan<byte>(bytes, offset, 4))
+    uint32 bytes.[offset]
+    ||| (uint32 bytes.[offset + 1] <<< 8)
+    ||| (uint32 bytes.[offset + 2] <<< 16)
+    ||| (uint32 bytes.[offset + 3] <<< 24)
 
 /// Raw D3D9 bytecode starts with a little-endian version token: vs_2_0, vs_3_0,
 /// ps_2_0 or ps_3_0. Must match the tokens Render.Codec routes to decode.
@@ -54,10 +57,6 @@ let private isD3D9 (bytes: byte[]) : bool =
 ///   - one fog selector ("FOG0".."FOG5") at byte 12, then raw ps_2_0 tokens at byte 16, or
 ///   - "FOG3" at byte 12, then raw vs_2_0/vs_3_0 tokens at byte 16. This vertex form
 ///     requires exactly ALPHAFUNC ALWAYS (8) and ALPHAREF 0, and has no alpha test.
-/// FOG3, FOG4 and FOG5 select linear, exp and exp2 pixel fog. Fog without an alpha
-/// test uses ALPHAFUNC ALWAYS (8). A selector is never valid outside this prefix.
-/// The fog color defaults to c32.rgb, which the producer and the reader manage; the
-/// worker binds no constants for it.
 [<Literal>]
 let private AlphaTestMagic = 0x41394452u
 
@@ -81,8 +80,6 @@ let private hasAlphaTest (bytes: byte[]) : bool =
     not (isNull bytes) && bytes.Length >= 4 && word bytes 0 = AlphaTestMagic
 
 /// Discards the pixel before color 0 is stored unless its alpha passes the test.
-/// The reader stores each output once, at the end of the top-level block, after
-/// all derivatives and its own postponed texkill.
 let private testAlpha (func: uint32) (reference: uint32) (kernel: Kernel) : Kernel =
     let id = kernel.NextId
     let discard condition = Instr.If(condition, { Instrs = [ Instr.Discard ] }, { Instrs = [] })
@@ -95,9 +92,6 @@ let private testAlpha (func: uint32) (reference: uint32) (kernel: Kernel) : Kern
                 [ Instr.Extract(id, Scalar F32, color, 3)
                   Instr.Const(id + 1, Scalar F32, CF32(float32 reference / 255f))
                   Instr.Bin(id + 2, Scalar Bool, op, id, id + 1) ]
-            // Negate the ordered comparison rather than reversing it, so that a NaN
-            // alpha fails. NOTEQUAL is the exception: a NaN passes, and BinOp.Ne is
-            // ordered on some backends, so discard on equality instead.
             let failing op =
                 compare op @ [ Instr.Un(id + 3, Scalar Bool, UnOp.Not, id + 2); discard (id + 3) ]
             match func with
@@ -115,8 +109,6 @@ let private testAlpha (func: uint32) (reference: uint32) (kernel: Kernel) : Kern
             yield instr ]
     { kernel with Body = { Instrs = body }; NextId = id + 4 }
 
-/// Whether the prefix is the canonical vertex form: ALWAYS, reference 0, "FOG3",
-/// then a vs_2_0 or vs_3_0 version token.
 let private isFogVertex (bytes: byte[]) : bool =
     bytes.Length >= AlphaTestBytes + 8
     && word bytes 4 = 8u
@@ -158,11 +150,12 @@ let private decodePrefixed (bytes: byte[]) : Result<Kernel, string> =
             elif func = 8u then Ok kernel // ALWAYS
             else
                 let tested = testAlpha func reference kernel
-                Validate.kernel tested |> Result.map (fun () -> tested)
+                match Validate.kernel tested with
+                | Ok () -> Ok tested
+                | Error e -> Error e
 
 /// Decodes a DXBC container or raw D3D9 bytecode, optionally with an RD9A alpha
-/// test and fog prefix, for the worker's devices. Other pixel and compute shaders are
-/// returned exactly as the reader produced them.
+/// test and fog prefix, for direct Rbt.Gpu sessions.
 let decode (bytes: byte[]) : Result<Kernel, string> =
     let decoded =
         if hasAlphaTest bytes then decodePrefixed bytes
@@ -171,5 +164,7 @@ let decode (bytes: byte[]) : Result<Kernel, string> =
     match decoded with
     | Ok kernel when kernel.Stage = Stage.Vertex ->
         let flipped = flipPosition kernel
-        Validate.kernel flipped |> Result.map (fun () -> flipped)
+        match Validate.kernel flipped with
+        | Ok () -> Ok flipped
+        | Error e -> Error e
     | result -> result

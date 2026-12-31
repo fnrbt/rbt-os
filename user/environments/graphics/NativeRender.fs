@@ -1,5 +1,5 @@
-/// Synchronous Render/1 lane for a static native image, over a dedicated ring to the GPU worker.
-/// The wire format is that of user/gpu-worker/render_client.h and user/dotnet-pal/rbt_ring.h.
+/// Synchronous Render/1 lane for a static native image, over a dedicated ring to the direct Rbt.Gpu host.
+/// The wire format is that of RND1 (Render/1) and user/dotnet-pal/rbt_ring.h.
 /// Runs before Start.fs: no heap and no module data, only one native cell and the caller's page.
 /// Calls are serialized by the loader, which also owns the scratch holding each envelope.
 /// Peer pages are hostile: every shared word is loaded once per use, then validated.

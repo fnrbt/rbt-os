@@ -100,42 +100,20 @@ def elf(*headers, ident=b'\x7fELF\x02\x01\x01', kind=2, machine=62, entry=BASE +
             + b''.join(headers)).ljust(size, b'\0')
 
 
-WORKER = elf(header(),
-             header(7, 4, 300, BASE + 300, 8, 16),  # TLS
-             header(0x6474E550, 4, 308, BASE + 308, 8),  # GNU_EH_FRAME
-             header(0x6474E551, 6, 0, 0, 0))  # GNU_STACK
-LARGEST_WORKER = elf(header(size=desktop.MAX_WORKER), size=desktop.MAX_WORKER)
+WORKER = b'RBTAOTM1' + b'\x04\0\0\0' + b'\0' * 500
+LARGEST_WORKER = b'RBTAOTM1' + b'\x04\0\0\0' + b'\0' * (desktop.MAX_GPU_RBO - 12)
 BAD_WORKER = {
-    'magic': elf(header(), ident=b'\x7fELX\x02\x01\x01'),
+    'magic': b'RBTXOTM1' + b'\0' * 504,
     'app bundle': bundle(),
-    'short header': WORKER[:63],
-    '32-bit': elf(header(), ident=b'\x7fELF\x01\x01\x01'),
-    'big-endian': elf(header(), ident=b'\x7fELF\x02\x02\x01'),
-    'ET_DYN': elf(header(), kind=3),
-    'other machine': elf(header(), machine=183),
-    'no program headers': elf(header(), count=0),
-    'program header size': elf(header(), entsize=64),
-    'program headers outside file': elf(header(), table=512 - 55),
-    'dynamic': elf(header(), header(2, 6, 300, BASE + 300, 16)),
-    'interpreter': elf(header(), header(3, 4, 300, BASE + 300, 16)),
-    'writable and executable': elf(header(flags=7)),
-    'executable stack': elf(header(), header(0x6474E551, 7, 0, 0, 0)),
-    'no executable segment': elf(header(flags=4)),
-    'entry outside segments': elf(header(), entry=BASE + 512),
-    'entry in data': elf(header(size=256), header(flags=6, offset=256, address=BASE + 256, size=256)),
-    'entry not in file': elf(header(size=256, memory=512)),
-    'truncated': WORKER[:-1],
-    'note outside file': elf(header(), header(4, 4, 512, 0, 1)),
-    'offset overflow': elf(header(), header(4, 4, (1 << 64) - 1, 0, 2)),
-    'file size over memory size': elf(header(memory=511)),
-    'address overflow': elf(header(), header(flags=4, address=(1 << 64) - 1)),
+    'elf rejected': elf(header()),
+    'short header': WORKER[:16],
 }
 
 # Option, package, its asset and entrypoint, good contents, bad contents, and the format errors name.
 KINDS = (
     ('--notes-rbo', 'pkg-notes', 'app.rbo', bundle(), bad_bundles(b'RBP1', b'RMC1'), 'RBP1'),
     ('--compositor', 'rbt-compositor', 'Composit.rbo', COMPOSITOR, bad_bundles(b'RMC1', b'RBP1'), 'RMC1'),
-    ('--gpu-worker', 'rbt-gpu-worker', 'worker.elf', WORKER, BAD_WORKER, 'ELF64'),
+    ('--gpu-rbo', 'rbt-gpu', 'Rbt.Gpu.rbo', WORKER, BAD_WORKER, 'RBTAOTM1'),
     ('--userspace', 'rbt-init', 'init.rbu', userspace(), BAD_USERSPACE, 'RBU1'),
 )
 
@@ -235,7 +213,7 @@ class Fixture(unittest.TestCase):
         # Names unlike the packaged ones, which must not come from the input path.
         self.inputs = {'--notes-rbo': self.file('input.rbo', bundle()),
                        '--compositor': self.file('input.rmc', COMPOSITOR),
-                       '--gpu-worker': self.file('input.elf', WORKER),
+                       '--gpu-rbo': self.file('Rbt.Gpu.rbo', WORKER),
                        '--userspace': self.file('input.rbu', userspace())}
         self.policy = self.file('policy.rbo', b'RBTAOTM1' + bytes(8))
 
@@ -352,7 +330,7 @@ class PackageReleaseTest(Fixture):
                 self.assertEqual(self.published(*itertools.chain(*order)), {
                     'pkg-notes': ('app.rbo', bundle(), True),
                     'rbt-compositor': ('Composit.rbo', COMPOSITOR, True),
-                    'rbt-gpu-worker': ('worker.elf', WORKER, True),
+                    'rbt-gpu': ('Rbt.Gpu.rbo', WORKER, True),
                     'rbt-init': ('init.rbu', userspace(), True),
                     'policy': ('policy.rbo', self.policy.read_bytes(), False)})
 
@@ -406,7 +384,7 @@ class PackageReleaseTest(Fixture):
         self.assertEqual(len(largest), desktop.MAX_COMPOSITOR)
         for option, name, asset, data in (('--compositor', 'rbt-compositor', 'Composit.rbo', LARGE_COMPOSITOR),
                                           ('--compositor', 'rbt-compositor', 'Composit.rbo', largest),
-                                          ('--gpu-worker', 'rbt-gpu-worker', 'worker.elf', LARGEST_WORKER)):
+                                          ('--gpu-rbo', 'rbt-gpu', 'Rbt.Gpu.rbo', LARGEST_WORKER)):
             with self.subTest(option, size=len(data)):
                 path = self.file(asset, data)
                 digest = package(name, (asset,), asset, data, version='7')[1]
@@ -418,10 +396,10 @@ class PackageReleaseTest(Fixture):
         art = {name: package(name, (), *asset, version='7')[1] for name, asset in ART.items()}
         self.assertEqual(self.manifest('--desktop-art', self.art()), art)
         policy = package('policy', (), 'policy.rbo', self.policy.read_bytes(), version='7')[1]
-        worker = package('rbt-gpu-worker', ('worker.elf',), 'worker.elf', WORKER, version='7')[1]
+        worker = package('rbt-gpu', ('Rbt.Gpu.rbo',), 'Rbt.Gpu.rbo', WORKER, version='7')[1]
         self.assertEqual(self.manifest(f'policy:7:{self.policy}', '--desktop-art', self.art(),
-                                       '--gpu-worker', self.inputs['--gpu-worker']),
-                         art | {'policy': policy, 'rbt-gpu-worker': worker})
+                                       '--gpu-rbo', self.inputs['--gpu-rbo']),
+                         art | {'policy': policy, 'rbt-gpu': worker})
         # The larger limit belongs to the option, not to the package name.
         self.too_large(f"rbt-art-prism:7:{self.art() / 'prism.rbta'}")
 
@@ -524,7 +502,7 @@ class ParsePackageTest(unittest.TestCase):
             return b''.join((b'RBT-RELEASE:', struct.pack('<Iq', 1, 2), bytes([len(target)]), target,
                              struct.pack('<I', 1), bytes([len(name)]), name, b'\x012', b'0' * 64,
                              struct.pack('<I', length)))
-        for name, mib in (('pkg-notes', 2), ('rbt-compositor', 9), ('rbt-gpu-worker', 9), ('rbt-init', 2),
+        for name, mib in (('pkg-notes', 2), ('rbt-compositor', 9), ('rbt-gpu', 9), ('rbt-init', 2),
                           ('rbt-art-prism', 4), ('other', 2)):
             with self.subTest(name):
                 limit = mib << 20
@@ -940,13 +918,13 @@ class PublishDesktopTest(Fixture):
 
     def test_desktop_art(self):
         digest = desktop.sha256(WORKER)
-        line = f'generation=2 packages=5 efi={desktop.sha256(efi(2))} executable=rbt-gpu-worker:{digest}\n'
+        line = f'generation=2 packages=5 efi={desktop.sha256(efi(2))} executable=rbt-gpu:{digest}\n'
         self.assertEqual(self.publish(2, '--desktop-art', self.art(), '--asset', f'policy:{self.policy}',
-                                      '--gpu-worker', self.inputs['--gpu-worker']), f'published {line}')
+                                      '--gpu-rbo', self.inputs['--gpu-rbo']), f'published {line}')
         self.assertEqual(self.main('verify', 2), f'verified {line}')
         self.assertEqual(desktop.Release(desktop.GENERATIONS / '2', 2).assets, {
             'policy': ('policy.rbo', desktop.sha256(self.policy.read_bytes()), False),
-            'rbt-gpu-worker': ('worker.elf', digest, True),
+            'rbt-gpu': ('Rbt.Gpu.rbo', digest, True),
             **{name: (filename, desktop.sha256(data), False) for name, (filename, data) in ART.items()}})
         # Art alone is enough for a release.
         self.assertIn(' packages=3 ', self.publish(3, '--desktop-art', self.art()))

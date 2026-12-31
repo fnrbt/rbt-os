@@ -48,7 +48,7 @@ type HvBootInput = {
     // The one-use worker port is added by the boot composer, never read from
     // options. Either one without the other is refused (hvVirglAdmits).
     Virgl: bool
-    VirglWorker: VirglWorkerHost.Port option
+    VirglWorker: DirectVirgl.Port option
     // The host asserts that ComponentId is an isolated single-application image
     // (opt/fsc/hv/component-exchange). Never inferred from guest metadata.
     ComponentExchange: bool
@@ -133,14 +133,14 @@ let hvMoveVirgl (boot: HvBootInput) (child: ProcIdentity) : struct (bool * HvBoo
     match boot.VirglWorker with
     | None -> struct (not boot.Virgl, boot)
     | Some port ->
-        match VirglWorkerHost.move child true port with
+        match DirectVirgl.move child true port with
         | Some moved -> struct (true, { boot with VirglWorker = Some moved })
         | None -> struct (false, boot)
 
-/// Close a worker port still held here. Does nothing once it has moved on.
+/// Close a direct VirGL port still held here. Does nothing once it has moved on.
 let hvCloseVirgl (boot: HvBootInput) : unit =
     match boot.VirglWorker with
-    | Some port -> VirglWorkerHost.close port
+    | Some port -> DirectVirgl.close port
     | None -> ()
 
 /// Open the boot media snapshot as a zero-copy read-only Blob/1 view.

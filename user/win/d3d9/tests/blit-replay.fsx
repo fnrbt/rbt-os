@@ -8,7 +8,7 @@
 #load "../../../../../rbt-gpu/src/Frontends/D3D9Format.fs" "../../../../../rbt-gpu/src/Frontends/D3D9Alu.fs" "../../../../../rbt-gpu/src/Frontends/D3D9Reader.fs"
 #load "../../../../../rbt-gpu/src/Software/Memory.fs" "../../../../../rbt-gpu/src/Software/Shader.fs" "../../../../../rbt-gpu/src/Software/Execution.fs" "../../../../../rbt-gpu/src/Software/Raster.fs" "../../../../../rbt-gpu/src/Software/SoftwareDevice.fs"
 #load "../../../../../rbt-gpu/src/Render/Protocol.fs" "../../../../../rbt-gpu/src/Render/Codec.fs" "../../../../../rbt-gpu/src/Render/Client.fs" "../../../../../rbt-gpu/src/Render/Provider.fs" "../../../../../rbt-gpu/src/Render/Service.fs"
-#load "../../../gpu-worker/Dxbc.fs"
+#load "../../../../services/graphics/DirectDxbc.fs"
 
 open System
 open System.Diagnostics
@@ -28,7 +28,7 @@ let read (stream: Stream) size : byte[] option =
 /// Executes every request until the program closes its output.
 let serve (requests: Stream) (replies: Stream) =
     let device = Rbt.Gpu.Software.SoftwareDevice.create () |> unwrap "software device"
-    use session = new Service.Session(device, None, decodeDxbc = Dxbc.decode)
+    use session = new Service.Session(device, None, decodeDxbc = DirectDxbc.decode)
     let mutable serial = 0UL
     let mutable reads = 0
     let mutable presents = 0

@@ -38,7 +38,7 @@
 #load "../../../../../rbt-gpu/src/Frontends/D3D9Format.fs" "../../../../../rbt-gpu/src/Frontends/D3D9Alu.fs" "../../../../../rbt-gpu/src/Frontends/D3D9Reader.fs"
 #load "../../../../../rbt-gpu/src/Software/Memory.fs" "../../../../../rbt-gpu/src/Software/Shader.fs" "../../../../../rbt-gpu/src/Software/Execution.fs" "../../../../../rbt-gpu/src/Software/Raster.fs" "../../../../../rbt-gpu/src/Software/SoftwareDevice.fs"
 #load "../../../../../rbt-gpu/src/Render/Protocol.fs" "../../../../../rbt-gpu/src/Render/Codec.fs" "../../../../../rbt-gpu/src/Render/Client.fs" "../../../../../rbt-gpu/src/Render/Provider.fs" "../../../../../rbt-gpu/src/Render/Service.fs"
-#load "../../../gpu-worker/Dxbc.fs"
+#load "../../../../services/graphics/DirectDxbc.fs"
 
 open System
 open System.Diagnostics
@@ -193,7 +193,7 @@ let serve (timing: bool) (session: Service.Session) (requests: Stream) (replies:
             | Some bytes -> bytes
             | None -> failwithf "%s: missing" label
         let struct (batch, presentId) = Service.decode serial frame frame.Length |> unwrap label
-        let commands = Codec.decodeWithDxbc Dxbc.decode batch.Commands |> unwrap label
+        let commands = Codec.decodeWithDxbc DirectDxbc.decode batch.Commands |> unwrap label
         if wanted <> 0u && presentId <> 0UL then failwithf "%s: a readback cannot present" label
         if isAsync && presentId <> 0UL then failwithf "%s: an asynchronous request cannot present" label
 
@@ -244,7 +244,7 @@ let run (timing: bool) (wine: string) (program: string) (referenceDirectory: str
         if not (matches index references[index] pixels) then mismatches.Add index
 
     let device = Rbt.Gpu.Software.SoftwareDevice.create () |> unwrap "software device"
-    let session = new Service.Session(device, None, decodeDxbc = Dxbc.decode)
+    let session = new Service.Session(device, None, decodeDxbc = DirectDxbc.decode)
     try
         let start = ProcessStartInfo(wine, RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false)
         start.ArgumentList.Add program

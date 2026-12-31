@@ -49,12 +49,6 @@ if (( ${#profile[@]} )); then
             ;;
         *) echo 'GL must be 0 or 1' >&2; exit 2 ;;
     esac
-    worker=${WIN_GPU_WORKER:-$W/gpu-worker.elf}
-    if [[ -z ${WIN_GPU_WORKER:-} ]]; then
-        bash "$ROOT/user/gpu-worker/build.sh" "$worker"
-    fi
-    worker=$(realpath -e -- "$worker")
-    extra+=(-fw_cfg "name=opt/fsc/gpu-worker,file=${worker//,/,,}")
 fi
 
 # q35's built-in relative PS/2 mouse feeds the native compositor; do not

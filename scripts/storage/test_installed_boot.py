@@ -30,13 +30,13 @@ for two offline cold boots of generation 1: one changes a Notes counter, the nex
 
 Generation mode: boot a version 2 disk whose Notes comes only from its signed OS generation:
      python3 scripts/storage/test_installed_boot.py prepare-generation SELECTOR_EFI DESKTOP_EFI
-         NOTES_RBO INIT_RBU OUTDIR [--compositor FILE] [--gpu-worker FILE]
+         NOTES_RBO INIT_RBU OUTDIR [--compositor FILE] [--gpu-rbo FILE]
          [--desktop-art DIR] [--desktop-fonts FILE] [--retain-candidate]
          [--app ID:LABEL:WIDTH:HEIGHT:sans|mono[+render]:FILE ...] [--package-version NAME:VERSION ...]
      tools/build/b run python3 scripts/storage/test_installed_boot.py run-generation OUTDIR
 OUTDIR must not exist. It gets package.pub, boot.pub, the signed releases g1/ and g2/, each with
 pkg-notes and rbt-init, and disk.raw with g1 installed. --compositor also publishes FILE,
-the same one, in both releases as rbt-compositor. --gpu-worker likewise adds rbt-gpu-worker, and
+the same one, in both releases as rbt-compositor. --gpu-rbo likewise adds rbt-gpu, and
 --desktop-art adds rbt-art-prism, rbt-art-sumi and rbt-art-solstice from DIR. --desktop-fonts adds
 rbt-fonts from FILE, a font pack from scripts/mk_font_pack.py --desktop. Each --app adds an app, in
 display order before Notes. The boot envelopes are version 2, and a package's version comes from its
@@ -96,7 +96,7 @@ COMPOSITOR = 'rbt-compositor'
 # The packages each publish-boot option adds: all or none of them, and the same in both releases.
 OPTIONAL_PACKAGES = {
     '--compositor': {COMPOSITOR},
-    '--gpu-worker': {'rbt-gpu-worker'},
+    '--gpu-rbo': {'rbt-gpu'},
     '--desktop-art': {'rbt-art-prism', 'rbt-art-sumi', 'rbt-art-solstice'},
     '--desktop-fonts': {'rbt-fonts'},
 }
@@ -277,8 +277,8 @@ def prepare_generation(selector, desktop, notes, userspace, out, retain_candidat
         packages += ['--compositor', regular(compositor.absolute())]
         expected |= OPTIONAL_PACKAGES['--compositor']
     if gpu_worker:
-        packages += ['--gpu-worker', regular(gpu_worker.absolute())]
-        expected |= OPTIONAL_PACKAGES['--gpu-worker']
+        packages += ['--gpu-rbo', regular(gpu_worker.absolute())]
+        expected |= OPTIONAL_PACKAGES['--gpu-rbo']
     if desktop_art:
         desktop_art = desktop_art.absolute()
         check(desktop_art.is_dir(), f'{desktop_art}: not a directory')
@@ -780,8 +780,8 @@ def main():
     command.add_argument('out', type=Path, metavar='NEW_OUTDIR')
     command.add_argument('--compositor', type=Path, metavar='FILE',
                          help='also publish FILE as rbt-compositor of both generations')
-    command.add_argument('--gpu-worker', type=Path, metavar='FILE',
-                         help='also publish FILE as rbt-gpu-worker of both generations')
+    command.add_argument('--gpu-rbo', dest='gpu_worker', type=Path, metavar='FILE',
+                         help='also publish FILE as rbt-gpu (Rbt.Gpu.rbo) of both generations')
     command.add_argument('--desktop-art', type=Path, metavar='DIR',
                          help='also publish rbt-art-prism, rbt-art-sumi and rbt-art-solstice of both '
                               'generations from DIR')

@@ -430,11 +430,11 @@ let private moveLinux installation child =
 /// Move an installation to an unpublished child. Linux is optional: after None the child
 /// may still start, without it, and closeLinux here releases the rest. Call this in the
 /// process that made the worker port. On failure the port may already belong to the child,
-/// where VirglWorkerHost.close here does nothing; only the maker's revoke still ends the worker.
+/// where DirectVirgl.close here does nothing; only the maker's revoke still ends the session.
 let bindLinux installation child : Linux option =
     match moveLinux installation child, installation with
     | None, Some spec ->
-        Option.iter VirglWorkerHost.revoke spec.Boot.VirglWorker
+        Option.iter DirectVirgl.revoke spec.Boot.VirglWorker
         None
     | bound, _ -> bound
 
@@ -666,11 +666,11 @@ let private desktop (boot: HvBootInput, disk, network, display, environment, can
                 ok
         Option.iter (fun (b: Document) -> CapRpc.release b.Target |> ignore) document
         ok
-    // An accelerated boot needs its worker before anything opens the disk. Other boots never wait.
+    // An accelerated boot verifies host VirGL readiness before opening the disk.
     let renderReady () =
         not boot.Virgl ||
         (match boot.VirglWorker with
-         | Some port -> VirglWorkerHost.awaitServingOrCancel port cancel
+         | Some port -> DirectVirgl.awaitServingOrCancel port cancel
          | None -> false)
     let ok =
         if not (hvTakeBootMedia boot.Media) then false

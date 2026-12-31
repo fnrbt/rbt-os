@@ -228,7 +228,7 @@ services/virtualization/hv_xhci.fs
 services/virtualization/hv_acpi.fs
 services/virtualization/hv_input.fs
 services/virtualization/hv_gpu_virgl.fs
-user/virgl-worker/host.fs
+services/virtualization/hv_virgl_direct_stub.fs
 services/virtualization/hv_gpu.fs
 services/virtualization/hv_assign.fs
 services/virtualization/hv_fb.fs

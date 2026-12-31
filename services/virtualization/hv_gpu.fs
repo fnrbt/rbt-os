@@ -29,9 +29,9 @@ let private vgRejectLimit = 8
 let private vgExportReportLimit = 16
 let private vgContextReportLimit = 16
 
-/// Everything a headless 3D device owns: one private worker, and optionally one
+/// Everything a headless 3D device owns: one direct VirGL capability port, and optionally one
 /// record lane each way to the Wayland broker. The lanes are both present or both 0.
-type WorkerPort = { Worker: VirglWorkerHost.Port; Exports: RecvEndpoint; Images: SendEndpoint }
+type WorkerPort = { Worker: DirectVirgl.Port; Exports: RecvEndpoint; Images: SendEndpoint }
 
 [<Struct; RawOverlay>]
 type private VgResource = {
@@ -91,6 +91,7 @@ type private VgState = {
     Buffers: VgBuffer[]
     mutable VirglEnabled: bool
     mutable Virgl: HvGpuVirgl.VirglState option
+    mutable DirectSession: DirectVirgl.Session option
     Binding: WorkerPort option    // Some = headless: no 2D, display, cursor or input
     mutable WorkerDecided: bool   // the first live control queue has claimed or refused it
     mutable WorkerRevoked: bool
@@ -160,34 +161,37 @@ let private vgHeadless (s: VgState) = s.Binding.IsSome
 // The only call of revoke once the state exists. The engine and every cleanup
 // path come through here, in any order.
 let private vgRevokeWorker (s: VgState) =
+    match s.DirectSession with
+    | Some ds ->
+        s.DirectSession <- None
+        DirectVirgl.retireSession ds
+    | None -> ()
     match s.Binding with
     | Some binding when not s.WorkerRevoked ->
         s.WorkerRevoked <- true
-        VirglWorkerHost.revoke binding.Worker
+        DirectVirgl.revoke binding.Worker
         if s.VirglEnabled then
             putS "[HV-VIRGL] retired"
             nl ()
     | _ -> ()
 
-// The worker still runs, behind the same port and with the profile it was admitted
-// with. Anything else revokes it for good. The profile is read first, so that a peer
-// lost during that read is still noticed.
+// The direct VirGL port still holds, with the profile it was admitted with.
+// Anything else revokes it for good.
 let private vgWorkerHolds (s: VgState) (binding: WorkerPort) (profile: int) : bool =
     if s.WorkerRevoked then false
-    elif VirglWorkerHost.acceleratedProfile binding.Worker = profile && VirglWorkerHost.ready binding.Worker then true
+    elif DirectVirgl.acceleratedProfile binding.Worker = profile && DirectVirgl.ready binding.Worker then true
     else
         vgRevokeWorker s
         false
 
-// The delegate's transport. A reply counts only if the worker still holds after it.
-let private vgExchange (s: VgState) (binding: WorkerPort) (profile: int) (packet: byte[]) : byte[] option =
+// Direct in-process VirGL transport (zero worker process, zero VGW1 IPC).
+let private vgExchange (s: VgState) (binding: WorkerPort) (ds: DirectVirgl.Session) (profile: int) (packet: byte[]) : byte[] option =
     if not (vgWorkerHolds s binding profile) then None
     else
-        let reply = VirglWorkerHost.exchange binding.Worker packet
+        let reply = DirectVirgl.exchange binding.Worker ds packet
         if vgWorkerHolds s binding profile then reply else None
 
-// Retires the engine of a worker which no longer holds. The revocation comes first,
-// so the retirement sends it nothing. False also without a delegated engine.
+// Retires the engine if the direct VirGL port no longer holds.
 let private vgCheckWorker (s: VgState) : bool =
     match s.Binding with
     | None -> false
@@ -204,24 +208,29 @@ let private vgCheckWorker (s: VgState) : bool =
                     false
 
 // Setup message m has just been applied to the control queue. The first queue to
-// go live decides the worker's fate for good, so no later driver can revive it.
+// go live decides the direct VirGL session's fate for good.
 let private vgAdmitWorker (s: VgState) (m: int) =
     match s.Binding with
     | Some binding when not s.WorkerDecided && bqReady s.Ctrl = 1 ->
         s.WorkerDecided <- true
-        // A setup message without the snapshot negotiates nothing.
         let features = if msgSize m >= 56 then uint64 (msgReadI64 m 48) else 0UL
-        if HvGpuVirgl.admitWorker (not s.WorkerRevoked) features && VirglWorkerHost.ready binding.Worker then
-            let profile = VirglWorkerHost.acceleratedProfile binding.Worker
-            if HvGpuVirgl.isValidWorkerProfile profile && vgWorkerHolds s binding profile then
-                s.VirglEnabled <- true
-                s.Virgl <-
-                    Some (HvGpuVirgl.createDelegatedState profile 1u
-                            (fun packet -> vgExchange s binding profile packet)
-                            (fun () -> vgRevokeWorker s))
-                putS "[HV-VIRGL] negotiated"
-                nl ()
-            else vgRevokeWorker s
+        if HvGpuVirgl.admitWorker (not s.WorkerRevoked) features && DirectVirgl.ready binding.Worker then
+            match DirectVirgl.openSession binding.Worker with
+            | Some ds ->
+                let profile = DirectVirgl.sessionProfile ds
+                if HvGpuVirgl.isValidWorkerProfile profile && vgWorkerHolds s binding profile then
+                    s.DirectSession <- Some ds
+                    s.VirglEnabled <- true
+                    s.Virgl <-
+                        Some (HvGpuVirgl.createDelegatedState profile 1u
+                                (fun packet -> vgExchange s binding ds profile packet)
+                                (fun () -> vgRevokeWorker s))
+                    putS "[HV-VIRGL] negotiated (direct shared-.text Rbt.Gpu)"
+                    nl ()
+                else
+                    DirectVirgl.retireSession ds
+                    vgRevokeWorker s
+            | None -> vgRevokeWorker s
         else vgRevokeWorker s
     | _ -> ()
 
@@ -1164,10 +1173,9 @@ let private vgAnswerExport (s: VgState) (binding: WorkerPort) (preDrained: int) 
                 outRenderSeq <- curRenderSeq
                 s.StaleRenderSkips <- s.StaleRenderSkips + 1
             else
-                match HvGpuVirgl.exportLease vs (uint32 id) width height fourcc wanted with
-                | Some lease when lease <> 0u && vgCheckWorker s ->
-                    image <- VirglWorkerHost.image binding.Worker lease
-                    // The wait for the image may have lost the worker.
+                match HvGpuVirgl.exportLease vs (uint32 id) width height fourcc wanted, s.DirectSession with
+                | Some lease, Some ds when lease <> 0u && vgCheckWorker s ->
+                    image <- DirectVirgl.image binding.Worker ds lease
                     if vgCheckWorker s && image > 0 && vgpuImageFits image width height then
                         generation <- wanted
                         status <- 2
@@ -1246,7 +1254,7 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
         match worker with
         | Some binding ->
             vgCloseLanes binding
-            VirglWorkerHost.revoke binding.Worker
+            DirectVirgl.revoke binding.Worker
             // Rights that a headless device must not have been given.
             gpuClosePort port
             if int64 kbdEv <> 0L then endpointCloseSend kbdEv |> ignore
@@ -1269,7 +1277,7 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
               Buffers = [| { Handle = bufH 0; Dirty = vgEmpty; Cursor = vgEmpty }
                            { Handle = bufH 0; Dirty = vgEmpty; Cursor = vgEmpty }
                            { Handle = bufH 0; Dirty = vgEmpty; Cursor = vgEmpty } |]
-              VirglEnabled = false; Virgl = None; Binding = worker; WorkerDecided = false; WorkerRevoked = false
+              VirglEnabled = false; Virgl = None; DirectSession = None; Binding = worker; WorkerDecided = false; WorkerRevoked = false
               ExportsOpen = (match worker with
                              | Some binding -> int64 binding.Exports <> 0L
                              | None -> false)
@@ -1278,10 +1286,10 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
               StaleRenderSkips = 0; PreDrainHits = 0 }
         let connected =
             match worker with
-            | Some binding -> VirglWorkerHost.ready binding.Worker
+            | Some binding -> DirectVirgl.ready binding.Worker
             | None -> gpuClientAvailable s.Compositor
         if connected then vioBackendSend up slot VIO_CODE_READY
-        elif worker.IsSome then putS "[HV] guest virgl worker unavailable\n"
+        elif worker.IsSome then putS "[HV] guest direct VirGL unavailable\n"
         else putS "[HV] guest compositor connection failed\n"
         let down = Recv r
         let mutable compositor = false

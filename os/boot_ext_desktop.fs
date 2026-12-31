@@ -223,29 +223,19 @@ let sshServer = Some Sshd.start
 let bootForeignApp (gate: Ring3Gate) (withSurface: bool) (client: GpuPort) : unit =
     ForeignApp.boot gate withSurface client
 
-/// A worker image of at most 16384 pages, owned by the caller, or noFrozenBuf.
-let private readWorkerImage (name: string) : FrozenBuf =
-    let struct (pages, size) = fwBootPages name 16384<pages>
-    if size = -1<bytes> then fwBootObject name (16384 * 4096)
-    else pages
+/// Start the direct shared-.text Rbt.Gpu render host with `count` lanes.
+let startRenderWorker (_gate: Ring3Gate) (count: int) : Render.Port[] =
+    DirectGpuHost.startLanes count
 
-let private readGpuWorker () : FrozenBuf = readWorkerImage "opt/fsc/gpu-worker"
-
-/// Start the render worker with `count` lanes. Returns no ports without a worker
-/// image. The engine and Win32 profiles start their own worker instead.
-let startRenderWorker (gate: Ring3Gate) (count: int) : Render.Port[] =
-    GpuWorkerHost.startLanes gate (readGpuWorker ()) count
-
-/// True if this machine boots an installed, signed desktop. Its render worker comes
-/// only from the running generation, never from fw_cfg.
+/// True if this machine boots an installed, signed desktop.
 let renderEnrolled () : bool = PackageDeployment.enrolled ()
 
-/// Start the owner of the installed render worker, which waits for its signed image.
-/// Returns the provider's send end, the root compositor's lane, Desktop Home's, and
-/// the factory for more lanes, which only Desktop Home may hold.
-let startInstalledRender (gate: Ring3Gate)
+/// Start the direct shared-.text Rbt.Gpu render host for an installed desktop.
+/// Returns the optional pure-code Rbt.Gpu.rbo validation channel, the root compositor's
+/// lane, Desktop Home's lane, and the factory for more lanes.
+let startInstalledRender (_gate: Ring3Gate)
     : struct (SendEndpoint * Render.Port option * Render.Port option * Render.Factory option) =
-    GpuWorkerHost.startInstalled gate
+    DirectGpuHost.startInstalled ()
 
 /// The virgl3d probe's one Render/1 frame, made by scripts/render_probe_3d.fsx.
 /// Empty if it is missing, malformed or over 64 KiB.
@@ -279,7 +269,7 @@ let startPager (gate: Ring3Gate) (media: FrozenBuf) (size: int<bytes>) (profile:
     let engine = profile = 10
     let lanes : Render.Port[] =
         if not engine || clients.Length = 0 then [||]
-        else GpuWorkerHost.startLanes gate (readGpuWorker ()) clients.Length
+        else DirectGpuHost.startLanes clients.Length
     // Without a worker the desktop still boots, with no GPU clients to grant.
     let granted : GpuPort[] =
         if lanes.Length > 0 then clients
@@ -302,40 +292,22 @@ let startNt (gate: Ring3Gate) (media: FrozenBuf) (size: int<bytes>) (client: Fro
     umNtStart gate media size client clientSize
 
 let startWin (gate: Ring3Gate) (left: GpuPort) (right: GpuPort) (client: FrozenBuf) (clientSize: int<bytes>) : unit =
-    let struct (a, b) = GpuWorkerHost.start gate (readGpuWorker ())
+    let struct (a, b) = DirectGpuHost.start ()
     umWinStart gate left right client clientSize a b
 
 let startWinApp (gate: Ring3Gate) (port: GpuPort) (media: FrozenBuf) (size: int<bytes>) (epoch: int64<ms>) (identity: int) : unit =
     umWinAppStart gate port media size epoch identity
 
-/// Start one appliance's private render worker and the VirGL worker that holds its
-/// only lane. Each start consumes its grants, even on failure, so this releases an
-/// image only if it was never handed over.
-let private startVirglWorker (gate: Ring3Gate) : VirglWorkerHost.Port option =
-    let virglImage = readWorkerImage "opt/fsc/virgl-worker"
-    let gpuImage = if virglImage = noFrozenBuf then noFrozenBuf else readGpuWorker ()
-    if gpuImage = noFrozenBuf then
-        bufFrozenRelease virglImage
-        None
-    else
-        match GpuWorkerHost.startAccelerated gate gpuImage with
-        | Some lane -> VirglWorkerServer.start gate virglImage lane
-        | None ->
-            bufFrozenRelease virglImage
-            None
-
-/// Give an opted-in Home appliance its own worker. A denied request keeps its opt-in
-/// with no port, so HvCompose.linux refuses it instead of booting without VirGL.
-/// HvCompose.linux owns the port from then on, even if it refuses the installation.
-let private wireVirglWorker (home: bool) (gate: Ring3Gate) (netGuests: NdPort[]) (hvInput: HvBootInput option)
+/// Give an opted-in Home appliance direct shared-.text Rbt.Gpu VirGL execution
+/// inside `hv-gpu` (zero proxy worker processes, zero ELFs).
+let private wireVirglDirect (home: bool) (netGuests: NdPort[]) (hvInput: HvBootInput option)
     : HvBootInput option =
     match hvInput with
     | Some boot when boot.HomeAppliance && boot.Virgl ->
         let port =
             if not home || netGuests.Length > 0 || renderEnrolled () then None
-            else startVirglWorker gate
-        // The launch is asynchronous: a port does not mean that the worker is ready.
-        putS (if port.IsSome then "[VGW1] worker wired\n" else "[VGW1] worker denied\n")
+            else DirectVirgl.create ()
+        putS (if port.IsSome then "[DIRECT-VIRGL] direct port wired\n" else "[DIRECT-VIRGL] direct port denied\n")
         Some { boot with VirglWorker = port }
     | _ -> hvInput
 
@@ -353,7 +325,7 @@ let startHomeOrRootEnv
         if (home && directEditor) || nativeApps || (rootEnv && (widget || web)) then kernelPanic "choose one initial app"
         let struct (client, _) = initialLane
         let linux =
-            if homeLinux then HvCompose.linux (wireVirglWorker home gate netGuests hvInput) hvDiskLabels hvReceive netGuests
+            if homeLinux then HvCompose.linux (wireVirglDirect home netGuests hvInput) hvDiskLabels hvReceive netGuests
             else None
         // Only Home launches the component which the document chooser serves.
         let exchangeId = if home && not directEditor then HvCompose.componentExchange linux else None

@@ -35,11 +35,11 @@ trap 'rm -rf "$work"' EXIT
 
 # The scripts load rbt-gpu by relative path, so copy them to a tree where it is a sibling.
 stage=$work/tree/rbt-os/user
-mkdir -p "$stage/win/d3d9/tests" "$stage/gpu-worker" "$work/builtin" "$work/ours"
+mkdir -p "$stage/win/d3d9/tests" "$work/tree/rbt-os/services/graphics" "$work/builtin" "$work/ours"
 ln -s "$gpu" "$work/tree/rbt-gpu"
 cp "$d3d9/texture-commands.fsx" "$stage/win/d3d9/"
 cp "$here/blit-replay.fsx" "$stage/win/d3d9/tests/"
-cp "$root/user/gpu-worker/Dxbc.fs" "$stage/gpu-worker/"
+cp "$root/services/graphics/DirectDxbc.fs" "$work/tree/rbt-os/services/graphics/"
 
 x86_64-w64-mingw32-gcc -std=gnu17 -Wall -Wextra -Werror -O2 "$here/$program.c" -o "$work/builtin/$program.exe" -ld3d9
 cp "$work/builtin/$program.exe" "$work/ours/"

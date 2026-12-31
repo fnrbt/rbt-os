@@ -1704,7 +1704,7 @@ let vmAddDesktop (vm: KPtr) (graphics: GpuPort) (width: int) (height: int) (acpi
 let private vmAddVirglGpu (vm: KPtr) (grant: HvGpu.WorkerPort) : bool =
     let shared = int64 grant.Exports <> 0L
     let wire (child: ProcIdentity) : HvGpu.WorkerPort option =
-        match VirglWorkerHost.move child false grant.Worker with
+        match DirectVirgl.move child false grant.Worker with
         | None -> None
         | Some worker ->
             let exports = if shared then endpointMoveRecv grant.Exports child false else 0L<recvendpoint>

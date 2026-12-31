@@ -3,7 +3,7 @@
 
   publish_desktop.py publish GENERATION EFI --sha256 EXPECTED [--bootstrap-sha256 HASH]
                              [--asset NAME:FILE.rbo ...] [--notes-rbo FILE] [--compositor FILE]
-                             [--gpu-worker FILE] [--userspace FILE] [--desktop-art DIR]
+                             [--gpu-rbo FILE] [--userspace FILE] [--desktop-art DIR]
                              [--desktop-fonts FILE] [--legacy-boot]
                              [--app ID:LABEL:WIDTH:HEIGHT:sans|mono[+render]:FILE ...]
                              [--package-version NAME:VERSION ...]
@@ -15,7 +15,7 @@ authorize FILE as executable, each as the only asset and entrypoint of one packa
   --app         RBP1 app bundle                 ID              app.rbo
   --notes-rbo   RBP1 app bundle                 pkg-notes       app.rbo
   --compositor  RMC1 compositor image           rbt-compositor  Composit.rbo
-  --gpu-worker  static x86-64 ELF64 executable  rbt-gpu-worker  worker.elf
+  --gpu-rbo     RBTAOTM1 (.rbo) GPU module      rbt-gpu         Rbt.Gpu.rbo
   --userspace   RBU1 userspace image            rbt-init        init.rbu
 
 Both signatures cover those exact bytes, so give them only code you trust to run. An --asset is never
@@ -83,8 +83,8 @@ MAX_ENVELOPE = ENVELOPE.size + 256 * INDEX_ENTRY
 MAX_OBJECT = 2 * CHUNK  # Raw and encoded limit of every package without a limit below.
 MAX_COMPOSITOR = 8 * CHUNK  # Raw, as in GenerationLoader.
 MAX_COMPOSITOR_OBJECT = 9 * CHUNK  # Encoded, as in PackageRelease.
-MAX_WORKER = 8 * CHUNK  # Raw.
-MAX_WORKER_OBJECT = 9 * CHUNK  # Encoded, as in PackageRelease.
+MAX_GPU_RBO = 8 * CHUNK  # Raw.
+MAX_GPU_RBO_OBJECT = 9 * CHUNK  # Encoded, as in PackageRelease.
 MAX_APP = 8 * CHUNK  # Raw, as in SignedApps.
 MAX_APP_OBJECT = 9 * CHUNK  # Encoded, as in PackageRelease.
 MAX_DRIVER = 8 * CHUNK  # Raw loadable .rpk1 driver bundle.
@@ -344,27 +344,9 @@ def check_userspace(data, label):
     check(length == len(data) - 16 and 0 <= entry < length, f'{label}: bad RBU1 code length or entry offset')
 
 
-def check_worker(data, label):
-    """Check a static ELF64 little-endian x86-64 ET_EXEC, as package-release does.
-
-    Every program header must have its file range in bounds and not be both writable and executable.
-    The entry must be in the file-backed part of an executable PT_LOAD.
-    """
-    check(len(data) >= 64 and data[:7] == b'\x7fELF\x02\x01\x01', f'{label}: not a little-endian ELF64 file')
-    kind, machine, version, entry, table, size, count = struct.unpack_from('<HHIQQ14xHH', data, 16)
-    check((kind, machine, version) == (2, 62, 1), f'{label}: not an x86-64 ET_EXEC ELF64 file')
-    check(size == 56 and 1 <= count <= 128 and 64 <= table <= len(data) - count * size,
-          f'{label}: bad ELF64 program header table')
-    has_entry = False
-    for at in range(table, table + count * size, size):
-        kind, flags, offset, address, file_size, memory_size = struct.unpack_from('<IIQQ8xQQ', data, at)
-        check(kind not in (2, 3), f'{label}: ELF64 file is not static')  # PT_DYNAMIC, PT_INTERP
-        check(flags & 3 != 3, f'{label}: ELF64 segment is writable and executable')
-        check(offset + file_size <= len(data), f'{label}: ELF64 segment is outside the file')
-        if kind == 1:  # PT_LOAD
-            check(file_size <= memory_size and address + memory_size < 1 << 64, f'{label}: bad ELF64 segment size')
-            has_entry |= bool(flags & 1) and address <= entry < address + file_size
-    check(has_entry, f'{label}: ELF64 entry is not in an executable segment')
+def check_gpu_rbo(data, label):
+    """Check a Pure-PIC RBTAOTM1 (.rbo) shared-.text GPU module."""
+    check(len(data) > 16 and data[:8] == b'RBTAOTM1', f'{label}: not an RBTAOTM1 (.rbo) module')
 
 
 def check_rpk1(data, label):
@@ -433,8 +415,8 @@ EXECUTABLES = {
                             MAX_OBJECT, MAX_OBJECT),
     'rbt-compositor': Executable('--compositor', 'Composit.rbo', 'RMC1 image', partial(check_segments, 'RMC1'),
                                  MAX_COMPOSITOR, MAX_COMPOSITOR_OBJECT),
-    'rbt-gpu-worker': Executable('--gpu-worker', 'worker.elf', 'static ELF64 executable', check_worker,
-                                 MAX_WORKER, MAX_WORKER_OBJECT),
+    'rbt-gpu': Executable('--gpu-rbo', 'Rbt.Gpu.rbo', 'RBTAOTM1 (.rbo) GPU module', check_gpu_rbo,
+                          MAX_GPU_RBO, MAX_GPU_RBO_OBJECT),
     'rbt-init': Executable('--userspace', 'init.rbu', 'RBU1 image', check_userspace, MAX_OBJECT, MAX_OBJECT),
 }
 # The packages of --desktop-art and their single assets, never executable.

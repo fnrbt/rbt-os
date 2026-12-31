@@ -10,14 +10,14 @@ if [[ "$RBT_GPU_SRC" != /* || ! -d "$RBT_GPU_SRC" ]]; then
 fi
 export VK_DRIVER_FILES="${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/intel_icd.json}"
 fsi=(dotnet fsi --quiet --noninteractive "-I:$RBT_GPU_SRC")
-# RBT_VULKAN=1 adds the SPIR-V decoder from the GPU worker sources.
+# RBT_VULKAN=1 adds the direct SPIR-V policy decoder from services/graphics/DirectSpirV.fs.
 if [[ "${RBT_VULKAN:-}" == 1 ]]; then
-    RBT_GPU_WORKER="${RBT_GPU_WORKER:-$here/../../gpu-worker}"
-    if [[ "$RBT_GPU_WORKER" != /* || ! -d "$RBT_GPU_WORKER" ]]; then
-        echo "RBT_GPU_WORKER must be an absolute existing directory: $RBT_GPU_WORKER" >&2
+    RBT_GRAPHICS_SVC="${RBT_GRAPHICS_SVC:-$here/../../../services/graphics}"
+    if [[ "$RBT_GRAPHICS_SVC" != /* || ! -d "$RBT_GRAPHICS_SVC" ]]; then
+        echo "RBT_GRAPHICS_SVC must be an absolute existing directory: $RBT_GRAPHICS_SVC" >&2
         exit 2
     fi
-    fsi+=(--define:RBT_VULKAN "-I:$RBT_GPU_WORKER")
+    fsi+=(--define:RBT_VULKAN "-I:$RBT_GRAPHICS_SVC")
 fi
 cd -- "$here"
 

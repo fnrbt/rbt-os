@@ -29,7 +29,7 @@ let private MaxAssetBytes = 2097152 // 2 MiB
 let private MaxCompositorBytes = 8388608 // 8 MiB
 
 [<Literal>]
-let private MaxWorkerBytes = 8388608 // 8 MiB
+let private MaxGpuRboBytes = 8388608 // 8 MiB
 
 /// All envelopes start with four little-endian int32 words.
 [<Literal>]
@@ -59,17 +59,13 @@ let private UserspaceMagic = 0x31554252 // "RBU1"
 let private UserspaceVersion = 1
 
 [<Literal>]
-let private WorkerPackage = "rbt-gpu-worker"
+let private GpuRboPackage = "rbt-gpu"
 [<Literal>]
-let private WorkerAsset = "worker.elf"
+let private GpuRboAsset = "Rbt.Gpu.rbo"
 [<Literal>]
-let private ElfMagic = 0x464C457F // 7F "ELF"
+let private RboMagic0 = 0x41544252 // "RBTA" (RBTAOTM1)
 [<Literal>]
-let private ElfHeaderBytes = 64
-[<Literal>]
-let private ProgramHeaderBytes = 56
-[<Literal>]
-let private MaxProgramHeaders = 32 // as in PalHost
+let private RboMagic1 = 0x314D544F // "OTM1"
 
 // Little-endian fields at byte offset `at`. The caller has checked the length.
 
@@ -108,44 +104,12 @@ let private validUserspace (bytes: byte[]) : bool =
         let entryOffset = word bytes 3
         codeLength = bytes.Length - HeaderBytes && entryOffset >= 0 && entryOffset < codeLength
 
-/// A static little-endian x86-64 ET_EXEC ELF64 file: no PT_INTERP or PT_DYNAMIC,
-/// every program header and its file span in bounds, no PT_LOAD both writable and
-/// executable, and an entry in the file-backed part of an executable one. Other
-/// headers, such as PT_TLS and PT_GNU_EH_FRAME, are allowed. This does not check
-/// address range, alignment or overlap: the PAL validates the image it maps.
-let private validWorker (bytes: byte[]) : bool =
-    if bytes.Length < ElfHeaderBytes || int32At bytes 0 <> ElfMagic then false
-    elif int bytes.[4] <> 2 || int bytes.[5] <> 1 then false // 64-bit, little-endian
-    elif uint16At bytes 16 <> 2 || uint16At bytes 18 <> 62 then false // ET_EXEC, EM_X86_64
-    else
-        let length = int64 bytes.Length
-        let entry = int64At bytes 24
-        let table = int64At bytes 32
-        let count = uint16At bytes 56
-        if uint16At bytes 54 <> ProgramHeaderBytes || count < 1 || count > MaxProgramHeaders then false
-        elif table < int64 ElfHeaderBytes || table > length - int64 (count * ProgramHeaderBytes) then false
-        else
-            let mutable ok = true
-            let mutable hasEntry = false
-            let mutable i = 0
-            while ok && i < count do
-                let at = int table + i * ProgramHeaderBytes
-                let kind = int32At bytes at
-                let flags = int32At bytes (at + 4)
-                let offset = int64At bytes (at + 8)
-                let address = int64At bytes (at + 16)
-                let fileSize = int64At bytes (at + 32)
-                let memorySize = int64At bytes (at + 40)
-                if kind = 2 || kind = 3 then ok <- false // PT_DYNAMIC, PT_INTERP
-                elif offset < 0L || fileSize < 0L || fileSize > length || offset > length - fileSize then ok <- false
-                elif kind = 1 then // PT_LOAD
-                    if memorySize < fileSize || address < 0L || address > 0x7FFFFFFFFFFFFFFFL - memorySize then
-                        ok <- false
-                    elif (flags &&& 3) = 3 then ok <- false // PF_X and PF_W
-                    elif (flags &&& 1) <> 0 && entry >= address && entry - address < fileSize then
-                        hasEntry <- true
-                i <- i + 1
-            ok && hasEntry
+/// A pure-code RBTAOTM1 (.rbo) shared-.text GPU module. Pure code confers no
+/// authority; capabilities come strictly from kernel-enforced endpoints and IOMMU.
+let private validGpuRbo (bytes: byte[]) : bool =
+    bytes.Length > HeaderBytes
+    && word bytes 0 = RboMagic0
+    && word bytes 1 = RboMagic1
 
 /// The version rule for a package that the open generation `os` has signed.
 let private admitsVersion (os: InstalledDeployment.OsGeneration) (version: string) : bool =
@@ -356,11 +320,10 @@ let compositor (os: InstalledDeployment.OsGeneration) : (Packages.PackageRef * b
 let userspace (os: InstalledDeployment.OsGeneration) : (Packages.PackageRef * byte[]) option =
     load os UserspacePackage UserspaceAsset MaxAssetBytes validUserspace
 
-/// The generation's own rbt-gpu-worker ELF, for ring 3 only. Its one consumer is
-/// the host's Render provider: never lend it to a guest or pass it to an
-/// Ipc.RboMinter.
-let gpuWorker (os: InstalledDeployment.OsGeneration) : (Packages.PackageRef * byte[]) option =
-    load os WorkerPackage WorkerAsset MaxWorkerBytes validWorker
+/// The generation's optional pure-code rbt-gpu (Rbt.Gpu.rbo) shared-.text module.
+/// Pure code confers no authority.
+let gpuRbo (os: InstalledDeployment.OsGeneration) : (Packages.PackageRef * byte[]) option =
+    load os GpuRboPackage GpuRboAsset MaxGpuRboBytes validGpuRbo
 
 #if RBT || BLOB_HOST || CAPRPC_HOST // as Packages.openAssetBlob
 /// 1280x800 pixels of B, G, R, A bytes, as written by scripts/mk_desktop_art.py.
