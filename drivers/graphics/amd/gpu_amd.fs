@@ -92,9 +92,42 @@ let mutable private amdPipe = 0
 let mutable private amdPitch = 0
 let mutable private amdHeight = 0
 
+let private dceReadPrimary regs pipe (visible: int64<bytes>) =
+    let delta = int (TongaNative.dceCrtcOffset pipe)
+    let rd reg = regRd32 regs ((int reg + delta) * 1<regoff>)
+    let crtcCtl = rd TongaNative.REG_CRTC_CONTROL
+    let grphEn = rd TongaNative.REG_GRPH_ENABLE
+    if crtcCtl &&& 0x10001 <> 0x10001 || grphEn &&& 1 = 0 then None
+    else
+        let grphCtl = rd TongaNative.REG_GRPH_CONTROL
+        let depth = grphCtl &&& 3
+        let fmt = (grphCtl >>> 8) &&& 7
+        let arrayMode = (grphCtl >>> 16) &&& 3
+        let x0 = rd TongaNative.REG_GRPH_X_START &&& 0x3FFF
+        let y0 = rd TongaNative.REG_GRPH_Y_START &&& 0x3FFF
+        let x1 = rd TongaNative.REG_GRPH_X_END &&& 0x3FFF
+        let y1 = rd TongaNative.REG_GRPH_Y_END &&& 0x3FFF
+        let vp = rd TongaNative.REG_VIEWPORT_SIZE
+        let width = if x1 > x0 then x1 - x0 else (vp >>> 16) &&& 0x3FFF
+        let height = if y1 > y0 then y1 - y0 else vp &&& 0x3FFF
+        let pitchPixels = rd TongaNative.REG_GRPH_PITCH &&& 0x3FFF
+        let pitch = pitchPixels * 4
+        let surfLo = u32ToI64 (rd TongaNative.REG_GRPH_PRIMARY_SURF_LO &&& ~~~255)
+        let surfHi = int64 (rd TongaNative.REG_GRPH_PRIMARY_SURF_HI &&& 0xFF)
+        let surfMc = (surfHi <<< 32) ||| surfLo
+        let fbLoc = regRd32 regs (int TongaNative.REG_MC_VM_FB_LOCATION * 1<regoff>)
+        let first = int64 (fbLoc &&& 0xFFFF) <<< 24
+        let limit = (int64 ((fbLoc >>> 16) &&& 0xFFFF) + 1L) <<< 24
+        let size = int64 pitch * int64 height
+        if depth <> 2 || fmt <> 0 || (arrayMode <> 0 && arrayMode <> 1)
+           || width <= 0 || height <= 0 || pitchPixels < width
+           || surfMc < first || surfMc > limit - size || surfMc - first > int64 visible - size then None
+        else Some (struct ((surfMc - first) * 1L<bytes>, width, height, pitch))
+
 let amdAperInit bdf device =
     let navi = device = 0x73DF
-    if kIsNull amdFb && (device = 0x15DD || device = 0x15D8 || navi) then
+    let vi = TongaNative.isSupportedPciId 0x1002us (uint16 device)
+    if kIsNull amdFb && (device = 0x15DD || device = 0x15D8 || navi || vi) then
         let vram, mmio = pciBarOf bdf 0, pciBarOf bdf 5
         let baseP, regsP = barPhys vram, barPhys mmio
         if barIs64 vram && barPrefetch vram && int64 baseP > 0L && barIsMem mmio
@@ -104,25 +137,43 @@ let amdAperInit bdf device =
             let command = pciRd16 bdf 4<regoff>
             if command &&& 2 = 0 then pciWr16 bdf 4<regoff> (command ||| 2)
             let regs = mmioOf (int64 (kvaOfPaddr regsP))
-            let strap = regRd32 regs (if navi then 0x34C4<regoff> else 0x34BC<regoff>)
-            let visible = min aperture (int64 (regRd32 regs 0x378C<regoff>) * 1048576L<bytes>)
-            // BIOS_SCRATCH_7.ASIC_INIT_COMPLETE: a cold Navi function may
-            // have VRAM discovery but no posted display or initialized links.
-            if strap &&& 0xFFFF = device && (navi || strap &&& 0x08000000 = 0) &&
-               visible > 0L<bytes> && regRd32 regs 0x14C<regoff> &&& 0x200 <> 0 then
-                let mutable pipe = 0
-                while pipe < (if navi then 6 else 4) && kIsNull amdFb do
-                    match amdReadPrimary regs navi pipe visible with
-                    | None -> ()
-                    | Some (struct (off, _, h, pitch)) ->
-                        amdFb <- pageMapWcEarly (paddrOf (int64 baseP + int64 off)) (int64 h * int64 pitch * 1L<bytes>)
-                        amdBar <- baseP
-                        amdRegs <- regs
-                        amdPipe <- pipe
-                        amdVisible <- visible
-                        amdPitch <- pitch
-                        amdHeight <- h
-                    pipe <- pipe + 1
+            if vi then
+                let visible = min aperture (int64 (regRd32 regs (int TongaNative.REG_CONFIG_MEMSIZE * 1<regoff>)) * 1048576L<bytes>)
+                let bios7 = regRd32 regs (int TongaNative.REG_BIOS_SCRATCH_7 * 1<regoff>)
+                if visible > 0L<bytes> && bios7 &&& 0x200 <> 0 then
+                    let mutable pipe = 0
+                    while pipe < 6 && kIsNull amdFb do
+                        match dceReadPrimary regs pipe visible with
+                        | None -> ()
+                        | Some (struct (off, _, h, pitch)) ->
+                            amdFb <- pageMapWcEarly (paddrOf (int64 baseP + int64 off)) (int64 h * int64 pitch * 1L<bytes>)
+                            amdBar <- baseP
+                            amdRegs <- regs
+                            amdPipe <- pipe
+                            amdVisible <- visible
+                            amdPitch <- pitch
+                            amdHeight <- h
+                        pipe <- pipe + 1
+            else
+                let strap = regRd32 regs (if navi then 0x34C4<regoff> else 0x34BC<regoff>)
+                let visible = min aperture (int64 (regRd32 regs 0x378C<regoff>) * 1048576L<bytes>)
+                // BIOS_SCRATCH_7.ASIC_INIT_COMPLETE: a cold Navi function may
+                // have VRAM discovery but no posted display or initialized links.
+                if strap &&& 0xFFFF = device && (navi || strap &&& 0x08000000 = 0) &&
+                   visible > 0L<bytes> && regRd32 regs 0x14C<regoff> &&& 0x200 <> 0 then
+                    let mutable pipe = 0
+                    while pipe < (if navi then 6 else 4) && kIsNull amdFb do
+                        match amdReadPrimary regs navi pipe visible with
+                        | None -> ()
+                        | Some (struct (off, _, h, pitch)) ->
+                            amdFb <- pageMapWcEarly (paddrOf (int64 baseP + int64 off)) (int64 h * int64 pitch * 1L<bytes>)
+                            amdBar <- baseP
+                            amdRegs <- regs
+                            amdPipe <- pipe
+                            amdVisible <- visible
+                            amdPitch <- pitch
+                            amdHeight <- h
+                        pipe <- pipe + 1
             if command &&& 2 = 0 then pciWr16 bdf 4<regoff> command
 
 let amdGpuBind () =
@@ -131,7 +182,9 @@ let amdGpuBind () =
     if not (kIsNull amdFb) && gpuPciBar0P = amdBar && pciRd16 bdf 4<regoff> &&& 2 <> 0
        && kvaOfPaddr (barPhys (pciBarOf bdf 5)) = kptrOf (int64 amdRegs) then
         let navi = gpuPciDid = 0x73DF
-        match amdReadPrimary amdRegs navi amdPipe amdVisible with
+        let vi = TongaNative.isSupportedPciId 0x1002us (uint16 gpuPciDid)
+        let primary = if vi then dceReadPrimary amdRegs amdPipe amdVisible else amdReadPrimary amdRegs navi amdPipe amdVisible
+        match primary with
         | Some (struct (off, w, h, pitch)) when h = amdHeight && pitch = amdPitch &&
              amdFb = kvaOfPaddr (paddrOf (int64 amdBar + int64 off)) &&
              (kIsNull gop || (gop = amdFb && w = gpuFbWidth && h = gpuFbHeight && pitch = gpuFbStride)) ->
@@ -141,8 +194,8 @@ let amdGpuBind () =
             gpuFbStride <- pitch
             gpuFbBpp <- 32
             gpuReady <- 1
-            putS (if navi then "[GPU-AMD] DCN3" else "[GPU-AMD] DCN1")
-            putS " HUBP="; putd amdPipe; putS " mode="; putd w; putc 120; putd h
+            putS (if vi then "[GPU-AMD] DCE10" elif navi then "[GPU-AMD] DCN3" else "[GPU-AMD] DCN1")
+            putS (if vi then " CRTC=" else " HUBP="); putd amdPipe; putS " mode="; putd w; putc 120; putd h
             putS " pitch="; putd pitch; putS " BAR0+"; putxL (int64 off); nl ()
         | _ -> ()
     if gpuReady = 0 then
