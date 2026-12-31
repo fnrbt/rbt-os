@@ -1083,8 +1083,10 @@ let testSharedRegionDualVa () =
     expectErr "readGuest denied on narrowed NA RX page 0" Denied (readGuest sb1 rxVa rxBuf 0 1)
     expectOk "restore RX alias page 0 to ExecRead" (protectPages sb1 rxVa 1 ExecRead)
 
-    // Map into a second process sb2 before releasing creator handle
-    let _sb2Rx = expectOk "mapSharedRegion into sb2 RX" (mapSharedRegion sb2 sr rxVa 0 1 ExecRead)
+    // Map into a second process sb2 before releasing creator handle:
+    // strict W^X denies plain RX while sb1 holds RW; explicit dual-VA helper permits it.
+    expectErr "mapSharedRegion RX while RW active denied (W^X)" Denied (mapSharedRegion sb2 sr rxVa 0 1 ExecRead)
+    let _sb2Rx = expectOk "mapSharedRegionAllowDual into sb2 RX" (mapSharedRegionAllowDual sb2 sr rxVa 0 1 ExecRead)
     check "ref=6 with sb2 mapped" (sr.RefCount = 6)
 
     // Release creator handle: idempotent, frames stay alive while mapped, new maps denied
