@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Emulated Broadcom BCM43602 (14e4:43ba) Full-MAC PCIe 802.11ac Wi-Fi device model for Linux brcmfmac & RBT-OS Brcmfmac. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>FakeBrcmfmac.Core</AssemblyName>
+    <RootNamespace>FakeBrcmfmac</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarnOn>3390</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="BrcmfmacDevice.fs" />
+  </ItemGroup>
+</Project>

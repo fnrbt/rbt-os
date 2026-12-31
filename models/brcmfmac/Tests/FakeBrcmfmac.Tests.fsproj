@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>FakeBrcmfmac.Tests</AssemblyName>
+    <RootNamespace>FakeBrcmfmac.Tests</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../../drivers/network/brcmfmac.fs" Link="brcmfmac.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/FakeBrcmfmac.Core.fsproj" />
+  </ItemGroup>
+</Project>
