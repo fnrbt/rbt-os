@@ -18,6 +18,8 @@
 #load "../tools/hostbuild/layer/HostIrq.fs"
 #load "../tools/hostbuild/layer/Raw.fs"
 #load "../os/addr.fs"
+#load "../os/arch/x64/hw.fs"
+#load "../os/arch/x64/pci.fs"
 #load "../os/time.fs"
 #load "../os/hw.fs"
 #load "../os/mem.fs"
