@@ -218,6 +218,11 @@ services/bluetooth/bt_a2dp.fs
 services/bluetooth/bt_le_audio.fs
 services/bluetooth/bt_boot.fs
 os/arch/x64/hv_arch.fs
+os/vmapple_adt.fs
+os/vmapple_cfg.fs
+os/vmapple_aes.fs
+os/vmapple_bdif.fs
+os/pvg_mmio.fs
 os/vmx.fs
 services/virtualization/hv_link_abi.fs
 services/virtualization/hv_link_guest.fs
