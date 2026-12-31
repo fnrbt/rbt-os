@@ -29,7 +29,7 @@ The guest looks for updates at 10.0.2.2:18764, which is port 18764 on this host'
 listens there. To rehearse an update, stop the guest, run clone-trial, and use --trial from then on.
 
 A running guest is the transient user unit rbt-os-dev-vm or rbt-os-dev-trial; nothing is enabled at login.
-It holds /tmp/vst-qemu.lock until it stops, so only one guest runs at a time. QEMU's own messages are in
+It holds /srv/rbt/dev/locks/qemu.lock until it stops, so only one guest runs at a time. QEMU's own messages are in
 `journalctl --user -u UNIT`. serial.log covers every reboot since the last start, which renames the
 previous one to serial.N.log. Every command on an existing guest but status holds its operation.lock while it
 works, so stop is refused while ready still waits: interrupt ready first. An update tool gets the lock and
@@ -40,7 +40,7 @@ the signed Notes, and powers it off again. notes-save adds one to the counter th
 in notes.card. notes-check passes only on a newer generation that shows exactly the same picture, and then
 renames it to notes.N.card. Do not touch the counter in between.
 
-A guest renders with the host's GPU, through /dev/dri/renderD128. QEMU_BIN, OVMF_CODE and OVMF_VARS override
+A guest renders with the host's Intel iGPU, resolved via /dev/dri/by-path/pci-0000:00:02.0-render. QEMU_BIN, OVMF_CODE and OVMF_VARS override
 the host's files, and QEMU gets QEMU_MODULE_DIR if it is set. install needs what installed_disk.py needs, and
 the Notes commands need Pillow.
 """
@@ -82,8 +82,9 @@ CARD = 'notes.card'  # The generation that showed it, in 8 bytes, then the RGB p
 CARD_BYTES = 410 * 43 * 3  # What test_profile_boot.notes_card crops.
 
 QEMU = '/usr/bin/qemu-system-x86_64'
-RENDER_NODE = '/dev/dri/renderD128'
-LOCK = '/tmp/vst-qemu.lock'
+RENDER_NODE_BY_PATH = '/dev/dri/by-path/pci-0000:00:02.0-render'
+INTEL_VK_ICD = '/usr/share/vulkan/icd.d/intel_icd.json'
+LOCK = '/srv/rbt/dev/locks/qemu.lock'
 # The file must exist: it is never created here. This shell keeps the lock until QEMU has exited, because QEMU
 # may close descriptors that it inherits. So the shell must not exec QEMU, nor die first when the unit is
 # stopped, which signals both. QEMU does not inherit the trap.
@@ -325,10 +326,18 @@ def qemu_binary():
     return qemu
 
 
+def resolve_render_node():
+    """Resolve the Intel Arrow Lake iGPU render node via stable PCI by-path (never hardcoded renderD128)."""
+    node = os.environ.get('RBT_RENDER_NODE') or RENDER_NODE_BY_PATH
+    resolved = os.path.realpath(node)
+    check(os.access(resolved, os.R_OK | os.W_OK), f'{node} ({resolved}): not accessible')
+    return resolved
+
+
 def qemu_command():
     """Return the command that runs a guest in its own directory."""
     qemu = qemu_binary()
-    check(os.access(RENDER_NODE, os.R_OK | os.W_OK), f'{RENDER_NODE}: not accessible')
+    render_node = resolve_render_node()
     host_files()
     return [qemu, '-machine', 'q35,accel=kvm', '-cpu', 'host', '-m', '6144', '-smp', '4',
             '-drive', 'if=pflash,format=raw,readonly=on,file=' + os.environ['OVMF_CODE'],
@@ -336,7 +345,7 @@ def qemu_command():
             '-drive', 'if=none,id=disk,file=disk.raw,format=raw',
             '-device', 'nvme,drive=disk,serial=INSTALLED,bootindex=1',
             '-vga', 'none', '-device', 'virtio-gpu-gl-pci,xres=1024,yres=768',
-            '-display', f'egl-headless,rendernode={RENDER_NODE}', '-vnc', 'unix:desktop.sock',
+            '-display', f'egl-headless,rendernode={render_node}', '-vnc', 'unix:desktop.sock',
             '-serial', 'file:serial.log', '-monitor', 'none', '-qmp', 'unix:qmp.sock,server=on,wait=off',
             '-netdev', 'user,id=net,ipv6=off', '-device', 'virtio-net-pci,netdev=net,romfile=',
             '-fw_cfg', 'name=opt/rbt-os/desktop-home,string=1',
@@ -366,6 +375,7 @@ def start(root):
     command = qemu_command()
     unit = unit_name(root)
     modules = os.environ.get('QEMU_MODULE_DIR')
+    vk_icd = os.environ.get('VK_ICD_FILENAMES') or INTEL_VK_ICD
     with operating(root):
         check_stopped(root)
         clear_run_files(root)
@@ -373,6 +383,7 @@ def start(root):
         result = subprocess.run(
             ['systemd-run', '--user', '--collect', '--quiet', '--expand-environment=no', f'--unit={unit}',
              '--property=Type=exec', '--property=UMask=0077', f'--working-directory={root}',
+             f'--setenv=VK_ICD_FILENAMES={vk_icd}',
              *([f'--setenv=QEMU_MODULE_DIR={modules}'] if modules else []), '--', *holding(LOCK), *command],
             stdin=subprocess.DEVNULL)
         # Outside the try: a unit of this name is then not the one asked for here, and must not be stopped.

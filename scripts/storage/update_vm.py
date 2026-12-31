@@ -37,7 +37,7 @@ import publish_desktop as desktop
 PORT = 18764
 SOURCE = bytes((10, 0, 2, 2)) + PORT.to_bytes(2, 'big')  # QEMU's user network maps it to 127.0.0.1.
 METADATA = ('manifest', 'manifest.sig', 'boot.manifest', 'boot.sig')
-MAX_FILE = max(desktop.MAX_COMPOSITOR_OBJECT, desktop.MAX_WORKER_OBJECT, desktop.MAX_APP_OBJECT)
+MAX_FILE = max(desktop.MAX_COMPOSITOR_OBJECT, desktop.MAX_GPU_RBO_OBJECT, desktop.MAX_APP_OBJECT)
 
 REQUEST_SECONDS = 10
 INSTALL_SECONDS = 420  # Download, import and a whole slot write.

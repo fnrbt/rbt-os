@@ -520,6 +520,9 @@ def object_limit(name, indexed=False):
         return MAX_ART_OBJECT
     if name in EXECUTABLES:
         return EXECUTABLES[name].max_object
+    if name == 'rbt-gpu-worker':
+        # Historical generations (1/2) shipped rbt-gpu-worker before direct shared-.text rbt-gpu.
+        return MAX_GPU_RBO_OBJECT
     if indexed and name.startswith('drv-'):
         return MAX_DRIVER_OBJECT
     return MAX_APP_OBJECT if indexed and APP_ID.fullmatch(name) else MAX_OBJECT
