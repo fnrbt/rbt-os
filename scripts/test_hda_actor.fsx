@@ -1,5 +1,5 @@
 #load "../lib/protocols/Wire.fs"
-#load "../lib/protocols/Audio.protocol.fs"
+#load "../lib/protocols/AudioControl.protocol.fs"
 #load "../lib/protocols/HdaWire.fs"
 #load "../drivers/audio/HdaActor.fs"
 

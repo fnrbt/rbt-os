@@ -2,16 +2,16 @@ module Actor
 
 open HdaWire
 
-// Map discovered HDA pin sets onto hardware-agnostic Audio contract enums.
-let primarySink (pins: int64) : Audio.SinkKind =
-    if node pins 0 <> 0 then Audio.SinkKind.Speaker
-    elif node pins 6 <> 0 then Audio.SinkKind.Headphone
-    else Audio.SinkKind.LineOut
+// Map discovered HDA pin sets onto hardware-agnostic AudioControl endpoints.
+let primarySink (pins: int64) : AudioControl.EndpointKind =
+    if node pins 0 <> 0 then AudioControl.EndpointKind.Speaker
+    elif node pins 6 <> 0 then AudioControl.EndpointKind.Headphone
+    else AudioControl.EndpointKind.LineOut
 
-let primarySource (pins: int64) : Audio.SourceKind =
-    if node pins 12 <> 0 then Audio.SourceKind.InternalMic
-    elif node pins 18 <> 0 then Audio.SourceKind.JackMic
-    else Audio.SourceKind.LineIn
+let primarySource (pins: int64) : AudioControl.EndpointKind =
+    if node pins 12 <> 0 then AudioControl.EndpointKind.InternalMic
+    elif node pins 18 <> 0 then AudioControl.EndpointKind.JackMic
+    else AudioControl.EndpointKind.LineIn
 
 // NID zero denotes a missing endpoint. Keep the first connected analog
 // pin of each class; line-out substitutes only for a missing speaker.

@@ -514,32 +514,22 @@ let private ecRun policy (client: AcpiClient option) =
         irqWaitFree s.Irq true |> ignore
 
 
-// Generic Power.protocol.fs adapter for the Embedded Controller.
+// Generic PowerPolicy.protocol.fs adapter for the Embedded Controller.
 let ecQueryEventFrame (code: int) : Wire.Frame =
-    Power.PowerEventCodec.encode (Power.PowerEvent.Notify (Power.PowerEventKind.EcQuery, 0, code))
+    PowerPolicy.ResponseCodec.encode (PowerPolicy.Response.Event (PowerPolicy.PlatformEvent.EcQuery, 0, code))
 
-let ecHandlePowerControl (s: EcState) (frame: Wire.Frame) : Wire.Frame =
+let ecHandlePowerPolicy (s: EcState) (frame: Wire.Frame) : Wire.Frame =
     let reply =
-        match Power.ControlRequestCodec.tryDecode frame with
-        | Some (Power.ControlRequest.QueryBattery index) ->
-            Power.ControlResponse.Battery
-                { Index = index; State = Power.BatteryState.Unknown; Percent = 0uy
-                  DesignMWh = 0; RemainingMWh = 0; RateMw = 0; VoltageMv = 0 }
-        | Some (Power.ControlRequest.QueryThermal zone) ->
-            Power.ControlResponse.Thermal
-                { Zone = zone; TempDeciC = 0; Trip = Power.ThermalTrip.Normal
-                  PassiveDeciC = 0; CriticalDeciC = 0 }
-        | Some (Power.ControlRequest.SetBacklight _) ->
-            Power.ControlResponse.Ack Power.PowerError.Unsupported
-        | Some (Power.ControlRequest.SleepState target) ->
-            let status =
-                match target with
-                | Power.SleepTarget.Active -> Power.PowerError.Ok
-                | _ -> if s.Failed then Power.PowerError.HardwareFault else Power.PowerError.Unsupported
-            Power.ControlResponse.Ack status
+        match PowerPolicy.RequestCodec.tryDecode frame with
+        | Some PowerPolicy.Request.GetProfile ->
+            PowerPolicy.Response.Profile PowerPolicy.PowerProfile.Balanced
+        | Some (PowerPolicy.Request.SetProfile _) ->
+            PowerPolicy.Response.Ack (if s.Failed then PowerPolicy.PolicyError.HardwareFault else PowerPolicy.PolicyError.Ok)
+        | Some (PowerPolicy.Request.RequestSleep _) ->
+            PowerPolicy.Response.Ack (if s.Failed then PowerPolicy.PolicyError.HardwareFault else PowerPolicy.PolicyError.Unsupported)
         | None ->
-            Power.ControlResponse.Ack Power.PowerError.Denied
-    Power.ControlResponseCodec.encode reply
+            PowerPolicy.Response.Ack PowerPolicy.PolicyError.Denied
+    PowerPolicy.ResponseCodec.encode reply
 
 let ecProc (client: AcpiClient option) =
     bufCapStrict ()

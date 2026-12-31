@@ -2,9 +2,9 @@ module Actor
 
 open EcWire
 
-// Project EC query codes onto the hardware-agnostic Power contract.
-let toPowerEvent (code: int) : Power.PowerEvent =
-    Power.PowerEvent.Notify (Power.PowerEventKind.EcQuery, 0, code)
+// Project EC query codes onto the hardware-agnostic PowerPolicy contract.
+let toPowerEvent (code: int) : PowerPolicy.Response =
+    PowerPolicy.Response.Event (PowerPolicy.PlatformEvent.EcQuery, 0, code)
 
 type private Queue = { Codes: int[]; mutable Head: int; mutable Count: int }
 

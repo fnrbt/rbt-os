@@ -3,7 +3,7 @@
 #load "../services/power/acpi_power.fs"
 
 open AcpiThermal
-open Backlight
+open AcpiBacklight
 open AcpiPower
 
 let mutable passed = 0
@@ -544,7 +544,7 @@ let blPwm =
     match createPwmConfig 1000 50 Quadratic with
     | BlOk p -> p
     | BlErr e -> failwithf "unexpected pwm err: %s" e
-let blInit = Backlight.createState blTable blPwm AcPower
+let blInit = AcpiBacklight.createState blTable blPwm AcPower
 let blSwitched, blLevel =
     match setBrightness fullCap blInit int1.SavedBacklightPct with
     | BlOk r -> r

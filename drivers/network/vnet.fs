@@ -579,6 +579,8 @@ let vnHandleNetControl (s: VnetState) (mtu: int) (frame: Wire.Frame) : Wire.Fram
             Net.ControlResponse.Ack Net.NetError.Unsupported
         | Some Net.ControlRequest.OpenData ->
             Net.ControlResponse.Ack Net.NetError.Ok
+        | Some (Net.ControlRequest.Attenuate _) ->
+            Net.ControlResponse.Ack Net.NetError.Unsupported
         | None ->
             Net.ControlResponse.Ack Net.NetError.Denied
     Net.ControlResponseCodec.encode reply

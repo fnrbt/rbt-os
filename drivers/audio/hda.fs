@@ -1715,50 +1715,55 @@ let private hdaProc (ports, display, bar, bdf, acpi) =
     hdaReleaseInterrupt bdf irq route
     acpiCloseClient acpi
 
-// Generic Audio.protocol.fs control-plane and stream-plane adapters for HDA.
-let private hdaAudioCaps (d: HdaState) : Audio.Caps =
-    { SampleRateHz = 48000
-      Channels = 2uy
-      Format = Audio.SampleFormat.S16Le
-      PeriodFrames = audPeriodBytes / 4
-      MaxPeriods = byte audPeriods
-      HasPlayback = d.OutPresent <> 0 || d.HdmiPresent <> 0
-      HasCapture = d.InPresent <> 0 }
+// Generic AudioControl / AudioStream adapters for Intel HDA.
+let private hdaEndpointInfo (d: HdaState) (endpointId: int) : AudioControl.EndpointInfo =
+    let isDisplay = endpointId = 1
+    let kind =
+        if isDisplay then AudioControl.EndpointKind.Display
+        elif d.HpPlugged <> 0 then AudioControl.EndpointKind.Headphone
+        else AudioControl.EndpointKind.Speaker
+    let present = if isDisplay then d.HdmiPresent <> 0 else d.OutPresent <> 0
+    { Id = endpointId
+      Kind = kind
+      IsOutput = true
+      IsDefault = (d.Sink = endpointId)
+      Jack = if present then AudioControl.JackState.Plugged else AudioControl.JackState.Unplugged
+      VolumePermille = 1000us
+      Muted = false }
 
-let hdaJackEventFrame (sink: Audio.SinkKind) (plugged: bool) : Wire.Frame =
-    let state = if plugged then Audio.JackState.Plugged else Audio.JackState.Unplugged
-    Audio.ControlResponseCodec.encode (Audio.ControlResponse.JackChanged (sink, state))
+let hdaJackEventFrame (endpointId: int) (kind: AudioControl.EndpointKind) (plugged: bool) : Wire.Frame =
+    let state = if plugged then AudioControl.JackState.Plugged else AudioControl.JackState.Unplugged
+    AudioControl.ResponseCodec.encode (AudioControl.Response.Changed (endpointId, kind, state, 1000us, false))
 
 let hdaBufferDoneFrame (sequence: int) (frames: int) (xruns: int) : Wire.Frame =
-    Audio.StreamEventCodec.encode (Audio.StreamEvent.BufferDone (sequence, frames, xruns))
+    AudioStream.EventCodec.encode (AudioStream.Event.BufferDone (sequence, frames, xruns))
 
 let private hdaHandleAudioControl (d: HdaState) (frame: Wire.Frame) : Wire.Frame =
     let reply =
-        match Audio.ControlRequestCodec.tryDecode frame with
-        | Some Audio.ControlRequest.QueryCaps ->
-            Audio.ControlResponse.Capabilities (hdaAudioCaps d)
-        | Some (Audio.ControlRequest.SelectSink sink) ->
-            match sink with
-            | Audio.SinkKind.Speaker | Audio.SinkKind.Headphone | Audio.SinkKind.LineOut ->
+        match AudioControl.RequestCodec.tryDecode frame with
+        | Some (AudioControl.Request.SetDefault endpointId) ->
+            if endpointId = 0 && d.OutPresent <> 0 then
                 d.Sink <- 0
-                Audio.ControlResponse.Ack Audio.AudioError.Ok
-            | Audio.SinkKind.Display ->
-                if d.HdmiPresent <> 0 then
-                    d.Sink <- 1
-                    Audio.ControlResponse.Ack Audio.AudioError.Ok
-                else Audio.ControlResponse.Ack Audio.AudioError.Disconnected
-            | Audio.SinkKind.Bluetooth ->
-                Audio.ControlResponse.Ack Audio.AudioError.UnsupportedFormat
-        | Some (Audio.ControlRequest.SetVolume (_, percent, _)) ->
-            if percent <= 100uy then Audio.ControlResponse.Ack Audio.AudioError.Ok
-            else Audio.ControlResponse.Ack Audio.AudioError.Denied
-        | Some (Audio.ControlRequest.OpenStream spec) ->
-            if spec.SampleRateHz = 48000 && spec.Channels = 2uy && spec.Format = Audio.SampleFormat.S16Le then
-                Audio.ControlResponse.Ack Audio.AudioError.Ok
-            else Audio.ControlResponse.Ack Audio.AudioError.UnsupportedFormat
+                AudioControl.Response.Ack AudioControl.ControlError.Ok
+            elif endpointId = 1 && d.HdmiPresent <> 0 then
+                d.Sink <- 1
+                AudioControl.Response.Ack AudioControl.ControlError.Ok
+            else AudioControl.Response.Ack AudioControl.ControlError.Disconnected
+        | Some (AudioControl.Request.SetVolume (endpointId, permille, muted)) ->
+            if permille > 1000us then AudioControl.Response.Ack AudioControl.ControlError.Denied
+            elif endpointId = 0 || endpointId = 1 then
+                let info = hdaEndpointInfo d endpointId
+                AudioControl.Response.Changed (endpointId, info.Kind, info.Jack, permille, muted)
+            else AudioControl.Response.Ack AudioControl.ControlError.NotFound
+        | Some (AudioControl.Request.SetStreamGain (_, permille, _)) ->
+            if permille <= 1000us then AudioControl.Response.Ack AudioControl.ControlError.Ok
+            else AudioControl.Response.Ack AudioControl.ControlError.Denied
+        | Some AudioControl.Request.ListEndpoints
+        | Some AudioControl.Request.ListStreams ->
+            AudioControl.Response.Ack AudioControl.ControlError.Ok
         | None ->
-            Audio.ControlResponse.Ack Audio.AudioError.Denied
-    Audio.ControlResponseCodec.encode reply
+            AudioControl.Response.Ack AudioControl.ControlError.Denied
+    AudioControl.ResponseCodec.encode reply
 
 let hdaBoot ports display bdf device acpi =
     let bar = pciBarOf bdf 0

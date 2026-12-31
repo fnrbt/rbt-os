@@ -238,7 +238,7 @@ let private devices (rows: ResizeArray<string>) =
         if extra.Length > 0 then rows.Add extra
 
 let private power (rows: ResizeArray<string>) =
-    let struct (packs, pct, flags, ac) = Battery.snapshot ()
+    let struct (packs, pct, flags, ac) = AcpiBattery.snapshot ()
     let struct (temp, asleep, wake) = AcpiSvc.powerSnapshot ()
     rows.Add ("AC: " + (if ac = 1 then "online" elif ac = 0 then "offline" else "not reported"))
     rows.Add ("Battery packs present: " + string packs)

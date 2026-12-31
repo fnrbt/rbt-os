@@ -48,11 +48,25 @@
     <Protocol Include="VirtioPci.protocol.fs" />
     <Protocol Include="Input.protocol.fs" />
     <Protocol Include="Net.protocol.fs" />
-    <Protocol Include="Audio.protocol.fs" />
+    <Protocol Include="AudioStream.protocol.fs" />
+    <Protocol Include="AudioControl.protocol.fs" />
     <Protocol Include="Display.protocol.fs" />
-    <Protocol Include="Power.protocol.fs" />
+    <Protocol Include="Battery.protocol.fs" />
+    <Protocol Include="Backlight.protocol.fs" />
+    <Protocol Include="PowerPolicy.protocol.fs" />
     <Protocol Include="Memory.protocol.fs" />
     <Protocol Include="Bluetooth.protocol.fs" />
+    <Protocol Include="InputPrefs.protocol.fs" />
+    <Protocol Include="ClockControl.protocol.fs" />
+    <Protocol Include="GrantAudit.protocol.fs" />
+    <Protocol Include="GenerationControl.protocol.fs" />
+    <Protocol Include="DeviceWatch.protocol.fs" />
+    <Protocol Include="Clipboard.protocol.fs" />
+    <Protocol Include="Theme.protocol.fs" />
+    <Protocol Include="Notify.protocol.fs" />
+    <Protocol Include="Volume.protocol.fs" />
+    <Protocol Include="Vpn.protocol.fs" />
+    <Protocol Include="Compartment.protocol.fs" />
     <ProjectReference Include="$(Generator)" ReferenceOutputAssembly="false" Private="false" />
   </ItemGroup>
   <Target Name="GenerateContracts" BeforeTargets="CoreCompile" DependsOnTargets="ResolveProjectReferences">

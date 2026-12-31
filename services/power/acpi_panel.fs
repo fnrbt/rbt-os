@@ -5,7 +5,7 @@ module AcpiPanel
 type Panel =
     private { Node: int
               Method: int
-              Table: Backlight.BacklightTable
+              Table: AcpiBacklight.BacklightTable
               mutable Current: int
               mutable Pending: int }
 
@@ -32,12 +32,12 @@ let tryBind node onBattery =
                     match entries.[i] with
                     | OInt n when n >= 0L && n <= 100L -> int n
                     | _ -> -1
-            match Backlight.parseBcl raw with
-            | Backlight.BlErr _ -> None
-            | Backlight.BlOk table ->
+            match AcpiBacklight.parseBcl raw with
+            | AcpiBacklight.BlErr _ -> None
+            | AcpiBacklight.BlOk table ->
                 let actual = query node
                 let initial =
-                    if actual >= 0 then Backlight.nearestLevel table actual
+                    if actual >= 0 then AcpiBacklight.nearestLevel table actual
                     elif onBattery then table.BatteryDefault
                     else table.AcDefault
                 Some { Node = node; Method = bcm; Table = table; Current = initial; Pending = -1 }
@@ -55,7 +55,7 @@ let notify (panel: Panel) node event =
         panel.Pending <- levels.[next]
 
 let setLevel (panel: Panel) requested =
-    let chosen = Backlight.nearestLevel panel.Table requested
+    let chosen = AcpiBacklight.nearestLevel panel.Table requested
     if chosen = panel.Current then true
     else
         evalNode panel.Method [| OInt (int64 chosen) |] |> ignore
@@ -63,7 +63,7 @@ let setLevel (panel: Panel) requested =
         aErr <- 0
         if ok then
             let actual = query panel.Node
-            panel.Current <- if actual < 0 then chosen else Backlight.nearestLevel panel.Table actual
+            panel.Current <- if actual < 0 then chosen else AcpiBacklight.nearestLevel panel.Table actual
         ok
 
 let flush (panel: Panel) =

@@ -171,6 +171,8 @@ let findDevice (want: ABuf) (index: int) : int =
         n <- nsWalkNext 0 n
     r
 
+module Battery = AcpiBattery
+
 // Retain namespace handles, not repeated walks of every _HID/_CID on each
 // EC event. Re-bind after EC _REG, which can make more devices visible.
 [<PerProc>]

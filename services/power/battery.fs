@@ -1,4 +1,4 @@
-module Battery
+module AcpiBattery
 open AcpiPower
 
 // ACPI control-method batteries and AC adapters. Like Linux drivers/acpi/{ac,

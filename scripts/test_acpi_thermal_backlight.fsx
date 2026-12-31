@@ -2,7 +2,7 @@
 #load "../services/power/backlight.fs"
 
 open AcpiThermal
-open Backlight
+open AcpiBacklight
 
 let mutable passed = 0
 let mutable failed = 0

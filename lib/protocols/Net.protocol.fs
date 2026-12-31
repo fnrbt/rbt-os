@@ -72,13 +72,32 @@ type DataEvent =
     | [<WireId(1)>] RxReady of offset: int * length: int * checksum: ChecksumMode * frame: SharedBuffer
     | [<WireId(2)>] TxComplete of token: int * status: TxStatus
 
-// Control plane: interface metadata, link/MTU policy, and data-plane grant.
+[<RequireQualifiedAccess>]
+type ProtoPolicy =
+    | Offline
+    | TcpOnly
+    | UdpOnly
+    | TcpUdp
+    | Any
+
+type NetPolicy =
+    { Proto: ProtoPolicy
+      CidrIpv4: uint32
+      CidrPrefix: byte
+      PortMin: uint16
+      PortMax: uint16
+      AllowDns: bool
+      RateKbps: int }
+
+// Control plane: interface metadata, link/MTU policy, and hierarchical
+// monotonic attenuation of `Channel<INetData>` (e.g. NIC -> WireGuard -> App).
 [<Protocol>]
 type ControlRequest =
     | [<WireId(1)>] QueryInfo
     | [<WireId(2)>] SetLinkState of state: LinkState
     | [<WireId(3)>] SetMtu of mtu: int
     | [<WireId(4)>] OpenData
+    | [<WireId(5)>] Attenuate of policy: NetPolicy
 
 [<Protocol>]
 type ControlResponse =

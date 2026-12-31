@@ -1,4 +1,4 @@
-module Backlight
+module AcpiBacklight
 
 // ============================================================================
 // ACPI Video Panel Backlight driver (ACPI 6.5 Appendix B.6) — pure F#.
