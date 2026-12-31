@@ -142,6 +142,7 @@ models/nic/regs/rtl8125_regs.fs
 drivers/network/rtl8125.fs
 drivers/network/e1000.fs
 drivers/network/vnet.fs
+drivers/network/wireguard.fs
 harness/probes/ndtest.fs
 services/graphics/gpu_disp.fs
 lib/graphics/gfx.fs
