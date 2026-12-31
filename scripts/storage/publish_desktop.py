@@ -87,6 +87,8 @@ MAX_WORKER = 8 * CHUNK  # Raw.
 MAX_WORKER_OBJECT = 9 * CHUNK  # Encoded, as in PackageRelease.
 MAX_APP = 8 * CHUNK  # Raw, as in SignedApps.
 MAX_APP_OBJECT = 9 * CHUNK  # Encoded, as in PackageRelease.
+MAX_DRIVER = 8 * CHUNK  # Raw loadable .rpk1 driver bundle.
+MAX_DRIVER_OBJECT = 9 * CHUNK  # Encoded loadable .rpk1 driver bundle.
 ART_PIXELS = 1280 * 800
 ART_BYTES = 4 * ART_PIXELS  # Raw and exact.
 MAX_ART_OBJECT = 4 * CHUNK  # Encoded.
@@ -94,11 +96,14 @@ MAX_FONTS = 3 * CHUNK // 2  # Raw, as in GenerationLoader. The encoded limit is 
 MAX_MANIFEST = 1 << 18
 MAX_PACKAGES = 128
 MARKER = '[INSTALLED-EFI]'  # Printed only by diagnostic EFI images.
-NAME = re.compile(r'(?!\.\.?\Z)[A-Za-z0-9._-]{1,64}')
-VERSION = re.compile(r'[!-.0-\[\]-~]{1,32}')  # Printable ASCII but space, / and \, as in Packages.
+# Reject leading '-' so package names and versions can never inject CLI flags into package-release.
+NAME = re.compile(r'(?!\.\.?\Z)(?!-)[A-Za-z0-9._-]{1,64}')
+VERSION = re.compile(r'(?!-)[!-.0-\[\]-~]{1,32}')  # Printable ASCII but space, / and \, no leading '-'.
 VERSION_DIGITS = 24  # Of the file's SHA-256, in a default version.
-RBO = re.compile(r'[A-Za-z0-9._-]{1,251}\.rbo')
+RBO = re.compile(r'(?!-)[A-Za-z0-9._-]{1,251}\.rbo')
+RPK1 = re.compile(r'(?!-)[A-Za-z0-9._-]{1,250}\.rpk1')
 RBO_MAGICS = (b'RBP1', b'RBTAOTM1')  # App and policy formats.
+RPK1_MAGIC = b'RPK1'
 
 
 def check(condition, message):
@@ -362,6 +367,35 @@ def check_worker(data, label):
     check(has_entry, f'{label}: ELF64 entry is not in an executable segment')
 
 
+def check_rpk1(data, label):
+    """Validate a loadable driver .rpk1 bundle (RPK1 magic, safe unique asset names, exact length)."""
+    check(8 <= len(data) <= MAX_DRIVER and data[:4] == RPK1_MAGIC, f'{label}: not an RPK1 driver bundle')
+    count = struct.unpack_from('<I', data, 4)[0]
+    check(1 <= count <= 64, f'{label}: invalid RPK1 asset count {count}')
+    pos, seen = 8, set()
+    for _ in range(count):
+        check(pos + 4 <= len(data), f'{label}: truncated RPK1 asset name length')
+        name_len = struct.unpack_from('<I', data, pos)[0]
+        pos += 4
+        check(1 <= name_len <= 256 and pos + name_len + 4 <= len(data), f'{label}: invalid RPK1 asset name')
+        raw_name = data[pos:pos + name_len]
+        pos += name_len
+        try:
+            name = raw_name.decode('ascii')
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(f'{label}: non-ASCII RPK1 asset name') from exc
+        segs = name.split('/')
+        check(not name.startswith('/') and '\\' not in name and all(s not in ('', '.', '..') for s in segs),
+              f'{label}: unsafe RPK1 asset path {name!r}')
+        check(name not in seen, f'{label}: duplicate RPK1 asset path {name!r}')
+        seen.add(name)
+        data_len = struct.unpack_from('<I', data, pos)[0]
+        pos += 4
+        check(pos + data_len <= len(data), f'{label}: truncated RPK1 asset payload')
+        pos += data_len
+    check(pos == len(data), f'{label}: trailing bytes in RPK1 driver bundle')
+
+
 def check_art(data, label):
     check(len(data) == ART_BYTES and data[3::4] == b'\xff' * ART_PIXELS,
           f'{label}: not 1280x800 opaque BGRA pixels')
@@ -496,7 +530,7 @@ def app_spec(app, path):
 # ---- packages ---------------------------------------------------------------
 
 def object_limit(name, indexed=False):
-    """Return the largest encoded size for `name`, which in an `indexed` release may be that of an app.
+    """Return the largest encoded size for `name`, which in an `indexed` release may be that of an app or driver.
 
     parse_package holds plain packages to MAX_OBJECT.
     """
@@ -504,6 +538,8 @@ def object_limit(name, indexed=False):
         return MAX_ART_OBJECT
     if name in EXECUTABLES:
         return EXECUTABLES[name].max_object
+    if indexed and name.startswith('drv-'):
+        return MAX_DRIVER_OBJECT
     return MAX_APP_OBJECT if indexed and APP_ID.fullmatch(name) else MAX_OBJECT
 
 
@@ -539,11 +575,15 @@ def parse_package(blob, name, version, digest, role=None):
     elif entrypoint is None and filename == DESKTOP_ART.get(name):
         check_art(data, name)
     elif entrypoint is None:
-        check(len(blob) <= MAX_OBJECT, f'{name}: package without an entrypoint exceeds {MAX_OBJECT} bytes')
-        if (name, filename) == (FONTS_PACKAGE, FONTS_ASSET):
-            check_fonts(data, name)
+        if RPK1.fullmatch(filename):
+            check(len(blob) <= MAX_DRIVER_OBJECT, f'{name}: driver package exceeds {MAX_DRIVER_OBJECT} bytes')
+            check_rpk1(data, name)
         else:
-            check(RBO.fullmatch(filename), f'{name}: package asset is not an .rbo file')
+            check(len(blob) <= MAX_OBJECT, f'{name}: package without an entrypoint exceeds {MAX_OBJECT} bytes')
+            if (name, filename) == (FONTS_PACKAGE, FONTS_ASSET):
+                check_fonts(data, name)
+            else:
+                check(RBO.fullmatch(filename), f'{name}: package asset is not an .rbo file')
     else:
         kind = EXECUTABLES.get(name, APP_KIND if role == 'app' else None)
         check(kind and entrypoint == filename == kind.entrypoint,
@@ -688,6 +728,18 @@ def parse_assets(specs):
     return assets
 
 
+def parse_drivers(specs):
+    """Return {driver package name: path} for each --driver NAME:FILE.rpk1."""
+    drivers = {}
+    for spec in specs:
+        name, _, path = spec.partition(':')
+        check(NAME.fullmatch(name) and RPK1.fullmatch(os.path.basename(path)), f'expected NAME:FILE.rpk1, got {spec!r}')
+        check(name not in drivers, f'duplicate driver name {name}')
+        drivers[name] = path
+    check(len(drivers) <= MAX_PACKAGES, f'more than {MAX_PACKAGES} drivers')
+    return drivers
+
+
 def parse_versions(specs):
     """Return {package name: version} for each --package-version. A version may contain colons."""
     versions = {}
@@ -711,35 +763,43 @@ def check_bootstrap(bootstrap, expected):
 
 
 def publish(generation, efi, expected, bootstrap, specs, executables, art=None, fonts=None, app_specs=(),
-            version_specs=(), legacy=False):
-    """Publish `specs` as plain assets and `executables`, paths by EXECUTABLES name, as executable.
+            version_specs=(), legacy=False, driver_specs=()):
+    """Publish `specs` as plain assets, `driver_specs` as .rpk1 driver bundles, and `executables` as executable.
 
     `art` is the directory of the DESKTOP_ART files and `fonts` the font pack, if they are to be published.
-    `app_specs` and `version_specs` are the operands of --app and --package-version. `legacy` publishes a
-    version 1 envelope, which allows neither.
+    `app_specs`, `driver_specs`, and `version_specs` are the operands of --app, --driver, and --package-version.
+    `legacy` publishes a version 1 envelope, which allows none of those three.
     """
-    check(not legacy or not (app_specs or version_specs), '--legacy-boot allows neither --app nor --package-version')
-    assets, apps, versions = parse_assets(specs), parse_apps(app_specs), parse_versions(version_specs)
+    check(not legacy or not (app_specs or driver_specs or version_specs),
+          '--legacy-boot allows neither --app, --driver, nor --package-version')
+    assets, drivers, apps, versions = (
+        parse_assets(specs), parse_drivers(driver_specs), parse_apps(app_specs), parse_versions(version_specs))
+    for name in drivers:
+        check(name not in assets, f'--driver and --asset both name {name}')
+        check(name not in executables, f'--driver and {EXECUTABLES[name].option} both name {name}')
     for name in executables:
         check(name not in assets, f'{EXECUTABLES[name].option} and --asset both name {name}')
     for app, _ in apps:
         check(app.name not in assets, f'--app and --asset both name {app.name}')
+        check(app.name not in drivers, f'--app and --driver both name {app.name}')
     has_catalog = not legacy and bool(apps or NOTES_PACKAGE in executables)
     check(len(apps) + (NOTES_PACKAGE in executables) <= MAX_APPS, f'more than {MAX_APPS} apps, with Notes')
     if not legacy:
-        for name in assets:
+        for name in (*assets, *drivers):
             check(name != CATALOG_PACKAGE and not name.startswith(RESERVED_PREFIX), f'package name {name} is reserved')
     art_files = {} if art is None else {name: Path(art) / filename for name, filename in DESKTOP_ART.items()}
     for name in art_files:
-        check(name not in assets, f'--desktop-art and --asset both name {name}')
-    check(fonts is None or FONTS_PACKAGE not in assets, f'--desktop-fonts and --asset both name {FONTS_PACKAGE}')
-    made = {*assets, *executables, *art_files, *(app.name for app, _ in apps)}
+        check(name not in assets and name not in drivers, f'--desktop-art conflicts with {name}')
+    check(fonts is None or (FONTS_PACKAGE not in assets and FONTS_PACKAGE not in drivers),
+          f'--desktop-fonts conflicts with {FONTS_PACKAGE}')
+    made = {*assets, *drivers, *executables, *art_files, *(app.name for app, _ in apps)}
     if fonts is not None:
         made.add(FONTS_PACKAGE)
     for name, version in versions.items():
         check(name in made, f'--package-version {name}: no option given here makes that package')
         # package-release takes these as NAME:VERSION:FILE.
-        check(name not in assets or ':' not in version, f'--package-version {name}: an asset version cannot hold a colon')
+        check((name not in assets and name not in drivers) or ':' not in version,
+              f'--package-version {name}: an asset or driver version cannot hold a colon')
     count = len(made) + has_catalog
     check(1 <= count <= MAX_PACKAGES, f'expected 1..{MAX_PACKAGES} packages, got {count}')
     RELEASES.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -778,12 +838,19 @@ def publish(generation, efi, expected, bootstrap, specs, executables, art=None, 
                 return version
 
             for name, version in versions.items():
-                if name not in assets:
+                if name not in assets and name not in drivers:
                     packages += ['--package-version', f'{name}:{version}']
             for name, path in assets.items():
                 data = read_input(path, MAX_OBJECT)
                 check(data.startswith(RBO_MAGICS), f'{path}: not an RBP1 or RBTAOTM1 file')
                 copy = stage / 'assets' / name / os.path.basename(path)
+                copy.parent.mkdir(parents=True)
+                copy.write_bytes(data)
+                packages.append(f'{name}:{expect(name, copy.name, data)}:{copy}')
+            for name, path in drivers.items():
+                data = read_input(path, MAX_DRIVER)
+                check_rpk1(data, path)
+                copy = stage / 'drivers' / name / os.path.basename(path)
                 copy.parent.mkdir(parents=True)
                 copy.write_bytes(data)
                 packages.append(f'{name}:{expect(name, copy.name, data)}:{copy}')
@@ -899,6 +966,8 @@ def main():
                          help='generation 1 EFI digest; required for generation 2 only')
     command.add_argument('--asset', action='append', default=[], metavar='NAME:PATH',
                          help='.rbo file, never executable; repeatable')
+    command.add_argument('--driver', action='append', default=[], metavar='NAME:PATH',
+                         help='.rpk1 loadable driver bundle, verified for safe unique assets; repeatable')
     for name, kind in EXECUTABLES.items():
         command.add_argument(kind.option, dest=name, action='append', default=[], metavar='FILE',
                              help=f'authorize this exact {kind.format} to run, as {name}; at most once')
@@ -934,16 +1003,17 @@ def main():
             parser.error('--desktop-fonts requires a FILE')
         if args.legacy_boot > 1:
             parser.error('--legacy-boot may be given only once')
-        if args.legacy_boot and (args.app or args.package_version):
-            parser.error('--legacy-boot allows neither --app nor --package-version')
-        if not (args.asset or args.app or executables or args.desktop_art or args.desktop_fonts):
+        if args.legacy_boot and (args.app or args.driver or args.package_version):
+            parser.error('--legacy-boot allows neither --app, --driver, nor --package-version')
+        if not (args.asset or args.driver or args.app or executables or args.desktop_art or args.desktop_fonts):
             options = ', '.join(kind.option for kind in (APP_KIND, *EXECUTABLES.values()))
-            parser.error(f'at least one --asset, {options}, --desktop-art or --desktop-fonts is required')
+            parser.error(f'at least one --asset, --driver, {options}, --desktop-art or --desktop-fonts is required')
     try:
         if args.command == 'publish':
             publish(args.generation, args.efi, args.sha256, args.bootstrap_sha256, args.asset, executables,
                     art=next(iter(args.desktop_art), None), fonts=next(iter(args.desktop_fonts), None),
-                    app_specs=args.app, version_specs=args.package_version, legacy=bool(args.legacy_boot))
+                    app_specs=args.app, version_specs=args.package_version, legacy=bool(args.legacy_boot),
+                    driver_specs=args.driver)
         else:
             verify(args.generation)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

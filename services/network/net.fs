@@ -176,6 +176,25 @@ let netWebDelegate (WebFactory tx) child =
         endpointRevoke rsp |> ignore
         { request = 0L<sendendpoint>; response = 0L<recvendpoint> }
 
+/// Delegate a live `Net/1` endpoint to `child` together with an idempotent
+/// kernel revocation closure (`endpointRevoke req; endpointRevoke rsp`) so
+/// `RootAppHost` / `CapInspector` can sever live `Net/1` access immediately.
+let netWebDelegateRevocable (WebFactory tx) child : struct (NetEndpoint * (unit -> unit)) =
+    let struct (req, rsp, app, service) = netEndpointCreate 64 128 -1
+    let moved = netMoveEndpoint app child false
+    if netEndpointValid moved && endpointIntroduce tx 1 0 service.reply service.receive then
+        let mutable revoked = false
+        let revoke () =
+            if not revoked then
+                revoked <- true
+                endpointRevoke req |> ignore
+                endpointRevoke rsp |> ignore
+        struct (moved, revoke)
+    else
+        endpointRevoke req |> ignore
+        endpointRevoke rsp |> ignore
+        struct ({ request = 0L<sendendpoint>; response = 0L<recvendpoint> }, fun () -> ())
+
 let netSpawn name heap stack app ([<HeapEntry>] entry: NetEndpoint -> unit) =
     spawnWithEndpointWiring name 0 heap stack (fun child ->
         let moved = netMoveEndpoint app child false

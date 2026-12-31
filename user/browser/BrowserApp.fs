@@ -4345,46 +4345,71 @@ let private runShellChild (gate, epoch, port, netEp, caBuf, fontPack, vmImg, spe
           PwaInstaller = spec.PwaInstaller }
     runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg)
 
-let spawnShell gate epoch port netFactory caBuf fontPack vmImage (spec: ShellSpawnSpec) : ProcIdentity =
-    let safeSpec =
-        { spec with
-            OriginAllowlist = Option.map copyStrings spec.OriginAllowlist }
-    let abort child =
-        endpointAbort child
-        bufFrozenReclaim vmImage child
-        if caBuf <> noFrozenBuf then bufFrozenReclaim caBuf child
-        if fontPack <> noFrozenBuf then bufFrozenReclaim fontPack child
-    let id =
-        spawnWithWiring "browser-vm" 0 (heapSize 536870912L<bytes>) 524288L<bytes>
-            (fun child ->
-                let bound = gpuBindPort port child
-                let ep = netWebDelegate netFactory child
-                let movedInstaller =
-                    match safeSpec.PwaInstaller with
-                    | Some mgr ->
-                        let m = AppManager.moveClient mgr child
-                        if AppManager.clientAvailable m then Some m else None
-                    | None -> None
-                let installerOk = safeSpec.PwaInstaller.IsNone || movedInstaller.IsSome
-                if not (gpuPortAvailable bound) || not (netEndpointValid ep) || not installerOk || not (bufFrozenShare vmImage child) then
-                    match movedInstaller with Some m -> AppManager.closeClient m | None -> ()
-                    None
-                elif caBuf <> noFrozenBuf && not (bufFrozenShare caBuf child) then
-                    match movedInstaller with Some m -> AppManager.closeClient m | None -> ()
-                    bufFrozenReclaim vmImage child
-                    None
-                elif fontPack <> noFrozenBuf && not (bufFrozenShare fontPack child) then
-                    match movedInstaller with Some m -> AppManager.closeClient m | None -> ()
-                    bufFrozenReclaim vmImage child
-                    if caBuf <> noFrozenBuf then bufFrozenReclaim caBuf child
-                    None
-                else
-                    Some (gate, epoch, bound, ep, caBuf, fontPack, vmImage, { safeSpec with PwaInstaller = movedInstaller })) runShellChild abort
-    if int64 id = 0L then
+let spawnShellWithNetRevoke gate epoch port netFactory caBuf fontPack vmImage (spec: ShellSpawnSpec) (netRevoked: bool) (registerNetRevoker: ((unit -> unit) -> unit) option) : ProcIdentity =
+    if netRevoked then
         gpuClosePort port
         match spec.PwaInstaller with Some m -> AppManager.closeClient m | None -> ()
-        putS "[WEB-LIVE] FAIL wiring\n"
-    id
+        putS "[WEB-LIVE] DENIED Net/1 revoked by AppHost/1\n"
+        0L<procidentity>
+    else
+        let safeSpec =
+            { spec with
+                OriginAllowlist = Option.map copyStrings spec.OriginAllowlist }
+        let mutable pendingRevoke : (unit -> unit) option = None
+        let abort child =
+            match pendingRevoke with
+            | Some r -> r (); pendingRevoke <- None
+            | None -> ()
+            endpointAbort child
+            bufFrozenReclaim vmImage child
+            if caBuf <> noFrozenBuf then bufFrozenReclaim caBuf child
+            if fontPack <> noFrozenBuf then bufFrozenReclaim fontPack child
+        let id =
+            spawnWithWiring "browser-vm" 0 (heapSize 536870912L<bytes>) 524288L<bytes>
+                (fun child ->
+                    let bound = gpuBindPort port child
+                    let struct (ep, revokeNet) = netWebDelegateRevocable netFactory child
+                    pendingRevoke <- Some revokeNet
+                    let movedInstaller =
+                        match safeSpec.PwaInstaller with
+                        | Some mgr ->
+                            let m = AppManager.moveClient mgr child
+                            if AppManager.clientAvailable m then Some m else None
+                        | None -> None
+                    let installerOk = safeSpec.PwaInstaller.IsNone || movedInstaller.IsSome
+                    if not (gpuPortAvailable bound) || not (netEndpointValid ep) || not installerOk || not (bufFrozenShare vmImage child) then
+                        revokeNet ()
+                        pendingRevoke <- None
+                        match movedInstaller with Some m -> AppManager.closeClient m | None -> ()
+                        None
+                    elif caBuf <> noFrozenBuf && not (bufFrozenShare caBuf child) then
+                        revokeNet ()
+                        pendingRevoke <- None
+                        match movedInstaller with Some m -> AppManager.closeClient m | None -> ()
+                        bufFrozenReclaim vmImage child
+                        None
+                    elif fontPack <> noFrozenBuf && not (bufFrozenShare fontPack child) then
+                        revokeNet ()
+                        pendingRevoke <- None
+                        match movedInstaller with Some m -> AppManager.closeClient m | None -> ()
+                        bufFrozenReclaim vmImage child
+                        if caBuf <> noFrozenBuf then bufFrozenReclaim caBuf child
+                        None
+                    else
+                        Some (gate, epoch, bound, ep, caBuf, fontPack, vmImage, { safeSpec with PwaInstaller = movedInstaller })) runShellChild abort
+        if int64 id = 0L then
+            match pendingRevoke with Some r -> r () | None -> ()
+            gpuClosePort port
+            match spec.PwaInstaller with Some m -> AppManager.closeClient m | None -> ()
+            putS "[WEB-LIVE] FAIL wiring\n"
+        else
+            match pendingRevoke, registerNetRevoker with
+            | Some r, Some reg -> reg r
+            | _ -> ()
+        id
+
+let spawnShell gate epoch port netFactory caBuf fontPack vmImage (spec: ShellSpawnSpec) : ProcIdentity =
+    spawnShellWithNetRevoke gate epoch port netFactory caBuf fontPack vmImage spec false None
 
 let createPwaHost gate epoch netFactory caBuf fontPack vmImage : AppRunner.IPwaHost<GpuPort, ProcIdentity> =
     { HostId = "rbt-browser"
@@ -4408,7 +4433,7 @@ let createPwaHost gate epoch netFactory caBuf fontPack vmImage : AppRunner.IPwaH
                 PwaInstaller = None }
           spawnShell gate epoch port netFactory caBuf fontPack vmImage spec }
 
-let startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUrl winW winH navRing pwaInstaller =
+let startVmLiveSizedRevocable gate epoch port netFactory caBuf fontPack vmImage initialUrl winW winH navRing pwaInstaller netRevoked registerNetRevoker =
     let spec : ShellSpawnSpec =
         { Chrome = FullChrome
           OriginAllowlist = None
@@ -4420,7 +4445,10 @@ let startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUr
           WinH = winH
           NavRing = navRing
           PwaInstaller = pwaInstaller }
-    spawnShell gate epoch port netFactory caBuf fontPack vmImage spec
+    spawnShellWithNetRevoke gate epoch port netFactory caBuf fontPack vmImage spec netRevoked registerNetRevoker
+
+let startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUrl winW winH navRing pwaInstaller =
+    startVmLiveSizedRevocable gate epoch port netFactory caBuf fontPack vmImage initialUrl winW winH navRing pwaInstaller false None
 
 let startVmLive gate epoch port netFactory caBuf fontPack vmImage initialUrl =
     startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUrl 800 590 0 None

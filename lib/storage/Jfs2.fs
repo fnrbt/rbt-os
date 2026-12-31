@@ -15,8 +15,8 @@ module Jfs2
 // again, which replays or discards the transaction.
 //
 //   sector 0            superblock
-//   sector 1            redo header; a nonzero count publishes a transaction
-//   2 .. MapStart-1     redo entries, each a descriptor and a sector image
+//   sectors 1..2        dual-slot redo headers (A/B with sequence/gen/CRC)
+//   3 .. MapStart-1     redo entries, each a descriptor and a sector image
 //   MapStart .. Pool-1  allocation maps of 3968 bits
 //   Pool ..             object 1 (the root directory), object 2, ...
 
@@ -151,6 +151,7 @@ type Volume = private {
     mutable Poisoned: bool
     mutable Failure: ErrorCode option
     mutable Sequence: int64
+    mutable HeaderGen: int64    // monotonic dual-slot redo header generation
     mutable Serial: int64       // last one given to a watch; never repeats in a mount
     mutable Hint: int64
     mutable First: Staged option
@@ -399,30 +400,61 @@ let private view (v: Volume) (sector: int64) edit fresh : byte[] =
                     dst
 
 // ---- redo log ---------------------------------------------------------------
+// Dual-slot A/B redo headers occupy sectors 1 and 2 (`slot = 1 + (gen & 1)`).
+// Each write targets the opposite slot with a strictly higher `HeaderGen` and
+// sector-bound CRC-32 so a torn header write leaves the previous slot intact.
 
-let private headerImage (v: Volume) (count: int64) =
+let private headerSlotForGen (gen: int64) = 1L + (gen &&& 1L)
+
+let private headerImage (v: Volume) (slot: int64) (gen: int64) (count: int64) =
     clear v.Work 0 SectorBytes
     w32 v.Work 0 logMagic
     w64 v.Work 8 v.Sequence
     w64 v.Work 16 count
-    seal v 1L v.Work
+    w64 v.Work 24 gen
+    seal v slot v.Work
 
 let private logHeader (v: Volume) (count: int64) =
-    headerImage v count
-    writeSector v 1L v.Work && fence v
+    let nextGen = v.HeaderGen + 1L
+    let slot = headerSlotForGen nextGen
+    headerImage v slot nextGen count
+    if writeSector v slot v.Work && fence v then
+        v.HeaderGen <- nextGen
+        true
+    else false
+
+let private tryReadHeaderSlot (v: Volume) (slot: int64) (buf: byte[]) =
+    if readSector v slot buf && sealedAt v slot buf && i32 buf 0 = logMagic then
+        let seq = i64 buf 8
+        let count = i64 buf 16
+        let gen = i64 buf 24
+        if seq >= 0L && count >= 0L && count <= v.Capacity && gen >= 0L then
+            Some (struct (seq, count, gen))
+        else None
+    else None
 
 // Never trust even the first redo target until the *entire* published
 // transaction has passed bounds, uniqueness, serial and CRC checks.
 let private replay (v: Volume) =
     let b = v.Work
-    if not (readSector v 1L b && sealedAt v 1L b) || i32 b 0 <> logMagic then false
-    else
-        v.Sequence <- i64 b 8
-        let n = i64 b 16
+    let s1 = tryReadHeaderSlot v 1L b
+    let s2 = tryReadHeaderSlot v 2L b
+    let chosen =
+        match s1, s2 with
+        | None, None -> None
+        | Some a, None -> Some a
+        | None, Some c -> Some c
+        | Some (struct (seq1, cnt1, gen1)), Some (struct (seq2, cnt2, gen2)) ->
+            if gen2 > gen1 || (gen2 = gen1 && seq2 > seq1) then Some (struct (seq2, cnt2, gen2))
+            else Some (struct (seq1, cnt1, gen1))
+    match chosen with
+    | None -> false
+    | Some (struct (seq, n, gen)) ->
+        v.Sequence <- seq
+        v.HeaderGen <- gen
         let mutable i = 0L
-        if n < 0L || n > v.Capacity || v.Sequence < 0L then fail v Journal
         while healthy v && i < n do
-            let pos = 2L + 2L * i
+            let pos = 3L + 2L * i
             if not (readSector v pos b && sealedAt v pos b) || i32 b 0 <> redoMagic ||
                i64 b 8 <> v.Sequence || i64 b 16 <> i then fail v Journal
             else
@@ -461,7 +493,7 @@ let private commitWhen (v: Volume) (live: unit -> bool) =
         if not s.Raw then
             if s.Sector >= v.Pool && i32 s.Image 0 = indexMagic then packIndex v s.Image
             seal v s.Sector s.Image
-        let pos = 2L + 2L * i
+        let pos = 3L + 2L * i
         let b = v.Work
         clear b 0 SectorBytes
         w32 b 0 redoMagic
@@ -476,14 +508,19 @@ let private commitWhen (v: Volume) (live: unit -> bool) =
     if healthy v && v.Pending = 0L then fail v Invalid
     if not (healthy v && fence v) then false
     else
-        headerImage v v.Pending
-        if not (prepareSector v 1L v.Work) then false
+        let nextGen = v.HeaderGen + 1L
+        let slot = headerSlotForGen nextGen
+        headerImage v slot nextGen v.Pending
+        if not (prepareSector v slot v.Work) then false
         elif not (live ()) then
             fail v (Storage BlockClient.Revoked)
             false
         else
             v.Poisoned <- true
-            if putSector v 1L v.Work && fence v && checkpoint v then v.Poisoned <- false
+            if putSector v slot v.Work && fence v then
+                v.HeaderGen <- nextGen
+                if checkpoint v then v.Poisoned <- false
+                else v.Failure <- Some Uncertain
             else v.Failure <- Some Uncertain
             not v.Poisoned
 
@@ -830,6 +867,9 @@ let private writePart (v: Volume) (p: byte[]) (offset: int64) (source: Source) (
             match direct with
             | Some d when healthy v ->
                 let n = min run (rest / SectorBytes)
+                for k = 0 to n - 1 do
+                    let sector = physical v (firstBlock + int64 k)
+                    v.Tags.[int (sector &&& int64 (cacheLines - 1))] <- 0L
                 if n > 0 && not (d.Sectors (physical v firstBlock) n (start + at)) then
                     fail v (Storage BlockClient.IoError)
                 n
@@ -846,10 +886,14 @@ let private writePart (v: Volume) (p: byte[]) (offset: int64) (source: Source) (
                     match direct with
                     | Some d when j < full -> d.Checksum (start + at)
                     | _ ->
-                        let dst = if fresh then v.Data else reserve v (physical v id) true
+                        let sector = physical v id
+                        let dst = if fresh then v.Data else reserve v sector true
                         if healthy v && n < SectorBytes then dataRead v leaf.Page e dst
                         if healthy v && not (source.Get (start + at) dst skip n) then fail v Transfer
-                        if fresh && healthy v then writeSector v (physical v id) dst |> ignore
+                        if fresh && healthy v then
+                            // Invalidate any stale cached metadata tag on this reallocated data sector.
+                            v.Tags.[int (sector &&& int64 (cacheLines - 1))] <- 0L
+                            writeSector v sector dst |> ignore
                         checksum v dst 0 SectorBytes
                 w64 leaf.Page e id
                 w32 leaf.Page (e + 8) sum
@@ -891,9 +935,30 @@ let private rawPatchSectors = 16L
 // Only the sectors of ranges and of a cut tail are visited. New sectors, and all
 // of a large patch, go to private blocks that nothing published refers to. A few
 // existing sectors, or any once private blocks run out, go through the redo log.
+let private validDraftPatch (patch: VfsScope.DraftPatch) (size: int64) : bool =
+    if isNull patch.Ranges || patch.BaseLength < 0L || patch.FinalLength < 0L || patch.BaseLength > size then false
+    else
+        let ranges = patch.Ranges
+        let mutable ok = true
+        let mutable prevEnd = 0L
+        let mutable i = 0
+        while ok && i < ranges.Length do
+            let rng = ranges.[i]
+            if isNull rng.Bytes || rng.Bytes.Length <= 0 || rng.Offset < 0L ||
+               rng.Offset > patch.FinalLength - int64 rng.Bytes.Length ||
+               (i > 0 && rng.Offset < prevEnd) then
+                ok <- false
+            else
+                prevEnd <- rng.Offset + int64 rng.Bytes.Length
+            i <- i + 1
+        ok
+
 let private stagePatch (v: Volume) (p: byte[]) (patch: VfsScope.DraftPatch) =
-    let ranges = patch.Ranges
     let size = i64 p 16
+    if not (validDraftPatch patch size) then
+        fail v Invalid
+    else
+    let ranges = patch.Ranges
     let keep = min patch.BaseLength (min size patch.FinalLength)
     let tail = int (keep &&& 511L)
     let tailKey = keep >>> 9
@@ -1151,7 +1216,7 @@ let private describe (device: BlockClient.Device) (room: int64 -> bool) : Result
             // for every allocation map plus even a whole-volume file's radix tree.
             let maps = total / int64 mapBits + 1L
             let capacity = max 96L (total / 24L + maps)
-            let mapStart = 2L + capacity * 2L
+            let mapStart = 3L + capacity * 2L
             let pool = mapStart + maps
             let limit = total - pool + 1L
             if limit <= 1L then Error Invalid
@@ -1181,6 +1246,7 @@ let private describe (device: BlockClient.Device) (room: int64 -> bool) : Result
                      Poisoned = false
                      Failure = None
                      Sequence = 0L
+                     HeaderGen = 0L
                      Serial = 0L
                      Hint = 1L
                      First = None
@@ -1202,7 +1268,8 @@ let format (device: BlockClient.Device) : Result<unit, ErrorCode> =
         if not (readSector v 0L b) then Error (reason v)
         elif not (allZero b) then Error Exists
         else
-            let mutable ok = logHeader v 0L
+            headerImage v 1L 0L 0L
+            let mutable ok = writeSector v 1L v.Work && fence v && logHeader v 0L
             let mutable i = 0L
             while ok && i < v.Maps do
                 clear b 0 SectorBytes

@@ -195,6 +195,9 @@ type Lane =
       mutable AllowedIds: string[]
       CanRegisterPwa: bool
       DynamicCatalog: bool
+      ForcedArgCode: int option
+      DeniedCapMask: int
+      OnClose: (unit -> unit) option
       mutable Watching: int
       mutable Closed: bool }
 
@@ -219,8 +222,19 @@ let closeLane (l: Lane) =
         l.Closed <- true
         if int64 l.Req <> 0L then endpointCloseRecv l.Req |> ignore
         if int64 l.Resp <> 0L then endpointCloseSend l.Resp |> ignore
+        match l.OnClose with
+        | Some fn -> fn ()
+        | None -> ()
 
-let private wireLaneEx (provider: ProcIdentity) (allItems: ProfileInfo[]) (allow: ProfileInfo -> bool) (canRegisterPwa: bool) (dynamicCatalog: bool) : struct (Client * Lane) =
+let private wireLaneScoped
+    (provider: ProcIdentity)
+    (allItems: ProfileInfo[])
+    (allow: ProfileInfo -> bool)
+    (canRegisterPwa: bool)
+    (dynamicCatalog: bool)
+    (forcedArgCode: int option)
+    (deniedCapMask: int)
+    (onClose: (unit -> unit) option) : struct (Client * Lane) =
     let itemsList = ResizeArray<ProfileInfo>()
     let idsList = ResizeArray<string>()
     for i = 0 to allItems.Length - 1 do
@@ -233,7 +247,7 @@ let private wireLaneEx (provider: ProcIdentity) (allItems: ProfileInfo[]) (allow
     if int64 reqTx = 0L || int64 respTx = 0L then
         if int64 reqCtl <> 0L then endpointRevoke reqCtl |> ignore
         if int64 respCtl <> 0L then endpointRevoke respCtl |> ignore
-        struct (emptyClient, { Req = 0L<recvendpoint>; Resp = 0L<sendendpoint>; AllowedIds = [||]; CanRegisterPwa = false; DynamicCatalog = false; Watching = -1; Closed = true })
+        struct (emptyClient, { Req = 0L<recvendpoint>; Resp = 0L<sendendpoint>; AllowedIds = [||]; CanRegisterPwa = false; DynamicCatalog = false; ForcedArgCode = None; DeniedCapMask = 0; OnClose = None; Watching = -1; Closed = true })
     else
         let client =
             { Provider = provider
@@ -249,9 +263,15 @@ let private wireLaneEx (provider: ProcIdentity) (allItems: ProfileInfo[]) (allow
               AllowedIds = idsList.ToArray()
               CanRegisterPwa = canRegisterPwa
               DynamicCatalog = dynamicCatalog
+              ForcedArgCode = forcedArgCode
+              DeniedCapMask = deniedCapMask
+              OnClose = onClose
               Watching = -1
               Closed = false }
         struct (client, lane)
+
+let private wireLaneEx (provider: ProcIdentity) (allItems: ProfileInfo[]) (allow: ProfileInfo -> bool) (canRegisterPwa: bool) (dynamicCatalog: bool) : struct (Client * Lane) =
+    wireLaneScoped provider allItems allow canRegisterPwa dynamicCatalog None 0 None
 
 let wireLane (provider: ProcIdentity) (allItems: ProfileInfo[]) (allow: ProfileInfo -> bool) : struct (Client * Lane) =
     wireLaneEx provider allItems allow false false
@@ -683,6 +703,26 @@ let mintClient (srv: Server) (allow: ProfileInfo -> bool) : Client =
         closeLane lane
         emptyClient
 
+/// Server-side enforced scoped client: restricts launchable profiles via `allow`,
+/// forces compositor binding via `forcedArgCode` (ignoring client-supplied argCode),
+/// records server-side `deniedCapMask`, and invokes `onClose` on shell exit.
+let mintScopedClient
+    (srv: Server)
+    (allow: ProfileInfo -> bool)
+    (forcedArgCode: int option)
+    (deniedCapMask: int)
+    (onClose: (unit -> unit) option) : Client =
+    let entries = launchableEntries srv.Catalog srv.ActivationIds allow
+    let struct (client, lane) = wireLaneScoped srv.Provider entries allowAll false false forcedArgCode deniedCapMask onClose
+    if clientAvailable client && laneValid lane then
+        srv.Lanes.Add lane
+        srv.Dirty <- true
+        client
+    else
+        closeClient client
+        closeLane lane
+        emptyClient
+
 let mintPwaInstaller (srv: Server) : Client =
     let struct (client, lane) = wireLaneEx srv.Provider [||] (fun _ -> false) true false
     if clientAvailable client && laneValid lane then
@@ -786,7 +826,12 @@ let private serveLane (srv: Server) (lane: Lane) (scratch: KPtr) (len: int) (han
                 if expectsReply op then endpointTrySendTo lane.Resp sender 0 |> ignore
             elif isLaunchOp op then
                 if grant <> 0 then bufRelease grant
-                let argCode = kRd32 scratch 4<bytes> &&& 0xFFFF
+                let rawArgCode = kRd32 scratch 4<bytes> &&& 0xFFFF
+                // Server-side `bindCompositor`: scoped lanes CANNOT override their bound compositor slot!
+                let argCode =
+                    match lane.ForcedArgCode with
+                    | Some forced -> forced
+                    | None -> rawArgCode
                 let idx = resolveRecord srv lane scratch op
                 let w = kRd32 scratch 8<bytes>
                 let h = kRd32 scratch 12<bytes>
@@ -802,7 +847,11 @@ let private serveLane (srv: Server) (lane: Lane) (scratch: KPtr) (len: int) (han
                     else putS "[APP-MGR] queued launch refused\n"
             elif op = opActivate || op = opQueueActivate then
                 if grant <> 0 then bufRelease grant
-                let argCode = kRd32 scratch 4<bytes> &&& 0xFFFF
+                let rawArgCode = kRd32 scratch 4<bytes> &&& 0xFFFF
+                let argCode =
+                    match lane.ForcedArgCode with
+                    | Some forced -> forced
+                    | None -> rawArgCode
                 let idx = resolveRecord srv lane scratch op
                 if idx >= 0 then
                     let rc = if handlers.OnActivate lane.AllowedIds.[idx] argCode then 1 else 0

@@ -141,6 +141,7 @@ let private scopeError (e: BlockTree.ErrorCode) : VfsScope.ScopeError =
     | BlockTree.Storage BlockClient.Denied | BlockTree.ReadOnly -> VfsScope.Denied
     | BlockTree.Full -> VfsScope.QuotaExceeded
     | BlockTree.Conflict -> VfsScope.AlreadyExists
+    | BlockTree.Uncertain -> VfsScope.Uncertain
     | _ -> VfsScope.BackendError
 
 let private tree (r: Result<'a, BlockTree.ErrorCode>) : Result<'a, VfsScope.ScopeError> =

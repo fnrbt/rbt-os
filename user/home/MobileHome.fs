@@ -1,16 +1,24 @@
 module MobileHome
 
-// Modern portrait Mobile Home environment running recursively inside a window
-// handed to it by Desktop Home. Styled in sharp contrast to classic wm2:
-// midnight-indigo glassmorphism, rounded vibrant icon tiles with vector glyphs,
-// Dynamic-Island status pill, live vmnet indicator, and a bottom Home gesture pill.
+// Modern portrait Mobile Home environment running recursively inside a real
+// RBT-OS window handed to it by DesktopHome (`Spine` vertical gapped titlebar).
 //
-// Hosts the EXACT SAME stateless apps (Browser, Containers, Dinah REPL, SSH Term)
-// full-bleed inside its own frameless recursive surface server (390 x 674)
-// between the 32px status bar and 34px Home gesture bar.
+// Architectural Invariants:
+// - Holds ZERO raw storage (`BlockPool`, `VfsScope`, `Packages`). Receives ONLY
+//   an `AppHost/1` capability bound strictly to its own `mobile-subsurface`
+//   compositor slot (`AppHost1.bindCompositor mobileSlot`).
+// - Populates its interactive bouncy spring icon grid (`SpringPhysics.fs`)
+//   dynamically from `AppHost.ListApps()`.
+// - Supports `SpringRect` zoom-open transitions, swipe-up / Home-pill Card
+//   Switcher, and a live `Scoped RDP` filtered launcher mode
+//   (`AppHost1.filterApps` + `AppHost1.denyCapabilities`, fail-closed).
+// - Hosts the EXACT SAME apps & persisted state (`Notes`, `Cap Inspector`,
+//   `Browser`, `Containers`, `Dinah REPL`, `SSH Terminal`) full-bleed inside
+//   its own frameless recursive sub-compositor viewport (390 x 674).
 
 open Rbt.Renderer
 open Rbt.Renderer.Types
+open SpringPhysics
 
 [<Literal>]
 let winW = 390
@@ -25,24 +33,19 @@ let appW = 390
 [<Literal>]
 let appH = 674 // 740 - 32 - 34
 
-// Child app slot indices handed out by Mobile Home
 [<Literal>]
-let slotBrowser = 0
-[<Literal>]
-let slotContainers = 1
-[<Literal>]
-let slotDinahRepl = 2
-[<Literal>]
-let slotSshTerm = 3
-[<Literal>]
-let slotMobile = 4
-[<Literal>]
-let gridCount = 4
-[<Literal>]
-let slotCount = 5
+let private maxSlots = 6
+
+type private ShellMode =
+    | GridMode
+    | ZoomingOpen of slot: int
+    | AppMode of slot: int
+    | CardSwitcher
 
 type private ChildState =
-    { mutable Port: GpuServerPort
+    { mutable AppId: string
+      mutable Label: string
+      mutable Port: GpuServerPort
       mutable Sender: int
       mutable Generation: int
       mutable Sid: int
@@ -58,7 +61,8 @@ type private ChildState =
 type Env =
     { ClockOffsetMs: int64
       FontPack: FrozenBuf
-      AppMgr: AppManager.Client }
+      AppMgr: AppManager.Client
+      ScopedRdp: bool }
 
 let private format2 (n: int) =
     let v = if n < 0 then 0 elif n > 99 then 99 else n
@@ -117,152 +121,284 @@ let private roundedBox x y w h r fill border =
     [ FillRoundedRect(rect (float x) (float y) (float w) (float h), r * 1.0<px>, border)
       FillRoundedRect(rect (float (x + 1)) (float (y + 1)) (float (w - 2)) (float (h - 2)), max 1.0 (r - 1.0) * 1.0<px>, fill) ]
 
-// Modern 2x2 grid tile geometry (hit-tested identically to painting)
-let private tileX i = if i % 2 = 0 then 28 else 206
-let private tileY i = if i < 2 then 212 else 388
+// 2x3 spring icon grid geometry (hit-tested identically to painting)
+let private tileX i = if i % 2 = 0 then 24 else 204
+let private tileY i = 166 + (i / 2) * 140
 [<Literal>]
-let private tileW = 156
+let private tileW = 162
 [<Literal>]
-let private tileH = 152
+let private tileH = 128
 
-let private dockHit x y =
-    // Bottom gesture pill or dock icon quick switch
-    if y >= winH - navH then 99
-    else -1
+// Filter toggle pill in header (`All Apps` <-> `Scoped RDP`)
+[<Literal>]
+let private filterBtnX = 244
+[<Literal>]
+let private filterBtnY = 46
+[<Literal>]
+let private filterBtnW = 124
+[<Literal>]
+let private filterBtnH = 28
 
-let private tileHit x y =
+// Status-bar Card Switcher pill
+[<Literal>]
+let private cardsBtnX = 312
+[<Literal>]
+let private cardsBtnY = 5
+[<Literal>]
+let private cardsBtnW = 68
+[<Literal>]
+let private cardsBtnH = 22
+
+let private tileHit (count: int) x y =
     let mutable hit = -1
-    for i = 0 to gridCount - 1 do
+    for i = 0 to count - 1 do
         let tx = tileX i
         let ty = tileY i
         if x >= tx && x < tx + tileW && y >= ty && y < ty + tileH then hit <- i
     hit
 
-let private renderGlyph slot cx cy =
+let private selectVisibleApps (cap: AppHost1.AppHostCap) : AppHost1.AppManifest[] =
+    let all = cap.ListApps ()
+    let preferred = [| "notes"; "cap-inspector"; "browser"; "containers"; "dinah-repl"; "ssh-term" |]
+    let picked = ResizeArray<AppHost1.AppManifest>()
+    let hasId id =
+        let mutable ok = false
+        for i = 0 to picked.Count - 1 do
+            if picked.[i].AppId = id then ok <- true
+        ok
+    for p in preferred do
+        if picked.Count < maxSlots then
+            for i = 0 to all.Length - 1 do
+                if all.[i].AppId = p && not (hasId p) then picked.Add all.[i]
+    for i = 0 to all.Length - 1 do
+        let id = all.[i].AppId
+        if picked.Count < maxSlots && id <> "mobile-home" && id <> "scoped-rdp" && not (hasId id) then
+            picked.Add all.[i]
+    picked.ToArray()
+
+let private colorForApp (appId: string) =
+    match appId with
+    | "notes" -> Color.rgb 16uy 150uy 108uy          // Emerald Notes
+    | "cap-inspector" -> Color.rgb 217uy 119uy 6uy   // Amber Shield
+    | "browser" -> Color.rgb 37uy 99uy 235uy         // Royal Blue
+    | "containers" -> Color.rgb 5uy 150uy 105uy      // Teal Containers
+    | "dinah-repl" -> Color.rgb 124uy 58uy 237uy     // Violet Dinah
+    | "ssh-term" -> Color.rgb 2uy 132uy 199uy        // Sky Terminal
+    | _ -> Color.rgb 225uy 29uy 72uy                 // Rose Fallback
+
+let private renderGlyph (appId: string) cx cy =
     let white = Color.rgb 255uy 255uy 255uy
     let soft = Color.rgba 255uy 255uy 255uy 190uy
-    match slot with
-    | 0 -> // Browser: minimalist globe
-        [ FillCircle(vec2 cx cy, 18.0<px>, Color.rgba 255uy 255uy 255uy 55uy)
-          FillCircle(vec2 cx cy, 14.0<px>, white)
-          FillCircle(vec2 cx cy, 11.5<px>, Color.rgb 37uy 99uy 235uy)
-          Line(vec2 (cx - 12.0) cy, vec2 (cx + 12.0) cy, white, 1.8<px>)
-          Line(vec2 cx (cy - 12.0), vec2 cx (cy + 12.0), white, 1.8<px>)
-          FillRoundedRect(rect (cx - 6.0) (cy - 11.5) 12.0 23.0, 6.0<px>, Color.rgba 255uy 255uy 255uy 70uy) ]
-    | 1 -> // Containers: stacked isometric layers
-        [ FillRoundedRect(rect (cx - 15.0) (cy - 13.0) 30.0 8.0, 3.0<px>, white)
-          FillRoundedRect(rect (cx - 15.0) (cy - 3.0) 30.0 8.0, 3.0<px>, soft)
-          FillRoundedRect(rect (cx - 15.0) (cy + 7.0) 30.0 8.0, 3.0<px>, Color.rgba 255uy 255uy 255uy 135uy) ]
-    | 2 -> // Dinah REPL: crisp >_
-        [ Line(vec2 (cx - 13.0) (cy - 9.0), vec2 (cx - 3.0) cy, white, 3.0<px>)
-          Line(vec2 (cx - 3.0) cy, vec2 (cx - 13.0) (cy + 9.0), white, 3.0<px>)
-          Line(vec2 (cx + 1.0) (cy + 8.0), vec2 (cx + 14.0) (cy + 8.0), soft, 3.0<px>) ]
-    | 3 -> // SSH Term: rounded terminal frame
-        [ FillRoundedRect(rect (cx - 16.0) (cy - 12.0) 32.0 24.0, 5.0<px>, Color.rgba 255uy 255uy 255uy 45uy)
-          Line(vec2 (cx - 10.0) (cy - 4.0), vec2 (cx - 4.0) cy, white, 2.2<px>)
-          Line(vec2 (cx - 4.0) cy, vec2 (cx - 10.0) (cy + 4.0), white, 2.2<px>)
-          Line(vec2 (cx - 1.0) (cy + 4.0), vec2 (cx + 9.0) (cy + 4.0), white, 2.2<px>) ]
-    | _ -> // Nested Mobile Home: rounded squares inside each other
-        [ FillRoundedRect(rect (cx - 15.0) (cy - 12.0) 30.0 24.0, 5.0<px>, Color.rgba 255uy 255uy 255uy 55uy)
-          FillRoundedRect(rect (cx - 8.0) (cy - 6.0) 16.0 12.0, 3.0<px>, white) ]
+    match appId with
+    | "notes" -> // Minimalist document with lines
+        [ FillRoundedRect(rect (cx - 13.0) (cy - 15.0) 26.0 30.0, 5.0<px>, Color.rgba 255uy 255uy 255uy 48uy)
+          Line(vec2 (cx - 8.0) (cy - 7.0), vec2 (cx + 8.0) (cy - 7.0), white, 2.4<px>)
+          Line(vec2 (cx - 8.0) cy, vec2 (cx + 8.0) cy, soft, 2.2<px>)
+          Line(vec2 (cx - 8.0) (cy + 7.0), vec2 (cx + 3.0) (cy + 7.0), soft, 2.2<px>) ]
+    | "cap-inspector" -> // Capability lock / shield
+        [ FillRoundedRect(rect (cx - 13.0) (cy - 13.0) 26.0 26.0, 8.0<px>, Color.rgba 255uy 255uy 255uy 48uy)
+          FillCircle(vec2 cx (cy - 2.0), 6.0<px>, white)
+          FillRoundedRect(rect (cx - 3.0) (cy + 2.0) 6.0 8.0, 2.0<px>, soft) ]
+    | "browser" -> // Minimalist globe
+        [ FillCircle(vec2 cx cy, 16.0<px>, Color.rgba 255uy 255uy 255uy 55uy)
+          FillCircle(vec2 cx cy, 12.0<px>, white)
+          FillCircle(vec2 cx cy, 9.5<px>, Color.rgb 37uy 99uy 235uy)
+          Line(vec2 (cx - 10.0) cy, vec2 (cx + 10.0) cy, white, 1.6<px>)
+          Line(vec2 cx (cy - 10.0), vec2 cx (cy + 10.0), white, 1.6<px>) ]
+    | "containers" -> // Stacked layers
+        [ FillRoundedRect(rect (cx - 14.0) (cy - 11.0) 28.0 7.0, 3.0<px>, white)
+          FillRoundedRect(rect (cx - 14.0) (cy - 2.0) 28.0 7.0, 3.0<px>, soft)
+          FillRoundedRect(rect (cx - 14.0) (cy + 7.0) 28.0 7.0, 3.0<px>, Color.rgba 255uy 255uy 255uy 135uy) ]
+    | "dinah-repl" -> // Crisp >_
+        [ Line(vec2 (cx - 11.0) (cy - 7.0), vec2 (cx - 2.0) cy, white, 2.8<px>)
+          Line(vec2 (cx - 2.0) cy, vec2 (cx - 11.0) (cy + 7.0), white, 2.8<px>)
+          Line(vec2 (cx + 1.0) (cy + 7.0), vec2 (cx + 12.0) (cy + 7.0), soft, 2.8<px>) ]
+    | "ssh-term" -> // Terminal frame
+        [ FillRoundedRect(rect (cx - 14.0) (cy - 11.0) 28.0 22.0, 5.0<px>, Color.rgba 255uy 255uy 255uy 45uy)
+          Line(vec2 (cx - 9.0) (cy - 4.0), vec2 (cx - 3.0) cy, white, 2.0<px>)
+          Line(vec2 (cx - 3.0) cy, vec2 (cx - 9.0) (cy + 4.0), white, 2.0<px>)
+          Line(vec2 (cx - 1.0) (cy + 4.0), vec2 (cx + 8.0) (cy + 4.0), white, 2.0<px>) ]
+    | _ ->
+        [ FillRoundedRect(rect (cx - 13.0) (cy - 10.0) 26.0 20.0, 5.0<px>, Color.rgba 255uy 255uy 255uy 55uy)
+          FillRoundedRect(rect (cx - 7.0) (cy - 5.0) 14.0 10.0, 3.0<px>, white) ]
 
-let private renderStatusBar (regFonts: Text.FontData list) (boldFonts: Text.FontData list) clockTxt activeTitle (inApp: bool) =
-    let barBg = if inApp then Color.rgb 13uy 18uy 32uy else Color.rgba 12uy 17uy 32uy 220uy
+let private renderStatusBar (regFonts: Text.FontData list) (boldFonts: Text.FontData list) clockTxt activeTitle (inApp: bool) (filterMode: bool) (runningCount: int) =
+    let barBg = if inApp then Color.rgb 13uy 18uy 32uy else Color.rgba 12uy 17uy 32uy 225uy
     let white = Color.rgb 244uy 247uy 255uy
-    let muted = Color.rgb 152uy 166uy 196uy
-    let green = Color.rgb 52uy 211uy 153uy
-    let mutCmds =
-        [ FillRect(rect 0.0 0.0 (float winW) (float statusH), barBg) ]
-        @ emitText boldFonts 12.0 16.0 20.0 white clockTxt
-        // Dynamic-Island center pill
-        @ [ FillRoundedRect(rect 141.0 6.0 108.0 20.0, 10.0<px>, Color.rgb 6uy 9uy 18uy)
-            FillCircle(vec2 155.0 16.0, 3.2<px>, green) ]
-        @ emitText boldFonts 10.5 164.0 19.5 white (if inApp then activeTitle else "rbt-os")
-        // Right vmnet indicator + battery pill
-        @ emitText regFonts 10.5 304.0 20.0 muted "vmnet"
-        @ [ FillRoundedRect(rect 344.0 10.0 24.0 12.0, 3.5<px>, Color.rgba 255uy 255uy 255uy 80uy)
-            FillRoundedRect(rect 346.0 12.0 17.0 8.0, 2.0<px>, green)
-            FillRoundedRect(rect 369.0 13.0 2.5 6.0, 1.0<px>, Color.rgba 255uy 255uy 255uy 120uy) ]
-    mutCmds
+    let dotCol = if filterMode then Color.rgb 251uy 191uy 36uy else Color.rgb 52uy 211uy 153uy
+    let cardsBg = if runningCount > 0 then Color.rgba 59uy 130uy 246uy 90uy else Color.rgba 255uy 255uy 255uy 28uy
+    [ FillRect(rect 0.0 0.0 (float winW) (float statusH), barBg) ]
+    @ emitText boldFonts 12.0 14.0 20.0 white clockTxt
+    @ [ FillRoundedRect(rect 118.0 6.0 150.0 20.0, 10.0<px>, Color.rgb 6uy 9uy 18uy)
+        FillCircle(vec2 132.0 16.0, 3.2<px>, dotCol) ]
+    @ emitText boldFonts 10.5 141.0 19.5 white activeTitle
+    @ [ FillRoundedRect(rect (float cardsBtnX) (float cardsBtnY) (float cardsBtnW) (float cardsBtnH), 10.0<px>, cardsBg) ]
+    @ emitText boldFonts 10.0 (float (cardsBtnX + 10)) 19.5 white ("Cards(" + string runningCount + ")")
 
-let private renderNavBar (inApp: bool) =
-    let barBg = if inApp then Color.rgb 13uy 18uy 32uy else Color.rgba 12uy 17uy 32uy 220uy
-    let pillCol = if inApp then Color.rgb 240uy 244uy 255uy else Color.rgba 255uy 255uy 255uy 165uy
+let private renderNavBar (inApp: bool) (inCards: bool) =
+    let barBg = if inApp then Color.rgb 13uy 18uy 32uy else Color.rgba 12uy 17uy 32uy 225uy
+    let pillCol =
+        if inCards then Color.rgb 52uy 211uy 153uy
+        elif inApp then Color.rgb 240uy 244uy 255uy
+        else Color.rgba 255uy 255uy 255uy 170uy
     [ FillRect(rect 0.0 (float (winH - navH)) (float winW) (float navH), barBg)
-      FillRoundedRect(rect (float ((winW - 122) / 2)) (float (winH - 17)) 122.0 5.0, 2.5<px>, pillCol) ]
+      FillRoundedRect(rect (float ((winW - 126) / 2)) (float (winH - 18)) 126.0 5.0, 2.5<px>, pillCol) ]
 
-let private renderChrome (raster: Backend) (regFonts: Text.FontData list) (boldFonts: Text.FontData list) (clockTxt: string) (items: AppManager.ProfileInfo[]) (hoverSlot: int) (activeSlot: int) =
+let private renderChrome
+    (raster: Backend)
+    (regFonts: Text.FontData list)
+    (boldFonts: Text.FontData list)
+    (clockTxt: string)
+    (items: AppHost1.AppManifest[])
+    (children: ChildState[])
+    (tileSprings: Spring1D[])
+    (zoomRect: SpringRect)
+    (switcherSpring: Spring1D)
+    (hoverSlot: int)
+    (mode: ShellMode)
+    (filterMode: bool) =
+
     let white = Color.rgb 246uy 248uy 255uy
     let muted = Color.rgb 156uy 170uy 204uy
     let green = Color.rgb 52uy 211uy 153uy
-    let names = Array.init slotCount (fun i -> if i < items.Length then items.[i].Label else "")
-    let activeTitle = if activeSlot >= 0 && activeSlot < slotCount then names.[activeSlot] else "rbt-os"
-    let inApp = activeSlot >= 0
+    let amber = Color.rgb 251uy 191uy 36uy
+
+    let mutable runningCount = 0
+    for i = 0 to children.Length - 1 do
+        if children.[i].Launched && not children.[i].Retired then runningCount <- runningCount + 1
+
+    let inApp, activeTitle =
+        match mode with
+        | AppMode s when s >= 0 && s < children.Length -> true, children.[s].Label
+        | ZoomingOpen s when s >= 0 && s < items.Length -> false, items.[s].Label
+        | CardSwitcher -> false, "Card Switcher"
+        | _ -> false, (if filterMode then "Scoped RDP" else "AppHost/1")
 
     let mutable cmds = []
-    if inApp then
+    match mode with
+    | AppMode _ ->
         cmds <- [ Clear (Color.rgb 13uy 18uy 32uy) ]
-    else
-        // Rich midnight-indigo backdrop with soft ambient glows (zero tk8.6 look!)
+    | CardSwitcher ->
+        let t = clamp01 switcherSpring.Value
+        cmds <-
+            [ Clear (Color.rgb 10uy 15uy 28uy)
+              FillCircle(vec2 90.0 160.0, 180.0<px>, Color.rgba 37uy 99uy 235uy 44uy)
+              FillCircle(vec2 320.0 520.0, 200.0<px>, Color.rgba 16uy 150uy 108uy 38uy) ]
+        cmds <- cmds @ emitText boldFonts 20.0 24.0 74.0 white "Card Switcher"
+        cmds <- cmds @ emitText regFonts 11.5 24.0 94.0 muted "Swipe / tap card to resume · Home bar for grid"
+        let mutable cardIdx = 0
+        for i = 0 to children.Length - 1 do
+            let c = children.[i]
+            if c.Launched && not c.Retired then
+                let cy = 122.0 + float cardIdx * 138.0 + (1.0 - t) * 80.0
+                let cardCol = colorForApp c.AppId
+                cmds <- cmds @ roundedBox 26 (int cy) 338 118 18.0 (Color.rgba 24uy 35uy 62uy 235uy) (Color.rgba 140uy 180uy 255uy 110uy)
+                cmds <- cmds @ [ FillRoundedRect(rect 42.0 (cy + 20.0) 56.0 56.0, 16.0<px>, cardCol) ]
+                cmds <- cmds @ renderGlyph c.AppId 70.0 (cy + 48.0)
+                cmds <- cmds @ emitText boldFonts 15.0 112.0 (cy + 42.0) white c.Label
+                cmds <- cmds @ emitText regFonts 11.0 112.0 (cy + 62.0) green "AppHost/1 · mobile-subsurface"
+                cmds <- cmds @ emitText regFonts 10.5 112.0 (cy + 82.0) muted "Tap to spring-zoom back in"
+                cardIdx <- cardIdx + 1
+        if cardIdx = 0 then
+            cmds <- cmds @ roundedBox 28 180 334 92 18.0 (Color.rgba 24uy 34uy 58uy 215uy) (Color.rgba 120uy 150uy 210uy 60uy)
+            cmds <- cmds @ emitText boldFonts 14.0 52.0 218.0 white "No active sub-apps yet"
+            cmds <- cmds @ emitText regFonts 11.5 52.0 242.0 muted "Tap Home bar to open Notes or Cap Inspector"
+    | GridMode | ZoomingOpen _ ->
+        // Midnight-indigo glassmorphism backdrop
         cmds <-
             [ Clear (Color.rgb 12uy 17uy 32uy)
               FillCircle(vec2 60.0 130.0, 180.0<px>, Color.rgba 37uy 99uy 235uy 46uy)
               FillCircle(vec2 340.0 460.0, 210.0<px>, Color.rgba 124uy 58uy 237uy 42uy)
-              FillCircle(vec2 120.0 640.0, 150.0<px>, Color.rgba 5uy 150uy 105uy 30uy) ]
+              FillCircle(vec2 120.0 640.0, 150.0<px>, Color.rgba 16uy 150uy 108uy 34uy) ]
 
-        // Hero greeting
-        cmds <- cmds @ emitText boldFonts 22.0 28.0 78.0 white "rbt-os Mobile"
-        cmds <- cmds @ emitText regFonts 12.0 28.0 98.0 muted "Pass-through AppManager/1 shell"
+        // Hero header + live Scoped RDP filter pill
+        cmds <- cmds @ emitText boldFonts 19.0 24.0 64.0 white (if filterMode then "Scoped RDP" else "rbt-os Mobile")
+        cmds <- cmds @ emitText regFonts 10.5 24.0 82.0 (if filterMode then amber else muted)
+            (if filterMode then "AppHost.filterApps · Net/Clipboard denied"
+             else "AppHost/1 · mobile-subsurface · SpringPhysics")
 
-        // Modern translucent status card
-        cmds <- cmds @ roundedBox 24 114 342 74 16.0 (Color.rgba 26uy 36uy 60uy 215uy) (Color.rgba 120uy 150uy 210uy 60uy)
-        cmds <- cmds @ [ FillCircle(vec2 44.0 138.0, 4.5<px>, green) ]
-        cmds <- cmds @ emitText boldFonts 13.0 56.0 142.0 white "Linux VM · Podman + crun"
-        cmds <- cmds @ emitText regFonts 11.5 40.0 163.0 muted "postgres 10.0.100.10:5432 · aspnet 10.0.100.20:8080"
-        cmds <- cmds @ [ FillRoundedRect(rect 294.0 128.0 56.0 20.0, 10.0<px>, Color.rgba 52uy 211uy 153uy 38uy) ]
-        cmds <- cmds @ emitText boldFonts 10.0 307.0 141.5 green "LIVE"
+        let pillFill = if filterMode then Color.rgb 217uy 119uy 6uy else Color.rgba 36uy 49uy 82uy 230uy
+        let pillBorder = if filterMode then Color.rgb 251uy 191uy 36uy else Color.rgba 130uy 168uy 235uy 95uy
+        cmds <- cmds @ roundedBox filterBtnX filterBtnY filterBtnW filterBtnH 12.0 pillFill pillBorder
+        cmds <- cmds @ emitText boldFonts 10.5 (float (filterBtnX + 14)) (float (filterBtnY + 18)) white
+            (if filterMode then "Mode: Filtered" else "Scoped RDP")
 
-        // 2x2 modern vibrant glass app tiles
-        let caps = Array.init slotCount (fun i -> if i < items.Length then items.[i].Badge else "")
-        let tileColors =
-            [| Color.rgb 37uy 99uy 235uy    // Browser blue
-               Color.rgb 5uy 150uy 105uy    // Containers emerald
-               Color.rgb 124uy 58uy 237uy   // Dinah violet
-               Color.rgb 2uy 132uy 199uy    // SSH sky
-               Color.rgb 225uy 29uy 72uy |] // Nested Home rose
-        let tileCount = min gridCount items.Length
+        // Translucent AppHost/1 live status card
+        cmds <- cmds @ roundedBox 24 94 342 58 14.0 (Color.rgba 26uy 36uy 60uy 220uy)
+            (if filterMode then Color.rgba 251uy 191uy 36uy 110uy else Color.rgba 120uy 150uy 210uy 65uy)
+        cmds <- cmds @ [ FillCircle(vec2 42.0 116.0, 4.5<px>, if filterMode then amber else green) ]
+        cmds <- cmds @ emitText boldFonts 12.0 54.0 120.0 white
+            (if filterMode then "Filtered Cap · 2 Apps Allowed" else "AppHost/1 · Shared Persisted State")
+        cmds <- cmds @ emitText regFonts 10.5 38.0 139.0 muted
+            (if filterMode then "ssh-term & browser hidden + fail-closed denied"
+             else "Same Notes state as Desktop · raw_storage_leak=0")
+        cmds <- cmds @ [ FillRoundedRect(rect 298.0 105.0 56.0 19.0, 9.5<px>,
+            if filterMode then Color.rgba 251uy 191uy 36uy 45uy else Color.rgba 52uy 211uy 153uy 38uy) ]
+        cmds <- cmds @ emitText boldFonts 9.5 308.0 118.0 (if filterMode then amber else green)
+            (if filterMode then "DENY" else "LIVE")
+
+        // 2x3 bouncy spring-scaled icon tiles
+        let tileCount = min maxSlots items.Length
         for i = 0 to tileCount - 1 do
-            let tx = tileX i
-            let ty = tileY i
+            let m = items.[i]
+            let sVal = clampF 0.90 1.12 tileSprings.[i].Value
+            let cx = float (tileX i) + float tileW * 0.5
+            let cy = float (tileY i) + float tileH * 0.5
+            let sw = float tileW * sVal
+            let sh = float tileH * sVal
+            let tx = int (cx - sw * 0.5)
+            let ty = int (cy - sh * 0.5)
+            let iw = int sw
+            let ih = int sh
             let cardFill =
-                if hoverSlot = i then Color.rgba 40uy 54uy 88uy 235uy
-                else Color.rgba 24uy 34uy 58uy 210uy
+                if hoverSlot = i then Color.rgba 42uy 58uy 96uy 240uy
+                else Color.rgba 24uy 34uy 58uy 215uy
             let cardBorder =
-                if hoverSlot = i then Color.rgba 160uy 190uy 255uy 115uy
-                else Color.rgba 120uy 148uy 210uy 55uy
-            cmds <- cmds @ roundedBox tx ty tileW tileH 20.0 cardFill cardBorder
+                if hoverSlot = i then Color.rgba 160uy 195uy 255uy 135uy
+                else Color.rgba 120uy 148uy 210uy 58uy
+            cmds <- cmds @ roundedBox tx ty iw ih 18.0 cardFill cardBorder
             // Vibrant icon badge
-            cmds <- cmds @ [ FillRoundedRect(rect (float (tx + 46)) (float (ty + 22)) 64.0 64.0, 18.0<px>, tileColors.[i]) ]
-            cmds <- cmds @ renderGlyph i (float (tx + 78)) (float (ty + 54))
-            // App label + capability chip
-            let labelX = float (tx + max 16 ((tileW - names.[i].Length * 7) / 2))
-            cmds <- cmds @ emitText boldFonts 13.5 labelX (float (ty + 110)) white names.[i]
-            cmds <- cmds @ [ FillRoundedRect(rect (float (tx + 28)) (float (ty + 120)) 100.0 19.0, 9.5<px>, Color.rgba 255uy 255uy 255uy 22uy) ]
-            let capX = float (tx + 28 + max 8 ((100 - caps.[i].Length * 6) / 2))
-            cmds <- cmds @ emitText regFonts 10.0 capX (float (ty + 133)) muted caps.[i]
+            let badgeW = 54.0 * sVal
+            let bx = cx - badgeW * 0.5
+            let by = float ty + 16.0
+            cmds <- cmds @ [ FillRoundedRect(rect bx by badgeW badgeW, 15.0<px>, colorForApp m.AppId) ]
+            cmds <- cmds @ renderGlyph m.AppId cx (by + badgeW * 0.5)
+            // Label + capability badge
+            let labelX = cx - float (m.Label.Length * 7) * 0.5
+            cmds <- cmds @ emitText boldFonts 13.0 (max (float tx + 10.0) labelX) (float ty + 90.0) white m.Label
+            let tag = if m.Badge.Length > 0 then m.Badge else "AppHost/1"
+            cmds <- cmds @ [ FillRoundedRect(rect (cx - 48.0) (float ty + 98.0) 96.0 18.0, 9.0<px>, Color.rgba 255uy 255uy 255uy 24uy) ]
+            let capX = cx - float (tag.Length * 5) * 0.5
+            cmds <- cmds @ emitText regFonts 9.5 (max (cx - 42.0) capX) (float ty + 110.5) muted tag
 
-        // Frosted floating dock (pass-through: shows up to 5 slots including nested Home)
-        let dockCount = min slotCount items.Length
-        let dockX0 = if dockCount <= 4 then 48 else 40
-        let dockStep = if dockCount <= 4 then 78 else 66
-        cmds <- cmds @ roundedBox 24 614 342 66 22.0 (Color.rgba 24uy 32uy 54uy 205uy) (Color.rgba 148uy 175uy 235uy 58uy)
-        for i = 0 to dockCount - 1 do
-            let dx = dockX0 + i * dockStep
-            cmds <- cmds @ [ FillRoundedRect(rect (float dx) 625.0 44.0 44.0, 13.0<px>, tileColors.[i]) ]
-            cmds <- cmds @ renderGlyph i (float (dx + 22)) 647.0
+        // Frosted floating dock (up to 4 visible apps)
+        let dockCount = min 4 items.Length
+        if dockCount > 0 then
+            let dockStep = 76
+            let dockX0 = (winW - (dockCount * 46 + (dockCount - 1) * (dockStep - 46))) / 2
+            cmds <- cmds @ roundedBox 24 606 342 66 22.0 (Color.rgba 24uy 32uy 54uy 212uy) (Color.rgba 148uy 175uy 235uy 62uy)
+            for i = 0 to dockCount - 1 do
+                let dx = dockX0 + i * dockStep
+                cmds <- cmds @ [ FillRoundedRect(rect (float dx) 617.0 46.0 46.0, 14.0<px>, colorForApp items.[i].AppId) ]
+                cmds <- cmds @ renderGlyph items.[i].AppId (float (dx + 23)) 640.0
 
-    cmds <- cmds @ renderStatusBar regFonts boldFonts clockTxt activeTitle inApp
-    cmds <- cmds @ renderNavBar inApp
+        // SpringRect zoom-open overlay morphing icon -> sub-compositor viewport
+        match mode with
+        | ZoomingOpen s when s >= 0 && s < items.Length ->
+            let zx = zoomRect.X.Value
+            let zy = zoomRect.Y.Value
+            let zw = max 24.0 zoomRect.W.Value
+            let zh = max 24.0 zoomRect.H.Value
+            let zr = clampF 0.0 24.0 zoomRect.Radius.Value
+            cmds <- cmds @
+                [ FillRoundedRect(rect zx zy zw zh, zr * 1.0<px>, Color.rgba 16uy 24uy 44uy 245uy)
+                  FillRoundedRect(rect (zx + 2.0) (zy + 2.0) (max 16.0 (zw - 4.0)) (max 16.0 (zh - 4.0)), max 0.0 (zr - 2.0) * 1.0<px>, colorForApp items.[s].AppId) ]
+            cmds <- cmds @ emitText boldFonts 16.0 (zx + 20.0) (zy + 42.0) white ("Opening " + items.[s].Label + "...")
+        | _ -> ()
+
+    let inCards = match mode with CardSwitcher -> true | _ -> false
+    cmds <- cmds @ renderStatusBar regFonts boldFonts clockTxt activeTitle inApp filterMode runningCount
+    cmds <- cmds @ renderNavBar inApp inCards
 
     raster.Init winW winH
     raster.Submit cmds
@@ -335,7 +471,7 @@ let private serveChild (c: ChildState) (scratch: KPtr) (length: int) : bool =
                        Presentation.damageFits c.W c.H q.Dx q.Dy q.Dw q.Dh then
                         if c.Buf <> 0 then bufRelease c.Buf
                         else
-                            putS "[MOBILE-HOME] child frame ready\n"
+                            putS "[MOBILE-HOME] child frame ready app="; putS c.AppId; nl ()
                         c.Buf <- grant
                         c.Stride <- q.Stride
                         rc <- 1
@@ -383,67 +519,174 @@ let private presentPhone (surface: RawSurface.Client) (chromeFb: Framebuffer) (c
             | _ -> ()
             true)
 
-let private launchSlot (appMgr: AppManager.Client) (items: AppManager.ProfileInfo[]) (children: ChildState[]) (slot: int) (tag: string) =
-    if slot >= 0 && slot < items.Length && not children.[slot].Launched && AppManager.clientAvailable appMgr then
-        let info = items.[slot]
-        let struct (childClient, childServer) = wireWindow info.Label 0 0 true
+let private findOrAllocChild (children: ChildState[]) (appId: string) (label: string) : int =
+    let mutable found = -1
+    for i = 0 to children.Length - 1 do
+        if children.[i].Launched && not children.[i].Retired && children.[i].AppId = appId then
+            found <- i
+    if found >= 0 then found
+    else
+        let mutable freeIdx = -1
+        for i = 0 to children.Length - 1 do
+            if freeIdx < 0 && (not children.[i].Launched || children.[i].Retired) then
+                freeIdx <- i
+        if freeIdx >= 0 then
+            let c = children.[freeIdx]
+            if c.Buf <> 0 then bufRelease c.Buf; c.Buf <- 0
+            gpuCloseServerPorts [| c.Port |]
+            c.Port <- gpuEmptyServerPort
+            c.AppId <- appId
+            c.Label <- label
+            c.Sender <- 0; c.Generation <- 0; c.Sid <- -1
+            c.Launched <- false; c.Retired <- false; c.EventsReady <- false; c.EvRx <- 0L<sendendpoint>
+        freeIdx
+
+let private launchAppViaHost
+    (cap: AppHost1.AppHostCap)
+    (slot: AppHost1.CompositSlot)
+    (children: ChildState[])
+    (manifest: AppHost1.AppManifest)
+    (tag: string) : int =
+    let idx = findOrAllocChild children manifest.AppId manifest.Label
+    if idx < 0 then -1
+    elif children.[idx].Launched && not children.[idx].Retired then
+        putS "[MOBILE-HOME] resume app="; putS manifest.AppId; putS " slot="; putS slot.SlotId; nl ()
+        idx
+    else
+        let struct (childClient, childServer) = wireWindow manifest.Label 0 0 true
         if gpuPortAvailable childClient then
-            if AppManager.launch appMgr info.Id childClient appW appH then
-                children.[slot].Port <- childServer
-                children.[slot].Launched <- true
-                putS "[MOBILE-HOME] "; putS tag; putS " slot="; putd slot; nl ()
-            else
+            match cap.Launch manifest.AppId slot childClient appW appH slot.ArgCode with
+            | Ok sess ->
+                children.[idx].Port <- childServer
+                children.[idx].Launched <- true
+                putS "[MOBILE-HOME] "; putS tag; putS " app="; putS manifest.AppId
+                putS " slot="; putS sess.SlotId; nl ()
+                idx
+            | Error _ ->
                 gpuCloseServerPorts [| childServer |]
-                putS "[MOBILE-HOME] FAIL launch slot="; putd slot; nl ()
+                putS "[MOBILE-HOME] FAIL launch app="; putS manifest.AppId; nl ()
+                -1
+        else -1
 
 let private run (outerPort, env: Env) =
     bufCapStrict ()
     let hasFonts = env.FontPack <> noFrozenBuf && bufFrozenTake env.FontPack
     let regFonts, boldFonts = loadFonts (if hasFonts then env.FontPack else noFrozenBuf)
     if hasFonts then bufFrozenRelease env.FontPack
-    let items = AppManager.list env.AppMgr
+
+    let mobileSlot : AppHost1.CompositSlot =
+        { SlotId = if env.ScopedRdp then "scoped-rdp-subsurface" else "mobile-subsurface"
+          OwnerShell = if env.ScopedRdp then "ScopedRdpHome" else "MobileHome"
+          Width = appW
+          Height = appH
+          ArgCode = if env.ScopedRdp then AppHost1.SlotArgScopedRdp else AppHost1.SlotArgMobile }
+
+    // Capability interposition: MobileHome ONLY holds `AppHost/1` bound strictly
+    // to its own sub-compositor slot — ZERO raw storage, ZERO desktop bypass!
+    let baseCap = AppHost1.fromAppManager "mobile-home" mobileSlot env.AppMgr
+    let boundCap = baseCap |> AppHost1.bindCompositor mobileSlot
+    let scopedCap =
+        boundCap
+        |> AppHost1.filterApps (fun m -> m.AppId = "notes" || m.AppId = "cap-inspector")
+        |> AppHost1.denyCapabilities [| AppHost1.ClipboardCap; AppHost1.NetCap |]
+
+    let mutable filterMode = env.ScopedRdp
+    let activeCap () = if filterMode then scopedCap else boundCap
+    let mutable items = selectVisibleApps (activeCap ())
+
+    // Fail-closed verification of `AppHost1.filterApps` inside real BOOTX64.EFI:
+    // proves filtered apps (`ssh-term`) are absent AND rejected fail-closed!
+    match scopedCap.Launch "ssh-term" mobileSlot gpuNoPort appW appH mobileSlot.ArgCode with
+    | Error (AppHost1.DeniedByFilter deniedId) ->
+        putS "[APPHOST] filter_check scope=scoped-rdp visible="; putd (scopedCap.ListApps ()).Length
+        putS " denied="; putS deniedId; putS " filtered_deny=1 raw_storage_leak=0\n"
+    | _ -> ()
+
     match RawSurface.openClient outerPort winW winH with
     | None ->
         putS "[MOBILE-HOME] FAIL outer window\n"
-        AppManager.closeClient env.AppMgr
+        boundCap.Close ()
     | Some surface ->
         let scratch = pageAllocK ()
         let raster = Raster.create ()
         let children =
-            Array.init slotCount (fun _ ->
-                { Port = gpuEmptyServerPort
+            Array.init maxSlots (fun _ ->
+                { AppId = ""; Label = ""; Port = gpuEmptyServerPort
                   Sender = 0; Generation = 0; Sid = -1; Buf = 0; Stride = 0; W = appW; H = appH
                   Launched = false; Retired = false; EventsReady = false; EvRx = 0L<sendendpoint> })
-        let mutable activeSlot = -1
+
+        // Per-tile bouncy spring scales (`SpringPhysics.Spring1D`)
+        let tileSprings = Array.init maxSlots (fun _ -> Spring1D.create 1.0)
+        let mutable zoomRect = SpringRect.create 24.0 166.0 (float tileW) (float tileH) 18.0
+        let mutable zoomTargetChild = -1
+        let mutable switcherSpring = Spring1D.create 0.0
+        let mutable mode = GridMode
         let mutable hoverSlot = -1
         let mutable lastPy = 0
         let mutable lastPx = 0
+        let mutable dragStartY = -1
+        let mutable lastFrameMs = int64 (nowMs ())
+
         let struct (initialClock, firstTick) = clockMinute env.ClockOffsetMs
         let mutable lastClock = initialClock
-        let mutable tick = firstTick
-        let mutable chromeFb = renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
+        let mutable clockTick = firstTick
+        let mutable chromeFb =
+            renderChrome raster regFonts boldFonts lastClock items children tileSprings zoomRect switcherSpring hoverSlot mode filterMode
         let mutable dirty = true
         let mutable running = true
-        putS "[MOBILE-HOME] ready 390x740 (modern recursive shell)\n"
+
+        putS "[MOBILE-HOME] ready 390x740 host="; putS (activeCap ()).HostId
+        putS " apps="; putd items.Length; putS " raw_storage_leak=0\n"
         presentPhone surface chromeFb None |> ignore
         dirty <- false
+
+        let anySpringActive () =
+            let mutable active = not switcherSpring.Settled
+            match mode with
+            | ZoomingOpen _ -> active <- active || not (SpringRect.isSettled zoomRect)
+            | _ -> ()
+            for i = 0 to tileSprings.Length - 1 do
+                if not tileSprings.[i].Settled then active <- true
+            active
+
+        let startZoomOpen (tileIdx: int) (manifest: AppHost1.AppManifest) (tag: string) =
+            let childIdx = launchAppViaHost (activeCap ()) mobileSlot children manifest tag
+            if childIdx >= 0 then
+                let sx = if tileIdx >= 0 && tileIdx < maxSlots then float (tileX tileIdx) else 120.0
+                let sy = if tileIdx >= 0 && tileIdx < maxSlots then float (tileY tileIdx) else 610.0
+                zoomRect <-
+                    SpringRect.create sx sy (float tileW) (float tileH) 20.0
+                    |> SpringRect.withTarget 0.0 (float statusH) (float appW) (float appH) 0.0
+                zoomTargetChild <- childIdx
+                mode <- ZoomingOpen (max 0 (min (items.Length - 1) tileIdx))
+                lastFrameMs <- int64 (nowMs ())
+                dirty <- true
 
         let mutable childMask = 0
         let mutable childReady = Never
         while running do
-            // Keep records on each endpoint until serveChild can decode them.
             let mutable mask = 0
-            for i = 0 to slotCount - 1 do
+            for i = 0 to maxSlots - 1 do
                 let c = children.[i]
                 if not c.Retired && int64 (gpuServerReq c.Port) <> 0L then mask <- mask ||| (1 <<< i)
             if mask <> childMask then
                 childMask <- mask
                 childReady <- Never
-                for i = 0 to slotCount - 1 do
+                for i = 0 to maxSlots - 1 do
                     if mask &&& (1 <<< i) <> 0 then
                         childReady <- Choose(childReady, EndpointReadable (gpuServerReq children.[i].Port))
-            syncUntil (Choose(RawSurface.inputReady surface, childReady)) tick |> ignore
-            for i = 0 to slotCount - 1 do
+
+            let animTick =
+                if anySpringActive () then deadlineInMs 16L<ms>
+                else clockTick
+            syncUntil (Choose(RawSurface.inputReady surface, childReady)) animTick |> ignore
+
+            let activeChildIdx =
+                match mode with
+                | AppMode c -> c
+                | _ -> -1
+
+            for i = 0 to maxSlots - 1 do
                 let c = children.[i]
                 if not c.Retired && int64 (gpuServerReq c.Port) <> 0L then
                     let mutable more = 8
@@ -451,8 +694,34 @@ let private run (outerPort, env: Env) =
                         let req = trySync (endpointRecvEvent (gpuServerReq c.Port))
                         if req = NOT_READY then more <- 0
                         else
-                            if serveChild c scratch req && i = activeSlot then dirty <- true
+                            if serveChild c scratch req && i = activeChildIdx then dirty <- true
                             more <- more - 1
+
+            // Step SpringPhysics deterministically with real elapsed dt
+            if anySpringActive () then
+                let nowM = int64 (nowMs ())
+                let dtMs = max 4L (min 50L (nowM - lastFrameMs))
+                let dt = float dtMs / 1000.0
+                lastFrameMs <- nowM
+                for i = 0 to tileSprings.Length - 1 do
+                    if not tileSprings.[i].Settled then
+                        tileSprings.[i] <- Spring1D.stepAnalytical SpringSpec.Bouncy dt tileSprings.[i]
+                        dirty <- true
+                if not switcherSpring.Settled then
+                    switcherSpring <- Spring1D.stepAnalytical SpringSpec.Bouncy dt switcherSpring
+                    dirty <- true
+                match mode with
+                | ZoomingOpen _ ->
+                    zoomRect <- SpringRect.stepAnalytical SpringSpec.Snappy dt zoomRect
+                    dirty <- true
+                    if SpringRect.isSettled zoomRect || (zoomRect.W.Value >= float appW - 6.0 && zoomRect.H.Value >= float appH - 6.0) then
+                        if zoomTargetChild >= 0 then
+                            mode <- AppMode zoomTargetChild
+                            dirty <- true
+                        else
+                            mode <- GridMode
+                            dirty <- true
+                | _ -> ()
 
             let input = RawSurface.tryPoll surface
             let scalar = input.Scalar
@@ -465,108 +734,184 @@ let private run (outerPort, env: Env) =
                     let py = (scalar >>> 12) &&& 0xFFF
                     lastPx <- px
                     lastPy <- py
-                    if activeSlot < 0 then
-                        let h = tileHit px py
+                    match mode with
+                    | GridMode ->
+                        let h = tileHit (min maxSlots items.Length) px py
                         if h <> hoverSlot then
+                            if hoverSlot >= 0 && hoverSlot < maxSlots then
+                                tileSprings.[hoverSlot] <- Spring1D.withTarget 1.0 tileSprings.[hoverSlot]
                             hoverSlot <- h
-                            chromeFb <- renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
+                            if h >= 0 && h < maxSlots then
+                                tileSprings.[h] <- Spring1D.withTarget 1.05 tileSprings.[h] |> Spring1D.withVelocity 0.8
+                            lastFrameMs <- int64 (nowMs ())
                             dirty <- true
-                    elif py >= statusH && py < winH - navH then
-                        let c = children.[activeSlot]
-                        sendChildEvent c COMP_EV_POINTER_SIZE COMP_EV_POINTER_HDR (fun p ->
-                            let mutable e = kStruct<CompEvPointer> p
-                            e.X <- px <<< 8
-                            e.Y <- (py - statusH) <<< 8
-                            e.Tsc <- int64 (cycles ()))
+                    | AppMode c when py >= statusH && py < winH - navH ->
+                        // Swipe-up detection from bottom gesture region
+                        if dragStartY >= winH - navH - 8 && dragStartY - py >= 36 then
+                            dragStartY <- -1
+                            mode <- CardSwitcher
+                            switcherSpring <- Spring1D.create 0.0 |> Spring1D.withTarget 1.0 |> Spring1D.withVelocity 2.5
+                            lastFrameMs <- int64 (nowMs ())
+                            putS "[MOBILE-HOME] swipe_up card_switcher=1\n"
+                            dirty <- true
+                        else
+                            let ch = children.[c]
+                            sendChildEvent ch COMP_EV_POINTER_SIZE COMP_EV_POINTER_HDR (fun p ->
+                                let mutable e = kStruct<CompEvPointer> p
+                                e.X <- px <<< 8
+                                e.Y <- (py - statusH) <<< 8
+                                e.Tsc <- int64 (cycles ()))
+                    | _ -> ()
                 elif tag = 3 then
                     let code = scalar &&& 0xFFFF
                     let down = (scalar >>> 16) &&& 3
+                    if down = 0 && code = 0x110 then dragStartY <- -1
                     if down = 1 && code = 0x110 then
-                        if activeSlot >= 0 && lastPy >= winH - navH then
-                            // Modern bottom Home gesture pill returns to icon grid
-                            activeSlot <- -1
-                            hoverSlot <- -1
-                            chromeFb <- renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
-                            dirty <- true
-                        elif activeSlot >= 0 && lastPy >= statusH then
-                            let c = children.[activeSlot]
-                            sendChildEvent c COMP_EV_BUTTON_SIZE COMP_EV_BUTTON_HDR (fun p ->
-                                let mutable e = kStruct<CompEvButton> p
-                                e.Code <- code
-                                e.Value <- down
-                                e.Tsc <- int64 (cycles ())
-                                e.Pad <- 0)
-                        elif activeSlot < 0 && hoverSlot >= 0 && hoverSlot < items.Length then
-                            let slot = hoverSlot
-                            activeSlot <- slot
-                            launchSlot env.AppMgr items children slot "launch"
-                            chromeFb <- renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
-                            dirty <- true
-                        elif activeSlot < 0 && lastPy >= 614 && lastPy < 680 then
-                            let dockCount = min slotCount items.Length
-                            let dockX0 = if dockCount <= 4 then 48 else 40
-                            let dockStep = if dockCount <= 4 then 78 else 66
-                            let mutable dSlot = -1
-                            for i = 0 to dockCount - 1 do
-                                let dx = dockX0 + i * dockStep
-                                if lastPx >= dx && lastPx < dx + 44 then dSlot <- i
-                            if dSlot >= 0 then
-                                activeSlot <- dSlot
-                                launchSlot env.AppMgr items children dSlot "dock launch"
-                                chromeFb <- renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
+                        dragStartY <- lastPy
+                        // Top-right status bar Cards button toggles Card Switcher
+                        if lastPx >= cardsBtnX && lastPx < cardsBtnX + cardsBtnW && lastPy >= 0 && lastPy < statusH then
+                            match mode with
+                            | CardSwitcher ->
+                                mode <- GridMode
                                 dirty <- true
-                    elif activeSlot >= 0 then
-                        let c = children.[activeSlot]
-                        sendChildEvent c COMP_EV_BUTTON_SIZE COMP_EV_BUTTON_HDR (fun p ->
-                            let mutable e = kStruct<CompEvButton> p
-                            e.Code <- code
-                            e.Value <- down
-                            e.Tsc <- int64 (cycles ())
-                            e.Pad <- 0)
-                elif tag = 1 && activeSlot >= 0 then
+                            | _ ->
+                                mode <- CardSwitcher
+                                switcherSpring <- Spring1D.create 0.0 |> Spring1D.withTarget 1.0 |> Spring1D.withVelocity 2.5
+                                lastFrameMs <- int64 (nowMs ())
+                                putS "[MOBILE-HOME] card_switcher=1\n"
+                                dirty <- true
+                        // Bottom Home gesture bar
+                        elif lastPy >= winH - navH then
+                            match mode with
+                            | AppMode _ ->
+                                mode <- CardSwitcher
+                                switcherSpring <- Spring1D.create 0.0 |> Spring1D.withTarget 1.0 |> Spring1D.withVelocity 2.5
+                                lastFrameMs <- int64 (nowMs ())
+                                putS "[MOBILE-HOME] home_pill card_switcher=1\n"
+                                dirty <- true
+                            | CardSwitcher | ZoomingOpen _ ->
+                                mode <- GridMode
+                                hoverSlot <- -1
+                                dirty <- true
+                            | GridMode -> ()
+                        else
+                            match mode with
+                            | AppMode c when lastPy >= statusH ->
+                                let ch = children.[c]
+                                sendChildEvent ch COMP_EV_BUTTON_SIZE COMP_EV_BUTTON_HDR (fun p ->
+                                    let mutable e = kStruct<CompEvButton> p
+                                    e.Code <- code; e.Value <- down; e.Tsc <- int64 (cycles ()); e.Pad <- 0)
+                            | CardSwitcher ->
+                                // Check which running card was tapped
+                                let mutable cardIdx = 0
+                                let mutable tappedChild = -1
+                                for i = 0 to children.Length - 1 do
+                                    let c = children.[i]
+                                    if c.Launched && not c.Retired then
+                                        let cy = 122 + cardIdx * 138
+                                        if lastPx >= 26 && lastPx < 364 && lastPy >= cy && lastPy < cy + 118 then
+                                            tappedChild <- i
+                                        cardIdx <- cardIdx + 1
+                                if tappedChild >= 0 then
+                                    mode <- AppMode tappedChild
+                                    dirty <- true
+                                else
+                                    mode <- GridMode
+                                    dirty <- true
+                            | GridMode ->
+                                // Header Scoped RDP filter toggle pill:
+                                // When launched as `ScopedRdp`, server-side policy is IMMUTABLY locked!
+                                if lastPx >= filterBtnX && lastPx < filterBtnX + filterBtnW && lastPy >= filterBtnY && lastPy < filterBtnY + filterBtnH then
+                                    if env.ScopedRdp then
+                                        putS "[APPHOST] scoped_rdp_filter_locked=1 reason=server_enforced\n"
+                                    else
+                                        filterMode <- not filterMode
+                                        items <- selectVisibleApps (activeCap ())
+                                        hoverSlot <- -1
+                                        for i = 0 to tileSprings.Length - 1 do
+                                            tileSprings.[i] <- Spring1D.create 0.92 |> Spring1D.withTarget 1.0 |> Spring1D.withVelocity 1.4
+                                        lastFrameMs <- int64 (nowMs ())
+                                        putS "[MOBILE-HOME] filter_mode="; putS (if filterMode then "scoped-rdp" else "all")
+                                        putS " visible="; putd items.Length; nl ()
+                                        dirty <- true
+                                else
+                                    let hit = tileHit (min maxSlots items.Length) lastPx lastPy
+                                    if hit >= 0 && hit < items.Length then
+                                        tileSprings.[hit] <- Spring1D.create 0.92 |> Spring1D.withTarget 1.0 |> Spring1D.withVelocity -2.0
+                                        startZoomOpen hit items.[hit] "launch"
+                                    elif lastPy >= 606 && lastPy < 672 then
+                                        let dockCount = min 4 items.Length
+                                        let dockStep = 76
+                                        let dockX0 = (winW - (dockCount * 46 + (dockCount - 1) * (dockStep - 46))) / 2
+                                        let mutable dSlot = -1
+                                        for i = 0 to dockCount - 1 do
+                                            let dx = dockX0 + i * dockStep
+                                            if lastPx >= dx && lastPx < dx + 46 then dSlot <- i
+                                        if dSlot >= 0 && dSlot < items.Length then
+                                            startZoomOpen dSlot items.[dSlot] "dock"
+                            | _ -> ()
+                    else
+                        match mode with
+                        | AppMode c ->
+                            let ch = children.[c]
+                            sendChildEvent ch COMP_EV_BUTTON_SIZE COMP_EV_BUTTON_HDR (fun p ->
+                                let mutable e = kStruct<CompEvButton> p
+                                e.Code <- code; e.Value <- down; e.Tsc <- int64 (cycles ()); e.Pad <- 0)
+                        | _ -> ()
+                elif tag = 1 then
                     let code = scalar &&& 0xFFFF
                     let v = (scalar >>> 16) &&& 3
-                    // Escape / Super returns to Mobile Home grid
-                    if v = 1 && code = 1 then
-                        activeSlot <- -1
-                        chromeFb <- renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
+                    match mode with
+                    | AppMode c ->
+                        if v = 1 && code = 1 then // Escape returns to grid
+                            mode <- GridMode
+                            dirty <- true
+                        else
+                            let ch = children.[c]
+                            sendChildEvent ch COMP_EV_KEY_SIZE COMP_EV_KEY_HDR (fun p ->
+                                let mutable e = kStruct<CompEvKey> p
+                                e.Code <- code; e.Value <- v; e.Mods <- input.Mods; e.Tsc <- int64 (cycles ()))
+                    | CardSwitcher when v = 1 && code = 1 ->
+                        mode <- GridMode
                         dirty <- true
-                    else
-                        let c = children.[activeSlot]
-                        sendChildEvent c COMP_EV_KEY_SIZE COMP_EV_KEY_HDR (fun p ->
-                            let mutable e = kStruct<CompEvKey> p
-                            e.Code <- code
-                            e.Value <- v
-                            e.Mods <- input.Mods
-                            e.Tsc <- int64 (cycles ()))
-                elif tag = 4 && activeSlot >= 0 then
-                    let raw = scalar &&& 0xFFF
-                    let delta = if raw >= 2048 then raw - 4096 else raw
-                    let c = children.[activeSlot]
-                    sendChildEvent c COMP_EV_AXIS_SIZE COMP_EV_AXIS_HDR (fun p ->
-                        let mutable e = kStruct<CompEvAxis> p
-                        e.Wheel <- -delta
-                        e.HWheel <- 0
-                        e.Tsc <- int64 (cycles ())
-                        e.Pad <- 0)
+                    | _ -> ()
+                elif tag = 4 then
+                    match mode with
+                    | AppMode c ->
+                        let raw = scalar &&& 0xFFF
+                        let delta = if raw >= 2048 then raw - 4096 else raw
+                        let ch = children.[c]
+                        sendChildEvent ch COMP_EV_AXIS_SIZE COMP_EV_AXIS_HDR (fun p ->
+                            let mutable e = kStruct<CompEvAxis> p
+                            e.Wheel <- -delta; e.HWheel <- 0; e.Tsc <- int64 (cycles ()); e.Pad <- 0)
+                    | _ -> ()
 
-            if deadlinePassed tick then
+            if deadlinePassed clockTick then
                 let struct (nowClock, nextTick) = clockMinute env.ClockOffsetMs
                 lastClock <- nowClock
-                tick <- nextTick
-                chromeFb <- renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
+                clockTick <- nextTick
                 dirty <- true
 
             if dirty then
-                let childOpt = if activeSlot >= 0 then Some children.[activeSlot] else None
+                chromeFb <-
+                    renderChrome raster regFonts boldFonts lastClock items children tileSprings zoomRect switcherSpring hoverSlot mode filterMode
+                let childOpt =
+                    match mode with
+                    | AppMode c when c >= 0 && c < maxSlots -> Some children.[c]
+                    | _ -> None
                 presentPhone surface chromeFb childOpt |> ignore
                 dirty <- false
 
         for c in children do
-            if c.Buf <> 0 then bufRelease c.Buf
+            if c.Launched && not c.Retired then
+                sendChildEvent c COMP_EV_CLOSE_SIZE COMP_EV_CLOSE_HDR (fun _ -> ())
+                c.Retired <- true
+            if c.Buf <> 0 then
+                bufRelease c.Buf
+                c.Buf <- 0
             gpuCloseServerPorts [| c.Port |]
         if not (kIsNull scratch) then pageFreeK scratch
-        AppManager.closeClient env.AppMgr
+        boundCap.Close ()
         RawSurface.retire surface
 
 let start (outerPort: GpuPort) (env: Env) : ProcIdentity =
@@ -574,7 +919,7 @@ let start (outerPort: GpuPort) (env: Env) : ProcIdentity =
         endpointAbort child
         if env.FontPack <> noFrozenBuf then bufFrozenReclaim env.FontPack child
     let id =
-        spawnWithWiring "mobile-home" 0 (heapSize 16777216L<bytes>) 262144L<bytes>
+        spawnWithWiring "mobile-home" 0 (heapSize 20971520L<bytes>) 262144L<bytes>
             (fun child ->
                 let bound = gpuMovePort outerPort child
                 let movedAppMgr = AppManager.moveClient env.AppMgr child

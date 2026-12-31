@@ -97,7 +97,7 @@ let private blockRequest (geo: BlockGeometry) (port: BlockServer) (header: int) 
     else
         let op = header &&& 3
         let lba = (int64 hi <<< 32) ||| (int64 lo &&& 0xFFFFFFFFL)
-        let off = (header >>> 2) * 1<bytes>
+        let off = int (uint32 header >>> 2) * 1<bytes>
         let live = procSerialAlive sender = 1
         let st =
             if not live then blockDisconnected
@@ -108,7 +108,7 @@ let private blockRequest (geo: BlockGeometry) (port: BlockServer) (header: int) 
             elif op <> BDEV_READ && op <> BDEV_WRITE then BDEV_EINVAL
             elif op = BDEV_WRITE && not (geo.Writable && port.CanWrite) then BDEV_EROFS
             elif lba < 0L || lba >= geo.Blocks then BDEV_EBOUNDS
-            elif data = 0 || int64 off + int64 geo.BlockBytes > int64 (bufLen data) then BDEV_EINVAL
+            elif data = 0 || off < 0<bytes> || int64 off + int64 geo.BlockBytes > int64 (bufLen data) then BDEV_EINVAL
             else run op lba data off
         if data <> 0 then bufRelease data
         if live then blockReply port sender st

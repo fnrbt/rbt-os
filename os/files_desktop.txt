@@ -474,6 +474,8 @@ user/ssh_term/TermCore.fs
 user/ssh_term/Config.fs
 user/ssh_term/SshTermApp.fs
 user/home/profile_services.fs
+user/home/SpringPhysics.fs
+user/home/AppHost.fs
 user/dinah/DinahReplApp.fs
 user/dinah/DinahWispApp.fs
 user/apps/AppStoreApp.fs

@@ -100,6 +100,10 @@ type private ProviderState =
 
 let private panelProfiles : AppManager.ProfileInfo[] =
     [| { Id = "browser"; Label = "Browser"; Badge = "Net · TLS"; DefaultW = 800; DefaultH = 590; WindowFactory = false }
+       { Id = "notes"; Label = "Notes"; Badge = "AppHost/1"; DefaultW = 540; DefaultH = 420; WindowFactory = false }
+       { Id = "mobile-home"; Label = "Mobile Home"; Badge = "Nested"; DefaultW = MobileHome.winW; DefaultH = MobileHome.winH; WindowFactory = false }
+       { Id = "cap-inspector"; Label = "Cap Inspector"; Badge = "Caps/1"; DefaultW = 540; DefaultH = 270; WindowFactory = false }
+       { Id = "scoped-rdp"; Label = "Scoped RDP"; Badge = "Filtered"; DefaultW = MobileHome.winW; DefaultH = MobileHome.winH; WindowFactory = false }
        { Id = "network"; Label = "Network"; Badge = "Wi-Fi"; DefaultW = NetworkApp.WinW; DefaultH = NetworkApp.WinH; WindowFactory = false }
        { Id = "app-store"; Label = "App Store"; Badge = "Flathub"; DefaultW = AppStoreApp.StoreWinW; DefaultH = AppStoreApp.StoreWinH; WindowFactory = false }
        { Id = "containers"; Label = "Containers"; Badge = "Containers/1"; DefaultW = 740; DefaultH = 480; WindowFactory = false }
@@ -108,7 +112,6 @@ let private panelProfiles : AppManager.ProfileInfo[] =
        { Id = "machines"; Label = "Machines"; Badge = "Machines"; DefaultW = 940; DefaultH = 620; WindowFactory = false }
        { Id = "development"; Label = "Development"; Badge = "F#"; DefaultW = 800; DefaultH = 540; WindowFactory = false }
        { Id = "development-c"; Label = "C Development"; Badge = "Podman"; DefaultW = 800; DefaultH = 540; WindowFactory = false }
-       { Id = "mobile-home"; Label = "Mobile Home"; Badge = "Nested"; DefaultW = MobileHome.winW; DefaultH = MobileHome.winH; WindowFactory = false }
        { Id = "pkg-notes"; Label = "Notes (.rbo)"; Badge = "Packages/1"; DefaultW = 540; DefaultH = 380; WindowFactory = false }
        { Id = "logs"; Label = "Logs"; Badge = "System"; DefaultW = LogsApp.WinW; DefaultH = LogsApp.WinH; WindowFactory = false } |]
 
@@ -152,6 +155,9 @@ let private isBrowserOnly (p: AppManager.ProfileInfo) = p.Id = "browser"
 let private panelBadge (info: AppManager.ProfileInfo) : string =
     match info.Id with
     | "browser" -> "Web"
+    | "notes" -> "AppHost"
+    | "cap-inspector" -> "Caps"
+    | "scoped-rdp" -> "Filter"
     | "network" -> "Wi-Fi"
     | "logs" -> "System"
     | "app-store" -> "Store"
@@ -170,6 +176,9 @@ let private panelBadge (info: AppManager.ProfileInfo) : string =
 
 let private windowOrigin (id: string) : struct (int * int) =
     match id with
+    | "notes" -> struct (48, 68)
+    | "cap-inspector" -> struct (48, 504)
+    | "scoped-rdp" -> struct (410, 36)
     | "network" -> struct (360, 70)
     | "logs" -> struct (80, 44)
     | "app-store" -> struct (AppStoreApp.StoreOriginX, AppStoreApp.StoreOriginY)
@@ -178,7 +187,7 @@ let private windowOrigin (id: string) : struct (int * int) =
     | "ssh-term" -> struct (420, 40)
     | "development" -> struct (100, 60)
     | "development-c" -> struct (140, 90)
-    | "mobile-home" -> struct (860, 32)
+    | "mobile-home" -> struct (812, 36)
     | "pkg-notes" -> struct (120, 90)
     | "dotnet-app" -> struct (160, 60)
     | p when p.StartsWith("pwa:") -> struct (200, 52)
@@ -592,6 +601,11 @@ let private providerRun (st: ProviderState) =
             Some g
         | VfsScope.Err _ -> None
 
+    // Private AppHost/1 persisted app state association table (provider-only;
+    // ZERO raw storage ever leaks to DesktopHome, MobileHome, or ScopedRdpHome).
+    let appHostRoot = AppHost1.createRootHost vfsRootOpt
+    let appStateSrv = AppHost1.createStateServer me appHostRoot
+
     // Root Packages/1 store backing dynamic .rbo apps (trusted provenance gate).
     // Only the local seed is trusted here; imports get no automatic trust.
     let pkgStoreOpt, closePackages = PackageDeployment.openStore st.NetFactory
@@ -810,6 +824,17 @@ let private providerRun (st: ProviderState) =
         | _ -> ()
 
     let launchProfile (profileId: string) (handedPort: GpuPort) (w: int) (h: int) (argCode: int) : ProcIdentity =
+        // Server-side `filterApps` + `denyCapabilities` enforcement inside `profiles-provider`:
+        // scoped compositor slots CANNOT launch disallowed profiles even via forged raw IPC.
+        if not (AppHost1.isAppAllowedForSlotArg profileId argCode) then
+            gpuClosePort handedPort
+            putS "[APPHOST] server_filter_deny app="; putS profileId
+            putS " slot="; putS (AppHost1.slotNameForArg argCode); nl ()
+            0L<procidentity>
+        else
+        let slotDeniedMask = AppHost1.deniedCapMaskForSlotArg argCode
+        if slotDeniedMask <> 0 then
+            AppHost1.applySlotDeniedCaps appHostRoot profileId slotDeniedMask
         match profileId with
         | "native-app" ->
             NativeWindowHost.spawn handedPort None w h st.TraceInput
@@ -819,7 +844,8 @@ let private providerRun (st: ProviderState) =
             browserLaunched <- true
             let pwaInstaller = AppManager.mintPwaInstaller srv
             let installerOpt = if AppManager.clientAvailable pwaInstaller then Some pwaInstaller else None
-            BrowserApp.startVmLiveSized st.Gate st.WallClock handedPort st.NetFactory st.BrowserCa st.FontPack st.VmImage st.InitialUrl w h navRing installerOpt
+            let netRevoked = AppHost1.isNetRevoked appHostRoot "browser"
+            BrowserApp.startVmLiveSizedRevocable st.Gate st.WallClock handedPort st.NetFactory st.BrowserCa st.FontPack st.VmImage st.InitialUrl w h navRing installerOpt netRevoked (Some (AppHost1.registerNetRevoker appHostRoot "browser"))
         | "containers" ->
             ensureDefaultProvisioned profileId
             let pClient = AppManager.mintClient srv isBrowserOnly
@@ -880,13 +906,48 @@ let private providerRun (st: ProviderState) =
             AppStoreApp.start handedPort w h sEnv
         | "machines" ->
             NativeWindowHost.spawnMachines handedPort (MachineServer.mint machines) w h
+        | "notes" ->
+            ensureDefaultProvisioned profileId
+            let slotName = AppHost1.slotNameForArg argCode
+            let struct (sharedAttach, _) = AppHost1.recordAttach appHostRoot "notes" slotName
+            let stateCli = AppHost1.mintStateClient appStateSrv "notes" slotName
+            AppHost1.startNotes handedPort w h st.FontPack stateCli slotName sharedAttach
+        | "cap-inspector" ->
+            ensureDefaultProvisioned profileId
+            let slotName = AppHost1.slotNameForArg argCode
+            AppHost1.recordAttach appHostRoot "cap-inspector" slotName |> ignore
+            let stateCli = AppHost1.mintInspectorStateClient appStateSrv slotName
+            AppHost1.startCapInspector handedPort w h st.FontPack stateCli slotName
         | "mobile-home" ->
             ensureDefaultProvisioned profileId
-            let pClient = AppManager.mintClient srv AppManager.allowAll
+            AppHost1.recordAttach appHostRoot "mobile-home" "desktop-composit" |> ignore
+            let isMobileAllowed (p: AppManager.ProfileInfo) =
+                AppHost1.isAppAllowedForSlotArg p.Id AppHost1.SlotArgMobile
+            let onMobileClose () =
+                AppHost1.revokeSlotSessions appHostRoot appStateSrv "mobile-subsurface" "mobile-home" |> ignore
+            let pClient =
+                AppManager.mintScopedClient srv isMobileAllowed (Some AppHost1.SlotArgMobile) 0 (Some onMobileClose)
             let mEnv: MobileHome.Env =
                 { ClockOffsetMs = st.WallClock
                   FontPack = st.FontPack
-                  AppMgr = pClient }
+                  AppMgr = pClient
+                  ScopedRdp = false }
+            MobileHome.start handedPort mEnv
+        | "scoped-rdp" ->
+            ensureDefaultProvisioned profileId
+            AppHost1.recordAttach appHostRoot "scoped-rdp" "desktop-composit" |> ignore
+            let isScopedRdpAllowed (p: AppManager.ProfileInfo) =
+                AppHost1.isAppAllowedForSlotArg p.Id AppHost1.SlotArgScopedRdp
+            let onScopedRdpClose () =
+                AppHost1.revokeSlotSessions appHostRoot appStateSrv "scoped-rdp-subsurface" "scoped-rdp" |> ignore
+            let pClient =
+                AppManager.mintScopedClient srv isScopedRdpAllowed (Some AppHost1.SlotArgScopedRdp)
+                    (AppHost1.deniedCapMaskForSlotArg AppHost1.SlotArgScopedRdp) (Some onScopedRdpClose)
+            let mEnv: MobileHome.Env =
+                { ClockOffsetMs = st.WallClock
+                  FontPack = st.FontPack
+                  AppMgr = pClient
+                  ScopedRdp = true }
             MobileHome.start handedPort mEnv
         | "pkg-notes" ->
             ensureDefaultProvisioned profileId
@@ -1567,7 +1628,9 @@ let private providerRun (st: ProviderState) =
           OnCreate = createProfile
           OnRegisterPwa = registerPwa
           AddServices = fun events ->
-              if not (kIsNull svcScratch) then ProfileServices.addRequests profileSvc svcScratch events
+              if not (kIsNull svcScratch) then
+                  ProfileServices.addRequests profileSvc svcScratch events
+                  AppHost1.addStateRequests appStateSrv svcScratch events
               LinuxCompartments.addRpcRequests linuxRpc events
               RunnerMenu.addRequests menu events
               MachineServer.addRpcRequests machines events
@@ -1598,6 +1661,7 @@ let private providerRun (st: ProviderState) =
         hvSystemLinuxInstallSubscribe (hvSystemLinuxBridgeGetActive ()) 0
         ringFree installRing
     ProfileServices.closeAll profileSvc
+    AppHost1.closeStateServer appStateSrv
     match closePackages with
     | Some close -> close ()
     | None -> ()
@@ -1673,43 +1737,61 @@ let private desktopRun (args: HomeArgs) =
     let fontPack = loadHomeFiles inheritedFonts args.FontFw
     let uiFonts = loadUiFonts fontPack
     if uiFonts.IsNone then putS "[DESKTOP-HOME] panel fallback=Noto Sans bitmap\n"
-    if not (AppManager.watchCatalog args.AppMgr 0) then putS "[DESKTOP-HOME] catalog unavailable\n"
-    let mutable items = AppManager.list args.AppMgr
+    let desktopSlot : AppHost1.CompositSlot =
+        { SlotId = "desktop-composit"
+          OwnerShell = "DesktopHome"
+          Width = args.Width
+          Height = args.Height
+          ArgCode = AppHost1.SlotArgDesktop }
+    let appHost = AppHost1.fromAppManager "desktop-home" desktopSlot args.AppMgr
+    if not (appHost.WatchCatalog 0) then putS "[DESKTOP-HOME] catalog unavailable\n"
+    let mutable items = appHost.ListApps ()
+    let findManifestIndex (manifests: AppHost1.AppManifest[]) (id: string) : int =
+        let mutable found = -1
+        let mutable i = 0
+        while found < 0 && i < manifests.Length do
+            if manifests.[i].AppId = id then found <- i
+            i <- i + 1
+        found
+    let manifestBadge (m: AppHost1.AppManifest) : string =
+        panelBadge { Id = m.AppId; Label = m.Label; Badge = m.Badge; DefaultW = m.DefaultW; DefaultH = m.DefaultH; WindowFactory = m.WindowFactory }
     // A factory client owns several windows, so its label must not steer focus
     // to any one of them. An activate-only item has no window under its label.
     // An empty title makes the compositor always open.
-    let focusTitle (info: AppManager.ProfileInfo) =
-        if info.WindowFactory || AppManager.activateOnly args.AppMgr info.Id then "" else info.Label
-    let mutable menuItems = Array.init items.Length (fun i -> (items.[i].Label, panelBadge items.[i]))
+    let focusTitle (info: AppHost1.AppManifest) =
+        if info.WindowFactory || appHost.IsActivationOnly info.AppId then "" else info.Label
+    let mutable menuItems = Array.init items.Length (fun i -> (items.[i].Label, manifestBadge items.[i]))
     let launchWithArg (idx: int) (argCode: int) : GpuServerPort option =
         if idx < 0 || idx >= items.Length then None
-        elif AppManager.activateOnly args.AppMgr items.[idx].Id then
+        elif appHost.IsActivationOnly items.[idx].AppId then
             // The provider opens any window itself.
-            AppManager.queueActivate args.AppMgr items.[idx].Id 0 |> ignore
+            appHost.QueueActivate items.[idx].AppId 0 |> ignore
             None
         else
             let info = items.[idx]
-            let native = info.Id = "native-app"
+            let native = info.AppId = "native-app"
             let struct (ox, oy) =
-                if native || info.Id = "machines" then struct ((args.Width - info.DefaultW) / 2, (args.Height - info.DefaultH) / 2)
-                else windowOrigin info.Id
+                if native || info.AppId = "machines" then struct ((args.Width - info.DefaultW) / 2, (args.Height - info.DefaultH) / 2)
+                else windowOrigin info.AppId
             let title =
-                if info.Id = "logs" && argCode = NetworkApp.WifiLogArg then "Logs - Wi-Fi"
-                elif info.Id = "logs" && argCode = CrashLogArg then "Logs - Crash"
+                if info.AppId = "logs" && argCode = NetworkApp.WifiLogArg then "Logs - Wi-Fi"
+                elif info.AppId = "logs" && argCode = CrashLogArg then "Logs - Crash"
                 else info.Label
             // Provider metadata selects the grant, never a title, badge or ID.
             let struct (clientPort, serverPort) =
                 if info.WindowFactory then wireWindowFactory title ox oy true
                 else wireWindow title ox oy true
             if not (gpuPortAvailable clientPort) then None
-            elif AppManager.queueLaunch args.AppMgr info.Id clientPort info.DefaultW info.DefaultH argCode then
-                // Only the trusted adapter hosts (NativeWindowHost and, for
-                // pkg-notes, PkgAppHost) see the native client lane. An
-                // app-supplied title cannot opt another surface into this path.
-                Some { serverPort with CanPresentCandidates = native || info.Id = "pkg-notes" }
             else
-                gpuCloseServerPorts [| serverPort |]
-                None
+                match appHost.QueueLaunch info.AppId desktopSlot clientPort info.DefaultW info.DefaultH argCode with
+                | Ok _ ->
+                    // Only the trusted adapter hosts (NativeWindowHost and, for
+                    // pkg-notes, PkgAppHost) see the native client lane. An
+                    // app-supplied title cannot opt another surface into this path.
+                    Some { serverPort with CanPresentCandidates = native || info.AppId = "pkg-notes" }
+                | Error _ ->
+                    gpuCloseServerPorts [| serverPort |]
+                    None
     let launchOne idx = launchWithArg idx 0
     // The panel takes its layout from the active theme.
     gpuApplyTheme args.ThemeName |> ignore
@@ -1727,9 +1809,9 @@ let private desktopRun (args: HomeArgs) =
     let bridgeRing = ringCreate 4
     hvWaylandBridgeWatch bridgeRing
     let catalogChanged n =
-        if AppManager.receiveCatalog args.AppMgr n then
-            items <- AppManager.list args.AppMgr
-            menuItems <- Array.init items.Length (fun i -> (items.[i].Label, panelBadge items.[i]))
+        if appHost.ReceiveCatalog n then
+            items <- appHost.ListApps ()
+            menuItems <- Array.init items.Length (fun i -> (items.[i].Label, manifestBadge items.[i]))
             OsPanel.setItems panel menuItems
             match panel.UpdatePanel with
             | Some updates when items.Length > 0 -> SystemUpdates.catalogReady updates
@@ -1756,7 +1838,7 @@ let private desktopRun (args: HomeArgs) =
     let requested packed =
         let idx = (packed >>> 16) &&& 0xFFFF
         if idx >= 0 && idx < items.Length then
-            putS "[DESKTOP-HOME] dynamic launch "; putS items.[idx].Id; nl ()
+            putS "[DESKTOP-HOME] dynamic launch "; putS items.[idx].AppId; nl ()
             launchWithArg idx (packed &&& 0xFFFF)
         else None
     let machineWindowWake : Event * (int -> GpuServerPort option) =
@@ -1777,11 +1859,11 @@ let private desktopRun (args: HomeArgs) =
                 "",
                 (fun () -> ()),
                 (fun () ->
-                    let res = launchWithArg (findProfileIndex items "logs") CrashLogArg
+                    let res = launchWithArg (findManifestIndex items "logs") CrashLogArg
                     if res.IsSome then panel.CrashNotice <- false
                     res))
         | OsPanel.OpenNetwork ->
-            let netIdx = findProfileIndex items "network"
+            let netIdx = findManifestIndex items "network"
             if netIdx >= 0 then
                 OverlayFocusOrOpen(
                     "Network",
@@ -1797,16 +1879,12 @@ let private desktopRun (args: HomeArgs) =
                 OverlayFocusOrOpen(
                     (if idx < items.Length then focusTitle items.[idx] else ""),
                     (fun () ->
-                        if idx < items.Length && items.[idx].Id = "browser" then
-                            AppManager.queueActivate args.AppMgr "browser" 1 |> ignore),
+                        if idx < items.Length && items.[idx].AppId = "browser" then
+                            appHost.QueueActivate "browser" 1 |> ignore),
                     (fun () ->
-                        if idx < items.Length && items.[idx].Id = "browser" then
-                            AppManager.queueActivate args.AppMgr "browser" 1 |> ignore
-                            None
-                        else
-                            let res = launchOne idx
-                            if res.IsSome then putS "[PANEL] launch "; putS title; nl ()
-                            res))
+                        let res = launchOne idx
+                        if res.IsSome then putS "[PANEL] launch "; putS title; nl ()
+                        res))
             else OverlayNone
         | OsPanel.ToggleRecord ->
             if panel.RecTrigger <> 0 && not panel.Recording then
@@ -1858,17 +1936,17 @@ let private desktopRun (args: HomeArgs) =
                   if args.InitialProfile = "desktop" then None
                   elif args.InitialProfile = "" then launchOne 0
                   else
-                      let index = findProfileIndex items args.InitialProfile
+                      let index = findManifestIndex items args.InitialProfile
                       if index < 0 then putS "[DESKTOP-HOME] unknown initial profile\n"
                       launchOne index
               if args.AutoOpenStore then
                   putS "[DESKTOP-HOME] auto-open app-store\n"
-                  [| first; launchOne (findProfileIndex items "app-store") |]
+                  [| first; launchOne (findManifestIndex items "app-store") |]
               else [| first |]
           MachineRenders = args.MachineRenders
           Wakes =
               let wakes =
-                  [| (endpointRecvEvent args.AppMgr.Resp, catalogChanged)
+                  [| (appHost.RespEvent (), catalogChanged)
                      machineWindowWake
                      ((if args.PendingLaunchRing = 0 then Never else Recv args.PendingLaunchRing), requested)
                      (WifiMgr.changeEvent wifiRing, fun _ -> None)
@@ -1876,7 +1954,7 @@ let private desktopRun (args: HomeArgs) =
               match args.Updates with
               | Some lane -> Array.append wakes [| (endpointRecvEvent lane.Reply, updatesReplied) |]
               | None -> wakes }
-    putS "[DESKTOP-HOME] ready\n"
+    putS "[DESKTOP-HOME] ready host="; putS appHost.HostId; putS " raw_storage_leak=0\n"
     gpuHostedDesktop args.Display args.Width args.Height false uiFonts args.ThemeName overlay args.Scene
     DesktopArt.release ()
     hvWaylandBridgeWatch 0
@@ -1885,7 +1963,7 @@ let private desktopRun (args: HomeArgs) =
     Option.iter SystemUpdates.dispose panel.UpdatePanel
     Option.iter SystemUpdates.closeClient args.Updates
     Option.iter MachineWindows.closeReceiver machineWindows
-    AppManager.closeClient args.AppMgr
+    appHost.Close ()
 
 let start (env: BootEnv) : ProcIdentity =
     // Wire DesktopHome's initial AppManager/1 lane; all child lanes are minted
