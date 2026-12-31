@@ -325,7 +325,7 @@ let boCreateSys (dev: int) (bytes: int) (place: int) : int =
 let gpuLmemClear (ops: int -> int -> DmaAddr -> DmaAddr -> int -> int) (d: int) (off: int64<bytes>) (bytes: int) =
     if not (kIsNull (gdBarVa (d))) && int64 off + int64 bytes <= (gdBarSize (d)) then
         kZero (kAddL (gdBarVa (d)) off) (bytes * 1<bytes>)
-        cpuSfence ()
+        dmaWmb ()
         0
     else ops GPU_OP_CLEAR d (gpuLmemAddr d off) (dmaOfDevice 0L) bytes
 
@@ -475,7 +475,7 @@ let boCpuFlush (bo: int) =
     let e = boCheck bo
     if not (kIsNull e) then
         let d = kRd32 e (boODev * 1<bytes>)
-        if kRd32 e (boOCur * 1<bytes>) = BO_VRAM then cpuSfence ()
+        if kRd32 e (boOCur * 1<bytes>) = BO_VRAM then dmaWmb ()
         elif gpuDevCoherent d = 0 || kRd32 e (boOCache * 1<bytes>) <> BO_CACHE_WB then
             let h = kRd32 e (boOBuf * 1<bytes>)
             let a = bufAddrPtr h

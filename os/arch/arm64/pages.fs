@@ -389,3 +389,37 @@ let releasePages (state: uint64) (address: uint64) (count: uint64) : bool =
         wr (run + Free) (rd (run + Free) + count)
         wr (state + FreeTotal) (rd (state + FreeTotal) + count)
         true
+
+/// Export all currently free runs as 48-byte EFI_MEMORY_DESCRIPTOR entries (Type=7)
+/// into `outBuf` (up to `maxDescs` entries). Returns descriptor count.
+let exportEfiMemmap (state: uint64) (outBuf: uint64) (maxDescs: uint64) : uint64 =
+    if rd (state + Phase) <> Frozen || outBuf = 0UL || maxDescs = 0UL then 0UL
+    else
+        let runs = rd (state + Count)
+        let mutable written = 0UL
+        let mutable i = 0UL
+        while i < runs && written < maxDescs do
+            let run = runAt state i
+            let free = rd (run + Free)
+            if free > 0UL then
+                let bitmap = rd (run + Next)
+                let first = rd (run + First)
+                let total = int ((rd (run + End) - first) / PageSize)
+                let map = Addr.kvaOfPaddr (Addr.paddrOf (int64 bitmap))
+                let mutable pos = PageScalar.bitmapFind map 0 total false
+                while pos < total && written < maxDescs do
+                    let stop = PageScalar.bitmapFind map pos total true
+                    let count = uint64 (stop - pos)
+                    if count > 0UL then
+                        let phys = first + uint64 pos * PageSize
+                        let d = outBuf + written * 48UL
+                        wr d 7UL                    // Type = EfiConventionalMemory (7), Pad = 0
+                        wr (d + 8UL) phys           // PhysicalStart
+                        wr (d + 16UL) phys          // VirtualStart
+                        wr (d + 24UL) count         // NumberOfPages
+                        wr (d + 32UL) 0xFUL         // Attribute = WB
+                        wr (d + 40UL) 0UL
+                        written <- written + 1UL
+                    pos <- PageScalar.bitmapFind map stop total false
+            i <- i + 1UL
+        written

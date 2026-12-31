@@ -250,6 +250,45 @@ let desktopMode (dtb: uint64) : uint64 =
 let hasBlkFixture (dtb: uint64) : uint64 =
     if ArmPlatform.blkFixture dtb DtbLimit <> 0UL then 1UL else 0UL
 
+/// Export free RAM runs from `memoryState` into `memmapBuf` (48-byte EFI descriptors)
+/// and populate version-3 `bootInfo` fields (+0x38, +0x50/+0x58/+0x60, +0x80/+0x88, +0xD88/+0xD90)
+/// so shared `os/rt_boot.fs` and `os/page.fs` (`pageInit ()`) own all remaining RAM.
+/// Reserves 256 pages (1 MiB) in `ArmPages` for dynamic ARM64 L2/L3 page tables.
+[<NoAllocSysV("arm_export_efi_memmap")>]
+let exportEfiMemmap (memoryState: uint64) (bootInfo: uint64) (memmapBuf: uint64) (imageStart: uint64) (imageEnd: uint64) : uint64 =
+    if memoryState = 0UL || bootInfo = 0UL || memmapBuf = 0UL then 0UL
+    else
+        let reserve = ArmPages.allocPages memoryState 256UL
+        let count = ArmPages.exportEfiMemmap memoryState memmapBuf 64UL
+        if reserve <> 0UL then ArmPages.releasePages memoryState reserve 256UL |> ignore
+        let info = kptrOf (int64 bootInfo)
+        kWr64 info 0x38<bytes> 3L                          // version 3
+        kWr64 info 0x50<bytes> (int64 memmapBuf)           // MemMapK
+        kWr64 info 0x58<bytes> (int64 count)               // MemMapCount
+        kWr64 info 0x60<bytes> 48L                         // MemDescBytes
+        kWr64 info 0x80<bytes> (int64 imageStart)          // ImageBase
+        kWr64 info 0x88<bytes> (int64 (imageEnd - imageStart))
+        // QEMU virt PL031 RTC (0x09010000) and fw_cfg MMIO (0x09020000) when not Apple SoC
+        let irqKind = uint64 (kRd64 info 0xD10<bytes>)
+        if irqKind <> ArmFdtRanges.IrqAppleAic then
+            kWr64 info 0xD88<bytes> 0x09020000L
+            kWr64 info 0xD90<bytes> 0x09010000L
+        else
+            kWr64 info 0xD88<bytes> 0L
+            kWr64 info 0xD90<bytes> 0L
+        count
+
+[<NoAllocSysV("arm_pages_bridge_alloc")>]
+let pagesBridgeAlloc (memoryState: uint64) (count: uint64) : uint64 =
+    if memoryState = 0UL || count = 0UL then 0UL
+    else ArmPages.allocPages memoryState count
+
+[<NoAllocSysV("arm_pages_bridge_free")>]
+let pagesBridgeFree (memoryState: uint64) (phys: uint64) (count: uint64) : uint64 =
+    if memoryState = 0UL || phys = 0UL || count = 0UL then 0UL
+    elif ArmPages.releasePages memoryState phys count then 1UL
+    else 0UL
+
 let private putConsoleName (kind: uint64) (baseAddr: uint64) (ck: uint64) : bool =
     if ck = ArmFdtRanges.ConsolePl011 then putTextKind kind baseAddr 'p'B 'l'B '0'B '1'B '1'B
     elif ck = ArmFdtRanges.ConsoleAppleS5l then putTextKind kind baseAddr 's'B '5'B 'l'B 0uy 0uy

@@ -1,12 +1,12 @@
-// AArch64 EL0 task work (os/arm64/user_task.fs) and the managed turns around it (user_managed.fs): the client
-// and the console service run against the real endpoint and page grant code (os/arm64/endpoint.fs, grant.fs) on
+// AArch64 EL0 task work (os/arch/arm64/user_task.fs) and the managed turns around it (user_managed.fs): the client
+// and the console service run against the real endpoint and page grant code (os/arch/arm64/endpoint.fs, grant.fs) on
 // the host layer's simulated memory (HostMem).
 //   dotnet fsi scripts/test_arm64_user_task.fsx
 // The assembly entry and bridge, the runtime context checks, the MMU permissions and preemption itself are not
 // covered. Both tasks reach the granted page at one kernel address here, so an access without holding the grant
 // does not fault.
-#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/ipc_scalar.fs" "../os/arm64/endpoint.fs" "../os/arm64/abi.fs" "../os/arm64/grant.fs" "../os/arm64/user_task.fs" "../os/arm64/user_managed.fs"
-#load "../os/arm64/user_client.fs" "../os/arm64/user_service.fs"
+#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/ipc_scalar.fs" "../os/arch/arm64/endpoint.fs" "../os/arch/arm64/abi.fs" "../os/arch/arm64/grant.fs" "../os/arch/arm64/user_task.fs" "../os/arch/arm64/user_managed.fs"
+#load "../os/arch/arm64/user_client.fs" "../os/arch/arm64/user_service.fs"
 
 open System
 open System.Collections.Generic

@@ -193,14 +193,14 @@ let pageMapCount () =
 // exactly the allocator's UEFI/stack exclusions for the early journal too.
 let logEarlyInit () =
     logStartTicks <- int64 (cycles ())
-    logEarly <- kvaOfPaddr (paddrOf (pageMetadataPick (pageMapCount ()) (int64 (cpuReadRsp ())) 65536L))
+    logEarly <- kvaOfPaddr (paddrOf (pageMetadataPick (pageMapCount ()) (int64 (ArchHw.readSp ())) 65536L))
 
 // Initialize the allocator from the boot runtime's UEFI memory map.
 // Only EfiConventionalMemory descriptors are added. The UEFI stub allocates
 // the GC heap and memory-map buffer as LoaderData, so those ranges stay owned.
 let private pageInitLow () =
     let descriptors = pageMapCount ()
-    let rsp = int64 (cpuReadRsp ())
+    let rsp = int64 (ArchHw.readSp ())
     // Two maps distinguish free pages, live allocations and unavailable frames.
     // One additional bit per 2 MiB records low guest chunks separately.
     let bytes = int (poolHeaderBytes + 2 * poolMapBytes maxPages + poolMapBytes 2048)
@@ -366,12 +366,14 @@ let pageFreeP (p: PAddr) = pageFreeK (kvaOfPaddr p)
 let cr0WpBit = 0x10000L
 
 let pageWpOff () : int64 =
-    let cr0 = int64 (cpuReadCr0 ())
-    if cr0 &&& cr0WpBit <> 0L then cpuWriteCr0 (rawWord (cr0 &&& ~~~cr0WpBit))
-    cr0
+    if ArchHw.isArm64 then 0L
+    else
+        let cr0 = ArchHw.readCr0Reg ()
+        if cr0 &&& cr0WpBit <> 0L then ArchHw.writeCr0Reg (cr0 &&& ~~~cr0WpBit)
+        cr0
 
 let pageWpRestore (oldCr0: int64) =
-    if oldCr0 &&& cr0WpBit <> 0L then cpuWriteCr0 (rawWord oldCr0)
+    if not ArchHw.isArm64 && oldCr0 &&& cr0WpBit <> 0L then ArchHw.writeCr0Reg oldCr0
 
 let withWpCleared (f: unit -> unit) =
     let old = pageWpOff ()
@@ -409,34 +411,40 @@ let mutable pageGuardTablePages = 0
 /// Uses INVPCID type 2 when available, else toggles CR4.PGE (bit 7) via XOR when PCIDE=1
 /// (guaranteed 0->1->0 or 1->0->1 transition per Intel SDM Vol 3A §4.10.4.1), else CR3 reload.
 let pageTlbFlushAll () =
-    if invpcidFeatureEnabled then
+    if ArchHw.isArm64 then
+        ArchHw.tlbFlushAllLow ()
+    elif invpcidFeatureEnabled then
         cpuInvpcid 2 0 0L
     elif pcidFeatureEnabled then
         let enabled = irqSaveDisable ()
-        let cr4 = Raw.readCr4 ()
-        Raw.writeCr4 (cr4 ^^^ (1L <<< 7))
-        Raw.writeCr4 cr4
+        let cr4 = ArchHw.readCr4Reg ()
+        ArchHw.writeCr4Reg (cr4 ^^^ (1L <<< 7))
+        ArchHw.writeCr4Reg cr4
         irqRestore enabled
     else
-        Raw.writeCr3 (Raw.readCr3 ())
+        ArchHw.writeRoot (ArchHw.readRoot ())
 
 let private pageGuardCheckCpu () =
-    let hasPcide = Raw.readCr4 () &&& (1L <<< 17) <> 0L
-    if hasPcide <> pcidFeatureEnabled then
-        kernelPanic "[PAGE] CPU CR4.PCIDE mismatch with boot policy"
+    if not ArchHw.isArm64 then
+        let hasPcide = ArchHw.readCr4Reg () &&& (1L <<< 17) <> 0L
+        if hasPcide <> pcidFeatureEnabled then
+            kernelPanic "[PAGE] CPU CR4.PCIDE mismatch with boot policy"
 
 let private pageGuardFlushLocal () =
-    let enabled = irqSaveDisable ()
-    if invpcidFeatureEnabled then
-        cpuInvpcid 2 0 0L
+    if ArchHw.isArm64 then
+        ArchHw.tlbFlushAllLow ()
     else
-        let cr4 = Raw.readCr4 ()
-        // XOR bit 7 guarantees a PGE transition whether PGE started 0 or 1,
-        // flushing all PCIDs and global entries even when CR4.PCIDE=1.
-        Raw.writeCr4 (cr4 ^^^ (1L <<< 7))
-        Raw.writeCr4 cr4
-        if not pcidFeatureEnabled then Raw.writeCr3 (Raw.readCr3 ())
-    irqRestore enabled
+        let enabled = irqSaveDisable ()
+        if invpcidFeatureEnabled then
+            cpuInvpcid 2 0 0L
+        else
+            let cr4 = ArchHw.readCr4Reg ()
+            // XOR bit 7 guarantees a PGE transition whether PGE started 0 or 1,
+            // flushing all PCIDs and global entries even when CR4.PCIDE=1.
+            ArchHw.writeCr4Reg (cr4 ^^^ (1L <<< 7))
+            ArchHw.writeCr4Reg cr4
+            if not pcidFeatureEnabled then ArchHw.writeRoot (ArchHw.readRoot ())
+        irqRestore enabled
 
 [<NoPreempt>]
 let private pageGuardLock (state: KPtr) =
@@ -448,38 +456,39 @@ let private pageGuardUnlock (state: KPtr) =
     kXchg64 state 0<bytes> 0L |> ignore
     spinDepthDelta -1L
 
-let private pageGuardApicId () =
-    (regRd32 lapicMmio 0x20<regoff> >>> 24) &&& 255
+let private pageGuardApicId () = ArchHw.hwCpuId ()
 
 let private pageGuardIcrWait () =
-    let mutable spins = 0
-    while regRd32 lapicMmio 0x300<regoff> &&& 0x1000 <> 0 && spins < 50000000 do
-        cpuRelax ()
-        spins <- spins + 1
-    if spins = 50000000 then kernelPanic "[PAGE] guard IPI delivery timeout"
+    if not ArchHw.isArm64 then
+        let mutable spins = 0
+        while regRd32 lapicMmio 0x300<regoff> &&& 0x1000 <> 0 && spins < 50000000 do
+            cpuRelax ()
+            spins <- spins + 1
+        if spins = 50000000 then kernelPanic "[PAGE] guard IPI delivery timeout"
 
 // Send the currently staged shootdown request in `state` (+64..+104) to all
 // online remote CPUs and wait synchronously for every acknowledgement.
 // Caller holds pageGuardLock state and has interrupts enabled.
 let private pageGuardSendRemoteIpis (state: KPtr) =
-    let self = pageGuardApicId ()
-    let mutable id = 0
-    while id < 256 do
-        if id <> self && kRd8 state ((256 + id) * 1<bytes>) <> 0 then
-            let target = kRd64 state 8<bytes> + 1L
-            // An IRQ can send a scheduler wake on this same local ICR.
-            // Serialize the register pair, never the remote acknowledgement.
-            let enabled = irqSaveDisable ()
-            pageGuardIcrWait ()
-            regWr32 lapicMmio 0x310<regoff> (id <<< 24)
-            regWr32 lapicMmio 0x300<regoff> (kRd32 state 16<bytes>)
-            irqRestore enabled
-            let mutable spins = 0
-            while kRd64 state 8<bytes> < target && spins < 50000000 do
-                cpuRelax ()
-                spins <- spins + 1
-            if kRd64 state 8<bytes> < target then kernelPanic "[PAGE] guard IPI acknowledgement timeout"
-        id <- id + 1
+    if not ArchHw.isArm64 then
+        let self = pageGuardApicId ()
+        let mutable id = 0
+        while id < 256 do
+            if id <> self && kRd8 state ((256 + id) * 1<bytes>) <> 0 then
+                let target = kRd64 state 8<bytes> + 1L
+                // An IRQ can send a scheduler wake on this same local ICR.
+                // Serialize the register pair, never the remote acknowledgement.
+                let enabled = irqSaveDisable ()
+                pageGuardIcrWait ()
+                regWr32 lapicMmio 0x310<regoff> (id <<< 24)
+                regWr32 lapicMmio 0x300<regoff> (kRd32 state 16<bytes>)
+                irqRestore enabled
+                let mutable spins = 0
+                while kRd64 state 8<bytes> < target && spins < 50000000 do
+                    cpuRelax ()
+                    spins <- spins + 1
+                if kRd64 state 8<bytes> < target then kernelPanic "[PAGE] guard IPI acknowledgement timeout"
+            id <- id + 1
 
 let private pageGuardShootdown (state: KPtr) =
     // Mode 0: full all-PCID + global invalidation on local and all remote CPUs.
@@ -511,11 +520,13 @@ let private pageMappingUnlock (state: KPtr) =
 // Use the kernel root even when the caller runs under a private user CR3.
 let private pageMappingRoot () =
     let state = pageGuardState
-    let cr3 = if state = kptrNull then Raw.readCr3 () else kRd64 state 32<bytes>
+    let cr3 = if state = kptrNull then ArchHw.readRoot () else kRd64 state 32<bytes>
     kptrOf (cr3 &&& 0x000FFFFFFFFFF000L)
 
 // Caller holds the mapping lock and has disabled CR0.WP.
 let private pageMapIdentity4kLocked (a: PAddr) : int =
+    if ArchHw.isArm64 then ArchHw.mapIdentity4kArch a false
+    else
     let phys = pageAlignDown (int64 a)
     let pml4 = pageMappingRoot ()
     let pml4i = int ((phys / pagePdptSpanL) &&& 0x1FFL)
@@ -553,6 +564,8 @@ let private pageMapIdentity4kLocked (a: PAddr) : int =
 // Write-back variant for shared-RAM BARs (e.g. ivshmem): upgrades matching
 // uncached 4 KiB leaf PTEs by clearing PCD/PWT.
 let private pageMapIdentity4kWbLocked (a: PAddr) : int =
+    if ArchHw.isArm64 then ArchHw.mapIdentity4kArch a true
+    else
     let phys = pageAlignDown (int64 a)
     let pml4 = pageMappingRoot ()
     let pml4i = int ((phys / pagePdptSpanL) &&& 0x1FFL)
@@ -799,7 +812,7 @@ let pageInit () =
     // Records the firmware, framebuffer and ECAM veto only; the window stays inactive.
     pageSparseEnabled <- false
     pageSparseAllowed <- sparse
-    let count = int ((top - pageHighBase) / pagePtSpanL)
+    let count = if ArchHw.isArm64 then 0 else int ((top - pageHighBase) / pagePtSpanL)
     if count > 0 then
         let pages = (int (16<bytes> + 2 * poolMapBytes count) + pageSize - 1) / pageSize
         let state = pageAllocContiguousK pages
@@ -807,7 +820,7 @@ let pageInit () =
             kZero state ((pages * pageSize) * 1<bytes>)
             kWr32 state 4<bytes> count
             kWr32 state 8<bytes> count
-            let rsp = int64 (cpuReadRsp ())
+            let rsp = int64 (ArchHw.readSp ())
             let wp = pageWpOff ()
             i <- 0
             while i < descriptors do
@@ -911,17 +924,18 @@ let pageHeapInit (pool: PagePool) =
     let heaps = pagePoolAllocK pool (pageHeapStatePages * 1<pages>) 1<pages>
     if heaps = kptrNull then kernelPanic "[PAGE] no heap window state"
     kZero heaps (pageHeapStatePages * pageSize * 1<bytes>)
-    // EFER.NXE. APs copy the BSP's EFER, and bit 63 is reserved without it.
-    if Raw.rdmsr 0xC0000080 &&& 0x800L <> 0L then kWr64 heaps 8192<bytes> (1L <<< 63)
-    let pml4 = pageMappingRoot ()
-    let wp = pageWpOff ()
-    // Firmware may identity-map all 48 bits; there is no RAM at 24 TiB.
-    for i in 0 .. 1 do
-        let index = int (pageHeapBase >>> 39) + i
-        kWr64 pml4 (index * 8<bytes>) (int64 (paddrOfKva heaps) + int64 i * pageSizeL ||| 3L)
-    pageWpRestore wp
-    pageTlbFlushAll ()
-    pageKernelMapEpoch <- pageKernelMapEpoch + 1L
+    if not ArchHw.isArm64 then
+        // EFER.NXE. APs copy the BSP's EFER, and bit 63 is reserved without it.
+        if hwReadMsr 0xC0000080 &&& 0x800L <> 0L then kWr64 heaps 8192<bytes> (1L <<< 63)
+        let pml4 = pageMappingRoot ()
+        let wp = pageWpOff ()
+        // Firmware may identity-map all 48 bits; there is no RAM at 24 TiB.
+        for i in 0 .. 1 do
+            let index = int (pageHeapBase >>> 39) + i
+            kWr64 pml4 (index * 8<bytes>) (int64 (paddrOfKva heaps) + int64 i * pageSizeL ||| 3L)
+        pageWpRestore wp
+        pageTlbFlushAll ()
+        pageKernelMapEpoch <- pageKernelMapEpoch + 1L
     kWrPtr state 64<bytes> heaps
 
 // Pool lock held. A promise not yet used is withheld from other allocations.
@@ -979,6 +993,25 @@ let pageHeapReserve (PagePool state) (count: int<pages>) (guaranteed: int<pages>
     let heaps = pageHeapState state
     let pages = int count
     if heaps = kptrNull || pages <= 0 || pages > maxPages || int guaranteed < 0 then kptrNull
+    elif ArchHw.isArm64 then
+        // Direct contiguous identity-mapped physical backing on ARM64 (zero #PF faults).
+        // Store { base (8B), pages (4B) } in heaps[0..4095] (256 slots x 16 bytes).
+        let mem = pagePoolAllocK (PagePool state) count 1<pages>
+        if mem = kptrNull then kptrNull
+        else
+            kZero mem (pages * pageSize * 1<bytes>)
+            poolLock state
+            let mutable slot = 0
+            while slot < pageHeapSlots && kRd64 heaps ((slot * 16) * 1<bytes>) <> 0L do
+                slot <- slot + 1
+            if slot < pageHeapSlots then
+                kWr64 heaps ((slot * 16) * 1<bytes>) (int64 mem)
+                kWr32 heaps ((slot * 16 + 8) * 1<bytes>) pages
+            poolUnlock state
+            if slot < pageHeapSlots then mem
+            else
+                pagePoolFreeK (PagePool state) mem count |> ignore
+                kptrNull
     else
         let promise = pageHeapPromiseFor pages (int guaranteed)
         poolLock state
@@ -1011,12 +1044,27 @@ let private pageHeapWindow state (window: KPtr) =
 
 /// Frames the window holds now, including its page tables.
 let pageHeapCommitted (PagePool state) (window: KPtr) =
-    let record = pageHeapWindow state window
-    if record = kptrNull then 0 else pageHeapHeld record
+    if ArchHw.isArm64 then
+        let heaps = pageHeapState state
+        let va = int64 window
+        if heaps = kptrNull || va = 0L then 0
+        else
+            let mutable slot = 0
+            let mutable found = 0
+            while slot < pageHeapSlots && found = 0 do
+                if kRd64 heaps ((slot * 16) * 1<bytes>) = va then
+                    found <- kRd32 heaps ((slot * 16 + 8) * 1<bytes>)
+                slot <- slot + 1
+            found
+    else
+        let record = pageHeapWindow state window
+        if record = kptrNull then 0 else pageHeapHeld record
 
 /// Change how many pages are guaranteed. False, changing nothing, if the free
 /// frames cannot cover an increase.
 let pageHeapGuarantee (PagePool state) (window: KPtr) (guaranteed: int<pages>) : bool =
+    if ArchHw.isArm64 then window <> kptrNull && int guaranteed >= 0
+    else
     let record = pageHeapWindow state window
     if record = kptrNull || int guaranteed < 0 then false
     else
@@ -1111,6 +1159,8 @@ let private pageHeapSweep state record (first: int64) count action =
 /// (a shootdown interrupts every CPU), outside a window, or with interrupts
 /// off. The result is the number of pages freed. The owning process only.
 let pageHeapDecommit (PagePool state) (first: KPtr) (count: int<pages>) (slack: int<pages>) : int =
+    if ArchHw.isArm64 then 0
+    else
     let heaps = pageHeapState state
     let va = int64 first
     if heaps = kptrNull || not (pageHeapInRegion va) || va &&& 4095L <> 0L || int count <= 0 then 0
@@ -1130,6 +1180,24 @@ let pageHeapDecommit (PagePool state) (first: KPtr) (count: int<pages>) (slack: 
 /// Free every frame and table of a window and its address range. False for
 /// an address that is not a live window. Nothing may run on the heap.
 let pageHeapRelease (PagePool state) (window: KPtr) : bool =
+    if ArchHw.isArm64 then
+        let heaps = pageHeapState state
+        let va = int64 window
+        if heaps = kptrNull || va = 0L then false
+        else
+            poolLock state
+            let mutable slot = 0
+            let mutable pages = 0
+            while slot < pageHeapSlots && pages = 0 do
+                if kRd64 heaps ((slot * 16) * 1<bytes>) = va then
+                    pages <- kRd32 heaps ((slot * 16 + 8) * 1<bytes>)
+                    kWr64 heaps ((slot * 16) * 1<bytes>) 0L
+                    kWr32 heaps ((slot * 16 + 8) * 1<bytes>) 0
+                slot <- slot + 1
+            poolUnlock state
+            if pages > 0 then pagePoolFreeK (PagePool state) window (pages * 1<pages>)
+            else false
+    else
     let record = pageHeapWindow state window
     if record = kptrNull then false
     else
@@ -1195,7 +1263,7 @@ let pageUefiTypeAt (a: PAddr) =
 
 let logPersistUsable () =
     // The firmware stack can itself be described as conventional memory.
-    let rsp = int64 (cpuReadRsp ())
+    let rsp = int64 (ArchHw.readSp ())
     let finish = logPersistPhys + int64 logPersistPages * pageSizeL
     let mutable ok = finish <= rsp - pageStackReserveBytes || logPersistPhys >= rsp + pageStackReserveBytes
     let mutable p = logPersistPhys
@@ -1297,18 +1365,18 @@ let logPrintPrevious (lines: int) =
 // PAT entry four is installed on the BSP before APs copy IA32_PAT.
 let mutable pageWcPatReady = false
 let pageInitPatWc () =
-    if cpuLeaf1Edx () &&& (1 <<< 16) <> 0 then
-        let old = Raw.rdmsr 0x277
+    if not ArchHw.isArm64 && cpuLeaf1Edx () &&& (1 <<< 16) <> 0 then
+        let old = hwReadMsr 0x277
         let value = (old &&& ~~~(0xFFL <<< 32)) ||| (1L <<< 32)
         if old <> value then
-            let cr0 = Raw.readCr0 ()
-            Raw.writeCr0 ((cr0 ||| (1L <<< 30)) &&& ~~~(1L <<< 29))
-            Raw.wbinvd ()
-            Raw.wrmsr 0x277 value
+            let cr0 = ArchHw.readCr0Reg ()
+            ArchHw.writeCr0Reg ((cr0 ||| (1L <<< 30)) &&& ~~~(1L <<< 29))
+            ArchHw.wbinvd ()
+            hwWriteMsr 0x277 value
             pageTlbFlushAll ()
-            Raw.wbinvd ()
-            Raw.writeCr0 cr0
-        pageWcPatReady <- (Raw.rdmsr 0x277 >>> 32) &&& 0xFFL = 1L
+            ArchHw.wbinvd ()
+            ArchHw.writeCr0Reg cr0
+        pageWcPatReady <- (hwReadMsr 0x277 >>> 32) &&& 0xFFL = 1L
 
 // Split existing large pages while preserving their physical addresses and flags.
 let private pageSplit1G (entry: KPtr) (pd: KPtr) =
@@ -1359,7 +1427,7 @@ let pageGuardShootdownInit (vector: int<vector>) =
     kZero state 4096<bytes>
     kWr32 state 16<bytes> (int vector)
     kWr32 state 24<bytes> 1
-    kWr64 state 32<bytes> (Raw.readCr3 () &&& 0x000FFFFFFFFFF000L)
+    kWr64 state 32<bytes> (ArchHw.readRoot () &&& 0x000FFFFFFFFFF000L)
     kWr64 state 96<bytes> (if invpcidFeatureEnabled then 1L else 0L)
     kWr64 state 104<bytes> (if pcidFeatureEnabled then 1L else 0L)
     let self = pageGuardApicId ()
@@ -1383,7 +1451,7 @@ let pageGuardRegisterCpu (cpu: int) =
 let pageTlbShootdownMask (targetCpuMask: int64) : int =
     pageTlbFlushAll ()
     let state = pageGuardState
-    if state = kptrNull || targetCpuMask = 0L then 0
+    if ArchHw.isArm64 || state = kptrNull || targetCpuMask = 0L then 0
     else
         let self = pageGuardApicId ()
         let selfCpu = kRd8 state ((512 + self) * 1<bytes>) - 1
@@ -1503,6 +1571,8 @@ let private pageGuardLeaf (pool: PagePool) (p: PAddr) (restore: bool) : KPtr =
         else kAdd pt (int ((a >>> 12) &&& 511L) * 8<bytes>)
 
 let private pageGuardChange pool (p: PAddr) (restore: bool) =
+    if ArchHw.isArm64 then true
+    else
     pageGuardCheckCpu ()
     let state = pageMappingLock ()
     let wp = pageWpOff ()
@@ -1593,7 +1663,7 @@ let private pageWcMapLarge (phys: int64) =
 // pages. PAT lives at bit 12 on a huge leaf and bit 7 on a 4 KiB leaf.
 // -1 = absent, not writable or aliased; -2 = mixed page cache types.
 let private pageIdentityPatLocked (start: int64) (finish: int64) =
-    let pat = if cpuLeaf1Edx () &&& (1 <<< 16) <> 0 then Raw.rdmsr 0x277 else 0x00070406L
+    let pat = if not ArchHw.isArm64 && cpuLeaf1Edx () &&& (1 <<< 16) <> 0 then hwReadMsr 0x277 else 0x00070406L
     let root = pageMappingRoot ()
     let mutable a = start
     let mutable cache = -1
@@ -1662,7 +1732,8 @@ let pageMapWcEarly (baseAddr: PAddr) (size: int64<bytes>) : KPtr =
 let mutable private pageDynSlotMap = kptrNull
 
 let private pageNxBit () : int64 =
-    if (Raw.rdmsr 0xC0000080 &&& 0x800L) <> 0L then 1L <<< 63 else 0L
+    if ArchHw.isArm64 then 0L
+    elif (hwReadMsr 0xC0000080 &&& 0x800L) <> 0L then 1L <<< 63 else 0L
 
 // Locate (and split huge pages if needed on identity addresses) the 4 KiB leaf PTE
 // for kernel virtual address `va`. Caller holds pageMappingLock + CR0.WP cleared.
@@ -1970,21 +2041,23 @@ let private pcidIsActiveOnAnyCpuLocked (st: KPtr) (pcid: int) : bool =
 /// supported, else CR3 reload without bit 63 (NOFLUSH=0) if `rootPhys <> 0`,
 /// else CR4.PGE toggle. Safe with interrupts disabled.
 let private pcidFlushLocalSingle (pcid: int) (rootPhys: int64) : unit =
-    if invpcidFeatureEnabled then
+    if ArchHw.isArm64 then
+        ArchHw.tlbFlushAllLow ()
+    elif invpcidFeatureEnabled then
         cpuInvpcid 1 pcid 0L
     elif pcidFeatureEnabled then
         let irqWas = irqSaveDisable ()
         if rootPhys <> 0L then
-            let oldCr3 = Raw.readCr3 ()
-            Raw.writeCr3 ((rootPhys &&& 0x000FFFFFFFFFF000L) ||| int64 (pcid &&& 0xFFF))
-            Raw.writeCr3 (oldCr3 ||| pcidNoFlushBit)
+            let oldCr3 = ArchHw.readRoot ()
+            ArchHw.writeRoot ((rootPhys &&& 0x000FFFFFFFFFF000L) ||| int64 (pcid &&& 0xFFF))
+            ArchHw.writeRoot (oldCr3 ||| pcidNoFlushBit)
         else
-            let cr4 = Raw.readCr4 ()
-            Raw.writeCr4 (cr4 ^^^ (1L <<< 7))
-            Raw.writeCr4 cr4
+            let cr4 = ArchHw.readCr4Reg ()
+            ArchHw.writeCr4Reg (cr4 ^^^ (1L <<< 7))
+            ArchHw.writeCr4Reg cr4
         irqRestore irqWas
     else
-        Raw.writeCr3 (Raw.readCr3 ())
+        ArchHw.writeRoot (ArchHw.readRoot ())
 
 /// Local VA-range flush for `pcid` (`1..4095`) and `pageCount` pages starting at `startVa`.
 let private pcidFlushLocalRange (pcid: int) (rootPhys: int64) (startVa: int64) (pageCount: int) : unit =
@@ -2071,16 +2144,16 @@ let pcidEnableOnCurrentCpu (cpu: int) : unit =
         let apicId = pageGuardApicId ()
         kWr8 st ((256 + apicId) * 1<bytes>) (cpu + 1)
         let slot = pcidCpuSlot st cpu
-        if pcidFeatureEnabled then
+        if pcidFeatureEnabled && not ArchHw.isArm64 then
             let struct (hasPcid, _) = pcidProbeCurrentCpu ()
             if not hasPcid then kernelPanic "[PCID] AP lacks PCID feature enabled on BSP"
             let irqWas = irqSaveDisable ()
-            let cr3 = Raw.readCr3 ()
+            let cr3 = ArchHw.readRoot ()
             if cr3 &&& 0xFFFL <> 0L then
-                Raw.writeCr3 (cr3 &&& 0x000FFFFFFFFFF000L)
-            let cr4 = Raw.readCr4 ()
+                ArchHw.writeRoot (cr3 &&& 0x000FFFFFFFFFF000L)
+            let cr4 = ArchHw.readCr4Reg ()
             if cr4 &&& (1L <<< 17) = 0L then
-                Raw.writeCr4 (cr4 ||| (1L <<< 17))
+                ArchHw.writeCr4Reg (cr4 ||| (1L <<< 17))
             irqRestore irqWas
             kWr64 slot 16<bytes> 1L
         else
@@ -2232,7 +2305,7 @@ let pcidFlushSpaceRange (root: KPtr) (startVa: int64) (pageCount: int) : unit =
             if gs <> kptrNull && kRd32 gs 24<bytes> > 1 then
                 pcidShootdown 0 0 0L 0
             else
-                Raw.writeCr3 (Raw.readCr3 ())
+                ArchHw.tlbFlushAllLow ()
         else
             let pcid = pcidLookup rootPhys
             if pcid >= pcidMin && pcid <= pcidMax then
@@ -2348,7 +2421,7 @@ let private fpuEnsureThreadId (targetState: KPtr) : int64 =
 // Send synchronous SMP FPU-Flush IPI to logical CPU `targetCpu` for `targetTid` (0 = any).
 // Must be called with interrupts enabled so mutually-waiting CPUs never deadlock.
 let private fpuSendRemoteFlushIpi (st: KPtr) (targetCpu: int) (targetTid: int64) : unit =
-    if targetCpu >= 0 && targetCpu < pcidMaxCpus then
+    if not ArchHw.isArm64 && targetCpu >= 0 && targetCpu < pcidMaxCpus then
         let slot = fpuCpuSlot st targetCpu
         if kRd64 slot 104<bytes> <> 0L then
             let targetApic = int (kRd64 slot 96<bytes>)

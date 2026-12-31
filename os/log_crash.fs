@@ -163,4 +163,4 @@ let finish () =
     kWr64 logCrashBase 8<bytes> (checksum logCrashBase)
     // x86 store ordering publishes the seal last, before any console or GPU I/O.
     kWr64 logCrashBase 0<bytes> magic
-    cpuWbinvd ()
+    ArchHw.wbinvd ()

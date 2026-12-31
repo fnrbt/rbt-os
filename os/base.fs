@@ -189,7 +189,7 @@ let private logRingCommit (b: KPtr) (n: int) cpu pid tag =
     ringAppendBytes logRingBase logRingSize (int start) b n
     logPublish start n cpu pid tag
 
-let logLineCpu () = ((mmioRd32 lapicMmio 0x20) >>> 24) &&& 255
+let logLineCpu () = ArchHw.hwCpuId ()
 
 // Push this CPU's unfinished line (panic path, before going single-CPU).
 let logRingFlushMine () =
@@ -458,7 +458,7 @@ let putcSlotPtr (slot: int) : KPtr = kAdd putcLineBufs (slot * 256<bytes>)
 
 // The slot of the running context (ring3 = 1: its ring-3 output).
 let putcSlot (ring3: int) : int =
-    let cpu = ((mmioRd32 lapicMmio 0x20) >>> 24) &&& 255
+    let cpu = ArchHw.hwCpuId ()
     let index = if putcCpuIndices = kptrNull then 0 else kRd8 putcCpuIndices (cpu * 1<bytes>)
     let pid = if index = 0 then 0 else int (kRd64 putcPerCpu ((index - 1) * 8<bytes>))
     if pid > 0 && pid < processSlotCount then pid + ring3 * processSlotCount

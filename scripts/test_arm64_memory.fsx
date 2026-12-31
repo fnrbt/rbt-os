@@ -1,8 +1,8 @@
-// AArch64 physical page allocator (os/arm64/pages.fs) and the physical address
-// ceiling of the identity map (os/arm64/memory.fs), run on the host layer's
+// AArch64 physical page allocator (os/arch/arm64/pages.fs) and the physical address
+// ceiling of the identity map (os/arch/arm64/memory.fs), run on the host layer's
 // simulated memory (HostMem), where any access outside mapped RAM faults.
 //   dotnet fsi scripts/test_arm64_memory.fsx
-#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/mem.fs" "../os/arm64/abi.fs" "../os/arm64/platform.fs" "../os/arm64/FdtRanges.fs" "../os/page_scalar.fs" "../os/arm64/pages.fs" "../os/arm64/memory.fs"
+#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/arch/arm64/platform.fs" "../os/arch/arm64/FdtRanges.fs" "../os/arch/arm64/hal.fs" "../os/arch/arm64/hw.fs" "../os/mem.fs" "../os/arch/arm64/abi.fs" "../os/page_scalar.fs" "../os/arch/arm64/pages.fs" "../os/arch/arm64/memory.fs"
 
 open System
 open HostLayer

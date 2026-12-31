@@ -2,7 +2,7 @@
 // tests exercise termination and release; here the inputs are real endpoint and grant pages.
 //   dotnet fsi scripts/test_arm64_lifetime.fsx
 #load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs"
-#load "../os/ipc_scalar.fs" "../os/page_scalar.fs" "../os/arm64/abi.fs" "../os/arm64/platform.fs" "../os/arm64/FdtRanges.fs" "../os/arm64/hal.fs" "../os/arm64/pages.fs" "../os/arm64/user_layout.fs" "../os/arm64/user_image.fs" "../os/arm64/userspace.fs" "../os/arm64/endpoint.fs" "../os/arm64/grant.fs" "../os/arm64/interrupt.fs" "../os/arm64/virt.fs"
+#load "../os/ipc_scalar.fs" "../os/page_scalar.fs" "../os/arch/arm64/abi.fs" "../os/arch/arm64/platform.fs" "../os/arch/arm64/FdtRanges.fs" "../os/arch/arm64/hal.fs" "../os/arch/arm64/hw.fs" "../os/mem.fs" "../os/arch/arm64/pages.fs" "../os/arch/arm64/user_layout.fs" "../os/arch/arm64/user_image.fs" "../os/arch/arm64/userspace.fs" "../os/arch/arm64/endpoint.fs" "../os/arch/arm64/grant.fs" "../os/arch/arm64/simple_fb.fs" "../os/arch/arm64/apple_soc.fs" "../os/arch/arm64/interrupt.fs" "../os/arch/arm64/virt.fs"
 
 open HostLayer
 

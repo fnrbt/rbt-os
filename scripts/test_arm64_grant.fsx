@@ -1,8 +1,8 @@
-// Zero-copy page grant: the AArch64 adapter (os/arm64/grant.fs) on the shared holder rules (os/ipc_scalar.fs).
+// Zero-copy page grant: the AArch64 adapter (os/arch/arm64/grant.fs) on the shared holder rules (os/ipc_scalar.fs).
 //   dotnet fsi scripts/test_arm64_grant.fsx
 // The production F# runs here one call at a time on simulated memory (HostMem). The boot harness covers
 // system calls and page mappings.
-#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/ipc_scalar.fs" "../os/arm64/endpoint.fs" "../os/arm64/grant.fs"
+#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/ipc_scalar.fs" "../os/arch/arm64/endpoint.fs" "../os/arch/arm64/grant.fs"
 
 open System
 open HostLayer

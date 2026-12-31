@@ -1,7 +1,7 @@
 // ARM64 HAL, MMU Granule (4K/16K, >40-bit PA), Recursive FDT `ranges`, Console/IrqChip Traits,
 // TTBR1/TTBR0 Split + ASID + TPIDR_EL0 + TLBI ASIDE1IS, and PCIe ECAM / BAR Sizing host test suite.
 //   dotnet fsi scripts/test_arm64_hal.fsx
-#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/mem.fs" "../os/ipc_scalar.fs" "../os/page_scalar.fs" "../lib/driver/Device.fs" "../lib/protocols/VirtioGpuWire.fs" "../drivers/virtio/SplitRing.fs" "../os/arm64/abi.fs" "../os/arm64/platform.fs" "../os/arm64/FdtRanges.fs" "../os/arm64/mmu_granule.fs" "../os/arm64/hal.fs" "../os/arm64/pages.fs" "../os/arm64/user_layout.fs" "../os/arm64/user_image.fs" "../os/arm64/userspace.fs" "../os/arm64/endpoint.fs" "../os/arm64/grant.fs" "../os/arm64/simple_fb.fs" "../os/arm64/apple_soc.fs" "../os/arm64/interrupt.fs" "../os/arm64/virt.fs" "../os/arm64/virtio.fs" "../os/arm64/pcie.fs" "../os/arm64/io.fs" "../os/arm64/desktop.fs"
+#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/arch/arm64/abi.fs" "../os/arch/arm64/platform.fs" "../os/arch/arm64/FdtRanges.fs" "../os/arch/arm64/hal.fs" "../os/arch/arm64/hw.fs" "../os/arch/arm64/pci.fs" "../os/time.fs" "../os/hw.fs" "../os/mem.fs" "../os/arch/arm64/stubs.fs" "../os/arch/arm64/mmu_granule.fs" "../os/ipc_scalar.fs" "../os/page_scalar.fs" "../os/arch/arm64/boot.fs" "../os/arch/arm64/mmu.fs" "../os/arch/arm64/irq.fs" "../os/arch/arm64/cpu.fs" "../lib/driver/Device.fs" "../lib/protocols/VirtioGpuWire.fs" "../drivers/virtio/SplitRing.fs" "../os/arch/arm64/pages.fs" "../os/arch/arm64/user_layout.fs" "../os/arch/arm64/user_image.fs" "../os/arch/arm64/userspace.fs" "../os/arch/arm64/endpoint.fs" "../os/arch/arm64/grant.fs" "../os/arch/arm64/simple_fb.fs" "../os/arch/arm64/apple_soc.fs" "../os/arch/arm64/interrupt.fs" "../os/arch/arm64/virt.fs" "../os/arch/arm64/virtio.fs" "../os/arch/arm64/pcie.fs" "../os/arch/arm64/io.fs"
 
 open System
 open System.Buffers.Binary
@@ -955,70 +955,41 @@ do
     equal "classify tablet (EV_ABS)" ArmPcie.InputKindTablet (ArmPcie.inputClassify (mkInputCfg true true))
     equal "classify keyboard (EV_KEY)" ArmPcie.InputKindKeyboard (ArmPcie.inputClassify (mkInputCfg false true))
 
-suite <- "ARM64 Desktop Shell (Prism + Spine + Sumi)"
+suite <- "Unified Compile-Time ARM64 HAL Contract (ArchHw / ArchPci / ArchMmu / ArchBoot)"
 
 do
     HostMem.reset ()
-    let sw, sh = 1024UL, 768UL
-    let gpuScratch = uint64 (HostMem.physToKva (HostMem.allocPhys (int64 (8192UL + sw * sh * 4UL))))
-    let ioScratch = uint64 (HostMem.physToKva (HostMem.allocPhys (int64 (0x8000UL))))
-    let st = ioScratch + 0x5000UL
-    HostMem.write (int64 (st + 0x128UL)) 8 (int64 gpuScratch)
-    HostMem.write (int64 (st + 0x130UL)) 8 (int64 ioScratch)
-    ArmDesktop.initLayout st sw sh
-    ArmDesktop.renderScene st
+    // ArchMmu strict ARMv8 RO + EL0 + UXN + PXN leaf PTE encoding
+    let clockPa = Addr.paddrOf 0x41234000L
+    let pte = ArchMmu.roUserNxPte clockPa true
+    check "ArchMmu.roUserNxPte satisfies strict RO+EL0+UXN+PXN" (ArchMmu.isStrictRoUserNxPte pte)
+    check "ArchMmu rejects writable EL0 PTE" (not (ArchMmu.isStrictRoUserNxPte (pte &&& ~~~0x80L)))
+    check "ArchMmu rejects executable UXN=0 PTE" (not (ArchMmu.isStrictRoUserNxPte (pte &&& ~~~(1L <<< 54))))
+    check "ArchMmu rejects executable PXN=0 PTE" (not (ArchMmu.isStrictRoUserNxPte (pte &&& ~~~(1L <<< 53))))
+    equal "ArchMmu pageSizeBytes = 4096" 4096 ArchMmu.pageSizeBytes
+    equal "ArchMmu pageShift = 12" 12 ArchMmu.pageShift
+    equal "ArchHw cacheLineBytes = 64" 64 ArchHw.cacheLineBytes
+    equal "ArchCpu userTrapFrameSize = 816" 816 ArchCpu.userTrapFrameSize
 
-    // Verify Prism top panel (Washi #F5F2EB) and hanko vermilion (#C93B2B) rendered into FB
-    let fb = gpuScratch + 8192UL
-    let px x y = uint64 (HostMem.read (int64 (fb + (y * sw + x) * 4UL)) 4) &&& 0xFFFFFFFFUL
-    equal "Prism hanko vermilion pixel" ArmDesktop.ColVermilion (px 13UL 10UL)
-    equal "Prism top panel washi pixel" ArmDesktop.ColWashi (px 190UL 10UL)
-    equal "Backdrop warm stone pixel" ArmDesktop.ColBackdrop (px 5UL 60UL)
-    // Verify detached Spine gap shows shadow + backdrop between Spine (22..50) and Notes body (55..)
-    equal "Notes focused Spine ink pixel" ArmDesktop.ColInk (px 26UL 60UL)
-    equal "Notes Spine architectural shadow" ArmDesktop.ColShadow (px 51UL 100UL)
-    equal "Notes Spine 5px transparent gap" ArmDesktop.ColBackdrop (px 54UL 100UL)
-    equal "Notes body elevated washi" ArmDesktop.ColWashiElev (px 100UL 200UL)
+    // ArchPci ECAM MMIO config space via shared Hw.pciRd32 / Hw.pciWr32
+    let ecamPhys = HostMem.allocPhys 0x200000L
+    Hw.hwSetEcam (Addr.paddrOf ecamPhys) 1
+    check "ArchPci hasEcam true" (Hw.pciHasEcam ())
+    let bdf = Hw.bdfOf 0 3 0
+    Hw.pciWr32 bdf 0x00<regoff> 0x10501AF4
+    equal "shared Hw.pciRd32 reads VirtIO-GPU PCI ID via ArchPci ECAM" 0x10501AF4 (Hw.pciRd32 bdf 0x00<regoff>)
+    equal "shared Hw.pciRd16 reads VirtIO vendor 0x1AF4" 0x1AF4 (Hw.pciRd16 bdf 0x00<regoff>)
+    Hw.pciWr16 bdf 0x04<regoff> 0x0006
+    equal "shared Hw.pciRd16 reads PCI command 0x0006" 0x0006 (Hw.pciRd16 bdf 0x04<regoff>)
 
-    // Hit-test Spine vs Body
-    equal "hitTest Notes Spine" ((1UL <<< 8) ||| 0UL) (ArmDesktop.hitTestWindow st 36UL 140UL)
-    equal "hitTest Notes Body" ((2UL <<< 8) ||| 0UL) (ArmDesktop.hitTestWindow st 150UL 200UL)
-    equal "hitTest backdrop" 0xFFUL (ArmDesktop.hitTestWindow st 52UL 100UL)
+    // ArchHw counter frequency + shared Time.timeSetTscPerUs
+    ArchHw.setCounterFreqHz 24000000L
+    equal "ArchHw.counterFreqHz = 24MHz" 24000000L (ArchHw.counterFreqHz ())
 
-    // Drag Notes by Spine (+14, +18)
-    ArmDesktop.handlePointerMove st 36UL 140UL
-    ArmDesktop.handlePointerButton st true
-    ArmDesktop.handlePointerMove st 50UL 158UL
-    ArmDesktop.handlePointerButton st false
-    equal "Notes dragged X" 36UL (uint64 (HostMem.read (int64 (st + 0x200UL)) 8))
-    equal "Notes dragged Y" 74UL (uint64 (HostMem.read (int64 (st + 0x208UL)) 8))
-
-    // Keyboard typing + Backspace
-    let beforeLen = uint64 (HostMem.read (int64 (st + 0x0D0UL)) 8)
-    equal "evdev 'A' -> 65" 65UL (ArmDesktop.evdevToAscii 30UL false)
-    equal "evdev Shift+'1' -> '!'" 33UL (ArmDesktop.evdevToAscii 2UL true)
-    ArmDesktop.handleKeyEvent st 30UL 1UL // 'A'
-    ArmDesktop.handleKeyEvent st 48UL 1UL // 'B'
-    equal "Notes len +2 after typing AB" (beforeLen + 2UL) (uint64 (HostMem.read (int64 (st + 0x0D0UL)) 8))
-    ArmDesktop.handleKeyEvent st 14UL 1UL // Backspace
-    equal "Notes len +1 after Backspace" (beforeLen + 1UL) (uint64 (HostMem.read (int64 (st + 0x0D0UL)) 8))
-
-    // 1280x800 4-window layout + RO Clock Page seqlock + live EL0 spawn trigger
-    let boot = uint64 (HostMem.physToKva (HostMem.allocPhys 4096L))
-    HostMem.write (int64 (st + 0x120UL)) 8 (int64 boot)
-    HostMem.write (int64 (boot + 0xB00UL)) 8 2L          // Epoch = 2
-    HostMem.write (int64 (boot + 0xE10UL)) 8 24000000L   // 24 MHz Apple M1 timer
-    HostMem.write (int64 (boot + 0xE18UL)) 8 1000000L
-    HostMem.write (int64 (boot + 0xE20UL)) 8 13000000L   // +12M ticks = 500 ms
-    let ms = ArmDesktop.updateClockPage st
-    equal "RO Clock Page uptimeMs" 500UL ms
-    let clkPage = ioScratch + ArmDesktop.ClockPageOffset
-    equal "RO Clock Page magic" ArmDesktop.ClockMagic (uint64 (HostMem.read (int64 clkPage) 8))
-    equal "RO Clock Page even seq" 0UL (uint64 (HostMem.read (int64 (clkPage + 8UL)) 8) &&& 1UL)
-    equal "RO Clock Page epoch" 2UL (uint64 (HostMem.read (int64 (clkPage + 48UL)) 8))
-    ArmDesktop.requestEl0Spawn st 1UL
-    equal "EL0 spawn requested" 1UL (uint64 (HostMem.read (int64 (st + 0x150UL)) 8))
-    check "EL0 live challenge nonzero" (uint64 (HostMem.read (int64 (boot + 0xE00UL)) 8) <> 0UL)
+    // ArmVirt EFI memory-map export & page-bridge null-argument safety
+    equal "ArmVirt.exportEfiMemmap rejects zero args" 0UL (ArmVirt.exportEfiMemmap 0UL 0UL 0UL 0UL 0UL)
+    equal "ArmVirt.pagesBridgeAlloc rejects zero args" 0UL (ArmVirt.pagesBridgeAlloc 0UL 0UL)
+    equal "ArmVirt.pagesBridgeFree rejects zero args" 0UL (ArmVirt.pagesBridgeFree 0UL 0UL 0UL)
 
 // ---- Summary -------------------------------------------------------------------
 

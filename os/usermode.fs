@@ -234,6 +234,12 @@ let mutable private supervisionWithdrawRequested = false
 
 // Call after procInit has installed the timer gate and before starting APs.
 let usermodeInit requireNx storm qualify =
+    if ArchHw.isArm64 then
+        let gateState = umNewTable ()
+        let gate = ring3Install gateState procTimerCounter
+        { State = kptrNull; Root = kptrNull; Shared = kptrNull; Gate = gate; OwnsRoot = false
+          WorkerImage = kptrNull; Report = 0L<sendendpoint>; Slots = None; DataFlags = 7L ||| umNx; Storm = storm }
+    else
     let probe = cpuIdOpen ()
     let nx = (cpuIdQuery probe 0x80000000u 0u).Eax >= 0x80000001u &&
              (cpuIdQuery probe 0x80000001u 0u).Edx &&& 0x100000u <> 0u

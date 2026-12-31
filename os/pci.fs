@@ -6,18 +6,19 @@ module Pci
 // ============================================================================
 
 let picDisable () =
-    // Remap first (so spurious IRQs don't hit exception vectors)
-    ioWr8 (ioPortOf 0x20) 0<regoff> 0x11; ioWait ()
-    ioWr8 (ioPortOf 0xA0) 0<regoff> 0x11; ioWait ()
-    ioWr8 (ioPortOf 0x21) 0<regoff> 32;   ioWait ()
-    ioWr8 (ioPortOf 0xA1) 0<regoff> 40;   ioWait ()
-    ioWr8 (ioPortOf 0x21) 0<regoff> 0x04; ioWait ()
-    ioWr8 (ioPortOf 0xA1) 0<regoff> 0x02; ioWait ()
-    ioWr8 (ioPortOf 0x21) 0<regoff> 0x01; ioWait ()
-    ioWr8 (ioPortOf 0xA1) 0<regoff> 0x01; ioWait ()
-    // Mask ALL IRQs on both PICs
-    ioWr8 (ioPortOf 0x21) 0<regoff> 0xFF
-    ioWr8 (ioPortOf 0xA1) 0<regoff> 0xFF
+    if not ArchHw.isArm64 then
+        // Remap first (so spurious IRQs don't hit exception vectors)
+        ioWr8 (ioPortOf 0x20) 0<regoff> 0x11; ioWait ()
+        ioWr8 (ioPortOf 0xA0) 0<regoff> 0x11; ioWait ()
+        ioWr8 (ioPortOf 0x21) 0<regoff> 32;   ioWait ()
+        ioWr8 (ioPortOf 0xA1) 0<regoff> 40;   ioWait ()
+        ioWr8 (ioPortOf 0x21) 0<regoff> 0x04; ioWait ()
+        ioWr8 (ioPortOf 0xA1) 0<regoff> 0x02; ioWait ()
+        ioWr8 (ioPortOf 0x21) 0<regoff> 0x01; ioWait ()
+        ioWr8 (ioPortOf 0xA1) 0<regoff> 0x01; ioWait ()
+        // Mask ALL IRQs on both PICs
+        ioWr8 (ioPortOf 0x21) 0<regoff> 0xFF
+        ioWr8 (ioPortOf 0xA1) 0<regoff> 0xFF
 
 // ============================================================================
 // ACPI discovery (real-hardware bring-up)
@@ -177,7 +178,7 @@ let bootInfoInit () =
 
 let bootGopInfo () =
     if bootInfoAddr <> kptrNull && kRd32 bootInfoAddr 32<bytes> = 0x474F5021 then bootInfoAddr
-    elif kRd32 (kptrOf 0x1000L) 32<bytes> = 0x474F5021 then kptrOf 0x1000L
+    elif not ArchHw.isArm64 && kRd32 (kptrOf 0x1000L) 32<bytes> = 0x474F5021 then kptrOf 0x1000L
     else kptrNull
 
 // RSDP: the SystemTable the stub handed over (rt_boot bootRsdp), else scan
@@ -476,17 +477,28 @@ let acpiReport () =
 
 let acpiInit () =
     bootInfoInit ()
-    acpiRsdp <- acpiFindRsdp ()
-    if acpiRsdp <> acpiNone then
-        acpiWalkSdt acpiRsdp
-        if acpiMadt <> acpiNone then acpiParseMadt acpiMadt
-        if acpiFadt <> acpiNone then acpiParseFadt acpiFadt
-    let window = if acpiMcfg <> acpiNone then acpiParseMcfg acpiMcfg else None
-    match window with
-    | Some ecam -> hwSetEcam ecam.Physical ecam.LastBus
-    | None -> ()
-    acpiReport ()
-    window
+    if ArchHw.isArm64 then
+        ArchBoot.archBootInit ()
+        if pciHasEcam () then
+            putS "[FDT] ecam="
+            putxL (int64 (pciEcamBase ()))
+            putS " buses=0-"
+            putd pciEcamBusEnd
+            nl ()
+            Some { Physical = paddrOf (int64 (pciEcamBase ())); FirstBus = 0; LastBus = pciEcamBusEnd }
+        else None
+    else
+        acpiRsdp <- acpiFindRsdp ()
+        if acpiRsdp <> acpiNone then
+            acpiWalkSdt acpiRsdp
+            if acpiMadt <> acpiNone then acpiParseMadt acpiMadt
+            if acpiFadt <> acpiNone then acpiParseFadt acpiFadt
+        let window = if acpiMcfg <> acpiNone then acpiParseMcfg acpiMcfg else None
+        match window with
+        | Some ecam -> hwSetEcam ecam.Physical ecam.LastBus
+        | None -> ()
+        acpiReport ()
+        window
 
 // ============================================================================
 // PCI configuration space access
@@ -545,8 +557,8 @@ let pciPrintDev (bus: int) (dev: int) (func: int) (id: int) =
 // QEMU fw_cfg (debug knobs): `-fw_cfg name=opt/fsc/debug,string=<mode>`.
 // Absent on real hardware (signature check fails) -> mode 0.
 // ============================================================================
-let fwcfgSel (key: int) = ioWr16 (ioPortOf 0x510) 0<regoff> key
-let fwcfgByte () = ioRd8 (ioPortOf 0x511) 0<regoff> &&& 0xFF
+let fwcfgSel (key: int) = ArchBoot.fwcfgSel key
+let fwcfgByte () = ArchBoot.fwcfgByte ()
 
 let fwcfgBE (n: int) =
     let mutable v = 0
@@ -558,12 +570,7 @@ let fwcfgBE (n: int) =
 
 // Only a firmware boot may probe the fw_cfg ports: a native guest and the host build have none.
 // Top-level probes run before kernel.fs, so the guard is here.
-let fwcfgPresent () =
-    if not (bootFirmwareAvailable ()) then 0
-    else
-        fwcfgSel 0
-        let sigv = fwcfgBE 4
-        if sigv = 0x51454D55 then 1 else 0   // "QEMU"
+let fwcfgPresent () = ArchBoot.fwcfgPresent ()
 
 // Reads one 56-byte directory name and compares it with str
 let fwcfgNameIs (str: string) =
@@ -669,7 +676,7 @@ let kbcReset () =
 
 // Reset: FADT register -> 8042 -> PCI reset port 0xCF9 -> triple fault
 let private acpiRebootRegisters supported space address value =
-    cpuCli ()
+    ArchHw.irqDisable ()
     putS "[PWR] reboot\n"
     serialFlushTerminal ()
     acpiResetViaReg supported space address value
@@ -680,7 +687,7 @@ let private acpiRebootRegisters supported space address value =
     pwrSpin 500000
     // The reserved zero descriptor is outside every GC heap.
     hwLoadIdtr (baseRawAt baseRawOffResetIdtr)
-    cpuUd2 ()
+    ArchHw.cpuHalt ()
 
 let acpiRebootWith (hw: AcpiPowerHardware) =
     acpiRebootRegisters hw.ResetSupported hw.ResetSpace hw.ResetAddress hw.ResetValue
@@ -718,7 +725,7 @@ let private acpiPoweroffRegisters pm1a pm1b smi enable ta tb =
     if ta >= 0 then
         if acpiHwReduced = 1 && acpiSleepCtrlAddr <> acpiNone then
             let v = acpiHwReducedSleepVal ta
-            cpuCli ()
+            ArchHw.irqDisable ()
             serialFlushTerminal ()
             let addr = int64 acpiSleepCtrlAddr
             if acpiSleepCtrlSpace = 1 && addr > 0L && addr < 0x10000L then
@@ -729,7 +736,7 @@ let private acpiPoweroffRegisters pm1a pm1b smi enable ta tb =
                 pwrSpin 1000000
         if pm1a <> ioPortOf 0 then
             acpiEnterModeRegisters pm1a smi enable
-            cpuCli ()
+            ArchHw.irqDisable ()
             serialFlushTerminal ()
             acpiSleepWrite pm1a ta
             acpiSleepWrite pm1b tb

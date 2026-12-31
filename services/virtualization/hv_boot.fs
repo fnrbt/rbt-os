@@ -323,9 +323,7 @@ let private fwDma (desc: KPtr) (control: int) (len: int<bytes>) (dst: KPtr) =
     kWr32 desc 8<bytes> (fwSwap32 (dmaHi32 dstDma))
     kWr32 desc 12<bytes> (fwSwap32 (dmaLo32 dstDma))
     cpuMfence ()
-    portOut32 0x514 (fwSwap32 (dmaHi32 descDma))
-    // QEMU completes the DMA synchronously on the low-address port write.
-    portOut32 0x518 (fwSwap32 (dmaLo32 descDma))
+    ArchBoot.fwcfgDmaWrite descDma
     cpuMfence ()
     kRd32 desc 0<bytes> = 0
 

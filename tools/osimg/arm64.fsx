@@ -6,7 +6,7 @@
 //   --user client.rbo client.bin service.rbo service.bin output.S
 //       The two managed user programs. client.bin and service.bin are already linked by os/arm64/user_managed.ld.
 //       output.S includes both in .rodata using the shared ArmUserLayout stride and trailer format.
-#load "../../os/arm64/user_layout.fs"
+#load "../../os/arch/arm64/user_layout.fs"
 
 open System
 open System.IO

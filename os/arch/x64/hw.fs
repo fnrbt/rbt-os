@@ -64,7 +64,34 @@ let hwLoadIdtr (descriptor: KPtr) = lidt (int64 descriptor)
 // ---- Portable Compile-Time HAL Contract: ArchHw ----------------------------
 module ArchHw =
 
+    [<Literal>]
+    let isArm64 = false
+
     let mutable private tscFreqHz = 0L
+
+    // Hardware CPU ID (xAPIC ID on x86_64)
+    [<NoPreempt>]
+    let hwCpuId () : int = spinLapicId ()
+
+    // Current stack pointer & segment/GS helpers
+    let readSp () : KPtr = kptrOf (cpuReadRsp ())
+    let readCs () : int = cpuReadCS ()
+    [<NoAlloc>]
+    let swapgs () : unit = cpuSwapgs ()
+
+    // Privileged MMU register accessors (x86_64 CR0/CR3/CR4/WBINVD)
+    let readRoot () : int64 = readCr3 ()
+    let writeRoot (v: int64) : unit = writeCr3 v
+    let readCr0Reg () : int64 = readCr0 ()
+    let writeCr0Reg (v: int64) : unit = writeCr0 v
+    let readCr4Reg () : int64 = readCr4 ()
+    let writeCr4Reg (v: int64) : unit = writeCr4 v
+    let wbinvd () : unit = Raw.wbinvd ()
+    let tlbFlushAllLow () : unit = writeCr3 (readCr3 ())
+
+    // ARM64-only 3-level identity map hooks (unused on x86_64)
+    let mapIdentity4kArch (_a: PAddr) (_wb: bool) : int = 0
+    let makeRangeExecArch (_baseAddr: KPtr) (_bytes: int) : unit = ()
 
     // Memory & instruction barriers
     let dmb () : unit = mfence ()

@@ -1,6 +1,6 @@
 // dotnet fsi scripts/test_arm64_blk.fsx
 // The real block and split-queue code, with the boot launcher's seeded bytes, entirely in RAM.
-#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/mem.fs" "../os/arm64/abi.fs" "../os/arm64/platform.fs" "../drivers/virtio/SplitRing.fs" "../os/arm64/virtio.fs" "../os/arm64/io.fs" "ArmVirtioDevice.fs"
+#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/arch/arm64/platform.fs" "../os/arch/arm64/FdtRanges.fs" "../os/arch/arm64/hal.fs" "../os/arch/arm64/hw.fs" "../os/mem.fs" "../os/arch/arm64/abi.fs" "../drivers/virtio/SplitRing.fs" "../os/arch/arm64/virtio.fs" "../os/arch/arm64/io.fs" "ArmVirtioDevice.fs"
 
 open System
 open System.Diagnostics

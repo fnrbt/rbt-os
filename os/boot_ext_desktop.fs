@@ -218,7 +218,7 @@ let startDesktopHome
     DesktopArt.releaseAll art
 
 let dualGpu = Some DualGpuDemo.start
-let sshServer = Some Sshd.start
+let sshServer = if ArchHw.isArm64 then None else Some Sshd.start
 
 let bootForeignApp (gate: Ring3Gate) (withSurface: bool) (client: GpuPort) : unit =
     ForeignApp.boot gate withSurface client

@@ -4,7 +4,7 @@
 //   dotnet fsi --define:ADDR64 --define:RBT scripts/test_user_supervision_mmu.fsx
 #load "../os/rbt_prelude.fs" "vheap_host.fs"
 #load "../os/rc_attrs.fs" "../os/units.fs" "../os/raw.fs" "../os/addr.fs" "../os/arch/x64/hw.fs" "../os/arch/x64/pci.fs" "../os/time.fs" "../os/hw.fs"
-#load "../os/mem.fs" "../os/stubs.fs" "../os/rt_str.fs" "../os/base.fs" "../os/cpuinfo.fs" "../os/rt_boot.fs" "../os/arch/x64/boot.fs"
+#load "../os/mem.fs" "../os/arch/x64/stubs.fs" "../os/rt_str.fs" "../os/base.fs" "../os/arch/x64/cpuinfo.fs" "../os/rt_boot.fs" "../os/arch/x64/boot.fs"
 #load "../os/pci.fs" "../os/ioapic.fs" "../os/page_scalar.fs" "../os/page.fs" "../os/arch/x64/mmu.fs" "../os/arch/x64/irq.fs" "../os/dev.fs" "../os/rt.fs" "../os/arch/x64/cpu.fs"
 #load "../os/ipc.fs" "../os/rt_heap.fs" "../os/proc.fs"
 #load "../os/um_section.fs" "../os/user_gate.fs" "../os/user_process.fs" "../os/ring_link.fs"

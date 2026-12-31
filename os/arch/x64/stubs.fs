@@ -1031,3 +1031,24 @@ let ring3InstallLocal (state: KPtr) (kernelTimerCounter: KPtr) (idt: KPtr) (code
 /// Returns on SYSCALL or timer; no managed code executes in the ring-0 entry.
 let ring3Dispatch (gate: Ring3Gate) : int =
     int (callCode1 gate.Ring3Entry (int64 gate.Ring3State))
+
+/// Write the architecture-specific closure entry thunk at `dst` bound to `record`.
+let archClosureThunkWrite (dst: int64) (record: int64) : unit =
+    Raw.closureThunkWrite dst record
+
+/// Write the architecture-specific preemption safe-point thunk at `dst` (record at `dst + 40`).
+let archPreemptThunkWrite (dst: int64) : unit =
+    // Clear RuntimeContext.PreemptPending (r14 - 16) before entering
+    // rt_closure_entry so compiler-synthesized closure thunks cannot recurse.
+    Raw.wr8 (dst + 0L) 0x49
+    Raw.wr8 (dst + 1L) 0xC7
+    Raw.wr8 (dst + 2L) 0x46
+    Raw.wr8 (dst + 3L) 0xF0
+    Raw.wr32 (dst + 4L) 0
+    Raw.wr64 (dst + 40L) 0L
+    Raw.wr64 (dst + 48L) 2L
+    Raw.closureThunkWrite (dst + 8L) (dst + 40L)
+
+/// Install/return the atomic interrupt-enable + halt idle entry (`sti; hlt; cli; ret`).
+let archIdleHaltStub () : CodePtr =
+    stubInstall "sched-idle" [| 0xFBuy; 0xF4uy; 0xFAuy; 0xC3uy |] []

@@ -67,4 +67,5 @@ let umCpuSetup (rsp0: KPtr) (reloadCs: bool) : KPtr =
 let umApCpuSetup () : KPtr = umCpuSetup kptrNull false
 
 // Called on the BSP with interrupts disabled, before installing IDT gates.
-let umBspCpuSetup (rsp0: KPtr) = umCpuSetup rsp0 true |> ignore
+let umBspCpuSetup (rsp0: KPtr) =
+    if not ArchHw.isArm64 then umCpuSetup rsp0 true |> ignore

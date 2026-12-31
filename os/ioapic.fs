@@ -47,7 +47,7 @@ let ioapicAbsent (ver: int) =
     (ver &&& 0xFFFF) = 0xFFFF && ((ver >>> 16) &&& 0xFFFF) = 0xFFFF
 
 let ioapicInit () =
-    if ioapicMmio = mmioOf 0L then
+    if not ArchHw.isArm64 && ioapicMmio = mmioOf 0L then
         let l = ioapicLock ()
         let enabled = irqSaveDisable ()
         spinLockK l

@@ -401,6 +401,7 @@ let vqSelectedNotifyM (common: MmioBase) (notify: MmioBase) (notifyMul: int) =
     regSub notify ((notifyOff * notifyMul) * 1<regoff>)
 
 let vqNotifyModernM (common: MmioBase) (notify: MmioBase) (notifyMul: int) (queueIdx: int) =
+    dmaWmb ()
     let mutable cfg = regStruct<VirtioCommonCfg> common
     cfg.queueSelect <- int16 queueIdx
     regWr16 (vqSelectedNotifyM common notify notifyMul) 0<regoff> queueIdx

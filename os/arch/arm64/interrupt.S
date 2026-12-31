@@ -44,10 +44,12 @@
 
     .equ    USER_SPSR, 0x340            // EL0t, D/A/F masked, I unmasked (GIC)
     .equ    USER_SPSR_FIQ, 0x300        // EL0t, D/A masked, I & F unmasked (Apple AIC FIQ)
+    .equ    IRQ_CUR_SPX, 5              // EL1 IRQ using SP_EL1
     .equ    SYNC_LOWER_A64, 8           // vector indexes
     .equ    IRQ_LOWER_A64, 9
     .equ    FIQ_LOWER_A64, 10
     .equ    BOOT_IRQ_KIND, 0xd10        // ArmFdtRanges.IrqAppleAic = 3
+    .equ    BOOT_EL1_IRQ_STATE, 0xea0   // EL1 IRQ state page ptr
 
     .macro  address reg, symbol
     adrp    \reg, \symbol
@@ -184,7 +186,9 @@
 arm_vectors:
     .irp    index, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
     .balign 128
-    .if     \index == SYNC_LOWER_A64
+    .if     \index == IRQ_CUR_SPX
+    b       el1_irq
+    .elseif \index == SYNC_LOWER_A64
     b       user_sync
     .elseif \index == IRQ_LOWER_A64
     b       user_irq
@@ -196,6 +200,156 @@ arm_vectors:
     .endif
     .endr
     .balign 128
+
+// EL1 IRQ handler (timer PPI 30, PCIe INTx SPIs 35..38, SGIs 0..15).
+// Runs entirely in assembly with no heap/FP use; preserves all registers.
+// el1_irq_state layout:
+//   +0  timerCounter (KPtr: +0 count, +8 waiter)
+//   +8  rtArea (KPtr)
+//   +16 gicKind (1=GICv2, 2=GICv3, 3=AIC)
+//   +24 gicDistBase
+//   +32 gicCpuOrRedistBase
+//   +64..+319  8 PCIe INTx entries x 32 bytes: { intid; isrAddr; wake1; wake2 }
+el1_irq:
+    sub     sp, sp, #192
+    stp     x0, x1, [sp, #0]
+    stp     x2, x3, [sp, #16]
+    stp     x4, x5, [sp, #32]
+    stp     x6, x7, [sp, #48]
+    stp     x8, x9, [sp, #64]
+    stp     x10, x11, [sp, #80]
+    stp     x12, x13, [sp, #96]
+    stp     x14, x15, [sp, #112]
+    stp     x16, x17, [sp, #128]
+    stp     x18, x29, [sp, #144]
+    mrs     x9, elr_el1
+    mrs     x10, spsr_el1
+    stp     x30, x9, [sp, #160]
+    str     x10, [sp, #176]
+
+    address x11, arm_boot_info
+    ldr     x11, [x11, #BOOT_EL1_IRQ_STATE]
+    cbz     x11, .Lel1_irq_ret
+
+    ldr     x12, [x11, #16]             // gicKind
+    cmp     x12, #1                     // GICv2?
+    b.eq    .Lel1_ack_v2
+    mrs     x9, icc_iar1_el1
+    dsb     sy
+    b       .Lel1_acked
+.Lel1_ack_v2:
+    ldr     x13, [x11, #32]             // GICC base
+    cbz     x13, .Lel1_irq_ret
+    ldr     w9, [x13, #0x0c]
+    and     x9, x9, #0x3ff
+    dsb     sy
+.Lel1_acked:
+    cmp     x9, #1020
+    b.hs    .Lel1_irq_ret               // spurious
+
+    cmp     x9, #30                     // ARM Generic Physical Timer PPI 30
+    b.ne    .Lel1_not_timer
+
+    msr     cntp_ctl_el0, xzr           // clear timer level before EOI
+    isb
+    // Set RuntimeContext.PreemptPending (+1568) on running managed process if active
+    ldr     x13, [x11, #8]              // rtArea
+    cbz     x13, .Lel1_timer_sig
+    mrs     x14, mpidr_el1
+    and     x14, x14, #0xff
+    add     x15, x13, #256
+    ldrb    w14, [x15, x14]
+    cbz     w14, .Lel1_timer_sig
+    sub     x14, x14, #1
+    lsl     x14, x14, #8
+    add     x14, x14, #4096
+    add     x16, x13, x14               // perCpuBlock(cpu)
+    ldr     x17, [x16, #160]            // spinDepth: never preempt inside spinlock / NoPreempt
+    cbnz    x17, .Lel1_timer_sig
+    ldr     x15, [x16, #168]            // curCtx
+    cbz     x15, .Lel1_timer_sig
+    mov     x16, #1
+    str     x16, [x15, #1568]           // RuntimeContext.PreemptPending = 1
+.Lel1_timer_sig:
+    ldr     x0, [x11, #0]               // timerCounter
+    cbz     x0, .Lel1_eoi
+    bl      el1_signal_counter
+    b       .Lel1_eoi
+
+.Lel1_not_timer:
+    cmp     x9, #32
+    b.lo    .Lel1_eoi                   // SGI (0..15) or other PPI: just EOI
+    // Scan 8 PCIe INTx entries at [x11 + 64 .. +319]
+    add     x13, x11, #64
+    mov     x14, #8
+.Lel1_spi_loop:
+    ldr     x15, [x13, #0]              // registered intid
+    cmp     x15, x9
+    b.ne    .Lel1_spi_next
+    ldr     x16, [x13, #8]              // VirtIO ISR_STATUS MMIO address
+    cbz     x16, .Lel1_spi_w1
+    ldrb    w17, [x16]                  // read deasserts level INTx
+    dsb     sy
+.Lel1_spi_w1:
+    ldr     x0, [x13, #16]              // wake1 counter
+    cbz     x0, .Lel1_spi_w2
+    bl      el1_signal_counter
+.Lel1_spi_w2:
+    ldr     x0, [x13, #24]              // wake2 counter
+    cbz     x0, .Lel1_spi_next
+    bl      el1_signal_counter
+.Lel1_spi_next:
+    add     x13, x13, #32
+    subs    x14, x14, #1
+    b.ne    .Lel1_spi_loop
+
+.Lel1_eoi:
+    cmp     x12, #1
+    b.eq    .Lel1_eoi_v2
+    msr     icc_eoir1_el1, x9
+    isb
+    b       .Lel1_irq_ret
+.Lel1_eoi_v2:
+    ldr     x13, [x11, #32]
+    str     w9, [x13, #0x10]
+    dsb     sy
+
+.Lel1_irq_ret:
+    ldr     x10, [sp, #176]
+    ldp     x30, x9, [sp, #160]
+    msr     elr_el1, x9
+    msr     spsr_el1, x10
+    ldp     x18, x29, [sp, #144]
+    ldp     x16, x17, [sp, #128]
+    ldp     x14, x15, [sp, #112]
+    ldp     x12, x13, [sp, #96]
+    ldp     x10, x11, [sp, #80]
+    ldp     x8, x9, [sp, #64]
+    ldp     x6, x7, [sp, #48]
+    ldp     x4, x5, [sp, #32]
+    ldp     x2, x3, [sp, #16]
+    ldp     x0, x1, [sp, #0]
+    add     sp, sp, #192
+    eret
+
+// Atomically increment IRQ counter [x0] and transition waiter [x0+8] from SLEEPING(3) -> READY(1).
+// Clobbers x1, x2, x3, x4 only (preserves x9..x18).
+el1_signal_counter:
+1:  ldaxr   x1, [x0]
+    add     x1, x1, #1
+    stlxr   w2, x1, [x0]
+    cbnz    w2, 1b
+    ldr     x1, [x0, #8]                // waiter wait-cell ptr
+    cbz     x1, 3f
+    mov     x3, #1                      // READY
+2:  ldaxr   x2, [x1]
+    cmp     x2, #3                      // SLEEPING?
+    b.ne    4f
+    stlxr   w4, x3, [x1]
+    cbnz    w4, 2b
+3:  ret
+4:  clrex
+    ret
 
 // x1 = vector index. Never returns, so it takes over task 0's stack rather than trust sp.
 fatal:

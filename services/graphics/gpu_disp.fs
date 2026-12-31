@@ -345,7 +345,7 @@ let gpuComposeFlushDirty port =
                     if vgpuBound = 1 then vgpuDoFlush x y (x1 - x) (y1 - y)
                     else fakeGpuActiveFlush x y (x1 - x) (y1 - y)
                 if result <> 1 then rc <- 0
-        else cpuSfence ()
+        else dmaWmb ()
         if rc = 1 then gpuDirtyClear ()
         rc
 

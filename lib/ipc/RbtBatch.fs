@@ -41,15 +41,25 @@ module internal BatchMem =
     [<CompilerIntrinsic("cpu_mfence")>]
     let private intrinsicMfence () : unit = ()
 
+#if !ARM64
     [<CompilerIntrinsic("cpu_sfence")>]
     let private intrinsicSfence () : unit = ()
+#else
+    let inline private intrinsicSfence () : unit = intrinsicMfence ()
+#endif
 
     [<CompilerIntrinsic("cpu_pause")>]
     let private intrinsicPause () : unit = ()
 
     let inline loadAcquireU32 (arr: uint32[]) (idx: int) : uint32 =
+#if ARM64
+        let v = arr.[idx]
+        intrinsicMfence ()
+        v
+#else
         // x86-64 TSO guarantees load-acquire ordering for aligned 32-bit loads.
         arr.[idx]
+#endif
 
     let inline storeReleaseU32 (arr: uint32[]) (idx: int) (v: uint32) : unit =
         intrinsicSfence ()

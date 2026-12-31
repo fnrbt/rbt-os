@@ -1,9 +1,9 @@
-// AArch64 virtio-mmio transport (os/arm64/virtio.fs) against a simulated version 2 device.
+// AArch64 virtio-mmio transport (os/arch/arm64/virtio.fs) against a simulated version 2 device.
 //   dotnet fsi scripts/test_arm64_virtio.fsx
 // The device knows only what the driver tells it: it finds the rings through the queue address
 // registers and does its DMA through HostMem, where bus addresses lie above 4 GiB and differ from
 // kernel addresses. A CPU address given to the device, or any access outside a mapping, faults.
-#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/mem.fs" "../os/arm64/platform.fs" "../drivers/virtio/SplitRing.fs" "../os/arm64/virtio.fs"
+#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/arch/arm64/platform.fs" "../os/arch/arm64/FdtRanges.fs" "../os/arch/arm64/hal.fs" "../os/arch/arm64/hw.fs" "../os/mem.fs" "../drivers/virtio/SplitRing.fs" "../os/arch/arm64/virtio.fs"
 
 #load "ArmVirtioDevice.fs"
 

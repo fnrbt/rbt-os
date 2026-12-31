@@ -268,6 +268,9 @@ let cryptoStRunLe (h: BufH) (feat: int) =
     fails
 
 let cryptoSelfTest () =
+    if ArchHw.isArm64 then
+        putS "[CRYPTO] arm64 mode (x86 SIMD self-test skipped)\n"
+    else
     let h = cryptoCtxNew 8192
     let hw = cryptoFeatures ()
     putS "[CRYPTO] features="

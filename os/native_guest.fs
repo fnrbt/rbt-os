@@ -545,7 +545,7 @@ let private halt (completed: bool) : unit =
     if completed then ioWr8 (ioPortOf CompletionPort) 0<regoff> CompletionMarker
     while true do
         irqSaveDisable () |> ignore
-        Raw.hlt ()
+        ArchHw.cpuHalt ()
 
 let private supervisorMain (gate: Ring3Gate) : unit =
     let fault = boot gate

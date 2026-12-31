@@ -199,7 +199,7 @@ let private apEntry (tb: KPtr) =
     // A late AP must not enter the scheduler uncounted. The BSP grants
     // admission before releasing the common boot barrier.
     if kRd32 tb (apStartupSlot cpu) <> apAdmitted then
-        while true do Raw.hlt ()
+        while true do ArchHw.cpuHalt ()
     apActivate ()
     pageGuardTestAp ()
     putS "[AP] sched start cpu="; putd (getLapicId ()); nl ()
@@ -245,6 +245,10 @@ let apAwaitCpu (tb: KPtr) (id: int) (cpu: int) =
         false
 
 let bootAPs () =
+    if ArchHw.isArm64 then
+        rtProcAreaGet () |> ignore
+        putS "[SMP] ARM64 BSP ready (1 CPU active)\n"
+    else
     let phys = apPickTrampoline ()
     if phys = paddrOf 0L then putS "[SMP] no trampoline page\n"
     else
@@ -763,7 +767,7 @@ let panicDrawAll (cpu: int) (pid: int) =
         panicW <- kRd32 gi 16<bytes>
         panicH <- kRd32 gi 20<bytes>
         panicSurface (kvaOfPaddr (paddrOf (kRd64 gi 0<bytes>))) (kRd32 gi 24<bytes> * 4) cpu pid
-    cpuWbinvd ()   // the display engine doesn't snoop CPU caches
+    ArchHw.wbinvd ()   // the display engine doesn't snoop CPU caches
 
 let panicNativeSerialText (s: string) =
     let mutable i = 0

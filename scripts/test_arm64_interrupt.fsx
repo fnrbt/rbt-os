@@ -1,6 +1,6 @@
-// AArch64 EL0 scheduling (os/arm64/interrupt.fs): arm_irq_tick's preemption, arm_user_sync's isolation
+// AArch64 EL0 scheduling (os/arch/arm64/interrupt.fs): arm_irq_tick's preemption, arm_user_sync's isolation
 // probes, blocking endpoint calls, page grants and exits, and their rejection of anything else, with the real
-// endpoint and grant code (os/arm64/endpoint.fs, grant.fs) on the host layer's simulated memory (HostMem).
+// endpoint and grant code (os/arch/arm64/endpoint.fs, grant.fs) on the host layer's simulated memory (HostMem).
 //   dotnet fsi scripts/test_arm64_interrupt.fsx
 // The script plays the assembly's and the user program's parts: it builds the first frames, edits the
 // running task's saved frame as the program would, commits the grant mapping the kernel asks for, and runs
@@ -8,7 +8,7 @@
 // Page tables, TLBI and the assembly itself are not covered.
 // Everything before "Managed code" runs without it, as only this fixture does: the noalloc F# makes progress and
 // the original code makes the calls.
-#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/arm64/abi.fs" "../os/arm64/platform.fs" "../os/ipc_scalar.fs" "../os/arm64/endpoint.fs" "../os/arm64/grant.fs" "../os/arm64/user_layout.fs" "../os/arm64/interrupt.fs"
+#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/arch/arm64/abi.fs" "../os/arch/arm64/platform.fs" "../os/arch/arm64/FdtRanges.fs" "../os/arch/arm64/hal.fs" "../os/arch/arm64/hw.fs" "../os/mem.fs" "../os/arch/arm64/simple_fb.fs" "../os/arch/arm64/apple_soc.fs" "../os/ipc_scalar.fs" "../os/arch/arm64/endpoint.fs" "../os/arch/arm64/grant.fs" "../os/arch/arm64/user_layout.fs" "../os/arch/arm64/interrupt.fs"
 
 open System
 open HostLayer

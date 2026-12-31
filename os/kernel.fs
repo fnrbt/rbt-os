@@ -94,25 +94,27 @@ else
     pciTablePrint ()
     putS "[PCI] Scan done\n"
 
-    // --- BGA framebuffer (legacy, before GPU abstraction takes over) ---
-    bgaFind ()
-    if bgaFound = 1 then
-        putS "[VGA] bar0="
-        putxL (int64 bgaFb)
-        nl ()
+    // --- BGA framebuffer (legacy x86, before GPU abstraction takes over) ---
+    if not ArchHw.isArm64 then
+        bgaFind ()
+        if bgaFound = 1 then
+            putS "[VGA] bar0="
+            putxL (int64 bgaFb)
+            nl ()
 
     // --- Init generalized virtqueue context (needed before SCSI/NET init) ---
     vqCtxInit ()
 
-    // --- Find and init virtio-scsi ---
-    virtioScsiFind ()
-    if vscsiFound = 1 then
-        putS "[SCSI] Found bar0="
-        putx32 vscsiBar0
-        nl ()
-        virtioScsiInit ()
-    else
-        putS "[SCSI] Not found\n"
+    // --- Find and init legacy virtio-scsi ---
+    if not ArchHw.isArm64 then
+        virtioScsiFind ()
+        if vscsiFound = 1 then
+            putS "[SCSI] Found bar0="
+            putx32 vscsiBar0
+            nl ()
+            virtioScsiInit ()
+        else
+            putS "[SCSI] Not found\n"
 
 #if !NETWORK_PROBE
 let interruptStack = pageAllocContiguousK 32
@@ -122,37 +124,7 @@ umBspCpuSetup (kAdd interruptStack (32 * pageBytes))
 nativeExceptionsInit ()
 // The inventory may read host-only power MSRs, which a VMM need not emulate.
 if not nativeGuest then CpuInfo.printBootInventory ()
-let apicMsr = hwReadMsr 0x1B
-if apicMsr &&& 0x400L <> 0L then hwWriteMsr 0x1B (apicMsr &&& ~~~0xC00L)
-hwWriteMsr 0x1B (int64 lapicMmio ||| (apicMsr &&& 0x100L) ||| 0x800L)
-// Every LAPIC access, EOI in the interrupt stubs included, is xAPIC MMIO.
-if nativeGuest && hwReadMsr 0x1B &&& 0xC00L <> 0x800L then kernelPanic "[RBT-NATIVE] VMM must provide an xAPIC"
-let spurious = stubInstall "spurious" [| 0x48uy; 0xCFuy |] []
-let mutable spv = 32
-while spv <= 255 do
-    idtSetEntry (spv * 1<vector>) spurious
-    spv <- spv + 1
-let pic1 = ioPortOf 0x20
-let pic2 = ioPortOf 0xA0
-let ioDelay = ioPortOf 0x80
-if not nativeGuest then
-    ioWr8 pic1 0<regoff> 0x11; ioWr8 ioDelay 0<regoff> 0
-    ioWr8 pic2 0<regoff> 0x11; ioWr8 ioDelay 0<regoff> 0
-    ioWr8 pic1 1<regoff> 0x20; ioWr8 ioDelay 0<regoff> 0
-    ioWr8 pic2 1<regoff> 0x28; ioWr8 ioDelay 0<regoff> 0
-    ioWr8 pic1 1<regoff> 0x04; ioWr8 ioDelay 0<regoff> 0
-    ioWr8 pic2 1<regoff> 0x02; ioWr8 ioDelay 0<regoff> 0
-    ioWr8 pic1 1<regoff> 0x01; ioWr8 ioDelay 0<regoff> 0
-    ioWr8 pic2 1<regoff> 0x01; ioWr8 ioDelay 0<regoff> 0
-    ioWr8 pic1 1<regoff> 0xFF; ioWr8 ioDelay 0<regoff> 0
-    ioWr8 pic2 1<regoff> 0xFF; ioWr8 ioDelay 0<regoff> 0
-regWr32 lapicMmio 0x80<regoff> 0
-regWr32 lapicMmio 0x350<regoff> 0x10000
-regWr32 lapicMmio 0x370<regoff> 0x10000
-let bspMaxLvt = (regRd32 lapicMmio 0x30<regoff> >>> 16) &&& 0xFF
-if bspMaxLvt >= 4 then regWr32 lapicMmio 0x340<regoff> 0x10000
-if bspMaxLvt >= 5 then regWr32 lapicMmio 0x330<regoff> 0x10000
-if not nativeGuest then ioapicInit ()
+ArchIrq.bspEarlyInit nativeGuest
 procInit (if nativeGuest then int (bootNativeTscHz () / 1000000L) else int (procPitTicks () / 10000L<tsc>))
 if logRingPosSlot <> kptrNull then kWr64 logRingPosSlot 24<bytes> lyrTimeTscPerUs
 rtConsoleInit ()
@@ -228,7 +200,11 @@ let private pkgLoaderProbe = fwcfgFind "opt/fsc/pkg-loader-probe" <> 0
 let private dinahShellProbe = fwcfgFind "opt/fsc/dinah-shell-probe" <> 0
 let private dinahRboProbe = fwcfgFind "opt/fsc/dinah-rbo-probe" <> 0
 let private sshfsProbe = fwcfgFind "opt/fsc/sshfs-probe" <> 0
-let private wallClock = if bareMetalDesktop || home || web || dualGpuDemo then BootExt.bootClock (ioPortOf 0x70) else 0L
+let private wallClock =
+    if bareMetalDesktop || home || web || dualGpuDemo then
+        let archWall = ArchBoot.wallClockSeconds ()
+        if archWall > 0L then archWall else BootExt.bootClock (ioPortOf 0x70)
+    else 0L
 if wallClock > 0L then ClockPage.setWallUnixNs (wallClock * 1000000000L)
 let private bootTests = stormLevel > 0 || fwcfgFind "opt/fsc/boot-tests" <> 0 || fwcfgFind "opt/fsc/user-divide" <> 0
 let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || userProcessProbe || palProbe || dualGpuDemo || vmProbe || vmLiveUrl || pwaUrl || capBench || installedDesktop) stormLevel bootTests
@@ -321,7 +297,7 @@ do
             let fn = fwcfgByte ()
             if slot >= 32 || fn >= 8 then putS "[NAVI22-NATIVE] FAIL invalid boot port BDF\n"
             else Navi22Native.probeBootFunction (bdfOf bus slot fn)
-Power.bootWakeTest (ioPortOf 0x70)
+if not ArchHw.isArm64 then Power.bootWakeTest (ioPortOf 0x70)
 #else
 let private bootTests = true
 #endif
@@ -1795,14 +1771,16 @@ let private serialWorker (irq: IrqWait) =
 // Establish the route on the BSP after device discovery. Reading this
 // boot result from kernelSchedule also forces the composition initializer.
 let private serialIrq =
-    let irq = irqWaitAlloc ()
-    ioapicInit ()
-    if ioapicRouteIsa 4 (int (irqWaitVector irq)) (getLapicId ()) = 1 then
-        ioWr8 uartConsole uartMcr 0x0B
-        irq
+    if not (ArchBoot.hasLegacySerialIrq ()) then 0<irqwait>
     else
-        irqWaitFree irq true |> ignore
-        0<irqwait>
+        let irq = irqWaitAlloc ()
+        ioapicInit ()
+        if ioapicRouteIsa 4 (int (irqWaitVector irq)) (getLapicId ()) = 1 then
+            ioWr8 uartConsole uartMcr 0x0B
+            irq
+        else
+            irqWaitFree irq true |> ignore
+            0<irqwait>
 
 // The runtime restores the idle stack before publishing the next process state.
 let kernelSchedule () : int64 =
@@ -1812,10 +1790,11 @@ let kernelSchedule () : int64 =
         if Rt.spawnWith "serial-tx" 0 (heapSize 262144L<bytes>) 0L<bytes> serialIrq serialWorker = 0<pid> then
             kernelPanic "serial worker spawn"
         serialStart ()
-    else putS "[UART] IRQ 4 unavailable; memory journal after dispatch\n"
+    elif ArchBoot.hasLegacySerialIrq () then
+        putS "[UART] IRQ 4 unavailable; memory journal after dispatch\n"
     logStartupUs <- (int64 (cycles ()) - logStartTicks) / lyrTimeTscPerUs
     putS "[RBT] dispatch\n"
-    if serialIrq = 0<irqwait> then serialMemoryOnly ()
+    if serialIrq = 0<irqwait> && ArchBoot.hasLegacySerialIrq () then serialMemoryOnly ()
     procSchedule 0
     0L
 

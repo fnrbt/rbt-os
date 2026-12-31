@@ -1,4 +1,4 @@
-// AArch64 platform discovery (os/arm64/platform.fs): the FDT parser, run on a
+// AArch64 platform discovery (os/arch/arm64/platform.fs): the FDT parser, run on a
 // real QEMU device tree and on generated v17 trees, valid and malformed.
 //   dotnet fsi scripts/test_arm64_platform.fsx VIRT.dtb RAM_MIB CPUS [gicv3 [EXPECTED_FIXTURE_TOKEN | initrd START_HEX END_HEX]]
 // The first three are required. QEMU writes the tree and exits without booting:
@@ -11,7 +11,7 @@
 // initrd START_HEX END_HEX (end exclusive) is for a tree captured from a real Linux
 // boot with an initrd, and checks that range. Otherwise the tree must have no initrd.
 // The parser reads through Addr on the host layer's simulated memory (HostMem).
-#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/arm64/platform.fs"
+#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/arch/arm64/platform.fs"
 
 open System
 open System.IO

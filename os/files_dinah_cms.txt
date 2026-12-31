@@ -17,11 +17,11 @@ os/hw.fs
 # Bulk memory, byte order, checksums (OS layer v1 mem.fs; track RB5): after addr.fs
 os/mem.fs
 # Native-entry contract (RB3, layer v1): machine-code stubs, IDT gates, wake ISRs, AP entry.
-os/stubs.fs
+os/arch/x64/stubs.fs
 # Runtime layer, strings: base.fs putS reads text through rt_str.fs.
 os/rt_str.fs
 os/base.fs
-os/cpuinfo.fs
+os/arch/x64/cpuinfo.fs
 # Runtime layer, boot facts (RB7/RB8, layer v1): memory map + boot info, before pci/page
 os/rt_boot.fs
 os/arch/x64/boot.fs

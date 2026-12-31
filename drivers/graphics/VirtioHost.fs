@@ -1973,22 +1973,35 @@ let private vgpuRouteCommands bus dev func =
     let bdf = bdfOf bus dev func
     if vgpuWake = 0<irqwait> then
         let isr = virtioPciFindCfgM bus dev func 3
-        let route = pciIntxRoute None bdf
-        if isr <> mmioOf 0L && (pciCapFind bdf 0x05 <> 0<regoff> || route >= 0) then
-            pciIntxDisable bdf
-            vgpuWake <- irqWaitAlloc ()
-            let legacy = pciCapFind bdf 0x05 = 0<regoff>
-            vgpuInstallWake legacy isr
-            let vector = irqWaitVector vgpuWake
-            if not (msiProgram bdf vector bspLapicId) then
-                if route >= 0 && gpuIntxStart route then
+        if ArchHw.isArm64 then
+            if isr <> mmioOf 0L then
+                pciIntxDisable bdf
+                vgpuWake <- irqWaitAlloc ()
+                vgpuCommandWake <- irqWaitAlloc ()
+                if ArchIrq.registerPciVirtioIntx bus dev func isr (rtIrqCounter vgpuWake) (rtIrqCounter vgpuCommandWake) then
                     pciWr16 bdf 4<regoff> (pciRd16 bdf 4<regoff> &&& ~~~0x400)
                 else
-                    isrWakeStub vector (rtIrqCounter vgpuWake)
                     irqWaitFree vgpuWake true |> ignore
                     irqWaitFree vgpuCommandWake true |> ignore
                     vgpuWake <- 0<irqwait>
                     vgpuCommandWake <- 0<irqwait>
+        else
+            let route = pciIntxRoute None bdf
+            if isr <> mmioOf 0L && (pciCapFind bdf 0x05 <> 0<regoff> || route >= 0) then
+                pciIntxDisable bdf
+                vgpuWake <- irqWaitAlloc ()
+                let legacy = pciCapFind bdf 0x05 = 0<regoff>
+                vgpuInstallWake legacy isr
+                let vector = irqWaitVector vgpuWake
+                if not (msiProgram bdf vector bspLapicId) then
+                    if route >= 0 && gpuIntxStart route then
+                        pciWr16 bdf 4<regoff> (pciRd16 bdf 4<regoff> &&& ~~~0x400)
+                    else
+                        isrWakeStub vector (rtIrqCounter vgpuWake)
+                        irqWaitFree vgpuWake true |> ignore
+                        irqWaitFree vgpuCommandWake true |> ignore
+                        vgpuWake <- 0<irqwait>
+                        vgpuCommandWake <- 0<irqwait>
     vgpuWake <> 0<irqwait>
 
 // One spare ID and its backing are the entire resize grant. Until publication
@@ -2078,7 +2091,7 @@ let private vgpuModeTransaction boot requested =
     struct (success, fb, backing, pages, dimensions)
 
 let private vgpuReserveInterrupt bdf =
-    if msixCount bdf > 0 && msixOn bdf then
+    if not ArchHw.isArm64 && msixCount bdf > 0 && msixOn bdf then
         let mutable cfg = regStruct<VirtioCommonCfg> vgpuCommon
         cfg.queueSelect <- 0s
         cfg.queueMsixVector <- 0s

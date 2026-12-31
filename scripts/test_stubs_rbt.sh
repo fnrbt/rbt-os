@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Claimed test (track RB3): os/stubs.fs (layer v1 native-entry contract) compiles with the pinned
+# Claimed test (track RB3): os/arch/x64/stubs.fs (layer v1 native-entry contract) compiles with the pinned
 # rbtc (--kernel --define RBT --define ADDR64) after the layer files it needs, with a probe that
 # installs both wake ISRs, the F# ISR template, cpuEnterCode and the raw calls; nothing undefined.
 # Check the patch slots of the actual installed templates, including the exception stack switch.

@@ -1,22 +1,8 @@
 [<AutoOpen>]
 module Proc
 
-// PIT channel 2 in mode 0: 11932 input clocks are approximately 10 ms.
-let procPitTicks () =
-    let gatePort = ioPortOf 0x61
-    let data = ioPortOf 0x42
-    let gate = ioRd8 gatePort 0<regoff>
-    ioWr8 gatePort 0<regoff> ((gate &&& 0xFD) ||| 1)
-    ioWr8 (ioPortOf 0x43) 0<regoff> 0xB0
-    ioWr8 data 0<regoff> (11932 &&& 255)
-    ioWr8 data 0<regoff> (11932 >>> 8)
-    let t0 = cycles ()
-    let mutable guard = 0
-    while (ioRd8 gatePort 0<regoff> &&& 0x20) = 0 && guard < 100000000 do
-        guard <- guard + 1
-    let elapsed = cycles () - t0
-    ioWr8 gatePort 0<regoff> gate
-    if guard < 100000000 then elapsed else 0L<tsc>
+// Counter calibration over a 10 ms reference interval (PIT ch2 on x86_64, CNTFRQ_EL0 on ARM64).
+let procPitTicks () = ArchIrq.calibrateCounter10ms ()
 // Native process lifetime lives in Rt. Never point the ISR at rtProcRec:
 // the ISR's SLEEPING (3) means DEAD in the runtime lifecycle. The wait
 // cell is separate and the scheduler cannot resume a still-switching stack.
@@ -29,12 +15,14 @@ let nativeExceptionsInit () =
     if idt = kptrNull || arena = kptrNull || idtr = kptrNull then
         kernelPanic "out of pages"
     kZero idt 4096<bytes>
-    stubsInit idt (cpuReadCS ()) (mmioOf 0xFEE000B0L) arena 65536<bytes>
-    excStubsInstall ()
-    kWr16 idtr 0<bytes> (256 * 16 - 1)
-    kWrPtr idtr 2<bytes> idt
-    nativeIdtr <- idtr
-    hwLoadIdtr idtr
+    ArchHw.makeRangeExecArch arena 65536
+    stubsInit idt (ArchHw.readCs ()) (mmioOf 0xFEE000B0L) arena 65536<bytes>
+    if not ArchHw.isArm64 then
+        excStubsInstall ()
+        kWr16 idtr 0<bytes> (256 * 16 - 1)
+        kWrPtr idtr 2<bytes> idt
+        nativeIdtr <- idtr
+        hwLoadIdtr idtr
 
 let maxProcs = rtMaxPids
 let procReapDead () = rtReapDead ()
@@ -55,19 +43,7 @@ let procTimerInit () =
     hwSetCf8Lock (kAdd procTimerCounter 128<bytes>)
     ipcInitLock <- kAdd procTimerCounter 192<bytes>
     isrPreemptTimerStub 48<vector> procTimerCounter (rtAreaGet ())
-    regWr32 lapicMmio 0xF0<regoff> 0x1FF
-    regWr32 lapicMmio 0x3E0<regoff> 0x0B
-    regWr32 lapicMmio 0x320<regoff> (0x10000 ||| 48)
-    regWr32 lapicMmio 0x380<regoff> 0x7FFFFFFF
-    let t0 = cycles ()
-    let initial = regRd32 lapicMmio 0x390<regoff>
-    spinUs 2000L<us>
-    let elapsed = initial - regRd32 lapicMmio 0x390<regoff>
-    let ticks = cycles () - t0
-    regWr32 lapicMmio 0x380<regoff> 0
-    if elapsed <= 0 then kernelPanic "LAPIC timer stopped"
-    tscPerLapicX256 <- int (int64 ticks * 256L / int64 elapsed)
-    if tscPerLapicX256 <= 0 then kernelPanic "LAPIC calibration"
+    tscPerLapicX256 <- ArchIrq.procTimerInitCalibrate ()
 
 let procInit (rate: int) =
     if rate <= 0 then kernelPanic "TSC rate"
@@ -142,10 +118,9 @@ let procTimerArm (delta: int64<tsc>) =
         else
             let n = int (ticks * 256L / ratio)
             if n < 1 then 1 else n
-    regWr32 lapicMmio 0x320<regoff> 48
-    regWr32 lapicMmio 0x380<regoff> count
+    ArchIrq.procTimerArmCount count
 
-let procTimerStop () = regWr32 lapicMmio 0x380<regoff> 0
+let procTimerStop () = ArchIrq.procTimerStopArch ()
 
 // ---- ring-3 gates private to APs (opt/fsc/supervision-ap) ----
 // All state is in raw pages that never move, so every heap sees the same.
@@ -175,19 +150,7 @@ let internal supervisionApEnable (bsp: Ring3Gate) : unit =
 // This CPU's timer is programmed as procTimerArm expects, and it counts. The
 // LVT is still masked, so the test cannot leave an interrupt pending.
 let private supervisionTimerReady () =
-    let configured =
-        tscPerLapicX256 > 0 &&
-        regRd32 lapicMmio 0xF0<regoff> &&& 0x100 <> 0 &&
-        regRd32 lapicMmio 0x3E0<regoff> &&& 0x0B = 0x0B &&
-        regRd32 lapicMmio 0x320<regoff> &&& 0x700FF = (0x10000 ||| 48)
-    if not configured then false
-    else
-        regWr32 lapicMmio 0x380<regoff> 0x7FFFFFFF
-        let first = regRd32 lapicMmio 0x390<regoff>
-        spinUs 20L<us>
-        let counting = regRd32 lapicMmio 0x390<regoff> < first
-        procTimerStop ()
-        counting
+    ArchIrq.supervisionTimerReadyArch tscPerLapicX256
 
 /// On an AP with interrupts masked, after its descriptor tables and LAPIC are
 /// set up and before it reports to the BSP. Builds this CPU's gate, or changes
@@ -306,7 +269,7 @@ let mutable private idleHalt = codeOf 0L
 let procEnableHaltIdle () =
     if idleHalt = codeOf 0L then
         rtEnableIdleWake ()
-        idleHalt <- stubInstall "sched-idle" [| 0xFBuy; 0xF4uy; 0xFAuy; 0xC3uy |] []
+        idleHalt <- archIdleHaltStub ()
 
 // Every producer publishes the work before exchanging the doorbell to 1.
 // If it won the race with this exchange we must scan again; otherwise the

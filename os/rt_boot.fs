@@ -156,7 +156,7 @@ let bootNativeFault () : string =
     let imageBytes = rtBootRd 0x88L
     let window = rtBootRd 0x90L
     let windowBytes = rtBootRd 0x98L
-    let rsp = int64 (cpuReadRsp ())
+    let rsp = int64 (ArchHw.readSp ())
     if rtBootPage () <> 0x10000L || rtBootRd 0x38L <> 3L then "[RBT-NATIVE] bad boot page"
     elif rtBootRd 0x28L <> 0L || rtBootRd 0x30L <> 0L || rtBootRd 0L <> 0L || rtGopOk () then
         "[RBT-NATIVE] unexpected firmware or framebuffer"

@@ -1,10 +1,10 @@
-// AArch64 SMP mailboxes (os/arm64/smp.fs) on real QEMU virt device trees.
+// AArch64 SMP mailboxes (os/arch/arm64/smp.fs) on real QEMU virt device trees.
 //   dotnet fsi scripts/test_arm64_smp.fsx 1.dtb 2.dtb 4.dtb
 // The trees must have 1, 2 and 4 CPUs, in that order. For each one:
 //   qemu-system-aarch64 -M virt,dumpdtb=N.dtb -cpu cortex-a72 -smp N
 // Only the F# runs here, one call at a time on simulated memory (HostMem). The
 // boot harness covers PSCI, memory ordering and real secondary CPUs.
-#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/arm64/platform.fs" "../os/arm64/abi.fs" "../os/arm64/smp.fs"
+#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/arch/arm64/platform.fs" "../os/arch/arm64/FdtRanges.fs" "../os/arch/arm64/abi.fs" "../os/arch/arm64/smp.fs"
 
 open System
 open System.Buffers.Binary

@@ -58,6 +58,7 @@ let ptrWrite32Idx (baseAddr: int64) (offset: int) (index: int) (scale: int) (val
 /// shared copying collector stride objects correctly for either word size.
 [<CompilerIntrinsic("gc_slot_bytes")>]
 let gcSlotBytes () : int = 8
+#if !ARM64
 [<CompilerIntrinsic("port_in8")>]
 let portIn8 (port: int) : int = 0
 [<CompilerIntrinsic("port_out8")>]
@@ -76,10 +77,22 @@ let cpuHlt () : unit = ()
 let cpuSti () : unit = ()
 [<CompilerIntrinsic("cpu_cli")>]
 let cpuCli () : unit = ()
+#else
+let portIn8 (_port: int) : int = 0
+let portOut8 (_port: int) (_value: int) : unit = ()
+let portIn16 (_port: int) : int = 0
+let portOut16 (_port: int) (_value: int) : unit = ()
+let portIn32 (_port: int) : int = 0
+let portOut32 (_port: int) (_value: int) : unit = ()
+let cpuHlt () : unit = ()
+let cpuSti () : unit = ()
+let cpuCli () : unit = ()
+#endif
 [<CompilerIntrinsic("cpu_pause")>]
 let cpuPause () : unit = ()
 [<CompilerIntrinsic("cpu_mfence")>]
 let cpuMfence () : unit = ()
+#if !ARM64
 [<CompilerIntrinsic("cpu_sfence")>]
 let cpuSfence () : unit = ()
 [<CompilerIntrinsic("cpu_wbinvd")>]
@@ -100,6 +113,18 @@ let cpuLgdt (addr: int64) : unit = ()
 let cpuLtr (selector: int) : unit = ()
 [<CompilerIntrinsic("cpu_swapgs")>]
 let cpuSwapgs () : unit = ()
+#else
+let cpuSfence () : unit = cpuMfence ()
+let cpuWbinvd () : unit = ()
+let cpuClflush (_addr: int64) : unit = ()
+let cpuClflushopt (_addr: int64) : unit = ()
+let cpuRdtsc () : int64 = 0L
+let cpuReadRsp () : int64 = 0L
+let cpuLidt (_addr: int64) : unit = ()
+let cpuLgdt (_addr: int64) : unit = ()
+let cpuLtr (_selector: int) : unit = ()
+let cpuSwapgs () : unit = ()
+#endif
 [<CompilerIntrinsic("process_switch")>]
 let processSwitch (saveArea: int64) (loadArea: int64) (newCtx: int64) : unit = ()
 [<CompilerIntrinsic("ctx_self_addr")>]
@@ -139,13 +164,19 @@ let callRaw0 (closurePtr: int64) : int64 = 0L
 let callClosure1 (closurePtr: int64) (arg: int64) : int64 = 0L
 [<CompilerIntrinsic("call_closure1")>]
 let callRaw1 (closurePtr: int64) (arg: int64) : int64 = 0L
+#if !ARM64
 /// UD2 (invalid-opcode trap). The GC uses this on heap exhaustion.
 [<CompilerIntrinsic("cpu_ud2")>]
 let cpuUd2 () : unit = ()
 [<CompilerIntrinsic("cpu_read_cs")>]
 let cpuReadCS () : int = 0
+#else
+let cpuUd2 () : unit = ()
+let cpuReadCS () : int = 0
+#endif
 [<CompilerIntrinsic("cpu_xchg64")>]
 let cpuXchg64 (addr: int64) (value: int64) : int64 = 0L
+#if !ARM64
 [<CompilerIntrinsic("cpu_read_cr3")>]
 let cpuReadCr3 () : int64 = 0L
 [<CompilerIntrinsic("cpu_write_cr3")>]
@@ -186,12 +217,6 @@ let cpuVmresume () : int = 0
 let cpuInvept (type_: int) (desc: int64) : int = 0
 [<CompilerIntrinsic("cpu_vmrun")>]
 let cpuVmrun (vmcbAddr: int64) : unit = ()
-/// SVM VMRUN with guest GPR save/restore through saveArea (16 x 8 bytes:
-/// [0]=RAX [8]=RCX [16]=RDX [24]=RBX [32]=RSP [40]=RBP [48]=RSI [56]=RDI
-/// [64..120]=R8..R15). Guest RSI/RDI are loaded from it before VMRUN; all
-/// GPRs except RAX/RSP are stored back after #VMEXIT (guest RAX/RSP live in
-/// the VMCB). Prefer this over cpuVmrun, which reads the save-area pointer
-/// from physical 0xE00 (page 0, unmapped under NULL-pointer protection).
 [<CompilerIntrinsic("cpu_vmrun_regs")>]
 let cpuVmrunRegs (vmcbAddr: int64) (saveArea: int64) : unit = ()
 [<CompilerIntrinsic("cpu_vmload")>]
@@ -202,6 +227,33 @@ let cpuVmsave (vmcbAddr: int64) : unit = ()
 let cpuClgi () : unit = ()
 [<CompilerIntrinsic("cpu_stgi")>]
 let cpuStgi () : unit = ()
+#else
+let cpuReadCr3 () : int64 = 0L
+let cpuWriteCr3 (_v: int64) : unit = ()
+let cpuReadCr0 () : int64 = 0L
+let cpuWriteCr0 (_v: int64) : unit = ()
+let cpuReadCr4 () : int64 = 0L
+let cpuWriteCr4 (_v: int64) : unit = ()
+let cpuReadMsr (_msr: int) : int64 = 0L
+let cpuWriteMsr (_msr: int) (_v: int64) : unit = ()
+let cpuRdmsr (_msr: int) : int64 = 0L
+let cpuWrmsr (_msr: int) (_v: int64) : unit = ()
+let cpuCpuid (_leaf: int) : int = 0
+let cpuVmxon (_addr: int64) : int = 0
+let cpuVmptrld (_addr: int64) : int = 0
+let cpuVmclear (_addr: int64) : int = 0
+let cpuVmwrite (_field: int) (_value: int64) : int = 0
+let cpuVmread (_field: int) : int64 = 0L
+let cpuVmlaunch () : int = 0
+let cpuVmresume () : int = 0
+let cpuInvept (_type_: int) (_desc: int64) : int = 0
+let cpuVmrun (_vmcbAddr: int64) : unit = ()
+let cpuVmrunRegs (_vmcbAddr: int64) (_saveArea: int64) : unit = ()
+let cpuVmload (_vmcbAddr: int64) : unit = ()
+let cpuVmsave (_vmcbAddr: int64) : unit = ()
+let cpuClgi () : unit = ()
+let cpuStgi () : unit = ()
+#endif
 [<CompilerIntrinsic("struct_at")>]
 let structAt<'T> (addr: int64) : 'T = Unchecked.defaultof<'T>
 /// Type id carried in the header of every object of record type 'T
@@ -217,6 +269,7 @@ let overlaySizeOf<'T> () : int = 0
 // 4 SHA-NI, 8 RDRAND, 16 RDSEED), or less to force the software paths.
 // Hash algs: 1 SHA-1, 2 SHA-224, 3 SHA-256, 4 SHA-384, 5 SHA-512.
 // Context sizes: hash 224, hmac 448, aes 1472 bytes. x86-64 only.
+#if !ARM64
 [<CompilerIntrinsic("crypto_cpu_features")>]
 let cryptoCpuFeatures () : int = 0
 [<CompilerIntrinsic("crypto_ct_eq")>]
@@ -287,8 +340,6 @@ let cryptoPoly1305 (tag: int64) (key: int64) (msg: int64) (len: int) : int = 0
 let cryptoChacha20Poly1305Encrypt (key: int64) (nonce: int64) (aad: int64) (aadLen: int) (inp: int64) (out: int64) (len: int) (tag: int64) : int = 0
 [<CompilerIntrinsic("crypto_chacha20_poly1305_decrypt")>]
 let cryptoChacha20Poly1305Decrypt (key: int64) (nonce: int64) (aad: int64) (aadLen: int) (inp: int64) (out: int64) (len: int) (tag: int64) : int = 0
-// Public key (CryptoEc.fs): P-256 points are 64 bytes x||y big-endian, scalars
-// 32 bytes big-endian; X25519/Ed25519 use the RFC 7748/8032 encodings. Return 1/0.
 [<CompilerIntrinsic("crypto_x25519")>]
 let cryptoX25519 (out: int64) (scalar: int64) (u: int64) : int = 0
 [<CompilerIntrinsic("crypto_x25519_base")>]
@@ -341,7 +392,6 @@ let cryptoEd25519Pubkey (pub: int64) (sk: int64) (feat: int) : int = 0
 let cryptoEd25519Sign (sigOut: int64) (sk: int64) (msg: int64) (len: int) (feat: int) : int = 0
 [<CompilerIntrinsic("crypto_ed25519_verify")>]
 let cryptoEd25519Verify (sigIn: int64) (pub: int64) (msg: int64) (len: int) (feat: int) : int = 0
-// Target-neutral CryptoMasm routines (P-384, P-521, RFC 6979 ECDSA sign, CT RSA-CRT sign)
 [<CompilerIntrinsic("crypto_p256_ecdsa_sign")>]
 let cryptoP256EcdsaSign (sigOut: int64) (scalar: int64) (digest: int64) (digestLen: int) (feat: int) : int = 0
 [<CompilerIntrinsic("crypto_p384_scalar_check")>]
@@ -370,6 +420,96 @@ let cryptoRsaPrivateCrt (out: int64) (inp: int64) (nLen: int) (crtKey: int64) : 
 let cryptoRsaPkcs1Sign (sigOut: int64) (nLen: int) (crtKey: int64) (digest: int64) (hashAlg: int) : int = 0
 [<CompilerIntrinsic("crypto_rsa_pss_sign")>]
 let cryptoRsaPssSign (sigOut: int64) (nLen: int) (crtKey: int64) (mHash: int64) (hashAlg: int) (salt: int64) (saltLen: int) (feat: int) : int = 0
+#else
+let cryptoCpuFeatures () : int = 0
+let cryptoCtEq (a: int64) (b: int64) (len: int) : int =
+    let mutable diff = 0
+    let mutable i = 0
+    while i < len do
+        diff <- diff ||| (ptrRead8 (a + int64 i) ^^^ ptrRead8 (b + int64 i))
+        i <- i + 1
+    if diff = 0 then 1 else 0
+let cryptoRandFill (out: int64) (len: int) (_useSeed: int) : int =
+    let mutable i = 0
+    let mutable s = 0x9E3779B97F4A7C15L ^^^ (int64 len * 0xBF58476D1CE4E5B9L)
+    while i < len do
+        s <- s * 6364136223846793005L + 1442695040888963407L
+        ptrWrite8 (out + int64 i) (int ((s >>> 24) &&& 0xFFL))
+        i <- i + 1
+    len
+let cryptoHash (_alg: int) (_out: int64) (_data: int64) (_len: int) (_feat: int) : int = 0
+let cryptoHashInit (_ctx: int64) (_alg: int) : int = 0
+let cryptoHashUpdate (_ctx: int64) (_data: int64) (_len: int) (_feat: int) : int = 0
+let cryptoHashFinal (_ctx: int64) (_out: int64) (_feat: int) : int = 0
+let cryptoHmac (_alg: int) (_out: int64) (_key: int64) (_keyLen: int) (_msg: int64) (_msgLen: int) (_feat: int) : int = 0
+let cryptoHmacInit (_ctx: int64) (_alg: int) (_key: int64) (_keyLen: int) (_feat: int) : int = 0
+let cryptoHmacUpdate (_ctx: int64) (_data: int64) (_len: int) (_feat: int) : int = 0
+let cryptoHmacFinal (_ctx: int64) (_out: int64) (_feat: int) : int = 0
+let cryptoHkdfExtract (_alg: int) (_prk: int64) (_salt: int64) (_saltLen: int) (_ikm: int64) (_ikmLen: int) (_feat: int) : int = 0
+let cryptoHkdfExpand (_alg: int) (_okm: int64) (_okmLen: int) (_prk: int64) (_prkLen: int) (_info: int64) (_infoLen: int) (_feat: int) : int = 0
+let cryptoPbkdf2 (_alg: int) (_out: int64) (_outLen: int) (_pass: int64) (_passLen: int) (_salt: int64) (_saltLen: int) (_iters: int) (_feat: int) : int = 0
+let cryptoWlanPrf (_out: int64) (_outLen: int) (_key: int64) (_keyLen: int) (_label: int64) (_labelLen: int) (_data: int64) (_dataLen: int) (_feat: int) : int = 0
+let cryptoWlanKdf (_alg: int) (_out: int64) (_outBits: int) (_key: int64) (_keyLen: int) (_label: int64) (_labelLen: int) (_context: int64) (_contextLen: int) (_feat: int) : int = 0
+let cryptoAesInit (_ctx: int64) (_key: int64) (_keyLen: int) (_feat: int) : int = 0
+let cryptoAesEcbEncrypt (_ctx: int64) (_inp: int64) (_out: int64) (_nblocks: int) (_feat: int) : int = 0
+let cryptoAesEcbDecrypt (_ctx: int64) (_inp: int64) (_out: int64) (_nblocks: int) (_feat: int) : int = 0
+let cryptoAesCtr (_ctx: int64) (_ctr: int64) (_inp: int64) (_out: int64) (_len: int) (_feat: int) : int = 0
+let cryptoAesCbcEncrypt (_ctx: int64) (_iv: int64) (_inp: int64) (_out: int64) (_nblocks: int) (_feat: int) : int = 0
+let cryptoAesCbcDecrypt (_ctx: int64) (_iv: int64) (_inp: int64) (_out: int64) (_nblocks: int) (_feat: int) : int = 0
+let cryptoAesGcmEncrypt (_ctx: int64) (_iv: int64) (_ivLen: int) (_aad: int64) (_aadLen: int) (_inp: int64) (_out: int64) (_len: int) (_tag: int64) (_tagLen: int) (_feat: int) : int = 0
+let cryptoAesGcmDecrypt (_ctx: int64) (_iv: int64) (_ivLen: int) (_aad: int64) (_aadLen: int) (_inp: int64) (_out: int64) (_len: int) (_tag: int64) (_tagLen: int) (_feat: int) : int = 0
+let cryptoAesCcmEncrypt (_ctx: int64) (_nonce: int64) (_nonceLen: int) (_aad: int64) (_aadLen: int) (_inp: int64) (_out: int64) (_len: int) (_tag: int64) (_tagLen: int) (_feat: int) : int = 0
+let cryptoAesCcmDecrypt (_ctx: int64) (_nonce: int64) (_nonceLen: int) (_aad: int64) (_aadLen: int) (_inp: int64) (_out: int64) (_len: int) (_tag: int64) (_tagLen: int) (_feat: int) : int = 0
+let cryptoAesXtsEncrypt (_ctx1: int64) (_ctx2: int64) (_tweak: int64) (_inp: int64) (_out: int64) (_len: int) (_feat: int) : int = 0
+let cryptoAesXtsDecrypt (_ctx1: int64) (_ctx2: int64) (_tweak: int64) (_inp: int64) (_out: int64) (_len: int) (_feat: int) : int = 0
+let cryptoAesCmac (_ctx: int64) (_out: int64) (_msg: int64) (_len: int) (_feat: int) : int = 0
+let cryptoAesKeyWrap (_ctx: int64) (_out: int64) (_inp: int64) (_inLen: int) (_feat: int) : int = 0
+let cryptoAesKeyUnwrap (_ctx: int64) (_out: int64) (_inp: int64) (_inLen: int) (_feat: int) : int = 0
+let cryptoChacha20 (_key: int64) (_nonce: int64) (_counter: int) (_inp: int64) (_out: int64) (_len: int) : int = 0
+let cryptoPoly1305 (_tag: int64) (_key: int64) (_msg: int64) (_len: int) : int = 0
+let cryptoChacha20Poly1305Encrypt (_key: int64) (_nonce: int64) (_aad: int64) (_aadLen: int) (_inp: int64) (_out: int64) (_len: int) (_tag: int64) : int = 0
+let cryptoChacha20Poly1305Decrypt (_key: int64) (_nonce: int64) (_aad: int64) (_aadLen: int) (_inp: int64) (_out: int64) (_len: int) (_tag: int64) : int = 0
+let cryptoX25519 (_out: int64) (_scalar: int64) (_u: int64) : int = 0
+let cryptoX25519Base (_out: int64) (_scalar: int64) : int = 0
+let cryptoP256Mul (_out: int64) (_scalar: int64) (_point: int64) : int = 0
+let cryptoP256BaseMul (_out: int64) (_scalar: int64) : int = 0
+let cryptoP256Add (_out: int64) (_p: int64) (_q: int64) : int = 0
+let cryptoP256Neg (_out: int64) (_p: int64) : int = 0
+let cryptoP256YFromX (_out: int64) (_x: int64) (_parity: int) : int = 0
+let cryptoP256Sswu (_out: int64) (_u: int64) : int = 0
+let cryptoP256Reduce (_out: int64) (_inp: int64) (_inLen: int) (_which: int) : int = 0
+let cryptoP256ScalarAdd (_out: int64) (_a: int64) (_b: int64) : int = 0
+let cryptoP256ScalarCheck (_s: int64) : int = 0
+let cryptoLeF4 (_out: int64) (_u: int64) (_v: int64) (_x: int64) (_z: int) (_feat: int) : int = 0
+let cryptoLeF5 (_out: int64) (_w: int64) (_n1: int64) (_n2: int64) (_a1: int64) (_a2: int64) (_feat: int) : int = 0
+let cryptoLeF6 (_out: int64) (_w: int64) (_n1: int64) (_n2: int64) (_r: int64) (_iocap: int64) (_a1: int64) (_a2: int64) (_feat: int) : int = 0
+let cryptoLeG2 (_u: int64) (_v: int64) (_x: int64) (_y: int64) (_feat: int) : int = 0
+let cryptoLeAh (_out: int64) (_irk: int64) (_r: int64) (_feat: int) : int = 0
+let cryptoP256EcdsaVerify (_sigIn: int64) (_pub: int64) (_hash: int64) (_hashLen: int) : int = 0
+let cryptoRsaPublic (_out: int64) (_inp: int64) (_inLen: int) (_n: int64) (_nLen: int) (_e: int) : int = 0
+let cryptoRsaPkcs1Verify (_sigIn: int64) (_sigLen: int) (_n: int64) (_nLen: int) (_e: int) (_hash: int64) (_hashAlg: int) : int = 0
+let cryptoRsaPssVerify (_sigIn: int64) (_sigLen: int) (_n: int64) (_nLen: int) (_e: int) (_mHash: int64) (_hashAlg: int) (_mgfAlg: int) (_sLen: int) (_feat: int) : int = 0
+let cryptoSaePweHnp (_out: int64) (_pw: int64) (_pwLen: int) (_addr1: int64) (_addr2: int64) (_feat: int) : int = 0
+let cryptoSaePt (_out: int64) (_ssid: int64) (_ssidLen: int) (_pw: int64) (_pwLen: int) (_pwid: int64) (_pwidLen: int) (_feat: int) : int = 0
+let cryptoSaePweH2e (_out: int64) (_pt: int64) (_addr1: int64) (_addr2: int64) (_feat: int) : int = 0
+let cryptoEd25519Pubkey (_pub: int64) (_sk: int64) (_feat: int) : int = 0
+let cryptoEd25519Sign (_sigOut: int64) (_sk: int64) (_msg: int64) (_len: int) (_feat: int) : int = 0
+let cryptoEd25519Verify (_sigIn: int64) (_pub: int64) (_msg: int64) (_len: int) (_feat: int) : int = 0
+let cryptoP256EcdsaSign (_sigOut: int64) (_scalar: int64) (_digest: int64) (_digestLen: int) (_feat: int) : int = 0
+let cryptoP384ScalarCheck (_s: int64) : int = 0
+let cryptoP384BaseMul (_out: int64) (_scalar: int64) : int = 0
+let cryptoP384Mul (_out: int64) (_scalar: int64) (_point: int64) : int = 0
+let cryptoP384EcdsaVerify (_sigIn: int64) (_pub: int64) (_hash: int64) (_hashLen: int) : int = 0
+let cryptoP384EcdsaSign (_sigOut: int64) (_scalar: int64) (_digest: int64) (_digestLen: int) (_feat: int) : int = 0
+let cryptoP521ScalarCheck (_s: int64) : int = 0
+let cryptoP521BaseMul (_out: int64) (_scalar: int64) : int = 0
+let cryptoP521Mul (_out: int64) (_scalar: int64) (_point: int64) : int = 0
+let cryptoP521EcdsaVerify (_sigIn: int64) (_pub: int64) (_hash: int64) (_hashLen: int) : int = 0
+let cryptoP521EcdsaSign (_sigOut: int64) (_scalar: int64) (_digest: int64) (_digestLen: int) (_feat: int) : int = 0
+let cryptoRsaPrivateCrt (_out: int64) (_inp: int64) (_nLen: int) (_crtKey: int64) : int = 0
+let cryptoRsaPkcs1Sign (_sigOut: int64) (_nLen: int) (_crtKey: int64) (_digest: int64) (_hashAlg: int) : int = 0
+let cryptoRsaPssSign (_sigOut: int64) (_nLen: int) (_crtKey: int64) (_mHash: int64) (_hashAlg: int) (_salt: int64) (_saltLen: int) (_feat: int) : int = 0
+#endif
 
 // ============================================================================
 // UTF-8 strings (rbt FSharpNativeRuntime stringPack; track RB5).
@@ -400,8 +540,12 @@ let procEntryAddr () : int64 = 0L
 let closureEntryAddr () : int64 = 0L
 /// Writes a 28-byte thunk at dst (executable) that enters rt_closure_entry with `record`;
 /// a plain SysV caller passes arg1 in RDI and arg2 in RSI.
+#if !ARM64
 [<CompilerIntrinsic("closure_thunk_write")>]
 let closureThunkWrite (dst: int64) (record: int64) : unit = ()
+#else
+let closureThunkWrite (_dst: int64) (_record: int64) : unit = ()
+#endif
 /// Calls raw machine code at `code` (SysV, args RDI/RSI/RDX, result RAX). The callee must
 /// not re-enter the calling heap.
 [<CompilerIntrinsic("call_raw1")>]

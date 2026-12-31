@@ -1,8 +1,8 @@
-// AArch64 EL0 address spaces (os/arm64/userspace.fs), built on the host layer's
+// AArch64 EL0 address spaces (os/arch/arm64/userspace.fs), built on the host layer's
 // simulated memory (HostMem) and checked by walking the real descriptors.
 //   dotnet fsi scripts/test_arm64_userspace.fsx
-#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/arm64/abi.fs" "../os/page_scalar.fs" "../os/arm64/pages.fs"
-#load "../os/arm64/user_layout.fs" "../os/arm64/user_image.fs" "../os/arm64/userspace.fs"
+#load "../tools/hostbuild/layer/HostPrelude.fs" "../os/rc_attrs.fs" "../os/units.fs" "../tools/hostbuild/layer/HostMem.fs" "../tools/hostbuild/layer/VirtualClock.fs" "../tools/hostbuild/layer/HostIrq.fs" "../tools/hostbuild/layer/Raw.fs" "../os/addr.fs" "../os/arch/arm64/abi.fs" "../os/page_scalar.fs" "../os/arch/arm64/pages.fs"
+#load "../os/arch/arm64/user_layout.fs" "../os/arch/arm64/user_image.fs" "../os/arch/arm64/userspace.fs"
 
 open System
 open HostLayer

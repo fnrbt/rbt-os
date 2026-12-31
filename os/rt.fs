@@ -98,7 +98,7 @@ let private rtGcPressureEpoch () = kRd64 (rtAreaGet ()) 16<bytes>
 [<NoPreempt>]
 let rtLock (a: KPtr) =
     spinDepthDelta 1L
-    while kXchg64 a 0<bytes> 1L <> 0L do Raw.pause ()
+    while kXchg64 a 0<bytes> 1L <> 0L do ArchHw.cpuPause ()
 [<NoPreempt>]
 let rtUnlock (a: KPtr) =
     kWr64 a 0<bytes> 0L
@@ -1293,7 +1293,7 @@ let rtPreemptStubFor (cpu: int) : int64 =
     let blk = perCpuBlock cpu
     let existing = kRd64 blk rtPreemptStubOff
     if existing <> 0L then existing
-    elif stubIdt = 0L then 0L
+    elif stubArena = 0L then 0L
     else
         let a = rtAreaGet ()
         rtLock a
@@ -1303,16 +1303,7 @@ let rtPreemptStubFor (cpu: int) : int64 =
             else
                 let c = stubInstall "preempt" (Array.zeroCreate 64) []
                 let k = int64 c
-                // Clear RuntimeContext.PreemptPending (r14 - 16) before entering
-                // rt_closure_entry so compiler-synthesized closure thunks cannot recurse.
-                Raw.wr8 (k + 0L) 0x49
-                Raw.wr8 (k + 1L) 0xC7
-                Raw.wr8 (k + 2L) 0x46
-                Raw.wr8 (k + 3L) 0xF0
-                Raw.wr32 (k + 4L) 0
-                Raw.wr64 (k + 40L) 0L
-                Raw.wr64 (k + 48L) 2L
-                Raw.closureThunkWrite (k + 8L) (k + 40L)
+                archPreemptThunkWrite k
                 kWr64 blk rtPreemptStubOff k
                 k
         rtUnlock a
@@ -1559,7 +1550,7 @@ let startCpu (cpu: int) (hs: HeapSize) ([<HeapEntry>] entry: ProcEntry) : unit =
     let win = if second = 0L then 0L elif spages > hpages then second else first
     let guarded = if second = 0L then 0L elif spages > hpages then first else second
     let ctx = if win = 0L then 0L else rtWindowInit win hs hpages
-    let cref = if ctx = 0L then 0L else Raw.copyGraph (fun () -> entry (); while true do Raw.hlt ()) ctx slots
+    let cref = if ctx = 0L then 0L else Raw.copyGraph (fun () -> entry (); while true do ArchHw.cpuHalt ()) ctx slots
     let sbytes = int64 rtDefaultStackBytes
     if cref = 0L || not (rtGuardTry area pool guarded) then
         if guarded <> 0L then
@@ -1816,9 +1807,9 @@ let rtGcAdaptBudget (b: int64) : unit =
 let rtGcCollectMeasured (idle: bool) : unit =
     let b = rtHeapBlock ()
     Raw.wr64 (b + 120L) (rtGcPressureEpoch ())
-    let start = Raw.rdtsc ()
+    let start = ArchHw.rdCounter ()
     Raw.gcCollect () |> ignore
-    let elapsed = max 0L (Raw.rdtsc () - start)
+    let elapsed = max 0L (ArchHw.rdCounter () - start)
     if lyrTimeTscPerUs > 0L && elapsed >= 16000L * lyrTimeTscPerUs then
         logAnomaly (int (selfPid ())) 2 "[GC] slow collection us=" (elapsed / lyrTimeTscPerUs)
     let n = Raw.rd64 (b + 64L)
@@ -1884,7 +1875,7 @@ let rtEntryNew (index: int) : CodePtr =
     let k = int64 c
     Raw.wr64 (k + 32L) (Raw.ctxBase ())
     Raw.wr64 (k + 40L) (int64 index)
-    Raw.closureThunkWrite k (k + 32L)
+    archClosureThunkWrite k (k + 32L)
     c
 let fsharpEntry1 (name: string) ([<NoAllocArg>] f: int64 -> int64) : CodePtr =
     let s = rootAlloc<int64 -> int64> ()
@@ -2049,7 +2040,7 @@ let rtExcEntry (vector: int64) (sf: int64) : int64 =
     // Restore kernel IA32_GS_BASE if NMI/#DF/#MC interrupted CPL3 OR if a
     // CPL0 fault/NMI/#MC hit the post-SWAPGS IRETQ window in ring3Template.
     if isRing3 || isRing3PostSwapgsRip (Raw.rd64 frame) then
-        cpuSwapgs ()
+        ArchHw.swapgs ()
     let a = rtAreaGet ()
     let cpu = rtCpuIndexNoAlloc ()
     let oomFlag =
@@ -2087,8 +2078,8 @@ let rtExcEntry (vector: int64) (sf: int64) : int64 =
             onCpuException (int vector) (Raw.rd64 (sf + 136L)) (kptrOf frame) ctx
             if int64 rtPanicReportEntry <> 0L then
                 callCode2 rtPanicReportEntry vector sf |> ignore
-            Raw.cli ()
-            while true do Raw.hlt ()
+            ArchHw.irqDisable ()
+            while true do ArchHw.cpuHalt ()
             0L
     else
         // The first CPU owns the report stack; stop the other CPUs with NMI.
@@ -2096,8 +2087,8 @@ let rtExcEntry (vector: int64) (sf: int64) : int64 =
         onCpuException (int vector) (Raw.rd64 (sf + 136L)) (kptrOf frame) ctx
         if int64 rtPanicReportEntry <> 0L then
             callCode2 rtPanicReportEntry vector sf |> ignore
-        Raw.cli ()
-        while true do Raw.hlt ()
+        ArchHw.irqDisable ()
+        while true do ArchHw.cpuHalt ()
         0L
 
 /// Back a process heap page (stubs.fs heapFaultStubInstall): nonzero retries the

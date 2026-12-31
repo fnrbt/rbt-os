@@ -300,7 +300,8 @@ let private visitPcieEcam (state: uint64) (root: uint64) (dtb: uint64) (limit: u
     else
         // Map up to 16 MiB (buses 0..15) if it fits within `limit`.
         let size = if rawSize > 0x1000000UL then 0x1000000UL else rawSize
-        if not (rangeFits start size limit) then true
+        // Never map into L1 slot 256 (0x40_0000_0000..0x40_3FFF_FFFF), which is reserved for EL0 user spaces.
+        if not (rangeFits start size limit) || (start >= 0x4000000000UL && start < 0x4040000000UL) then true
         else visitDevice state root start size limit
 
 let private visitPcieMmio (state: uint64) (root: uint64) (dtb: uint64) (limit: uint64) : bool =
@@ -371,6 +372,8 @@ let private visitDevices (state: uint64) (root: uint64) (dtb: uint64) (limit: ui
         else
             visitDevice state root (ArmPlatform.gicDistBase dtb DtbBound) (ArmPlatform.gicDistSize dtb DtbBound) limit
             && visitDevice state root (ArmPlatform.gicRedistBase dtb DtbBound) (ArmPlatform.gicRedistSize dtb DtbBound) limit
+            && (if outsideRuns state 0x09010000UL 0x09011000UL then visitDevice state root 0x09010000UL Page limit else true)
+            && (if outsideRuns state 0x09020000UL 0x09021000UL then visitDevice state root 0x09020000UL Page limit else true)
     visitDevice state root uBase uSize limit
     && irqOk
     && visitVirtio state root dtb limit
