@@ -239,10 +239,7 @@ let private bytesToAscii (data: byte[]) : string =
         if h = 0 then ""
         else
             let p = bufAtPtr h 0 n
-            let mutable i = 0
-            while i < n do
-                kWr8 p (i * 1<bytes>) (int data.[i])
-                i <- i + 1
+            kCopyArrayBytes p data 0 n
             let s = strFromBytes p (n * 1<bytes>)
             bufRelease h
             s
@@ -263,10 +260,8 @@ let private sameAsciiCI (a: string) (b: string) : bool =
         eq
 
 let private copyBytes (src: byte[]) (srcOff: int) (dst: byte[]) (dstOff: int) (len: int) : unit =
-    let mutable i = 0
-    while i < len do
-        dst.[dstOff + i] <- src.[srcOff + i]
-        i <- i + 1
+    if len > 0 then
+        Array.blit src srcOff dst dstOff len
 
 let private uint64ToDec (v: uint64) : string =
     if v = 0UL then "0"
@@ -334,6 +329,37 @@ let private parseInt64Positive (s: string) : int64 option =
                 else acc <- acc * 10L + d
             i <- i + 1
         if ok && acc > 0L then Some acc else None
+
+let private parseInt64PositiveBytes (data: byte[]) (startIdx: int) (endIdx: int) : int64 option =
+    if endIdx <= startIdx || startIdx < 0 || endIdx > data.Length then None
+    else
+        let mutable acc = 0L
+        let mutable i = startIdx
+        let mutable ok = true
+        while ok && i < endIdx do
+            let c = int data.[i]
+            if c < 48 || c > 57 then ok <- false
+            else
+                let d = int64 (c - 48)
+                if acc > (0x7FFFFFFFFFFFFFFFL - d) / 10L then ok <- false
+                else acc <- acc * 10L + d
+            i <- i + 1
+        if ok && acc > 0L then Some acc else None
+
+let private parseNonNegIntBytes (data: byte[]) (startIdx: int) (endIdx: int) : int option =
+    if endIdx <= startIdx || startIdx < 0 || endIdx > data.Length then None
+    else
+        let mutable acc = 0L
+        let mutable i = startIdx
+        let mutable ok = true
+        while ok && i < endIdx do
+            let c = int data.[i]
+            if c < 48 || c > 57 then ok <- false
+            else
+                acc <- acc * 10L + int64 (c - 48)
+                if acc > 0x7FFFFFFFL then ok <- false
+            i <- i + 1
+        if ok then Some (int acc) else None
 
 let private splitBytesAtFirst (data: byte[]) (sep: byte) : int =
     let mutable i = 0
@@ -524,16 +550,16 @@ let private makeNetDeviceHandler
                 let colon = splitBytesAtFirst payload 58uy // ':'
                 if colon <= 0 then NtCapBridge.CapErr invalidParameter
                 else
-                    let handleStr = bytesToAscii (sliceBytes payload 0 colon)
-                    let data = sliceBytes payload (colon + 1) (payload.Length - colon - 1)
-                    if data.Length > NetCap.maxSendBytes then NtCapBridge.CapErr NtCapBridge.statusBufferTooSmall
+                    let dataLen = payload.Length - colon - 1
+                    if dataLen > NetCap.maxSendBytes then NtCapBridge.CapErr NtCapBridge.statusBufferTooSmall
                     else
-                        match parseInt64Positive handleStr with
+                        match parseInt64PositiveBytes payload 0 colon with
                         | None -> NtCapBridge.CapErr invalidParameter
                         | Some localH ->
                             let idx = findSlot localH
                             if idx < 0 then NtCapBridge.CapErr invalidHandle
                             else
+                                let data = sliceBytes payload (colon + 1) dataLen
                                 match backend.TcpSend slots.[idx].BackendId data with
                                 | NetCap.Err _ -> NtCapBridge.CapErr accessDenied
                                 | NetCap.Ok sent -> NtCapBridge.CapOk (asciiToBytes (intToDec sent))
@@ -541,9 +567,7 @@ let private makeNetDeviceHandler
                 let colon = splitBytesAtFirst payload 58uy
                 if colon <= 0 || colon >= payload.Length - 1 then NtCapBridge.CapErr invalidParameter
                 else
-                    let handleStr = bytesToAscii (sliceBytes payload 0 colon)
-                    let maxStr = bytesToAscii (sliceBytes payload (colon + 1) (payload.Length - colon - 1))
-                    match parseInt64Positive handleStr, parseNonNegInt maxStr with
+                    match parseInt64PositiveBytes payload 0 colon, parseNonNegIntBytes payload (colon + 1) payload.Length with
                     | Some localH, Some maxLen when maxLen <= NetCap.maxRecvBytes ->
                         let idx = findSlot localH
                         if idx < 0 then NtCapBridge.CapErr invalidHandle
@@ -557,9 +581,7 @@ let private makeNetDeviceHandler
                 let colon = splitBytesAtFirst payload 58uy
                 if colon <= 0 || colon >= payload.Length - 1 then NtCapBridge.CapErr invalidParameter
                 else
-                    let handleStr = bytesToAscii (sliceBytes payload 0 colon)
-                    let maskStr = bytesToAscii (sliceBytes payload (colon + 1) (payload.Length - colon - 1))
-                    match parseInt64Positive handleStr, parseNonNegInt maskStr with
+                    match parseInt64PositiveBytes payload 0 colon, parseNonNegIntBytes payload (colon + 1) payload.Length with
                     | Some localH, Some mask ->
                         let idx = findSlot localH
                         if idx < 0 then NtCapBridge.CapErr invalidHandle
@@ -1695,3 +1717,123 @@ let bootProbe () : bool =
     if allOk then emitLine "[SYSTEM-NT] PASS"
     else emitLine "[SYSTEM-NT] FAIL"
     allOk
+
+// ----------------------------------------------------------------------------
+// Zero-copy Read-Only Shared Memory Hive View over UserProcess.SharedRegion
+//
+// Layout matches user/nt/hive/hive.h (`HIVE_RO_VIEW_BYTES = 12288`, 3 x 4 KiB pages):
+//   Page 0: HiveSharedHeader (magic=0x4F525648, version=1, generation seqlock,
+//           image_bytes=8192, root_cell, io_failed)
+//   Page 1: HBASE_BLOCK (4096 B)
+//   Page 2: HBIN (4096 B)
+//
+// NT client processes map all 3 pages strictly UserProcess.ReadOnly so
+// RegQueryValueEx / NtQueryValueKey reads hive cells in-place in Ring 3
+// with 0 copies and 0 syscalls. Writes go through the hive service and bump
+// generation atomically by +2 (odd during publish, even when stable).
+// ----------------------------------------------------------------------------
+
+[<Literal>]
+let hiveRoViewPages = 3
+
+[<Literal>]
+let hiveRoViewBytes = 12288
+
+[<Literal>]
+let hiveImageBytes = 8192
+
+[<Literal>]
+let hiveRoMagic = 0x4F525648u
+
+[<Literal>]
+let hiveRoVersion = 1u
+
+type RoHiveView = {
+    Region: UserProcess.SharedRegion
+    mutable Generation: uint32
+    mutable IoFailed: bool
+    mutable Active: bool
+}
+
+let private writeLe32 (buf: byte[]) (off: int) (v: uint32) : unit =
+    buf.[off]     <- byte (v &&& 0xFFu)
+    buf.[off + 1] <- byte ((v >>> 8) &&& 0xFFu)
+    buf.[off + 2] <- byte ((v >>> 16) &&& 0xFFu)
+    buf.[off + 3] <- byte ((v >>> 24) &&& 0xFFu)
+
+let private readLe32 (buf: byte[]) (off: int) : uint32 =
+    uint32 buf.[off] |||
+    (uint32 buf.[off + 1] <<< 8) |||
+    (uint32 buf.[off + 2] <<< 16) |||
+    (uint32 buf.[off + 3] <<< 24)
+
+let private writeRoHiveHeader (view: RoHiveView) (rootCell: uint32) (gen: uint32) : unit =
+#if HOST_TEST
+    let p0 = view.Region.HostPages.[0]
+    writeLe32 p0 0 hiveRoMagic
+    writeLe32 p0 4 hiveRoVersion
+    writeLe32 p0 8 gen
+    writeLe32 p0 12 (uint32 hiveImageBytes)
+    writeLe32 p0 16 rootCell
+    writeLe32 p0 20 (if view.IoFailed then 1u else 0u)
+#else
+    let p0 = view.Region.Frames.[0]
+    kWr32 p0 0<bytes> (int hiveRoMagic)
+    kWr32 p0 4<bytes> (int hiveRoVersion)
+    kWr32 p0 12<bytes> hiveImageBytes
+    kWr32 p0 16<bytes> (int rootCell)
+    kWr32 p0 20<bytes> (if view.IoFailed then 1 else 0)
+    cpuMfence ()
+    kWr32 p0 8<bytes> (int gen)
+#endif
+
+/// Create a 3-page UserProcess.SharedRegion backing a read-only shared hive view.
+let createRoHiveView (owner: UserProcess.Domain) (hiveImage: byte[]) : Result<RoHiveView, string> =
+    if hiveImage.Length <> hiveImageBytes then Error "invalid hive image size"
+    else
+        match UserProcess.createSharedRegion owner hiveRoViewPages with
+        | Error _ -> Error "failed to allocate shared hive pages"
+        | Ok sr ->
+            let rootCell = readLe32 hiveImage 36
+            let view = { Region = sr; Generation = 2u; IoFailed = false; Active = true }
+#if HOST_TEST
+            Array.blit hiveImage 0 sr.HostPages.[1] 0 4096
+            Array.blit hiveImage 4096 sr.HostPages.[2] 0 4096
+#else
+            kCopyArrayBytes sr.Frames.[1] hiveImage 0 4096
+            kCopyArrayBytes sr.Frames.[2] hiveImage 4096 4096
+#endif
+            writeRoHiveHeader view rootCell 2u
+            Ok view
+
+/// Publish an updated 8 KiB hive image from the hive service with seqlock generation bump (+2).
+let publishRoHiveView (view: RoHiveView) (hiveImage: byte[]) : bool =
+    if not view.Active || hiveImage.Length <> hiveImageBytes then false
+    else
+        let rootCell = readLe32 hiveImage 36
+        let writingGen = view.Generation + 1u
+        writeRoHiveHeader view rootCell writingGen
+#if HOST_TEST
+        Array.blit hiveImage 0 view.Region.HostPages.[1] 0 4096
+        Array.blit hiveImage 4096 view.Region.HostPages.[2] 0 4096
+#else
+        kCopyArrayBytes view.Region.Frames.[1] hiveImage 0 4096
+        kCopyArrayBytes view.Region.Frames.[2] hiveImage 4096 4096
+#endif
+        let stableGen = writingGen + 1u
+        view.Generation <- stableGen
+        writeRoHiveHeader view rootCell stableGen
+        true
+
+/// Map a RoHiveView read-only into an NT process (0 copies, strict RO protection).
+let mapRoHiveView (proc: UserProcess.UserProc) (view: RoHiveView) (userVa: int64) : Result<int, UserProcess.UserProcessError> =
+    if not view.Active then Error UserProcess.Revoked
+    else UserProcess.mapSharedRegion proc view.Region userVa 0 hiveRoViewPages UserProcess.PagePerm.ReadOnly
+
+let unmapRoHiveView (proc: UserProcess.UserProc) (userVa: int64) : Result<unit, UserProcess.UserProcessError> =
+    UserProcess.unmapSharedRegion proc userVa
+
+let releaseRoHiveView (view: RoHiveView) : unit =
+    if view.Active then
+        view.Active <- false
+        UserProcess.releaseSharedRegion view.Region

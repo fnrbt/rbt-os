@@ -44,6 +44,7 @@ let mount (device: BlockClient.Device) (fresh: bool) (now: unit -> uint64) : (Nt
 // Stored with exactly this spelling, which host tools match by case. The first
 // one receives whatever an older volume kept in its root.
 let private rootNames : string[] = [| "W"; "D"; "P"; "Hives" |]
+let private subRootNames : string[] = [| "D"; "P"; "Hives" |]
 
 // CowFs metadata on the root directory. No NT request can name a tag. The value is
 // "NTROOTS" and the version of the layout.
@@ -245,7 +246,7 @@ let private migrate (tx: CowFs.Tx) : Result<unit, VfsScope.ScopeError> =
                 |> andThen (fun () -> moveStreams tx home.Id)
                 |> andThen (fun () -> moveTags tx home.Id))
             |> andThen (fun () -> CowFs.moveEntry tx root spare root (wide rootNames.[0]) NtFileNames.fold false)))
-    |> andThen (fun () -> createFolders tx root (Array.sub rootNames 1 (rootNames.Length - 1)))
+    |> andThen (fun () -> createFolders tx root subRootNames)
     |> andThen (fun () -> checkLayout tx root)
     |> andThen (fun () -> CowFs.setMeta tx root LayoutTag (Some layoutMark))
 
@@ -645,8 +646,43 @@ let private addRamChunk (ram: Ram) (block: int) : bool =
         ram.Chunks.[block / RamChunkBlocks] <- chunk
         true
 
+// 64-bit word transfer from raw kernel KPtr into byte[] (8x fewer loads than kRd8).
 let private loadBytes (source: KPtr) (data: byte[]) : unit =
-    for i = 0 to data.Length - 1 do data.[i] <- byte (kRd8 source (i * 1<bytes>))
+    let len = data.Length
+    let mutable i = 0
+    let n8 = len &&& ~~~7
+    while i < n8 do
+        let w = kRd64 source (i * 1<bytes>)
+        data.[i]     <- byte (w &&& 0xFFL)
+        data.[i + 1] <- byte ((w >>> 8) &&& 0xFFL)
+        data.[i + 2] <- byte ((w >>> 16) &&& 0xFFL)
+        data.[i + 3] <- byte ((w >>> 24) &&& 0xFFL)
+        data.[i + 4] <- byte ((w >>> 32) &&& 0xFFL)
+        data.[i + 5] <- byte ((w >>> 40) &&& 0xFFL)
+        data.[i + 6] <- byte ((w >>> 48) &&& 0xFFL)
+        data.[i + 7] <- byte ((w >>> 56) &&& 0xFFL)
+        i <- i + 8
+    while i < len do
+        data.[i] <- byte (kRd8 source (i * 1<bytes>))
+        i <- i + 1
+
+let private zeroBytes (data: byte[]) : unit =
+    let len = data.Length
+    let mutable i = 0
+    let n8 = len &&& ~~~7
+    while i < n8 do
+        data.[i]     <- 0uy
+        data.[i + 1] <- 0uy
+        data.[i + 2] <- 0uy
+        data.[i + 3] <- 0uy
+        data.[i + 4] <- 0uy
+        data.[i + 5] <- 0uy
+        data.[i + 6] <- 0uy
+        data.[i + 7] <- 0uy
+        i <- i + 8
+    while i < len do
+        data.[i] <- 0uy
+        i <- i + 1
 
 let private ramDevice (ram: Ram) : BlockClient.Device =
     let check (block: int64) (data: byte[]) : BlockClient.BlockError option =
@@ -663,8 +699,7 @@ let private ramDevice (ram: Ram) : BlockClient.Device =
           | Some error -> Error error
           | None ->
               let at = ramBlock ram (int block)
-              if kIsNull at then
-                  for i = 0 to data.Length - 1 do data.[i] <- 0uy
+              if kIsNull at then zeroBytes data
               else loadBytes at data
               Ok ()
       Write = fun block data ->

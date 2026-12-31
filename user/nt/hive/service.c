@@ -11,6 +11,8 @@ struct Hive {
     HHIVE hive; // CMLIB's file callbacks receive a pointer to this first member.
     HiveStorage storage;
     BOOLEAN io_failed;
+    void *shared_view;
+    uint32_t shared_gen;
 };
 
 VOID NTAPI KeQuerySystemTime(PLARGE_INTEGER time)
@@ -149,6 +151,8 @@ uint32_t HiveOpen(const HiveStorage *storage, const uint16_t *label, int create,
     }
     service->storage = *storage;
     service->io_failed = FALSE;
+    service->shared_view = NULL;
+    service->shared_gen = 0;
     HHIVE *hive = &service->hive;
     status = (uint32_t)HvInitialize(hive, create ? HINIT_CREATE : HINIT_MEMORY, 0,
                                    HFILE_TYPE_PRIMARY, image, CmpAllocate, CmpFree, NULL,
@@ -177,8 +181,57 @@ release_image:
     return status;
 }
 
+static void publish_shared_snapshot(Hive *service, uint32_t stable_gen)
+{
+    if (!service->shared_view) return;
+    uint8_t *base = (uint8_t *)service->shared_view;
+    HiveSharedHeader *hdr = (HiveSharedHeader *)base;
+    HHIVE *hive = &service->hive;
+    if (!service->io_failed) {
+        memcpy(base + HIVE_RO_PAGE_BYTES, hive->BaseBlock, HBLOCK_SIZE);
+        memcpy(base + 2 * HIVE_RO_PAGE_BYTES,
+               (const void *)hive->Storage[Stable].BlockList[0].BinAddress, HBLOCK_SIZE);
+        hdr->root_cell = hive->BaseBlock->RootCell;
+    }
+    hdr->io_failed = service->io_failed ? 1u : 0u;
+    __atomic_store_n(&hdr->generation, stable_gen, __ATOMIC_RELEASE);
+}
+
+uint32_t HiveAttachSharedView(Hive *service, void *rw_view, size_t view_bytes)
+{
+    if (!service || !rw_view || view_bytes < HIVE_RO_VIEW_BYTES ||
+        (((uintptr_t)rw_view) & (HIVE_RO_PAGE_BYTES - 1u)) != 0u)
+        return HIVE_INVALID_PARAMETER;
+    uint8_t *base = (uint8_t *)rw_view;
+    memset(base, 0, HIVE_RO_PAGE_BYTES);
+    HiveSharedHeader *hdr = (HiveSharedHeader *)base;
+    hdr->magic = HIVE_RO_MAGIC;
+    hdr->version = HIVE_RO_VERSION;
+    hdr->image_bytes = HIVE_IMAGE_BYTES;
+    hdr->root_cell = service->hive.BaseBlock->RootCell;
+    hdr->io_failed = service->io_failed ? 1u : 0u;
+    service->shared_view = rw_view;
+    service->shared_gen = 2u;
+    publish_shared_snapshot(service, service->shared_gen);
+    return HIVE_SUCCESS;
+}
+
+void HiveDetachSharedView(Hive *service)
+{
+    if (!service) return;
+    service->shared_view = NULL;
+    service->shared_gen = 0;
+}
+
+uint32_t HiveSharedGeneration(const Hive *service)
+{
+    return service ? service->shared_gen : 0u;
+}
+
 void HiveClose(Hive *service)
 {
+    service->shared_view = NULL;
+    service->shared_gen = 0;
     HvFree(&service->hive);
     CmpFree(service, 0);
 }
@@ -292,6 +345,11 @@ uint32_t HiveSetValue(Hive *service, const uint16_t *chars, size_t units,
     if (!service->storage.write_at) return HIVE_ACCESS_DENIED;
     if (service->io_failed) return HIVE_REGISTRY_IO_FAILED;
 
+    if (service->shared_view) {
+        HiveSharedHeader *hdr = (HiveSharedHeader *)service->shared_view;
+        __atomic_store_n(&hdr->generation, service->shared_gen + 1u, __ATOMIC_RELEASE);
+    }
+
     HHIVE *hive = &service->hive;
     HCELL_INDEX root_cell = hive->BaseBlock->RootCell;
     PCM_KEY_NODE root = (PCM_KEY_NODE)HvGetCell(hive, root_cell);
@@ -301,7 +359,11 @@ uint32_t HiveSetValue(Hive *service, const uint16_t *chars, size_t units,
     if (status == HIVE_SUCCESS && !HvSyncHive(hive)) {
         // Do not serve uncommitted state after a potentially partial write.
         service->io_failed = TRUE;
-        return HIVE_REGISTRY_IO_FAILED;
+        status = HIVE_REGISTRY_IO_FAILED;
+    }
+    if (service->shared_view) {
+        service->shared_gen += 2u;
+        publish_shared_snapshot(service, service->shared_gen);
     }
     return status;
 }
@@ -417,4 +479,145 @@ respond:
     HiveWriteU32(out + 8, reply_type);
     HiveWriteU32(out + 12, reply_length);
     return written;
+}
+
+static const void *ro_cell_ptr(const uint8_t *bin, HCELL_INDEX cell, size_t *payload_bytes)
+{
+    if (cell < sizeof(HBIN) || cell >= HBLOCK_SIZE || (cell % CELL_ALIGNMENT) != 0)
+        return NULL;
+    int32_t raw_size = ((const HCELL *)(bin + cell))->Size;
+    if (raw_size >= 0) return NULL; // free cell, not allocated
+    int64_t extent64 = -(int64_t)raw_size;
+    if (extent64 < CELL_ALIGNMENT || (extent64 % CELL_ALIGNMENT) != 0 ||
+        (size_t)extent64 > HBLOCK_SIZE - cell)
+        return NULL;
+    *payload_bytes = (size_t)extent64 - sizeof(HCELL);
+    return bin + cell + sizeof(HCELL);
+}
+
+static int ro_name_equals(const CM_KEY_VALUE *val, const uint16_t *chars, size_t units)
+{
+    if (val->Flags & VALUE_COMP_NAME) {
+        if ((size_t)val->NameLength != units) return 0;
+        const uint8_t *comp = (const uint8_t *)val->Name;
+        for (size_t i = 0; i < units; ++i) {
+            if (RtlUpcaseUnicodeChar((WCHAR)comp[i]) != RtlUpcaseUnicodeChar((WCHAR)chars[i]))
+                return 0;
+        }
+        return 1;
+    } else {
+        if ((size_t)val->NameLength != units * sizeof(WCHAR)) return 0;
+        for (size_t i = 0; i < units; ++i) {
+            if (RtlUpcaseUnicodeChar(val->Name[i]) != RtlUpcaseUnicodeChar((WCHAR)chars[i]))
+                return 0;
+        }
+        return 1;
+    }
+}
+
+uint32_t HiveQueryValueZeroCopy(const void *ro_view, size_t view_bytes,
+                                const uint16_t *chars, size_t units,
+                                HiveValueSlice *out)
+{
+    if (!ro_view || !out || view_bytes < HIVE_RO_VIEW_BYTES)
+        return HIVE_INVALID_PARAMETER;
+    UNICODE_STRING name;
+    if (!value_name(&name, chars, units))
+        return HIVE_INVALID_PARAMETER;
+
+    const uint8_t *base = (const uint8_t *)ro_view;
+    const HiveSharedHeader *hdr = (const HiveSharedHeader *)base;
+    const uint8_t *bin = base + 2 * HIVE_RO_PAGE_BYTES;
+
+    for (unsigned attempt = 0; attempt < 64u; ++attempt) {
+        uint32_t gen1 = __atomic_load_n(&hdr->generation, __ATOMIC_ACQUIRE);
+        if (gen1 == 0u || (gen1 & 1u) != 0u) continue;
+
+        uint32_t magic = hdr->magic;
+        uint32_t version = hdr->version;
+        uint32_t image_bytes = hdr->image_bytes;
+        uint32_t io_failed = hdr->io_failed;
+        uint32_t root_cell = hdr->root_cell;
+
+        if (magic != HIVE_RO_MAGIC || version != HIVE_RO_VERSION || image_bytes != HIVE_IMAGE_BYTES) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&hdr->generation, __ATOMIC_ACQUIRE) != gen1) continue;
+            return HIVE_NOT_REGISTRY_FILE;
+        }
+        if (io_failed) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&hdr->generation, __ATOMIC_ACQUIRE) != gen1) continue;
+            return HIVE_REGISTRY_IO_FAILED;
+        }
+
+        const HBASE_BLOCK *bb = (const HBASE_BLOCK *)(base + HIVE_RO_PAGE_BYTES);
+        const HBIN *hbin = (const HBIN *)bin;
+        uint32_t status = HIVE_REGISTRY_CORRUPT;
+        HiveValueSlice snap = { NULL, 0u, 0u, gen1 };
+
+        if (bb->Length == HBLOCK_SIZE && bb->RootCell == root_cell &&
+            hbin->Signature == HV_HBIN_SIGNATURE && hbin->Size == HBLOCK_SIZE) {
+            size_t root_bytes = 0;
+            const CM_KEY_NODE *root = (const CM_KEY_NODE *)ro_cell_ptr(bin, root_cell, &root_bytes);
+            if (root && root_bytes >= FIELD_OFFSET(CM_KEY_NODE, Name) &&
+                root->Signature == CM_KEY_NODE_SIGNATURE &&
+                root->ValueList.Count <= HIVE_MAX_VALUES) {
+                ULONG count = root->ValueList.Count;
+                if (count == 0) {
+                    status = HIVE_OBJECT_NAME_NOT_FOUND;
+                } else {
+                    size_t list_bytes = 0;
+                    const HCELL_INDEX *list =
+                        (const HCELL_INDEX *)ro_cell_ptr(bin, root->ValueList.List, &list_bytes);
+                    if (list && count <= list_bytes / sizeof(HCELL_INDEX)) {
+                        status = HIVE_OBJECT_NAME_NOT_FOUND;
+                        for (ULONG i = 0; i < count; ++i) {
+                            size_t val_bytes = 0;
+                            const CM_KEY_VALUE *val =
+                                (const CM_KEY_VALUE *)ro_cell_ptr(bin, list[i], &val_bytes);
+                            if (!val || val_bytes < FIELD_OFFSET(CM_KEY_VALUE, Name) ||
+                                val->Signature != CM_KEY_VALUE_SIGNATURE ||
+                                val->NameLength > val_bytes - FIELD_OFFSET(CM_KEY_VALUE, Name)) {
+                                status = HIVE_REGISTRY_CORRUPT;
+                                break;
+                            }
+                            if (ro_name_equals(val, chars, units)) {
+                                ULONG length = 0;
+                                if (CmpIsKeyValueSmall(&length, val->DataLength)) {
+                                    if (length > CM_KEY_VALUE_SMALL) {
+                                        status = HIVE_REGISTRY_CORRUPT;
+                                    } else {
+                                        snap.data = length ? (const void *)&val->Data : NULL;
+                                        snap.type = val->Type;
+                                        snap.length = length;
+                                        status = HIVE_SUCCESS;
+                                    }
+                                } else {
+                                    size_t data_bytes = 0;
+                                    const void *cell_data = ro_cell_ptr(bin, val->Data, &data_bytes);
+                                    if (!cell_data || length > HIVE_MAX_DATA_BYTES || length > data_bytes) {
+                                        status = HIVE_REGISTRY_CORRUPT;
+                                    } else {
+                                        snap.data = cell_data;
+                                        snap.type = val->Type;
+                                        snap.length = length;
+                                        status = HIVE_SUCCESS;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t gen2 = __atomic_load_n(&hdr->generation, __ATOMIC_ACQUIRE);
+        if (gen1 == gen2) {
+            if (status == HIVE_SUCCESS) *out = snap;
+            return status;
+        }
+    }
+    return HIVE_RETRY;
 }

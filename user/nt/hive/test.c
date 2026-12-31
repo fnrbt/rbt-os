@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
@@ -302,6 +303,128 @@ static void prove_failed_write(void)
     REQUIRE(close(fd) == 0);
 }
 
+static void serve_with_ro_view(int fd, int rw_fd, void *rw_view, Hive *hive, int sock[2],
+                               unsigned *ipc_query_count_shm)
+{
+    REQUIRE(close(sock[0]) == 0);
+    for (;;) {
+        uint8_t request[HIVE_MAX_REQUEST_BYTES], reply[HIVE_MAX_REPLY_BYTES];
+        ssize_t bytes = recv(sock[1], request, sizeof(request), MSG_TRUNC);
+        REQUIRE(bytes >= 0);
+        if (!bytes) break;
+        if (bytes >= HIVE_REQUEST_HEADER_BYTES && HiveReadU32(request + 4) == HIVE_QUERY_VALUE)
+            __atomic_fetch_add(ipc_query_count_shm, 1u, __ATOMIC_RELAXED);
+        size_t sent = HiveDispatch(hive, READ_WRITE, request, (size_t)bytes, reply, sizeof(reply));
+        send_record(sock[1], reply, sent);
+    }
+    REQUIRE(close(sock[1]) == 0);
+    HiveDestroyRoShm(hive, rw_view, rw_fd);
+    HiveClose(hive);
+    REQUIRE(close(fd) == 0);
+    _exit(0);
+}
+
+static void prove_zero_copy_ro_view(void)
+{
+    int fd = memfd_create("private-hive-ro-view-test", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    REQUIRE(fd >= 0);
+    seed(fd, name_a, 0x11223344u);
+
+    Hive *hive = NULL;
+    REQUIRE(HiveOpenFd(fd, name_a, 0, &hive) == HIVE_SUCCESS);
+
+    int rw_fd = -1, ro_fd = -1;
+    void *rw_view = NULL;
+    REQUIRE(HiveCreateRoShm(hive, &rw_fd, &ro_fd, &rw_view) == 1);
+
+    // Shared counter to prove the server received ZERO IPC query syscalls during Ring-3 reads.
+    unsigned *ipc_queries = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(ipc_queries != MAP_FAILED);
+    *ipc_queries = 0u;
+
+    int sock[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sock) == 0);
+
+    pid_t server = fork();
+    REQUIRE(server >= 0);
+    if (!server) {
+        REQUIRE(close(ro_fd) == 0);
+        serve_with_ro_view(fd, rw_fd, rw_view, hive, sock, ipc_queries);
+    }
+
+    // Client process drops all RW handles/views; keeps ONLY kernel-enforced O_RDONLY ro_fd + IPC socket.
+    HiveDestroyRoShm(hive, rw_view, rw_fd);
+    HiveClose(hive);
+    REQUIRE(close(fd) == 0);
+    REQUIRE(close(sock[1]) == 0);
+
+    // 1. Kernel-enforced RO check: attempting PROT_WRITE | MAP_SHARED on ro_fd MUST fail with EACCES.
+    errno = 0;
+    void *bad_rw = mmap(NULL, HIVE_RO_VIEW_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, ro_fd, 0);
+    REQUIRE(bad_rw == MAP_FAILED && errno == EACCES);
+
+    // 2. Map strictly PROT_READ and query values in-place in Ring 3 (0 copies, 0 syscalls).
+    const void *ro_view = NULL;
+    REQUIRE(HiveMapRoView(ro_fd, &ro_view) == 1);
+    REQUIRE(close(ro_fd) == 0);
+
+    uintptr_t bin_start = (uintptr_t)ro_view + 2 * HIVE_RO_PAGE_BYTES;
+    uintptr_t bin_end = (uintptr_t)ro_view + HIVE_RO_VIEW_BYTES;
+
+    HiveValueSlice slice;
+    REQUIRE(HiveQueryValueZeroCopy(ro_view, HIVE_RO_VIEW_BYTES, lower_count, UNITS(lower_count), &slice) == HIVE_SUCCESS);
+    REQUIRE(slice.type == REG_DWORD && slice.length == 4u);
+    REQUIRE((uintptr_t)slice.data >= bin_start && (uintptr_t)slice.data + slice.length <= bin_end);
+    REQUIRE(HiveReadU32((const uint8_t *)slice.data) == 0x11223344u);
+    uint32_t gen0 = slice.generation;
+    REQUIRE((gen0 & 1u) == 0u && gen0 >= 2u);
+
+    // Absent value returns HIVE_OBJECT_NAME_NOT_FOUND with 0 IPC calls.
+    REQUIRE(HiveQueryValueZeroCopy(ro_view, HIVE_RO_VIEW_BYTES, wide_value, UNITS(wide_value), &slice) ==
+            HIVE_OBJECT_NAME_NOT_FOUND);
+
+    // 3. Writes still go through the hive service over IPC and bump generation by +2.
+    Client ipc_client = {NULL, READ_WRITE, sock[0]};
+    set_count(ipc_client, 0x55667788u, HIVE_SUCCESS);
+
+    uint8_t big_payload[HIVE_MAX_DATA_BYTES];
+    for (size_t i = 0; i < sizeof(big_payload); ++i) big_payload[i] = (uint8_t)((i * 7u) ^ 0x3cu);
+    set(ipc_client, wide_value, UNITS(wide_value), REG_BINARY, big_payload, sizeof(big_payload), HIVE_SUCCESS);
+    set(ipc_client, NULL, 0, REG_BINARY, NULL, 0, HIVE_SUCCESS);
+
+    // 4. Execute 10,000 Ring-3 zero-copy queries (small inline + 256B external + Unicode case-fold + default)
+    //    and prove 0 copies (direct pointer into ro_view bin) and 0 IPC syscalls!
+    for (int iter = 0; iter < 2500; ++iter) {
+        REQUIRE(HiveQueryValueZeroCopy(ro_view, HIVE_RO_VIEW_BYTES, count_name, UNITS(count_name), &slice) == HIVE_SUCCESS);
+        REQUIRE(slice.type == REG_DWORD && slice.length == 4u && slice.generation == gen0 + 6u);
+        REQUIRE((uintptr_t)slice.data >= bin_start && (uintptr_t)slice.data + slice.length <= bin_end);
+        REQUIRE(HiveReadU32((const uint8_t *)slice.data) == 0x55667788u);
+
+        REQUIRE(HiveQueryValueZeroCopy(ro_view, HIVE_RO_VIEW_BYTES, wide_lower, UNITS(wide_lower), &slice) == HIVE_SUCCESS);
+        REQUIRE(slice.type == REG_BINARY && slice.length == sizeof(big_payload) && slice.generation == gen0 + 6u);
+        REQUIRE((uintptr_t)slice.data >= bin_start && (uintptr_t)slice.data + slice.length <= bin_end);
+        REQUIRE(memcmp(slice.data, big_payload, sizeof(big_payload)) == 0);
+
+        REQUIRE(HiveQueryValueZeroCopy(ro_view, HIVE_RO_VIEW_BYTES, NULL, 0, &slice) == HIVE_SUCCESS);
+        REQUIRE(slice.type == REG_BINARY && slice.length == 0u && slice.data == NULL);
+
+        REQUIRE(HiveQueryValueZeroCopy(ro_view, HIVE_RO_VIEW_BYTES, lower_count, UNITS(lower_count), &slice) == HIVE_SUCCESS);
+        REQUIRE(HiveReadU32((const uint8_t *)slice.data) == 0x55667788u);
+    }
+    REQUIRE(__atomic_load_n(ipc_queries, __ATOMIC_ACQUIRE) == 0u);
+
+    // Invalid parameters rejected cleanly.
+    uint16_t nul_name[2] = {'a', 0};
+    REQUIRE(HiveQueryValueZeroCopy(ro_view, HIVE_RO_VIEW_BYTES, nul_name, 2, &slice) == HIVE_INVALID_PARAMETER);
+    REQUIRE(HiveQueryValueZeroCopy(ro_view, 64, count_name, UNITS(count_name), &slice) == HIVE_INVALID_PARAMETER);
+
+    HiveUnmapRoView(ro_view);
+    REQUIRE(close(sock[0]) == 0);
+    int child_status = 0;
+    REQUIRE(waitpid(server, &child_status, 0) == server && WIFEXITED(child_status) && !WEXITSTATUS(child_status));
+    REQUIRE(munmap(ipc_queries, 4096) == 0);
+}
+
 int main(int argc, char **argv)
 {
     REQUIRE(argc == 2 || argc == 3);
@@ -310,7 +433,8 @@ int main(int argc, char **argv)
     } else {
         prove_private_hives(argv[1], argv[2]);
         prove_failed_write();
-        puts("CMLIB: bounded value IPC, denial, private descriptors, reopen, I/O failure and malformed input PASS");
+        prove_zero_copy_ro_view();
+        puts("CMLIB: bounded value IPC, denial, private descriptors, reopen, I/O failure, malformed input and 0-copy RO shared hive view PASS");
     }
     return 0;
 }

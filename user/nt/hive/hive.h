@@ -6,6 +6,11 @@
 
 enum {
     HIVE_IMAGE_BYTES = 8192,
+    HIVE_RO_PAGE_BYTES = 4096,
+    HIVE_RO_VIEW_PAGES = 3,
+    HIVE_RO_VIEW_BYTES = HIVE_RO_PAGE_BYTES + HIVE_IMAGE_BYTES,
+    HIVE_RO_MAGIC = 0x4F525648u,
+    HIVE_RO_VERSION = 1u,
     HIVE_MAX_VALUES = 16,
     HIVE_MAX_NAME_UNITS = 32,
     HIVE_MAX_DATA_BYTES = 256,
@@ -30,6 +35,31 @@ enum {
 #define HIVE_REGISTRY_CORRUPT        UINT32_C(0xc000014c)
 #define HIVE_REGISTRY_IO_FAILED      UINT32_C(0xc000014d)
 #define HIVE_NOT_REGISTRY_FILE       UINT32_C(0xc000015c)
+#define HIVE_RETRY                   UINT32_C(0xc000022d)
+
+// Read-only shared memory hive view layout (3 x 4 KiB pages = HIVE_RO_VIEW_BYTES):
+//   Page 0 [0..4095]:     HiveSharedHeader (seqlock generation + status)
+//   Page 1 [4096..8191]:  HBASE_BLOCK (4096 B)
+//   Page 2 [8192..12287]: HBIN (4096 B)
+// Writers (hive service) own the RW mapping and bump `generation` atomically
+// (odd during update, even when stable). NT clients map all 3 pages strictly RO
+// and query hive cells in-place in Ring 3 with 0 copies and 0 syscalls.
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t generation;
+    uint32_t image_bytes;
+    uint32_t root_cell;
+    uint32_t io_failed;
+    uint32_t reserved[10];
+} HiveSharedHeader;
+
+typedef struct {
+    const void *data;    // Direct in-place pointer inside ro_view (0 copies!)
+    uint32_t type;
+    size_t length;
+    uint32_t generation; // Seqlock generation observed for this consistent snapshot
+} HiveValueSlice;
 
 typedef struct Hive Hive;
 
@@ -86,5 +116,21 @@ size_t HiveDispatch(Hive *, unsigned granted, const void *request, size_t reques
 size_t HiveMakeRequest(void *, size_t capacity, unsigned operation,
                        const uint16_t *name, size_t name_units,
                        uint32_t type, const void *data, size_t bytes);
+
+// Attach a page-aligned RW shared memory region (>= HIVE_RO_VIEW_BYTES) to the
+// hive service so every committed HiveSetValue publishes an atomic seqlock
+// snapshot into the shared pages. Clients map the same pages read-only.
+uint32_t HiveAttachSharedView(Hive *, void *rw_view, size_t view_bytes);
+void HiveDetachSharedView(Hive *);
+uint32_t HiveSharedGeneration(const Hive *);
+
+// Ring-3 zero-copy, zero-syscall query directly against a read-only mapped
+// hive shared view. Returns HIVE_SUCCESS with `out->data` pointing directly
+// into `ro_view` (0 copies, 0 syscalls, 0 allocations), HIVE_OBJECT_NAME_NOT_FOUND
+// if absent, HIVE_REGISTRY_IO_FAILED if the hive encountered a sticky write error,
+// or HIVE_INVALID_PARAMETER / HIVE_REGISTRY_CORRUPT / HIVE_RETRY on invalid/busy view.
+uint32_t HiveQueryValueZeroCopy(const void *ro_view, size_t view_bytes,
+                                const uint16_t *name, size_t units,
+                                HiveValueSlice *out);
 
 #endif

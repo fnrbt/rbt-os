@@ -99,15 +99,33 @@ let private put64 (b: byte[]) (at: int) (v: uint64) : unit =
     put32 b (at + 4) (uint32 (v >>> 32))
 
 let private clear (b: byte[]) : unit =
-    for i = 0 to b.Length - 1 do b.[i] <- 0uy
+    let len = b.Length
+    let mutable i = 0
+    let limit8 = len - 7
+    while i < limit8 do
+        b.[i]     <- 0uy
+        b.[i + 1] <- 0uy
+        b.[i + 2] <- 0uy
+        b.[i + 3] <- 0uy
+        b.[i + 4] <- 0uy
+        b.[i + 5] <- 0uy
+        b.[i + 6] <- 0uy
+        b.[i + 7] <- 0uy
+        i <- i + 8
+    while i < len do
+        b.[i] <- 0uy
+        i <- i + 1
 
 let private slice (b: byte[]) (at: int) (count: int) : byte[] =
-    let part = Array.zeroCreate<byte> count
-    for i = 0 to count - 1 do part.[i] <- b.[at + i]
-    part
+    if count <= 0 then [||]
+    else
+        let part = Array.zeroCreate<byte> count
+        Array.blit b at part 0 count
+        part
 
 let private place (b: byte[]) (at: int) (part: byte[]) : unit =
-    for i = 0 to part.Length - 1 do b.[at + i] <- part.[i]
+    if part.Length > 0 then
+        Array.blit part 0 b at part.Length
 
 let private isOperation (op: uint32) : bool = (op >= 1u && op <= 32u) || (op >= 40u && op <= 43u)
 
@@ -182,26 +200,114 @@ let private encode (header: byte[]) (limit: int) (reply: NtFileService.Reply) : 
         put32 header 92 (uint32 data)
     fits
 
+/// Decode header + Name only (leaving Data empty) for zero-copy bulk Read/Write/PageIn/PageOut.
+let private decodeMetaOnly (header: byte[]) (limit: uint32) (fetchName: int -> byte[])
+                           : (NtFileService.Request * int * int) option =
+    let op = get32 header 4
+    let nameBytes = get32 header 24
+    let dataBytes = get32 header 28
+    let flag = get32 header 52
+    let length = get32 header 96
+    if get32 header 0 <> Magic || not (isOperation op) then None
+    elif nameBytes > limit || dataBytes > limit - nameBytes || (nameBytes &&& 1u) <> 0u then None
+    elif nameBytes > CallBytes then None
+    elif flag > 1u || length > 0x7FFFFFFFu then None
+    else
+        let name = int nameBytes
+        let bounded = if length > limit then limit else length
+        let request : NtFileService.Request =
+            { Op = int op
+              Handle = get64 header 8
+              Related = get64 header 16
+              Name = fetchName name
+              Access = get32 header 32
+              Share = get32 header 36
+              Disposition = get32 header 40
+              Options = get32 header 44
+              Attributes = get32 header 48
+              Creation = get64 header 56
+              LastAccess = get64 header 64
+              LastWrite = get64 header 72
+              Change = get64 header 80
+              Offset = get64 header 88
+              Length = int bounded
+              Data = [||]
+              Flag = (flag = 1u) }
+        Some (request, name, int dataBytes)
+
+/// Encode header when data was already placed directly into the destination buffer
+/// (zero-copy direct read fast-path).
+let private encodeDirect (header: byte[]) (limit: int) (reply: NtFileService.Reply) (directDataBytes: int) : bool =
+    let name = reply.Name.Length
+    let fits = name <= limit && directDataBytes <= limit - name
+    put32 header 0 Magic
+    put32 header 4 (if fits then reply.Status else StatusBufferOverflow)
+    put32 header 8 (if fits then reply.Information else 0u)
+    put32 header 12 reply.Attributes
+    put64 header 16 reply.Handle
+    put64 header 24 reply.Id
+    put64 header 32 reply.Size
+    put64 header 40 reply.Allocation
+    put64 header 48 reply.Creation
+    put64 header 56 reply.LastAccess
+    put64 header 64 reply.LastWrite
+    put64 header 72 reply.Change
+    put32 header 80 reply.Links
+    put32 header 84 (if reply.Pending then 1u else 0u)
+    if fits then
+        put32 header 88 (uint32 name)
+        put32 header 92 (uint32 directDataBytes)
+    fits
+
 /// Run the request in frame and replace it with the reply. False, leaving frame
 /// untouched, only if it is not exactly one page. A malformed request is answered
 /// with STATUS_INVALID_PARAMETER and never reaches the volume.
+/// Uses zero-copy direct slice dispatch for OpRead/OpWrite/OpPageIn/OpPageOut.
 let transact (client: NtFileService.Client) (frame: byte[]) : bool =
     if frame.Length <> FrameBytes then false
     else
-        let request =
-            if get32 frame 100 <> 0u then None
-            else decode frame (uint32 PayloadBytes) (fun at count -> slice frame (HeaderBytes + at) count)
-        // Nothing of the request may survive into the reply.
-        clear frame
-        match request with
-        | None ->
+        let op = get32 frame 4
+        let isDirectRead = op = OpRead || op = OpPageIn
+        let isDirectWrite = op = OpWrite || op = OpPageOut
+        if get32 frame 100 <> 0u then
+            clear frame
             put32 frame 0 Magic
             put32 frame 4 StatusInvalidParameter
-        | Some r ->
-            let reply = NtFileService.dispatch client r
-            if encode frame PayloadBytes reply then
-                place frame HeaderBytes reply.Name
-                place frame (HeaderBytes + reply.Name.Length) reply.Data
+        elif isDirectRead then
+            let decoded = decodeMetaOnly frame (uint32 PayloadBytes) (fun count -> slice frame HeaderBytes count)
+            clear frame
+            match decoded with
+            | None ->
+                put32 frame 0 Magic
+                put32 frame 4 StatusInvalidParameter
+            | Some (r, _, _) ->
+                let reply = NtFileService.dispatchReadInto client r frame HeaderBytes PayloadBytes
+                let dataWritten = if reply.Status = 0u then int reply.Information else 0
+                encodeDirect frame PayloadBytes reply dataWritten |> ignore
+        elif isDirectWrite then
+            let decoded = decodeMetaOnly frame (uint32 PayloadBytes) (fun count -> slice frame HeaderBytes count)
+            match decoded with
+            | None ->
+                clear frame
+                put32 frame 0 Magic
+                put32 frame 4 StatusInvalidParameter
+            | Some (r, nameLen, dataLen) ->
+                let reply = NtFileService.dispatchWriteFrom client r frame (HeaderBytes + nameLen) dataLen
+                clear frame
+                encode frame PayloadBytes reply |> ignore
+        else
+            let request =
+                decode frame (uint32 PayloadBytes) (fun at count -> slice frame (HeaderBytes + at) count)
+            clear frame
+            match request with
+            | None ->
+                put32 frame 0 Magic
+                put32 frame 4 StatusInvalidParameter
+            | Some r ->
+                let reply = NtFileService.dispatch client r
+                if encode frame PayloadBytes reply then
+                    place frame HeaderBytes reply.Name
+                    place frame (HeaderBytes + reply.Name.Length) reply.Data
         true
 
 // ---- rings ------------------------------------------------------------------
@@ -379,15 +485,119 @@ let serve (w: Window) (cursor: Cursor) (clients: NtFileService.Client[]) (live: 
         let mutable budget = uint32 (w.Bytes - BulkStart)
         let mutable left = int count
         let mutable ok = live ()
+        let reply = Array.zeroCreate<byte> HeaderBytes
         while ok && left > 0 do
             let request = w.Fetch (entryAt SubmitRingAt cursor.Submitted) HeaderBytes
             cursor.Submitted <- following cursor.Submitted
             w.Publish SubmitHeadAt cursor.Submitted
-            let reply = Array.zeroCreate<byte> HeaderBytes
+            clear reply
             budget <- budget - complete w clients live request reply budget
             w.Store (entryAt CompleteRingAt cursor.Completed) reply
             cursor.Completed <- following cursor.Completed
             w.Publish CompleteTailAt cursor.Completed
+            left <- left - 1
+            ok <- live ()
+        ok
+
+/// Zero-copy direct shared-buffer window (no intermediate Fetch/Store byte[] copies
+/// for bulk OpRead / OpWrite / OpPageIn / OpPageOut transfers).
+[<NoEquality; NoComparison>]
+type DirectWindow =
+    { Buffer: byte[]
+      Bytes: int
+      mutable IntermediateFetchCount: int64
+      mutable DirectBulkOps: int64
+      mutable DirectBulkBytes: int64 }
+
+let directWindowOverBytes (mem: byte[]) : DirectWindow =
+    { Buffer = mem
+      Bytes = mem.Length
+      IntermediateFetchCount = 0L
+      DirectBulkOps = 0L
+      DirectBulkBytes = 0L }
+
+let private completeDirect (dw: DirectWindow) (clients: NtFileService.Client[]) (live: unit -> bool)
+                           (request: byte[]) (reply: byte[]) (budget: uint32) : uint32 =
+    let op = get32 request 4
+    let volume = get32 request 100
+    let bulk = get32 request 104
+    let size = get32 request 108
+    let limit = uint32 dw.Bytes
+    let placed = size <= budget && bulk >= uint32 BulkStart && bulk <= limit && size <= limit - bulk
+    let isDirectRead = op = OpRead || op = OpPageIn
+    let isDirectWrite = op = OpWrite || op = OpPageOut
+    if not placed || volume >= uint32 clients.Length then
+        put32 reply 0 Magic
+        put32 reply 4 StatusInvalidParameter
+    elif isDirectRead then
+        match decodeMetaOnly request (payloadLimit op size) (fun count -> slice dw.Buffer (int bulk) count) with
+        | None ->
+            put32 reply 0 Magic
+            put32 reply 4 StatusInvalidParameter
+        | Some _ when not (live ()) ->
+            put32 reply 0 Magic
+            put32 reply 4 StatusVolumeDismounted
+        | Some (r, _, _) ->
+            let result = NtFileService.dispatchReadInto clients.[int volume] r dw.Buffer (int bulk) (int size)
+            let dataWritten = if result.Status = 0u then int result.Information else 0
+            encodeDirect reply (int size) result dataWritten |> ignore
+            if result.Status = 0u then
+                dw.DirectBulkOps <- dw.DirectBulkOps + 1L
+                dw.DirectBulkBytes <- dw.DirectBulkBytes + int64 dataWritten
+    elif isDirectWrite then
+        match decodeMetaOnly request (payloadLimit op size) (fun count -> slice dw.Buffer (int bulk) count) with
+        | None ->
+            put32 reply 0 Magic
+            put32 reply 4 StatusInvalidParameter
+        | Some _ when not (live ()) ->
+            put32 reply 0 Magic
+            put32 reply 4 StatusVolumeDismounted
+        | Some (r, nameLen, dataLen) ->
+            let result = NtFileService.dispatchWriteFrom clients.[int volume] r dw.Buffer (int bulk + nameLen) dataLen
+            encode reply (int size) result |> ignore
+            if result.Status = 0u then
+                dw.DirectBulkOps <- dw.DirectBulkOps + 1L
+                dw.DirectBulkBytes <- dw.DirectBulkBytes + int64 result.Information
+    else
+        let decoded = decode request (payloadLimit op size) (fun at count ->
+            if count > 0 then dw.IntermediateFetchCount <- dw.IntermediateFetchCount + 1L
+            slice dw.Buffer (int bulk + at) count)
+        match decoded with
+        | None ->
+            put32 reply 0 Magic
+            put32 reply 4 StatusInvalidParameter
+        | Some _ when not (live ()) ->
+            put32 reply 0 Magic
+            put32 reply 4 StatusVolumeDismounted
+        | Some r ->
+            let result = NtFileService.dispatch clients.[int volume] r
+            if encode reply (int size) result then
+                place dw.Buffer (int bulk) result.Name
+                place dw.Buffer (int bulk + result.Name.Length) result.Data
+    put64 reply 112 (get64 request 112)
+    if placed then size else 0u
+
+/// Serve every submitted call on a DirectWindow using zero-copy bulk slices for
+/// OpRead/OpWrite/OpPageIn/OpPageOut (0 intermediate payload byte[] allocations).
+let serveDirect (dw: DirectWindow) (cursor: Cursor) (clients: NtFileService.Client[]) (live: unit -> bool) : bool =
+    let count = distance (get32 dw.Buffer SubmitTailAt) cursor.Submitted
+    let unread = distance cursor.Completed (get32 dw.Buffer CompleteHeadAt)
+    if count > int64 RingEntries || unread > int64 RingEntries - count then false
+    else
+        let mutable budget = uint32 (dw.Bytes - BulkStart)
+        let mutable left = int count
+        let mutable ok = live ()
+        let reqHdr = Array.zeroCreate<byte> HeaderBytes
+        let repHdr = Array.zeroCreate<byte> HeaderBytes
+        while ok && left > 0 do
+            Array.blit dw.Buffer (entryAt SubmitRingAt cursor.Submitted) reqHdr 0 HeaderBytes
+            cursor.Submitted <- following cursor.Submitted
+            put32 dw.Buffer SubmitHeadAt cursor.Submitted
+            clear repHdr
+            budget <- budget - completeDirect dw clients live reqHdr repHdr budget
+            Array.blit repHdr 0 dw.Buffer (entryAt CompleteRingAt cursor.Completed) HeaderBytes
+            cursor.Completed <- following cursor.Completed
+            put32 dw.Buffer CompleteTailAt cursor.Completed
             left <- left - 1
             ok <- live ()
         ok
@@ -413,6 +623,8 @@ let private RingHeader = 1
 [<Literal>]
 let private WindowHeader = 2
 
+type private KernelWindow = { KStart: KPtr; KBytes: int }
+
 type Service = private {
     SvcVolumes: (NtFileService.Volume * byte[])[]
     SvcWExecute: bool
@@ -424,7 +636,7 @@ type Service = private {
     SvcReplyCtl: EndpointCtl
     SvcCursor: Cursor
     mutable SvcBuffer: int // this process's reference to the window, 0 until granted
-    mutable SvcWindow: Window option
+    mutable SvcWindow: KernelWindow option
     mutable SvcHolder: int // serial of the only worker served, 0 until moved
     mutable SvcClients: NtFileService.Client[] // by volume; empty until moved
     mutable SvcLive: bool // accepting requests; false from unbind on
@@ -453,7 +665,7 @@ type private LocalFiles = {
     LocalLease: EndpointCtl // never sent on: its ticket is the generation
     LocalGrant: Latch // what the clients call live; held until all are revoked
     LocalCursor: Cursor
-    mutable LocalWindow: Window option
+    mutable LocalWindow: KernelWindow option
     mutable LocalOpened: bool // one window ever, as the cursor belongs to it
     mutable LocalServing: bool
     mutable LocalBusy: bool
@@ -578,14 +790,117 @@ let move (grant: Grant) (child: ProcIdentity) : Port option =
             unbind service
             None
 
-let private windowOver (start: KPtr) (bytes: int) : Window =
-    { Bytes = bytes
-      Load = fun at -> uint32 (kRd32 start (at * 1<bytes>))
-      Publish = fun at value ->
-          cpuMfence ()
-          kWr32 start (at * 1<bytes>) (int value)
-      Fetch = fun at count -> Rt.bytesCopyOut (kAdd start (at * 1<bytes>)) (count * 1<bytes>)
-      Store = fun at data -> kCopyArrayBytes (kAdd start (at * 1<bytes>)) data 0 data.Length }
+let private copyFromKPtr (src: KPtr) (dst: byte[]) (dstOff: int) (count: int) : unit =
+    let mutable i = 0
+    let n8 = count &&& ~~~7
+    while i < n8 do
+        let w = kRd64 src (i * 1<bytes>)
+        dst.[dstOff + i]     <- byte (w &&& 0xFFL)
+        dst.[dstOff + i + 1] <- byte ((w >>> 8) &&& 0xFFL)
+        dst.[dstOff + i + 2] <- byte ((w >>> 16) &&& 0xFFL)
+        dst.[dstOff + i + 3] <- byte ((w >>> 24) &&& 0xFFL)
+        dst.[dstOff + i + 4] <- byte ((w >>> 32) &&& 0xFFL)
+        dst.[dstOff + i + 5] <- byte ((w >>> 40) &&& 0xFFL)
+        dst.[dstOff + i + 6] <- byte ((w >>> 48) &&& 0xFFL)
+        dst.[dstOff + i + 7] <- byte ((w >>> 56) &&& 0xFFL)
+        i <- i + 8
+    while i < count do
+        dst.[dstOff + i] <- byte (kRd8 src (i * 1<bytes>))
+        i <- i + 1
+
+let private fetchKPtrBytes (start: KPtr) (at: int) (count: int) : byte[] =
+    if count <= 0 then [||]
+    else
+        let out = Array.zeroCreate<byte> count
+        copyFromKPtr (kAdd start (at * 1<bytes>)) out 0 count
+        out
+
+/// Serve one kernel ring call directly over the contiguous shared KPtr window:
+/// OpRead/OpPageIn write cached pages straight into the shared window KPtr and
+/// OpWrite/OpPageOut stream 4056-byte extents directly from KPtr (0 2 MiB heap copy).
+let private completeKernel (kw: KernelWindow) (clients: NtFileService.Client[]) (live: unit -> bool)
+                           (request: byte[]) (reply: byte[]) (budget: uint32) : uint32 =
+    let op = get32 request 4
+    let volume = get32 request 100
+    let bulk = get32 request 104
+    let size = get32 request 108
+    let limit = uint32 kw.KBytes
+    let placed = size <= budget && bulk >= uint32 BulkStart && bulk <= limit && size <= limit - bulk
+    let isDirectRead = op = OpRead || op = OpPageIn
+    let isDirectWrite = op = OpWrite || op = OpPageOut
+    if not placed || volume >= uint32 clients.Length then
+        put32 reply 0 Magic
+        put32 reply 4 StatusInvalidParameter
+    elif isDirectRead then
+        match decodeMetaOnly request (payloadLimit op size) (fun count -> fetchKPtrBytes kw.KStart (int bulk) count) with
+        | None ->
+            put32 reply 0 Magic
+            put32 reply 4 StatusInvalidParameter
+        | Some _ when not (live ()) ->
+            put32 reply 0 Magic
+            put32 reply 4 StatusVolumeDismounted
+        | Some (r, _, _) ->
+            let dst = kAdd kw.KStart (int bulk * 1<bytes>)
+            let result = NtFileService.dispatchReadIntoKPtr clients.[int volume] r dst (int size)
+            let dataWritten = if result.Status = 0u then int result.Information else 0
+            encodeDirect reply (int size) result dataWritten |> ignore
+    elif isDirectWrite then
+        match decodeMetaOnly request (payloadLimit op size) (fun count -> fetchKPtrBytes kw.KStart (int bulk) count) with
+        | None ->
+            put32 reply 0 Magic
+            put32 reply 4 StatusInvalidParameter
+        | Some _ when not (live ()) ->
+            put32 reply 0 Magic
+            put32 reply 4 StatusVolumeDismounted
+        | Some (r, nameLen, dataLen) ->
+            let src = kAdd kw.KStart ((int bulk + nameLen) * 1<bytes>)
+            let result = NtFileService.dispatchWriteFromKPtr clients.[int volume] r src dataLen
+            encode reply (int size) result |> ignore
+    else
+        let decoded = decode request (payloadLimit op size) (fun at count -> fetchKPtrBytes kw.KStart (int bulk + at) count)
+        match decoded with
+        | None ->
+            put32 reply 0 Magic
+            put32 reply 4 StatusInvalidParameter
+        | Some _ when not (live ()) ->
+            put32 reply 0 Magic
+            put32 reply 4 StatusVolumeDismounted
+        | Some r ->
+            let result = NtFileService.dispatch clients.[int volume] r
+            if encode reply (int size) result then
+                if result.Name.Length > 0 then
+                    kCopyArrayBytes (kAdd kw.KStart (int bulk * 1<bytes>)) result.Name 0 result.Name.Length
+                if result.Data.Length > 0 then
+                    kCopyArrayBytes (kAdd kw.KStart ((int bulk + result.Name.Length) * 1<bytes>)) result.Data 0 result.Data.Length
+    put64 reply 112 (get64 request 112)
+    if placed then size else 0u
+
+let private serveKernel (kw: KernelWindow) (cursor: Cursor) (clients: NtFileService.Client[]) (live: unit -> bool) : bool =
+    let load at = uint32 (kRd32 kw.KStart (at * 1<bytes>))
+    let publish at value =
+        cpuMfence ()
+        kWr32 kw.KStart (at * 1<bytes>) (int value)
+    let count = distance (load SubmitTailAt) cursor.Submitted
+    let unread = distance cursor.Completed (load CompleteHeadAt)
+    if count > int64 RingEntries || unread > int64 RingEntries - count then false
+    else
+        let mutable budget = uint32 (kw.KBytes - BulkStart)
+        let mutable left = int count
+        let mutable ok = live ()
+        let reqHdr = Array.zeroCreate<byte> HeaderBytes
+        let repHdr = Array.zeroCreate<byte> HeaderBytes
+        while ok && left > 0 do
+            copyFromKPtr (kAdd kw.KStart (entryAt SubmitRingAt cursor.Submitted * 1<bytes>)) reqHdr 0 HeaderBytes
+            cursor.Submitted <- following cursor.Submitted
+            publish SubmitHeadAt cursor.Submitted
+            clear repHdr
+            budget <- budget - completeKernel kw clients live reqHdr repHdr budget
+            kCopyArrayBytes (kAdd kw.KStart (entryAt CompleteRingAt cursor.Completed * 1<bytes>)) repHdr 0 HeaderBytes
+            cursor.Completed <- following cursor.Completed
+            publish CompleteTailAt cursor.Completed
+            left <- left - 1
+            ok <- live ()
+        ok
 
 // The caller holds buf. On true, that reference is the service's until it retires.
 let private adopt (service: Service) (buf: int) (bytes: int) : bool =
@@ -595,7 +910,7 @@ let private adopt (service: Service) (buf: int) (bytes: int) : bool =
         if kIsNull start then false
         else
             service.SvcBuffer <- buf
-            service.SvcWindow <- Some (windowOver start bytes)
+            service.SvcWindow <- Some { KStart = start; KBytes = bytes }
             true
 
 let private pump (service: Service) : unit =
@@ -619,7 +934,7 @@ let private pump (service: Service) : unit =
         let ok =
             match service.SvcWindow with
             | Some window when rung ->
-                serve window service.SvcCursor service.SvcClients
+                serveKernel window service.SvcCursor service.SvcClients
                     (fun () -> current service && procSerialAlive sender = 1)
             | _ -> adopted
         let served = ok && current service && endpointTrySendTo service.SvcReplies sender 0 = 1
@@ -692,7 +1007,7 @@ let private openLocal (files: LocalFiles) (start: KPtr) (bytes: int) : bool =
     if files.LocalOpened || not files.LocalServing || selfSerial () <> files.LocalHolder then false
     else
         files.LocalOpened <- true
-        files.LocalWindow <- Some (windowOver start bytes)
+        files.LocalWindow <- Some { KStart = start; KBytes = bytes }
         true
 
 // Runs the calls here, on this stack.
@@ -700,7 +1015,7 @@ let private serveLocal (files: LocalFiles) : bool =
     match files.LocalWindow with
     | Some window when files.LocalServing && not files.LocalBusy && selfSerial () = files.LocalHolder ->
         files.LocalBusy <- true
-        let served = serve window files.LocalCursor files.LocalClients (fun () -> files.LocalServing)
+        let served = serveKernel window files.LocalCursor files.LocalClients (fun () -> files.LocalServing)
         files.LocalBusy <- false
         // Also completes a revocation made during the calls.
         if not served then endLocal files

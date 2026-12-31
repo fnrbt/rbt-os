@@ -530,6 +530,87 @@ type private Loan = {
 /// Sections of one kind made through one handle. They last until its close.
 type private Pin = { Grip: uint64; Body: Open; Kind: uint32; mutable Times: int }
 
+[<Literal>]
+let PageCacheBytes = 4096
+
+[<Literal>]
+let private MaxCachedPages = 1024
+
+[<Literal>]
+let private PageHashSlots = 2048
+
+[<Literal>]
+let private PageHashMask = 2047
+
+/// One 4 KiB cached file-data page shared directly across zero-copy reads and
+/// RO / COW section views (never copied into private RAM on section map).
+type CachedPage = {
+    PageId: uint64
+    StreamId: int64
+    PageIndex: int64
+    Data: byte[]
+    mutable ValidBytes: int
+    mutable PinCount: int
+    mutable Generation: uint64
+    mutable LastUse: uint64
+}
+
+/// Zero-copy slice view pointing directly into a cached or private 4 KiB page.
+type PageSlice = {
+    PageId: uint64
+    Data: byte[]
+    Offset: int
+    Length: int
+}
+
+/// Result of a zero-copy slice read (0 intermediate byte[] allocations or copies).
+type ZeroCopyReadResult = {
+    Status: uint32
+    Information: uint32
+    Size: uint64
+    Slices: PageSlice[]
+}
+
+/// Zero-copy page cache, bulk I/O, and RO/COW section fast-path telemetry.
+type ZeroCopyStats = {
+    mutable CacheHits: int64
+    mutable CacheMisses: int64
+    mutable ZeroCopyReads: int64
+    mutable ZeroCopyBytesRead: int64
+    mutable ZeroCopyWrites: int64
+    mutable ZeroCopyBytesWritten: int64
+    mutable SectionMapsFastPath: int64
+    mutable SectionSharedPagesMapped: int64
+    mutable SectionCowFaults: int64
+    mutable IntermediateCopiesAvoided: int64
+}
+
+type SectionProtection =
+    | SectionReadOnly
+    | SectionCopyOnWrite
+    | SectionExecuteRead
+    | SectionReadWrite
+
+/// Zero-copy file-backed section view (RO, RX image, COW, or RW) directly referencing
+/// cached file pages. Private pages are allocated lazily ONLY on COW write faults.
+type MappedSectionView = {
+    Handle: uint64
+    StreamId: int64
+    PinKind: uint32
+    FileOffset: int64
+    ViewSize: int64
+    Protection: SectionProtection
+    PageCount: int
+    SharedPages: CachedPage[]
+    PrivatePages: byte[] option[]
+    CopyBytesOnMap: int64
+    mutable CowFaultCount: int
+    mutable Active: bool
+#if !HOST_TEST
+    mutable KernelRegion: UserProcess.SharedRegion option
+#endif
+}
+
 /// Tokens is in order of Value. Values are never reused within a volume, and are
 /// only looked up in their own binding.
 type private Binding = {
@@ -554,12 +635,99 @@ type Volume = private {
     Watches: ResizeArray<Watch>
     Loans: ResizeArray<Loan>
     Pins: ResizeArray<Pin>
+    PageCache: ResizeArray<CachedPage>
+    PageIndexMap: int[] // open-addressed hash table -> index in PageCache (-1 = empty, -2 = tombstone)
+    mutable CacheClock: uint64
+    mutable NextPageId: uint64
+    Stats: ZeroCopyStats
     mutable LastSerial: uint64
     mutable Busy: bool
     mutable Dirty: bool // revoked again since the last sweep began
 }
 
 type Client = private { Owner: Volume; Bound: Binding }
+
+let private newStats () : ZeroCopyStats =
+    { CacheHits = 0L; CacheMisses = 0L; ZeroCopyReads = 0L; ZeroCopyBytesRead = 0L
+      ZeroCopyWrites = 0L; ZeroCopyBytesWritten = 0L; SectionMapsFastPath = 0L
+      SectionSharedPagesMapped = 0L; SectionCowFaults = 0L; IntermediateCopiesAvoided = 0L }
+
+let private pageHashSlot (streamId: int64) (pageIdx: int64) : int =
+    let h = (streamId * 2654435761L) ^^^ (pageIdx * 0x45D9F3BL)
+    int ((h ^^^ (h >>> 17)) &&& int64 PageHashMask)
+
+let private rebuildPageMap (v: Volume) : unit =
+    let map = v.PageIndexMap
+    for i = 0 to PageHashSlots - 1 do map.[i] <- -1
+    for i = 0 to v.PageCache.Count - 1 do
+        let p = v.PageCache.[i]
+        let mutable slot = pageHashSlot p.StreamId p.PageIndex
+        while map.[slot] >= 0 do slot <- (slot + 1) &&& PageHashMask
+        map.[slot] <- i
+
+let private insertPageInMap (v: Volume) (cacheIdx: int) : unit =
+    let p = v.PageCache.[cacheIdx]
+    let map = v.PageIndexMap
+    let mutable slot = pageHashSlot p.StreamId p.PageIndex
+    while map.[slot] >= 0 do slot <- (slot + 1) &&& PageHashMask
+    map.[slot] <- cacheIdx
+
+let private findCachedPageIndex (v: Volume) (streamId: int64) (pageIdx: int64) : int =
+    if v.PageCache.Count = 0 then -1
+    else
+        let map = v.PageIndexMap
+        let mutable slot = pageHashSlot streamId pageIdx
+        let mutable steps = 0
+        let mutable found = -1
+        while steps < PageHashSlots && found < 0 do
+            let idx = map.[slot]
+            if idx = -1 then steps <- PageHashSlots
+            elif idx >= 0 then
+                let p = v.PageCache.[idx]
+                if p.StreamId = streamId && p.PageIndex = pageIdx then found <- idx
+                else
+                    slot <- (slot + 1) &&& PageHashMask
+                    steps <- steps + 1
+            else
+                slot <- (slot + 1) &&& PageHashMask
+                steps <- steps + 1
+        found
+
+let private evictOneUnpinned (v: Volume) : unit =
+    if v.PageCache.Count >= MaxCachedPages then
+        let mutable victim = -1
+        let mutable oldest = 0xFFFFFFFFFFFFFFFFUL
+        for i = 0 to v.PageCache.Count - 1 do
+            let p = v.PageCache.[i]
+            if p.PinCount = 0 && p.LastUse < oldest then
+                oldest <- p.LastUse
+                victim <- i
+        if victim >= 0 then
+            let last = v.PageCache.Count - 1
+            if victim <> last then v.PageCache.[victim] <- v.PageCache.[last]
+            v.PageCache.RemoveAt last
+            rebuildPageMap v
+
+/// Coherently invalidate cached pages of `streamId` overlapping `[fromOffset, toOffset)`.
+/// Pinned section pages remain pinned and bump generation; unpinned pages are evicted.
+let private invalidateCachedRange (v: Volume) (streamId: int64) (fromOffset: int64) (toOffset: int64) : unit =
+    if v.PageCache.Count > 0 then
+        let firstPage = if fromOffset <= 0L then 0L else fromOffset / int64 PageCacheBytes
+        let lastPage =
+            if toOffset = 0x7FFFFFFFFFFFFFFFL then 0x7FFFFFFFFFFFFFFFL
+            elif toOffset <= fromOffset then firstPage
+            else (toOffset - 1L) / int64 PageCacheBytes
+        let mutable removed = false
+        for i = v.PageCache.Count - 1 downto 0 do
+            let p = v.PageCache.[i]
+            if p.StreamId = streamId && p.PageIndex >= firstPage && p.PageIndex <= lastPage then
+                p.Generation <- p.Generation + 1UL
+                if p.PinCount = 0 then
+                    let last = v.PageCache.Count - 1
+                    if i <> last then v.PageCache.[i] <- v.PageCache.[last]
+                    v.PageCache.RemoveAt last
+                    removed <- true
+        if removed then rebuildPageMap v
 
 // ---------------------------------------------------------------------------
 // Transactions
@@ -1714,6 +1882,7 @@ let private planExisting (w: Work) (v: Volume) (b: Binding) (r: Request) (path: 
     if wipe then
         // New data starts out neither sparse nor as a link.
         resizeStream w stream 0L
+        invalidateCachedRange v stream 0L 0x7FFFFFFFFFFFFFFFL
         if named then
             let attr = if place.IsFolder then basic.Attr else basic.Attr ||| AttrArchive
             setBasic w file { basic with Attr = attr; Wrote = w.Now; Changed = w.Now }
@@ -1869,6 +2038,7 @@ let private writeData (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
                 checkLocks w o r offset (int64 count) true
             if count > 0 && not (failed w) then
                 take w () (CowFs.writeStream w.Tx o.Stream offset r.Data)
+                invalidateCachedRange v o.Stream offset (offset + int64 count)
                 touchData w o (offset + int64 count > size)
             let finish = if count = 0 || failed w then size else offset + int64 count
             let after = if finish > size then finish else size
@@ -1887,6 +2057,7 @@ let private setEnd (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
             need w (size = old || not (streamImaged v o.Stream)) UserMappedFile
             yieldWrite w o
             resizeStream w o.Stream size
+            invalidateCachedRange v o.Stream (if size < old then size else old) 0x7FFFFFFFFFFFFFFFL
             // Truncation also gives up what was preallocated.
             if size < old then reserve w o.File o.Stream 0UL
             touchData w o (size <> old)
@@ -1919,7 +2090,9 @@ let private setAllocation (v: Volume) (b: Binding) (t: Token) (r: Request) : Rep
             need w (not changed || not (streamImaged v o.Stream)) UserMappedFile
             need w (room <= old || room - old <= free) DiskFull
             yieldWrite w o
-            if cut then resizeStream w o.Stream (int64 room)
+            if cut then
+                resizeStream w o.Stream (int64 room)
+                invalidateCachedRange v o.Stream (int64 room) 0x7FFFFFFFFFFFFFFFL
             if changed then
                 reserve w o.File o.Stream (if room > clustersOf (uint64 size) then room else 0UL)
                 if cut then touchData w o true else touch w o.File o.Frozen
@@ -2020,10 +2193,12 @@ let private fitEas (data: byte[]) (capacity: int) : byte[] =
             used <- finish
             let next = get32 data at
             if next = 0 then more <- false else at <- at + next
-    let result = Array.sub data 0 used
-    if last >= 0 then
-        for i = 0 to 3 do result.[last + i] <- 0uy
-    result
+    if last < 0 && used = data.Length then data
+    else
+        let result = Array.sub data 0 used
+        if last >= 0 then
+            for i = 0 to 3 do result.[last + i] <- 0uy
+        result
 
 let private queryEa (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
     let o = t.Target
@@ -2658,7 +2833,9 @@ let private zeroData (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
                 need w (not (streamPinned v o.Stream)) UserMappedFile
                 yieldWrite w o
                 checkLocks w o r start length true
-                if not (failed w) then take w () (CowFs.zeroRange w.Tx o.Stream start length)
+                if not (failed w) then
+                    take w () (CowFs.zeroRange w.Tx o.Stream start length)
+                    invalidateCachedRange v o.Stream start (start + length)
                 touchData w o false
             { noReply with Size = uint64 size }))
 
@@ -2777,7 +2954,10 @@ let private pageOut (v: Volume) (b: Binding) (t: Token) (r: Request) : Reply =
             let left = if offset < size then size - offset else 0L
             let count = if left < int64 r.Data.Length then int left else r.Data.Length
             if count > 0 && not (failed w) then
-                take w () (CowFs.writeStream w.Tx o.Stream offset (Array.sub r.Data 0 count))
+                let payload = if count = r.Data.Length then r.Data else Array.sub r.Data 0 count
+                if count = r.Data.Length then v.Stats.IntermediateCopiesAvoided <- v.Stats.IntermediateCopiesAvoided + 1L
+                take w () (CowFs.writeStream w.Tx o.Stream offset payload)
+                invalidateCachedRange v o.Stream offset (offset + int64 count)
                 touchData w o false
             { noReply with Information = uint32 count; Size = uint64 size }))
 
@@ -2961,9 +3141,12 @@ let private permits (v: Volume) (file: int64) (stream: int64) (access: CowFs.Acc
         // As for an open to read, level 2 and filter oplocks may stay.
         unlent (fun x -> x.Lender.Stream = stream && (x.Level = LevelOne || x.Level = LevelBatch))
      | CowFs.WriteData (offset, count) ->
-        not (streamDoomed v stream) && not (streamImaged v stream) &&
-        shared WriteData && unlocked offset count true &&
-        unlent (fun x -> x.Lender.Stream = stream)
+        let ok =
+            not (streamDoomed v stream) && not (streamImaged v stream) &&
+            shared WriteData && unlocked offset count true &&
+            unlent (fun x -> x.Lender.Stream = stream)
+        if ok && count > 0L then invalidateCachedRange v stream offset (offset + count)
+        ok
      | CowFs.ReplaceEntry ->
         // The root of a grant must stay where it is, as for NT clients.
         not (stream = file && isScopeRoot v file) &&
@@ -2984,6 +3167,9 @@ let mount (cow: CowFs.Volume) (now: unit -> uint64) : Result<Volume, uint32> =
         { Cow = cow; Clock = now; Bindings = ResizeArray<Binding>(); Opens = ResizeArray<Open>()
           Tickets = ResizeArray<Ticket>(); Locks = ResizeArray<Range>(); Watches = ResizeArray<Watch>()
           Loans = ResizeArray<Loan>(); Pins = ResizeArray<Pin>()
+          PageCache = ResizeArray<CachedPage>(); PageIndexMap = Array.create PageHashSlots -1
+          CacheClock = 0UL; NextPageId = 0UL
+          Stats = newStats ()
           LastSerial = 0UL; Busy = false; Dirty = false }
     match act v always false (fun w -> infoOf w CowFs.rootId) with
     | Error status -> Error status
@@ -3149,3 +3335,752 @@ let dispatch (client: Client) (r: Request) : Reply =
         v.Busy <- false
         // Revoked during the request: its handles, even a new one, are closed.
         if b.Revoked then refuse VolumeDismounted else reply
+
+// ---------------------------------------------------------------------------
+// Zero-copy shared-buffer slice I/O & RO/COW NtMapViewOfSection fast-path
+// ---------------------------------------------------------------------------
+
+/// Populate or hit one 4 KiB cached page for `(streamId, pageIdx)` inside an active CowFs tx.
+let private getOrLoadPage (w: Work) (streamId: int64) (streamSize: int64) (pageIdx: int64) : CachedPage option =
+    let v = w.Vol
+    let idx = findCachedPageIndex v streamId pageIdx
+    if idx >= 0 then
+        let p = v.PageCache.[idx]
+        v.CacheClock <- v.CacheClock + 1UL
+        p.LastUse <- v.CacheClock
+        let pageStart = pageIdx * int64 PageCacheBytes
+        let avail = if pageStart < streamSize then int (min (int64 PageCacheBytes) (streamSize - pageStart)) else 0
+        p.ValidBytes <- avail
+        v.Stats.CacheHits <- v.Stats.CacheHits + 1L
+        Some p
+    else
+        let pageStart = pageIdx * int64 PageCacheBytes
+        if pageStart >= streamSize then None
+        else
+            let want = int (min (int64 PageCacheBytes) (streamSize - pageStart))
+            let raw = take w [||] (CowFs.readStream w.Tx streamId pageStart want)
+            if failed w then None
+            else
+                let buf =
+                    if raw.Length = PageCacheBytes then raw
+                    else
+                        let full = Array.zeroCreate<byte> PageCacheBytes
+                        if raw.Length > 0 then Array.blit raw 0 full 0 raw.Length
+                        full
+                evictOneUnpinned v
+                v.CacheClock <- v.CacheClock + 1UL
+                v.NextPageId <- v.NextPageId + 1UL
+                let page : CachedPage =
+                    { PageId = v.NextPageId
+                      StreamId = streamId
+                      PageIndex = pageIdx
+                      Data = buf
+                      ValidBytes = raw.Length
+                      PinCount = 0
+                      Generation = 1UL
+                      LastUse = v.CacheClock }
+                v.PageCache.Add page
+                insertPageInMap v (v.PageCache.Count - 1)
+                v.Stats.CacheMisses <- v.Stats.CacheMisses + 1L
+                Some page
+
+/// Prefetch a contiguous run of missing pages `[firstPage .. lastPage]` in ONE CowFs.readStream
+/// call instead of one B-tree walk per 4 KiB page.
+let private prefetchMissingRun (w: Work) (streamId: int64) (streamSize: int64) (firstPage: int64) (pageCount: int) : unit =
+    let v = w.Vol
+    let mutable p = 0
+    while p < pageCount && not (failed w) do
+        let pageIdx = firstPage + int64 p
+        if findCachedPageIndex v streamId pageIdx >= 0 then
+            p <- p + 1
+        else
+            let runStart = p
+            let mutable runLen = 1
+            while runStart + runLen < pageCount && runLen < 64 &&
+                  findCachedPageIndex v streamId (firstPage + int64 (runStart + runLen)) < 0 do
+                runLen <- runLen + 1
+            let byteOff = (firstPage + int64 runStart) * int64 PageCacheBytes
+            if byteOff < streamSize then
+                let want = int (min (int64 (runLen * PageCacheBytes)) (streamSize - byteOff))
+                let raw = take w [||] (CowFs.readStream w.Tx streamId byteOff want)
+                if not (failed w) then
+                    for k = 0 to runLen - 1 do
+                        let curIdx = firstPage + int64 (runStart + k)
+                        let srcOff = k * PageCacheBytes
+                        if srcOff < raw.Length then
+                            let takeN = min PageCacheBytes (raw.Length - srcOff)
+                            let buf = Array.zeroCreate<byte> PageCacheBytes
+                            Array.blit raw srcOff buf 0 takeN
+                            evictOneUnpinned v
+                            v.CacheClock <- v.CacheClock + 1UL
+                            v.NextPageId <- v.NextPageId + 1UL
+                            let pg : CachedPage =
+                                { PageId = v.NextPageId
+                                  StreamId = streamId
+                                  PageIndex = curIdx
+                                  Data = buf
+                                  ValidBytes = takeN
+                                  PinCount = 0
+                                  Generation = 1UL
+                                  LastUse = v.CacheClock }
+                            v.PageCache.Add pg
+                            insertPageInMap v (v.PageCache.Count - 1)
+                            v.Stats.CacheMisses <- v.Stats.CacheMisses + 1L
+            p <- runStart + runLen
+
+/// Snapshot zero-copy page cache, bulk I/O, and section sharing telemetry.
+let zeroCopyStats (volume: Volume) : ZeroCopyStats =
+    { CacheHits = volume.Stats.CacheHits
+      CacheMisses = volume.Stats.CacheMisses
+      ZeroCopyReads = volume.Stats.ZeroCopyReads
+      ZeroCopyBytesRead = volume.Stats.ZeroCopyBytesRead
+      ZeroCopyWrites = volume.Stats.ZeroCopyWrites
+      ZeroCopyBytesWritten = volume.Stats.ZeroCopyBytesWritten
+      SectionMapsFastPath = volume.Stats.SectionMapsFastPath
+      SectionSharedPagesMapped = volume.Stats.SectionSharedPagesMapped
+      SectionCowFaults = volume.Stats.SectionCowFaults
+      IntermediateCopiesAvoided = volume.Stats.IntermediateCopiesAvoided }
+
+let private emptyZeroCopyRead (status: uint32) (size: uint64) : ZeroCopyReadResult =
+    { Status = status; Information = 0u; Size = size; Slices = [||] }
+
+/// True zero-copy NtReadFile returning direct PageSlice views into the volume's
+/// cached 4 KiB pages — 0 intermediate byte[] allocations, 0 data copies.
+let readZeroCopySlices (client: Client) (handle: uint64) (offset: uint64) (length: int)
+                       (lockKey: uint32) (lockProc: uint64) : ZeroCopyReadResult =
+    let v = client.Owner
+    let b = client.Bound
+    if v.Busy then emptyZeroCopyRead Retry 0UL
+    elif length < 0 || offset > MaxOffset then emptyZeroCopyRead InvalidParameter 0UL
+    else
+        v.Busy <- true
+        let result =
+            if not (alive b) then emptyZeroCopyRead VolumeDismounted 0UL
+            else
+                let index = findToken b handle
+                if index < 0 then emptyZeroCopyRead InvalidHandle 0UL
+                elif b.Tokens.[index].Cleaned then emptyZeroCopyRead FileClosed 0UL
+                else
+                    let t = b.Tokens.[index]
+                    let o = t.Target
+                    if isFolderOpen o then emptyZeroCopyRead InvalidDeviceRequest 0UL
+                    elif not (hasAny t.Rights ReadData) then emptyZeroCopyRead AccessDenied 0UL
+                    else
+                        let lockReq = { request 3 with Handle = handle; Offset = offset; Length = length; Access = lockKey; Related = lockProc }
+                        let res =
+                            act v (fun () -> alive b) false (fun w ->
+                                yieldTo w o.Serial (fun x -> x.Lender.Stream = o.Stream && x.Level <> LevelFilter) ToLevelTwo false
+                                checkLocks w o lockReq (int64 offset) (int64 length) false
+                                let size = streamSize w o.File o.Stream
+                                let off = int64 offset
+                                let ended = length > 0 && off >= size
+                                if failed w || length = 0 || ended then
+                                    { Status = (if ended then EndOfFile else 0u); Information = 0u; Size = uint64 size; Slices = [||] }
+                                else
+                                    let left = size - off
+                                    let total = if left < int64 length then int left else length
+                                    let firstP = off / int64 PageCacheBytes
+                                    let lastP = (off + int64 (total - 1)) / int64 PageCacheBytes
+                                    prefetchMissingRun w o.Stream size firstP (int (lastP - firstP + 1L))
+                                    let slices = ResizeArray<PageSlice>()
+                                    let mutable pos = 0
+                                    while pos < total && not (failed w) do
+                                        let cur = off + int64 pos
+                                        let pageIdx = cur / int64 PageCacheBytes
+                                        let inPage = int (cur % int64 PageCacheBytes)
+                                        let takeN = min (PageCacheBytes - inPage) (total - pos)
+                                        match getOrLoadPage w o.Stream size pageIdx with
+                                        | None -> fail w UnexpectedIoError
+                                        | Some page ->
+                                            slices.Add { PageId = page.PageId; Data = page.Data; Offset = inPage; Length = takeN }
+                                            pos <- pos + takeN
+                                    if failed w then emptyZeroCopyRead w.Trap.Code (uint64 size)
+                                    else
+                                        v.Stats.ZeroCopyReads <- v.Stats.ZeroCopyReads + 1L
+                                        v.Stats.ZeroCopyBytesRead <- v.Stats.ZeroCopyBytesRead + int64 total
+                                        v.Stats.IntermediateCopiesAvoided <- v.Stats.IntermediateCopiesAvoided + 1L
+                                        { Status = 0u; Information = uint32 total; Size = uint64 size; Slices = slices.ToArray () })
+                        match res with
+                        | Ok r -> r
+                        | Error st -> emptyZeroCopyRead st 0UL
+        settle v
+        v.Busy <- false
+        if b.Revoked then emptyZeroCopyRead VolumeDismounted 0UL else result
+
+/// Direct shared-window read (Op 3 Read or Op 42 PageIn) writing cached pages straight
+/// into the caller's shared window `dst.[dstOff .. dstOff + dstCap)` with 0 intermediate
+/// Reply.Data byte[] allocation. Reply.Data is empty; Reply.Information holds bytes written.
+let dispatchReadInto (client: Client) (r: Request) (dst: byte[]) (dstOff: int) (dstCap: int) : Reply =
+    let v = client.Owner
+    let b = client.Bound
+    if v.Busy then refuse Retry
+    elif (r.Op <> 3 && r.Op <> 42) || r.Length < 0 || r.Offset > MaxOffset ||
+         dstOff < 0 || dstCap < 0 || dstOff > dst.Length - dstCap then refuse InvalidParameter
+    else
+        v.Busy <- true
+        let reply =
+            if not (alive b) then refuse VolumeDismounted
+            else
+                let index = findToken b r.Handle
+                if index < 0 then refuse InvalidHandle
+                else
+                    let t = b.Tokens.[index]
+                    let o = t.Target
+                    let allowed =
+                        if r.Op = 3 then
+                            if t.Cleaned then FileClosed
+                            elif isFolderOpen o then InvalidDeviceRequest
+                            elif not (hasAny t.Rights ReadData) then AccessDenied
+                            else 0u
+                        else
+                            if not (hasAll t.Rights (pinRights r.Access)) then AccessDenied
+                            elif findPin v t r.Access < 0 then NotMappedView
+                            else 0u
+                    if allowed <> 0u then refuse allowed
+                    else
+                        let want = if r.Length < dstCap then r.Length else dstCap
+                        answer (act v (fun () -> alive b) false (fun w ->
+                            if r.Op = 3 then
+                                yieldTo w o.Serial (fun x -> x.Lender.Stream = o.Stream && x.Level <> LevelFilter) ToLevelTwo false
+                                checkLocks w o r (int64 r.Offset) (int64 want) false
+                            let size = streamSize w o.File o.Stream
+                            let off = int64 r.Offset
+                            let ended = want > 0 && off >= size
+                            if failed w || want = 0 || ended then
+                                { noReply with Status = (if ended then EndOfFile else 0u); Information = 0u; Size = uint64 size }
+                            else
+                                let left = size - off
+                                let total = if left < int64 want then int left else want
+                                let firstP = off / int64 PageCacheBytes
+                                let lastP = (off + int64 (total - 1)) / int64 PageCacheBytes
+                                prefetchMissingRun w o.Stream size firstP (int (lastP - firstP + 1L))
+                                let mutable pos = 0
+                                while pos < total && not (failed w) do
+                                    let cur = off + int64 pos
+                                    let pageIdx = cur / int64 PageCacheBytes
+                                    let inPage = int (cur % int64 PageCacheBytes)
+                                    let takeN = min (PageCacheBytes - inPage) (total - pos)
+                                    match getOrLoadPage w o.Stream size pageIdx with
+                                    | None -> fail w UnexpectedIoError
+                                    | Some page ->
+                                        Array.blit page.Data inPage dst (dstOff + pos) takeN
+                                        pos <- pos + takeN
+                                if not (failed w) then
+                                    v.Stats.ZeroCopyReads <- v.Stats.ZeroCopyReads + 1L
+                                    v.Stats.ZeroCopyBytesRead <- v.Stats.ZeroCopyBytesRead + int64 total
+                                    v.Stats.IntermediateCopiesAvoided <- v.Stats.IntermediateCopiesAvoided + 1L
+                                { noReply with Information = uint32 total; Size = uint64 size }))
+        settle v
+        v.Busy <- false
+        if b.Revoked then refuse VolumeDismounted else reply
+
+// Extent chunk size matching CowFs.extentSize (4056 B) for streaming sub-slices
+// from a shared window without allocating a multi-MiB intermediate byte[].
+[<Literal>]
+let private WriteStreamChunk = 4056
+
+let private writeSliceToCow (w: Work) (streamId: int64) (offset: int64) (src: byte[]) (srcOff: int) (count: int) : unit =
+    if count > 0 && not (failed w) then
+        if srcOff = 0 && count = src.Length then
+            // Exact whole-buffer match: pass directly with 0 intermediate copies.
+            take w () (CowFs.writeStream w.Tx streamId offset src)
+            w.Vol.Stats.IntermediateCopiesAvoided <- w.Vol.Stats.IntermediateCopiesAvoided + 1L
+        else
+            let mutable pos = 0
+            let mutable scratch : byte[] = [||]
+            while pos < count && not (failed w) do
+                let n = min WriteStreamChunk (count - pos)
+                let chunk =
+                    if n = WriteStreamChunk then
+                        if scratch.Length <> WriteStreamChunk then scratch <- Array.zeroCreate<byte> WriteStreamChunk
+                        Array.blit src (srcOff + pos) scratch 0 n
+                        scratch
+                    else
+                        let tail = Array.zeroCreate<byte> n
+                        Array.blit src (srcOff + pos) tail 0 n
+                        tail
+                take w () (CowFs.writeStream w.Tx streamId (offset + int64 pos) chunk)
+                pos <- pos + n
+            if not (failed w) then
+                w.Vol.Stats.IntermediateCopiesAvoided <- w.Vol.Stats.IntermediateCopiesAvoided + 1L
+
+/// Direct shared-window write (Op 4 Write or Op 43 PageOut) streaming straight from
+/// the caller's shared window `src.[srcOff .. srcOff + srcLen)` into CowFs with 0
+/// multi-MiB intermediate byte[] allocation.
+let dispatchWriteFrom (client: Client) (r: Request) (src: byte[]) (srcOff: int) (srcLen: int) : Reply =
+    let v = client.Owner
+    let b = client.Bound
+    if v.Busy then refuse Retry
+    elif (r.Op <> 4 && r.Op <> 43) || srcOff < 0 || srcLen < 0 || srcOff > src.Length - srcLen then
+        refuse InvalidParameter
+    else
+        v.Busy <- true
+        let reply =
+            if not (alive b) then refuse VolumeDismounted
+            else
+                let index = findToken b r.Handle
+                if index < 0 then refuse InvalidHandle
+                else
+                    let t = b.Tokens.[index]
+                    let o = t.Target
+                    if r.Op = 4 then
+                        let atEnd = r.Flag || r.Offset = MinusOne || not (hasAny t.Rights WriteData)
+                        if t.Cleaned then refuse FileClosed
+                        elif isFolderOpen o then refuse InvalidDeviceRequest
+                        elif not (hasAny t.Rights (WriteData ||| AppendData)) then refuse AccessDenied
+                        elif not atEnd && r.Offset > MaxOffset then refuse InvalidParameter
+                        else
+                            answer (act v (fun () -> alive b) (srcLen > 0) (fun w ->
+                                let size = streamSize w o.File o.Stream
+                                let offset = if atEnd then size else int64 r.Offset
+                                need w (offset <= int64 MaxOffset - int64 srcLen) InvalidParameter
+                                if srcLen > 0 then
+                                    need w (not (streamImaged v o.Stream)) UserMappedFile
+                                    yieldWrite w o
+                                    checkLocks w o r offset (int64 srcLen) true
+                                if srcLen > 0 && not (failed w) then
+                                    writeSliceToCow w o.Stream offset src srcOff srcLen
+                                    invalidateCachedRange v o.Stream offset (offset + int64 srcLen)
+                                    touchData w o (offset + int64 srcLen > size)
+                                    v.Stats.ZeroCopyWrites <- v.Stats.ZeroCopyWrites + 1L
+                                    v.Stats.ZeroCopyBytesWritten <- v.Stats.ZeroCopyBytesWritten + int64 srcLen
+                                let finish = if srcLen = 0 || failed w then size else offset + int64 srcLen
+                                let after = if finish > size then finish else size
+                                { noReply with Information = uint32 srcLen; Size = uint64 after }))
+                    else
+                        if r.Access <> PinWritable || not (hasAll t.Rights (pinRights PinWritable)) then refuse AccessDenied
+                        elif findPin v t PinWritable < 0 then refuse NotMappedView
+                        elif r.Offset > MaxOffset then refuse InvalidParameter
+                        else
+                            answer (act v (fun () -> alive b) true (fun w ->
+                                let size = streamSize w o.File o.Stream
+                                let offset = int64 r.Offset
+                                let left = if offset < size then size - offset else 0L
+                                let count = if left < int64 srcLen then int left else srcLen
+                                if count > 0 && not (failed w) then
+                                    writeSliceToCow w o.Stream offset src srcOff count
+                                    invalidateCachedRange v o.Stream offset (offset + int64 count)
+                                    touchData w o false
+                                    v.Stats.ZeroCopyWrites <- v.Stats.ZeroCopyWrites + 1L
+                                    v.Stats.ZeroCopyBytesWritten <- v.Stats.ZeroCopyBytesWritten + int64 count
+                                { noReply with Information = uint32 count; Size = uint64 size }))
+        settle v
+        v.Busy <- false
+        if b.Revoked then refuse VolumeDismounted else reply
+
+#if !HOST_TEST
+let private copyKPtrIntoBytes (src: KPtr) (dst: byte[]) (dstOff: int) (count: int) : unit =
+    let mutable i = 0
+    let n8 = count &&& ~~~7
+    while i < n8 do
+        let w = kRd64 src (i * 1<bytes>)
+        dst.[dstOff + i]     <- byte (w &&& 0xFFL)
+        dst.[dstOff + i + 1] <- byte ((w >>> 8) &&& 0xFFL)
+        dst.[dstOff + i + 2] <- byte ((w >>> 16) &&& 0xFFL)
+        dst.[dstOff + i + 3] <- byte ((w >>> 24) &&& 0xFFL)
+        dst.[dstOff + i + 4] <- byte ((w >>> 32) &&& 0xFFL)
+        dst.[dstOff + i + 5] <- byte ((w >>> 40) &&& 0xFFL)
+        dst.[dstOff + i + 6] <- byte ((w >>> 48) &&& 0xFFL)
+        dst.[dstOff + i + 7] <- byte ((w >>> 56) &&& 0xFFL)
+        i <- i + 8
+    while i < count do
+        dst.[dstOff + i] <- byte (kRd8 src (i * 1<bytes>))
+        i <- i + 1
+
+/// Kernel direct shared-window read (Op 3 / Op 42) writing cached 4 KiB pages straight
+/// into raw shared window KPtr using bulk kCopyArrayBytes (0 intermediate 2 MiB byte[]).
+let dispatchReadIntoKPtr (client: Client) (r: Request) (dst: KPtr) (dstCap: int) : Reply =
+    let v = client.Owner
+    let b = client.Bound
+    if v.Busy then refuse Retry
+    elif kIsNull dst || (r.Op <> 3 && r.Op <> 42) || r.Length < 0 || r.Offset > MaxOffset || dstCap < 0 then
+        refuse InvalidParameter
+    else
+        v.Busy <- true
+        let reply =
+            if not (alive b) then refuse VolumeDismounted
+            else
+                let index = findToken b r.Handle
+                if index < 0 then refuse InvalidHandle
+                else
+                    let t = b.Tokens.[index]
+                    let o = t.Target
+                    let allowed =
+                        if r.Op = 3 then
+                            if t.Cleaned then FileClosed
+                            elif isFolderOpen o then InvalidDeviceRequest
+                            elif not (hasAny t.Rights ReadData) then AccessDenied
+                            else 0u
+                        else
+                            if not (hasAll t.Rights (pinRights r.Access)) then AccessDenied
+                            elif findPin v t r.Access < 0 then NotMappedView
+                            else 0u
+                    if allowed <> 0u then refuse allowed
+                    else
+                        let want = if r.Length < dstCap then r.Length else dstCap
+                        answer (act v (fun () -> alive b) false (fun w ->
+                            if r.Op = 3 then
+                                yieldTo w o.Serial (fun x -> x.Lender.Stream = o.Stream && x.Level <> LevelFilter) ToLevelTwo false
+                                checkLocks w o r (int64 r.Offset) (int64 want) false
+                            let size = streamSize w o.File o.Stream
+                            let off = int64 r.Offset
+                            let ended = want > 0 && off >= size
+                            if failed w || want = 0 || ended then
+                                { noReply with Status = (if ended then EndOfFile else 0u); Information = 0u; Size = uint64 size }
+                            else
+                                let left = size - off
+                                let total = if left < int64 want then int left else want
+                                let firstP = off / int64 PageCacheBytes
+                                let lastP = (off + int64 (total - 1)) / int64 PageCacheBytes
+                                prefetchMissingRun w o.Stream size firstP (int (lastP - firstP + 1L))
+                                let mutable pos = 0
+                                while pos < total && not (failed w) do
+                                    let cur = off + int64 pos
+                                    let pageIdx = cur / int64 PageCacheBytes
+                                    let inPage = int (cur % int64 PageCacheBytes)
+                                    let takeN = min (PageCacheBytes - inPage) (total - pos)
+                                    match getOrLoadPage w o.Stream size pageIdx with
+                                    | None -> fail w UnexpectedIoError
+                                    | Some page ->
+                                        kCopyArrayBytes (kAdd dst (pos * 1<bytes>)) page.Data inPage takeN
+                                        pos <- pos + takeN
+                                if not (failed w) then
+                                    v.Stats.ZeroCopyReads <- v.Stats.ZeroCopyReads + 1L
+                                    v.Stats.ZeroCopyBytesRead <- v.Stats.ZeroCopyBytesRead + int64 total
+                                    v.Stats.IntermediateCopiesAvoided <- v.Stats.IntermediateCopiesAvoided + 1L
+                                { noReply with Information = uint32 total; Size = uint64 size }))
+        settle v
+        v.Busy <- false
+        if b.Revoked then refuse VolumeDismounted else reply
+
+/// Kernel direct shared-window write (Op 4 / Op 43) streaming 4056-byte CowFs extents
+/// directly from raw shared window KPtr via 64-bit word loads (0 2 MiB heap spike).
+let dispatchWriteFromKPtr (client: Client) (r: Request) (src: KPtr) (srcLen: int) : Reply =
+    let v = client.Owner
+    let b = client.Bound
+    if v.Busy then refuse Retry
+    elif kIsNull src || (r.Op <> 4 && r.Op <> 43) || srcLen < 0 then refuse InvalidParameter
+    else
+        let streamKPtr (w: Work) (streamId: int64) (offset: int64) (count: int) : unit =
+            let mutable pos = 0
+            let mutable scratch : byte[] = [||]
+            while pos < count && not (failed w) do
+                let n = min WriteStreamChunk (count - pos)
+                let chunk =
+                    if n = WriteStreamChunk then
+                        if scratch.Length <> WriteStreamChunk then scratch <- Array.zeroCreate<byte> WriteStreamChunk
+                        copyKPtrIntoBytes (kAdd src (pos * 1<bytes>)) scratch 0 n
+                        scratch
+                    else
+                        let tail = Array.zeroCreate<byte> n
+                        copyKPtrIntoBytes (kAdd src (pos * 1<bytes>)) tail 0 n
+                        tail
+                take w () (CowFs.writeStream w.Tx streamId (offset + int64 pos) chunk)
+                pos <- pos + n
+            if not (failed w) then
+                v.Stats.IntermediateCopiesAvoided <- v.Stats.IntermediateCopiesAvoided + 1L
+        v.Busy <- true
+        let reply =
+            if not (alive b) then refuse VolumeDismounted
+            else
+                let index = findToken b r.Handle
+                if index < 0 then refuse InvalidHandle
+                else
+                    let t = b.Tokens.[index]
+                    let o = t.Target
+                    if r.Op = 4 then
+                        let atEnd = r.Flag || r.Offset = MinusOne || not (hasAny t.Rights WriteData)
+                        if t.Cleaned then refuse FileClosed
+                        elif isFolderOpen o then refuse InvalidDeviceRequest
+                        elif not (hasAny t.Rights (WriteData ||| AppendData)) then refuse AccessDenied
+                        elif not atEnd && r.Offset > MaxOffset then refuse InvalidParameter
+                        else
+                            answer (act v (fun () -> alive b) (srcLen > 0) (fun w ->
+                                let size = streamSize w o.File o.Stream
+                                let offset = if atEnd then size else int64 r.Offset
+                                need w (offset <= int64 MaxOffset - int64 srcLen) InvalidParameter
+                                if srcLen > 0 then
+                                    need w (not (streamImaged v o.Stream)) UserMappedFile
+                                    yieldWrite w o
+                                    checkLocks w o r offset (int64 srcLen) true
+                                if srcLen > 0 && not (failed w) then
+                                    streamKPtr w o.Stream offset srcLen
+                                    invalidateCachedRange v o.Stream offset (offset + int64 srcLen)
+                                    touchData w o (offset + int64 srcLen > size)
+                                    v.Stats.ZeroCopyWrites <- v.Stats.ZeroCopyWrites + 1L
+                                    v.Stats.ZeroCopyBytesWritten <- v.Stats.ZeroCopyBytesWritten + int64 srcLen
+                                let finish = if srcLen = 0 || failed w then size else offset + int64 srcLen
+                                let after = if finish > size then finish else size
+                                { noReply with Information = uint32 srcLen; Size = uint64 after }))
+                    else
+                        if r.Access <> PinWritable || not (hasAll t.Rights (pinRights PinWritable)) then refuse AccessDenied
+                        elif findPin v t PinWritable < 0 then refuse NotMappedView
+                        elif r.Offset > MaxOffset then refuse InvalidParameter
+                        else
+                            answer (act v (fun () -> alive b) true (fun w ->
+                                let size = streamSize w o.File o.Stream
+                                let offset = int64 r.Offset
+                                let left = if offset < size then size - offset else 0L
+                                let count = if left < int64 srcLen then int left else srcLen
+                                if count > 0 && not (failed w) then
+                                    streamKPtr w o.Stream offset count
+                                    invalidateCachedRange v o.Stream offset (offset + int64 count)
+                                    touchData w o false
+                                    v.Stats.ZeroCopyWrites <- v.Stats.ZeroCopyWrites + 1L
+                                    v.Stats.ZeroCopyBytesWritten <- v.Stats.ZeroCopyBytesWritten + int64 count
+                                { noReply with Information = uint32 count; Size = uint64 size }))
+        settle v
+        v.Busy <- false
+        if b.Revoked then refuse VolumeDismounted else reply
+#endif
+
+let private pinKindForProtection (prot: SectionProtection) : uint32 =
+    match prot with
+    | SectionReadOnly -> 0u
+    | SectionCopyOnWrite -> 0u
+    | SectionExecuteRead -> PinImage
+    | SectionReadWrite -> PinWritable
+
+/// Zero-copy NtMapViewOfSection fast-path for file-backed sections (RO, COW, RX image, RW).
+/// Directly maps pinned cached file pages into the view without reading+copying into
+/// private RAM. Multiple views / processes share the exact same CachedPage instances
+/// (0 copies on map); COW views allocate private pages lazily only on write fault.
+let mapViewOfSection (client: Client) (handle: uint64) (fileOffset: int64) (viewSize: int64)
+                     (protection: SectionProtection) : Result<MappedSectionView, uint32> =
+    let v = client.Owner
+    let b = client.Bound
+    if v.Busy then Error Retry
+    elif fileOffset < 0L || (fileOffset % int64 PageCacheBytes) <> 0L || viewSize < 0L then
+        Error InvalidParameter
+    else
+        v.Busy <- true
+        let outcome =
+            if not (alive b) then Error VolumeDismounted
+            else
+                reap v |> ignore
+                let index = findToken b handle
+                if index < 0 then Error InvalidHandle
+                else
+                    let t = b.Tokens.[index]
+                    let o = t.Target
+                    let kind = pinKindForProtection protection
+                    let writable = kind = PinWritable
+                    let image = kind = PinImage
+                    if isFolderOpen o then Error InvalidFileForSection
+                    elif not (hasAll t.Rights (pinRights kind)) then Error AccessDenied
+                    else
+                        let res =
+                            act v (fun () -> alive b) writable (fun w ->
+                                let size = streamSize w o.File o.Stream
+                                let wanted = if viewSize = 0L then size - fileOffset else viewSize
+                                need w (wanted > 0L) MappedFileSizeZero
+                                need w (fileOffset <= size) InvalidParameter
+                                need w (writable || fileOffset + wanted <= size) SectionTooBig
+                                if image then
+                                    need w (not o.LinkDoomed && not o.StreamDoomed) DeletePending
+                                    need w (not (anyPin v (fun p -> p.Body.Stream = o.Stream && p.Kind = PinWritable))) SharingViolation
+                                if writable then
+                                    need w (not (streamImaged v o.Stream)) SharingViolation
+                                    yieldWrite w o
+                                else
+                                    yieldTo w o.Serial (fun x -> x.Lender.Stream = o.Stream && x.Level <> LevelFilter) ToLevelTwo false
+                                let finalSize =
+                                    if writable && fileOffset + wanted > size then
+                                        let next = fileOffset + wanted
+                                        resizeStream w o.Stream next
+                                        touchData w o true
+                                        next
+                                    else size
+                                let pageCount = int ((wanted + int64 PageCacheBytes - 1L) / int64 PageCacheBytes)
+                                let firstPage = fileOffset / int64 PageCacheBytes
+                                prefetchMissingRun w o.Stream finalSize firstPage pageCount
+                                let pages = Array.zeroCreate<CachedPage> pageCount
+                                let mutable i = 0
+                                while i < pageCount && not (failed w) do
+                                    match getOrLoadPage w o.Stream finalSize (firstPage + int64 i) with
+                                    | None -> fail w UnexpectedIoError
+                                    | Some pg ->
+                                        pages.[i] <- pg
+                                        i <- i + 1
+                                (wanted, pages))
+                        match res with
+                        | Error st -> Error st
+                        | Ok (wanted, pages) ->
+                            // Pin the section in v.Pins and pin every cached page so it cannot be evicted.
+                            let pi = findPin v t kind
+                            if pi < 0 then v.Pins.Add { Grip = t.Value; Body = o; Kind = kind; Times = 1 }
+                            else v.Pins.[pi].Times <- v.Pins.[pi].Times + 1
+                            for i = 0 to pages.Length - 1 do
+                                pages.[i].PinCount <- pages.[i].PinCount + 1
+                            v.Stats.SectionMapsFastPath <- v.Stats.SectionMapsFastPath + 1L
+                            v.Stats.SectionSharedPagesMapped <- v.Stats.SectionSharedPagesMapped + int64 pages.Length
+                            v.Stats.IntermediateCopiesAvoided <- v.Stats.IntermediateCopiesAvoided + int64 pages.Length
+                            let view : MappedSectionView =
+                                { Handle = handle
+                                  StreamId = o.Stream
+                                  PinKind = kind
+                                  FileOffset = fileOffset
+                                  ViewSize = wanted
+                                  Protection = protection
+                                  PageCount = pages.Length
+                                  SharedPages = pages
+                                  PrivatePages = Array.create pages.Length None
+                                  CopyBytesOnMap = 0L
+                                  CowFaultCount = 0
+                                  Active = true
+#if !HOST_TEST
+                                  KernelRegion = None
+#endif
+                                }
+                            Ok view
+        settle v
+        v.Busy <- false
+        if b.Revoked then Error VolumeDismounted else outcome
+
+/// Zero-copy read from a mapped section view returning direct slices into either the
+/// shared cached pages or any lazily COW-privatized page (0 copies).
+let readSectionView (view: MappedSectionView) (viewOffset: int64) (length: int) : Result<PageSlice[], uint32> =
+    if not view.Active then Error NotMappedView
+    elif viewOffset < 0L || length < 0 || viewOffset > view.ViewSize then Error InvalidParameter
+    elif length = 0 || viewOffset = view.ViewSize then Ok [||]
+    else
+        let avail = view.ViewSize - viewOffset
+        let total = if avail < int64 length then int avail else length
+        let slices = ResizeArray<PageSlice>()
+        let mutable pos = 0
+        while pos < total do
+            let cur = viewOffset + int64 pos
+            let pIdx = int (cur / int64 PageCacheBytes)
+            let inPage = int (cur % int64 PageCacheBytes)
+            let takeN = min (PageCacheBytes - inPage) (total - pos)
+            match view.PrivatePages.[pIdx] with
+            | Some priv ->
+                slices.Add { PageId = 0UL; Data = priv; Offset = inPage; Length = takeN }
+            | None ->
+                let shared = view.SharedPages.[pIdx]
+                slices.Add { PageId = shared.PageId; Data = shared.Data; Offset = inPage; Length = takeN }
+            pos <- pos + takeN
+        Ok (slices.ToArray ())
+
+/// Write into a mapped section view.
+/// - SectionReadOnly / SectionExecuteRead: denied (AccessDenied).
+/// - SectionCopyOnWrite: lazily privatizes ONLY touched pages, preserving shared cached
+///   pages untouched for all other views/processes.
+/// - SectionReadWrite: writes directly into shared cached page(s).
+let writeSectionView (client: Client) (view: MappedSectionView) (viewOffset: int64) (data: byte[]) : Result<int, uint32> =
+    if not view.Active then Error NotMappedView
+    elif viewOffset < 0L || viewOffset > view.ViewSize then Error InvalidParameter
+    else
+        match view.Protection with
+        | SectionReadOnly | SectionExecuteRead -> Error AccessDenied
+        | SectionCopyOnWrite ->
+            let avail = view.ViewSize - viewOffset
+            let total = if avail < int64 data.Length then int avail else data.Length
+            let mutable pos = 0
+            while pos < total do
+                let cur = viewOffset + int64 pos
+                let pIdx = int (cur / int64 PageCacheBytes)
+                let inPage = int (cur % int64 PageCacheBytes)
+                let takeN = min (PageCacheBytes - inPage) (total - pos)
+                let target =
+                    match view.PrivatePages.[pIdx] with
+                    | Some priv -> priv
+                    | None ->
+                        // COW fault: allocate ONE private 4 KiB page and copy only this page.
+                        let priv = Array.zeroCreate<byte> PageCacheBytes
+                        Array.blit view.SharedPages.[pIdx].Data 0 priv 0 PageCacheBytes
+                        view.PrivatePages.[pIdx] <- Some priv
+                        view.CowFaultCount <- view.CowFaultCount + 1
+                        client.Owner.Stats.SectionCowFaults <- client.Owner.Stats.SectionCowFaults + 1L
+                        priv
+                Array.blit data pos target inPage takeN
+                pos <- pos + takeN
+            Ok total
+        | SectionReadWrite ->
+            let avail = view.ViewSize - viewOffset
+            let total = if avail < int64 data.Length then int avail else data.Length
+            let mutable pos = 0
+            while pos < total do
+                let cur = viewOffset + int64 pos
+                let pIdx = int (cur / int64 PageCacheBytes)
+                let inPage = int (cur % int64 PageCacheBytes)
+                let takeN = min (PageCacheBytes - inPage) (total - pos)
+                let shared = view.SharedPages.[pIdx]
+                Array.blit data pos shared.Data inPage takeN
+                shared.Generation <- shared.Generation + 1UL
+                pos <- pos + takeN
+            Ok total
+
+/// Unmap a zero-copy section view, releasing cached page pins and stream pins.
+let unmapViewOfSection (client: Client) (view: MappedSectionView) : uint32 =
+    if not view.Active then NotMappedView
+    else
+        let v = client.Owner
+        let b = client.Bound
+        if v.Busy then Retry
+        else
+            v.Busy <- true
+            view.Active <- false
+            for i = 0 to view.SharedPages.Length - 1 do
+                let pg = view.SharedPages.[i]
+                if pg.PinCount > 0 then pg.PinCount <- pg.PinCount - 1
+            for i = 0 to view.PrivatePages.Length - 1 do
+                view.PrivatePages.[i] <- None
+#if !HOST_TEST
+            match view.KernelRegion with
+            | Some sr ->
+                UserProcess.releaseSharedRegion sr
+                view.KernelRegion <- None
+            | None -> ()
+#endif
+            let index = findToken b view.Handle
+            let status =
+                if index < 0 then 0u
+                else
+                    let t = b.Tokens.[index]
+                    let pi = findPin v t view.PinKind
+                    if pi >= 0 then
+                        let p = v.Pins.[pi]
+                        p.Times <- p.Times - 1
+                        if p.Times = 0 then v.Pins.RemoveAt pi
+                    0u
+            settle v
+            v.Busy <- false
+            status
+
+#if !HOST_TEST
+/// Map a zero-copy file-backed MappedSectionView directly into a Ring-3 UserProcess
+/// address space using a shared, strict-W^X UserProcess.SharedRegion so multiple
+/// NT processes share the exact same physical RAM frames with 0 copies.
+let mapSectionIntoProcess (owner: UserProcess.Domain) (proc: UserProcess.UserProc)
+                          (view: MappedSectionView) (userVa: int64) : Result<int, UserProcess.UserProcessError> =
+    if not view.Active || view.PageCount <= 0 then Error UserProcess.NotFound
+    else
+        let regionRes =
+            match view.KernelRegion with
+            | Some sr -> Ok sr
+            | None ->
+                match UserProcess.createSharedRegion owner view.PageCount with
+                | Error e -> Error e
+                | Ok sr ->
+                    for p = 0 to view.PageCount - 1 do
+                        let dst = sr.Frames.[p]
+                        if not (kIsNull dst) then
+                            kCopyArrayBytes dst view.SharedPages.[p].Data 0 PageCacheBytes
+                    if view.Protection = SectionReadOnly || view.Protection = SectionExecuteRead || view.Protection = SectionCopyOnWrite then
+                        sr.Sealed <- true
+                    view.KernelRegion <- Some sr
+                    Ok sr
+        match regionRes with
+        | Error e -> Error e
+        | Ok sr ->
+            let perm =
+                match view.Protection with
+                | SectionExecuteRead -> UserProcess.PagePerm.ExecRead
+                | SectionReadWrite -> UserProcess.PagePerm.ReadWrite
+                | SectionReadOnly | SectionCopyOnWrite -> UserProcess.PagePerm.ReadOnly
+            UserProcess.mapSharedRegion proc sr userVa 0 view.PageCount perm
+
+let unmapSectionFromProcess (proc: UserProcess.UserProc) (userVa: int64) : Result<unit, UserProcess.UserProcessError> =
+    UserProcess.unmapSharedRegion proc userVa
+#endif

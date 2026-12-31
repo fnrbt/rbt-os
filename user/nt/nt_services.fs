@@ -94,8 +94,23 @@ type DesktopDisk = {
     Flush: unit -> bool
 }
 
+/// Direct multi-sector bulk disk capability transferring whole extents
+/// (1..desktopMaxBulkSectors sectors) directly into/from a caller-owned
+/// contiguous shared BufH grant with zero 4 KB exchange-frame chunking
+/// and zero desktopStageCopy.
+type DesktopBulkDisk = {
+    BulkCapacity: int64
+    BulkRead: int64 -> int -> BufH -> bool
+    BulkWrite: int64 -> int -> BufH -> bool
+    BulkFlush: unit -> bool
+}
+
+// Maximum sectors transferred in one zero-copy bulk extent grant (128 KiB / 512 B = 256).
+let desktopMaxBulkSectors = int (HV_DISK_STAGE / HV_DISK_SECTOR)
+
 // A window is one installation read of up to 64 sectors into the stage, handed
-// out in order through the one-page exchange, 8 sectors at a time.
+// out in order through the one-page exchange, 8 sectors at a time (legacy path),
+// or directly into a caller-shared bulk BufH with 0 copies (zero-copy fast path).
 let private desktopWindowSectors = 64
 let private desktopPageSectors = 8
 
@@ -122,6 +137,7 @@ type DesktopLegacy = private {
 
 type DesktopEnvironment = private {
     Disk: DesktopDisk option
+    BulkDisk: DesktopBulkDisk option
     Hive: DesktopLegacy option
     Profile: DesktopLegacy option
     Install: DesktopInstall option
@@ -140,8 +156,13 @@ let desktopEnvironment (disk: DesktopDisk option) (hive: DesktopDisk option) : D
         match hive with
         | Some source -> Some (desktopLegacy source)
         | None -> None
-    { Disk = disk; Hive = legacy; Profile = None; Install = None
+    { Disk = disk; BulkDisk = None; Hive = legacy; Profile = None; Install = None
       Vfs = None; Stage = 0<bufh>; Buffer = kptrNull; StageSectors = 0 }
+
+/// Attach a zero-copy multi-sector bulk disk provider (up to 128 KiB per extent)
+/// so multi-sector I/O transfers directly via shared BufH grants without 4 KB chunking.
+let desktopAttachBulkDisk (env: DesktopEnvironment) (bulk: DesktopBulkDisk option) : DesktopEnvironment =
+    { env with BulkDisk = bulk }
 
 let private desktopWindowDrop (media: DesktopInstall) : unit =
     media.WindowStage <- 0<bufh>
@@ -199,6 +220,23 @@ let desktopBlockSlice port first count =
                WriteSector = transfer HV_DISK_WRITE
                Flush = fun () -> hvDiskIo port HV_DISK_FLUSH 0L 0 0 }
 
+/// Zero-copy multi-sector bulk disk slice transferring 1..desktopMaxBulkSectors
+/// sectors directly into/from a caller-owned contiguous shared BufH grant in
+/// a single hvDiskIo call — eliminating 4 KB exchange-page chunking and copies.
+let desktopBlockBulkSlice port first count : DesktopBulkDisk option =
+    if first < 0L || count <= 0L || count > hvDiskCapacity port - first then None
+    else
+        let transfer op (lba: int64) (sectors: int) (sharedBuf: BufH) =
+            let raw = bufRaw sharedBuf
+            sectors >= 1 && sectors <= desktopMaxBulkSectors &&
+            lba >= 0L && lba <= count - int64 sectors &&
+            raw <> 0 && bufIsContig raw = 1 && bufLen raw >= sectors * int HV_DISK_SECTOR &&
+            hvDiskIo port op (first + lba) sectors raw
+        Some { BulkCapacity = count
+               BulkRead = transfer HV_DISK_READ
+               BulkWrite = transfer HV_DISK_WRITE
+               BulkFlush = fun () -> hvDiskIo port HV_DISK_FLUSH 0L 0 0 }
+
 /// A read-only installation slice. Each read is exactly one provider request
 /// for 1..64 sectors, into a contiguous stage that can hold all of them.
 let desktopInstallSlice port first count : DesktopInstall option =
@@ -217,35 +255,52 @@ let desktopInstallSlice port first count : DesktopInstall option =
                WindowStage = 0<bufh>; WindowNext = 0L; WindowAt = 0; WindowLeft = 0 }
 
 // Adapt 4 KiB block callbacks (e.g. a BlockLease grant) to a 512-byte DesktopDisk.
+// Transfers directly between the single 4 KiB block buffer and the stage KPtr,
+// eliminating the intermediate 512-byte scratch byte[] copy.
 let desktopDiskFromBlocks
     (blockCount: int64)
     (read4k: int64 -> byte[] -> int -> bool)
     (write4k: int64 -> byte[] -> int -> bool)
     (flush: unit -> bool)
     : DesktopDisk =
-    let sectorDisk = NtVfsBridge.diskFromBlockOps blockCount read4k write4k flush
-    let scratch = Array.zeroCreate<byte> NtVfsBridge.ntSectorBytes
+    let maxBlocks = 0x7FFFFFFFFFFFFFFFL / int64 NtVfsBridge.sectorsPerBlock
+    let sectorCount =
+        if blockCount <= 0L || blockCount > maxBlocks then 0L
+        else blockCount * int64 NtVfsBridge.sectorsPerBlock
+    let blockBuf = Array.zeroCreate<byte> NtVfsBridge.blockBytes
     let readSector lba (stage: BufH) =
         let raw = bufRaw stage
         let dst = bufAddrK stage
-        if raw = 0 || kIsNull dst || bufIsContig raw <> 1 || bufLen raw < NtVfsBridge.ntSectorBytes then false
-        elif not (sectorDisk.ReadSector lba scratch 0) then false
+        if lba < 0L || lba >= sectorCount || raw = 0 || kIsNull dst ||
+           bufIsContig raw <> 1 || bufLen raw < NtVfsBridge.ntSectorBytes then false
         else
-            for i = 0 to NtVfsBridge.ntSectorBytes - 1 do
-                kWr8 dst (i * 1<bytes>) (int scratch.[i])
-            true
+            let blockIdx = lba / int64 NtVfsBridge.sectorsPerBlock
+            let inBlockOff = int (lba % int64 NtVfsBridge.sectorsPerBlock) * NtVfsBridge.ntSectorBytes
+            if not (read4k blockIdx blockBuf 0) then false
+            else
+                for i = 0 to NtVfsBridge.ntSectorBytes - 1 do
+                    kWr8 dst (i * 1<bytes>) (int blockBuf.[inBlockOff + i])
+                true
     let writeSector lba (stage: BufH) =
         let raw = bufRaw stage
         let src = bufAddrK stage
-        if raw = 0 || kIsNull src || bufIsContig raw <> 1 || bufLen raw < NtVfsBridge.ntSectorBytes then false
+        if lba < 0L || lba >= sectorCount || raw = 0 || kIsNull src ||
+           bufIsContig raw <> 1 || bufLen raw < NtVfsBridge.ntSectorBytes then false
         else
-            for i = 0 to NtVfsBridge.ntSectorBytes - 1 do
-                scratch.[i] <- byte (kRd8 src (i * 1<bytes>))
-            sectorDisk.WriteSector lba scratch 0
-    { Capacity = sectorDisk.SectorCount
+            let blockIdx = lba / int64 NtVfsBridge.sectorsPerBlock
+            let inBlockOff = int (lba % int64 NtVfsBridge.sectorsPerBlock) * NtVfsBridge.ntSectorBytes
+            if not (read4k blockIdx blockBuf 0) then false
+            else
+                for i = 0 to NtVfsBridge.ntSectorBytes - 1 do
+                    blockBuf.[inBlockOff + i] <- byte (kRd8 src (i * 1<bytes>))
+                write4k blockIdx blockBuf 0
+    let flushDisk () =
+        if sectorCount <= 0L then false
+        else flush ()
+    { Capacity = sectorCount
       ReadSector = readSector
       WriteSector = writeSector
-      Flush = sectorDisk.Flush }
+      Flush = flushDisk }
 
 // Adapt a capability-scoped BlockLease.SessionGrant directly to a 512-byte DesktopDisk.
 let desktopDiskFromBlockGrant (grant: BlockLease.SessionGrant) : DesktopDisk =
@@ -303,9 +358,141 @@ let desktopDiskBind (env: DesktopEnvironment) (stage: int) : DesktopEnvironment 
                    StageSectors = bufLen stage / int HV_DISK_SECTOR }
     else { env with Stage = 0<bufh>; Buffer = kptrNull; StageSectors = 0 }
 
-// Copy staged sectors to the start of the one-page exchange frame.
+// Copy staged sectors to the exchange frame, or elide the copy completely (0 copies)
+// when exchange directly aliases the shared stage window at that offset.
 let private desktopStageCopy (env: DesktopEnvironment) (exchange: KPtr) (at: int) (count: int) : unit =
-    kCopy exchange (kAdd env.Buffer (at * HV_DISK_SECTOR)) (count * HV_DISK_SECTOR)
+    let src = kAdd env.Buffer (at * HV_DISK_SECTOR)
+    if exchange <> src then
+        kCopy exchange src (count * HV_DISK_SECTOR)
+
+let private desktopSharedBufValid (sharedBuf: BufH) (sectors: int) : bool =
+    let raw = bufRaw sharedBuf
+    sectors >= 1 && raw <> 0 && bufIsContig raw = 1 &&
+    not (kIsNull (bufAddrK sharedBuf)) && bufLen raw >= sectors * int HV_DISK_SECTOR
+
+/// Zero-copy bulk disk read: transfers 1..desktopMaxBulkSectors sectors directly
+/// into a caller-owned contiguous shared BufH grant with 0 desktopStageCopy and
+/// 0 4 KB exchange-frame chunking. Returns 0 on success, 1 on failure.
+let desktopBulkRead (env: DesktopEnvironment) (sharedBuf: BufH) (lba: int64) (sectors: int) : int =
+    desktopDiskReset env
+    match env.BulkDisk with
+    | Some bulk when sectors >= 1 && sectors <= desktopMaxBulkSectors &&
+                     lba >= 0L && lba <= bulk.BulkCapacity - int64 sectors &&
+                     desktopSharedBufValid sharedBuf sectors ->
+        if bulk.BulkRead lba sectors sharedBuf then 0 else 1
+    | _ -> 1
+
+/// Zero-copy bulk disk write: transfers 1..desktopMaxBulkSectors sectors directly
+/// from a caller-owned contiguous shared BufH grant with 0 desktopStageCopy and
+/// 0 4 KB exchange-frame chunking. Returns 0 on success, 1 on failure.
+let desktopBulkWrite (env: DesktopEnvironment) (sharedBuf: BufH) (lba: int64) (sectors: int) : int =
+    desktopDiskReset env
+    match env.BulkDisk with
+    | Some bulk when sectors >= 1 && sectors <= desktopMaxBulkSectors &&
+                     lba >= 0L && lba <= bulk.BulkCapacity - int64 sectors &&
+                     desktopSharedBufValid sharedBuf sectors ->
+        if bulk.BulkWrite lba sectors sharedBuf then 0 else 1
+    | _ -> 1
+
+/// Zero-copy bulk installation read: transfers 1..64 installation sectors directly
+/// into a caller-owned contiguous shared BufH grant in ONE provider request with
+/// 0 desktopStageCopy calls (eliminating 8x 4 KB exchange-frame chunk copies).
+/// Returns 0 on success, 1 on failure.
+let desktopInstallBulkRead (env: DesktopEnvironment) (sharedBuf: BufH) (lba: int64) (sectors: int) : int =
+    desktopDiskReset env
+    match env.Install with
+    | Some media when sectors >= 1 && sectors <= desktopWindowSectors &&
+                      lba >= 0L && lba <= media.InstallCapacity - int64 sectors &&
+                      desktopSharedBufValid sharedBuf sectors &&
+                      media.InstallLive () ->
+        if media.InstallRead lba sectors sharedBuf && media.InstallLive () then 0 else 1
+    | _ -> 1
+
+// Zero-copy bulk disk pipe opcodes (batched multi-sector shared-window grants).
+let desktopPipeOpRead = 1
+let desktopPipeOpWrite = 2
+let desktopPipeOpInstallRead = 3
+let desktopPipeOpFlush = 4
+
+type DesktopDiskPipeSlot = {
+    mutable Op: int
+    mutable Lba: int64
+    mutable Sectors: int
+    mutable SharedBuf: BufH
+    mutable Cookie: int64
+    mutable Status: int
+}
+
+/// Fixed-capacity batched zero-copy bulk disk pipe over caller-owned shared BufH
+/// grants (Rbt.Pipe / single-doorbell batch pattern). Zero heap allocation on
+/// enqueue/drain and zero desktopStageCopy / 4 KB exchange-page chunking.
+type DesktopDiskPipe = {
+    Slots: DesktopDiskPipeSlot[]
+    mutable Submitted: int
+    mutable Completed: int
+    mutable BulkOpsCompleted: int64
+    mutable BulkSectorsMoved: int64
+    mutable ZeroCopyTransfers: int64
+}
+
+let desktopDiskPipeCreate (capacity: int) : DesktopDiskPipe =
+    let cap = if capacity < 1 then 1 elif capacity > 64 then 64 else capacity
+    let slots =
+        Array.init cap (fun _ ->
+            { Op = 0; Lba = 0L; Sectors = 0; SharedBuf = 0<bufh>; Cookie = 0L; Status = 0 })
+    { Slots = slots; Submitted = 0; Completed = 0
+      BulkOpsCompleted = 0L; BulkSectorsMoved = 0L; ZeroCopyTransfers = 0L }
+
+let desktopDiskPipeEnqueue
+    (pipe: DesktopDiskPipe)
+    (op: int)
+    (lba: int64)
+    (sectors: int)
+    (sharedBuf: BufH)
+    (cookie: int64)
+    : bool =
+    if pipe.Submitted >= pipe.Slots.Length then false
+    else
+        let slot = pipe.Slots.[pipe.Submitted]
+        slot.Op <- op
+        slot.Lba <- lba
+        slot.Sectors <- sectors
+        slot.SharedBuf <- sharedBuf
+        slot.Cookie <- cookie
+        slot.Status <- 1
+        pipe.Submitted <- pipe.Submitted + 1
+        true
+
+/// Drain all queued zero-copy bulk transfers in one batch without 4 KB chunking.
+/// Returns the number of completed slots.
+let desktopDiskPipeDrain (env: DesktopEnvironment) (pipe: DesktopDiskPipe) : int =
+    let count = pipe.Submitted
+    for i = 0 to count - 1 do
+        let s = pipe.Slots.[i]
+        let st =
+            if s.Op = desktopPipeOpRead then
+                desktopBulkRead env s.SharedBuf s.Lba s.Sectors
+            elif s.Op = desktopPipeOpWrite then
+                desktopBulkWrite env s.SharedBuf s.Lba s.Sectors
+            elif s.Op = desktopPipeOpInstallRead then
+                desktopInstallBulkRead env s.SharedBuf s.Lba s.Sectors
+            elif s.Op = desktopPipeOpFlush then
+                match env.BulkDisk with
+                | Some bulk -> if bulk.BulkFlush () then 0 else 1
+                | None ->
+                    match env.Disk with
+                    | Some disk -> if disk.Flush () then 0 else 1
+                    | None -> 1
+            else 1
+        s.Status <- st
+        if st = 0 then
+            pipe.BulkOpsCompleted <- pipe.BulkOpsCompleted + 1L
+            if s.Op <> desktopPipeOpFlush then
+                pipe.BulkSectorsMoved <- pipe.BulkSectorsMoved + int64 s.Sectors
+                pipe.ZeroCopyTransfers <- pipe.ZeroCopyTransfers + 1L
+    pipe.Completed <- count
+    pipe.Submitted <- 0
+    count
 
 /// Total 512-byte sectors on the read-only G: installation volume, or 0 if absent.
 let desktopInstallCapacity (env: DesktopEnvironment) : int64 =
@@ -407,7 +594,8 @@ let private desktopInstallRequest (env: DesktopEnvironment) (media: DesktopInsta
 let private desktopLegacyRead (env: DesktopEnvironment) (media: DesktopLegacy)
                               (exchange: KPtr) (lba: int) : int =
     if media.LegacyRead (int64 lba) env.Stage then
-        kCopy exchange env.Buffer HV_DISK_SECTOR
+        if exchange <> env.Buffer then
+            kCopy exchange env.Buffer HV_DISK_SECTOR
         0
     else 1
 
@@ -511,11 +699,13 @@ let desktopDiskRequest (env: DesktopEnvironment) (exchange: KPtr) (word: int) : 
         | 1 | 2 when int64 payload < disk.Capacity && not (kIsNull env.Buffer) ->
             if selector = 1 then
                 if disk.ReadSector (int64 payload) env.Stage then
-                    kCopy exchange env.Buffer HV_DISK_SECTOR
+                    if exchange <> env.Buffer then
+                        kCopy exchange env.Buffer HV_DISK_SECTOR
                     0
                 else 1
             else
-                kCopy env.Buffer exchange HV_DISK_SECTOR
+                if exchange <> env.Buffer then
+                    kCopy env.Buffer exchange HV_DISK_SECTOR
                 if disk.WriteSector (int64 payload) env.Stage then 0 else 1
         | 3 when payload = 0 -> if disk.Flush () then 0 else 1
         | 4 ->

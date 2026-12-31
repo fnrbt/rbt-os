@@ -143,9 +143,42 @@ int HiveProbe(void)
         goto done;
 
     result = 65;
+    // Verify zero-copy Ring-3 RO view query in freestanding Win64 build too.
+    void *ro_view = CmpAllocate(HIVE_RO_VIEW_BYTES, FALSE, 0);
+    if (!ro_view) goto done;
+    if (HiveAttachSharedView(a, ro_view, HIVE_RO_VIEW_BYTES) != HIVE_SUCCESS) {
+        CmpFree(ro_view, 0);
+        goto done;
+    }
+    HiveValueSlice slice;
+    uint32_t gen0 = HiveSharedGeneration(a);
+    if (HiveQueryValueZeroCopy(ro_view, HIVE_RO_VIEW_BYTES, count_name,
+                               sizeof(count_name) / sizeof(*count_name), &slice) != HIVE_SUCCESS ||
+        slice.type != REG_DWORD || slice.length != sizeof(uint32_t) ||
+        slice.generation != gen0 ||
+        (uintptr_t)slice.data < (uintptr_t)ro_view + 2 * HIVE_RO_PAGE_BYTES ||
+        (uintptr_t)slice.data + slice.length > (uintptr_t)ro_view + HIVE_RO_VIEW_BYTES ||
+        HiveReadU32((const uint8_t *)slice.data) != 0x10203040u) {
+        HiveDetachSharedView(a);
+        CmpFree(ro_view, 0);
+        goto done;
+    }
+    if (!set_count(a, READ_WRITE, 0x20304050u, HIVE_SUCCESS, 0) ||
+        HiveSharedGeneration(a) != gen0 + 2u ||
+        HiveQueryValueZeroCopy(ro_view, HIVE_RO_VIEW_BYTES, count_name,
+                               sizeof(count_name) / sizeof(*count_name), &slice) != HIVE_SUCCESS ||
+        slice.generation != gen0 + 2u ||
+        HiveReadU32((const uint8_t *)slice.data) != 0x20304050u) {
+        HiveDetachSharedView(a);
+        CmpFree(ro_view, 0);
+        goto done;
+    }
+    HiveDetachSharedView(a);
+    CmpFree(ro_view, 0);
+
     HiveClose(a);
     a = NULL;
-    if (open_storage(first, 0, &a) != HIVE_SUCCESS || !query_count(a, 0x10203040)) goto done;
+    if (open_storage(first, 0, &a) != HIVE_SUCCESS || !query_count(a, 0x20304050u)) goto done;
 
     result = 66;
     HiveClose(b);

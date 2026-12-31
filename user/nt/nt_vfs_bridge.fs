@@ -188,8 +188,8 @@ let private normalizeFilePath (raw: string) : NtResult<string> =
     | VfsScope.Ok p -> NtOk p
 
 let private copyBytes (src: byte[]) (srcOff: int) (dst: byte[]) (dstOff: int) (len: int) =
-    for i = 0 to len - 1 do
-        dst.[dstOff + i] <- src.[srcOff + i]
+    if len > 0 then
+        Array.blit src srcOff dst dstOff len
 
 // ----------------------------------------------------------------------------
 // Case-insensitive (ASCII) path resolution over VfsScope.list.
@@ -624,8 +624,43 @@ let writeAt (session: NtVfsSession) (handle: int) (offset: int64) (data: byte[])
                         if written < 0 || written > data.Length then NtErr (Scope VfsScope.BackendError)
                         else NtOk written
 
+/// Zero-copy slice view into a shared memory / pipe buffer.
+[<Struct>]
+type SharedSlice = {
+    Buffer: byte[]
+    Offset: int
+    Length: int
+}
+
+/// Read up to `len` bytes directly into caller's shared buffer slice `[dstOff, dstOff + len)`.
+let readAtInto (session: NtVfsSession) (handle: int) (offset: int64) (dst: byte[]) (dstOff: int) (len: int) : NtResult<int> =
+    if dstOff < 0 || len < 0 || dstOff > dst.Length - len then
+        NtErr OffsetOutOfRange
+    else
+        match readAt session handle offset len with
+        | NtErr e -> NtErr e
+        | NtOk data ->
+            if data.Length > 0 then
+                Array.blit data 0 dst dstOff data.Length
+            NtOk data.Length
+
+/// Write `len` bytes from a shared buffer slice `[srcOff, srcOff + len)`.
+/// When the slice spans the entire shared buffer (`srcOff = 0 && len = src.Length`),
+/// passes `src` directly to VfsScope with 0 intermediate byte[] copies.
+let writeAtFrom (session: NtVfsSession) (handle: int) (offset: int64) (src: byte[]) (srcOff: int) (len: int) : NtResult<int> =
+    if srcOff < 0 || len < 0 || srcOff > src.Length - len then
+        NtErr OffsetOutOfRange
+    elif len = 0 then
+        writeAt session handle offset [||]
+    elif srcOff = 0 && len = src.Length then
+        writeAt session handle offset src
+    else
+        let part = Array.zeroCreate<byte> len
+        Array.blit src srcOff part 0 len
+        writeAt session handle offset part
+
 /// Resize through a whole-file replace, for stores without a truncate hook.
-/// Reads only the bytes that are kept.
+/// Reads only the bytes that are kept; shrinking avoids an extra allocation + copy.
 let private truncateByRewrite (grant: VfsScope.Grant) (path: string) (newSize: int) : NtResult<unit> =
     match statFile grant path with
     | NtErr e -> NtErr e
@@ -641,8 +676,12 @@ let private truncateByRewrite (grant: VfsScope.Grant) (path: string) (newSize: i
                 if kept.Length <> keep || sizeNow <> size then
                     NtErr (Scope VfsScope.BackendError)
                 else
-                    let next = Array.zeroCreate<byte> newSize
-                    copyBytes kept 0 next 0 keep
+                    let next =
+                        if keep = newSize then kept
+                        else
+                            let grown = Array.zeroCreate<byte> newSize
+                            if keep > 0 then Array.blit kept 0 grown 0 keep
+                            grown
                     match VfsScope.write grant path next with
                     | VfsScope.Ok () -> NtOk ()
                     | VfsScope.Err e -> NtErr (Scope e)
@@ -744,6 +783,90 @@ let diskFromBlockOps
     { SectorCount = sectorCount
       ReadSector = readSector
       WriteSector = writeSector
+      Flush = flushDisk }
+
+/// Multi-sector bulk disk adapter over 4 KiB block callbacks.
+/// Full 4 KiB-aligned extents bypass the scratch buffer completely (0 staging copies,
+/// 0 read-modify-write) and transfer straight into/from the caller's shared buffer.
+type BulkSectorDisk = {
+    SectorCount: int64
+    ReadExtent: int64 -> int -> byte[] -> int -> bool
+    WriteExtent: int64 -> int -> byte[] -> int -> bool
+    Flush: unit -> bool
+}
+
+let bulkDiskFromBlockOps
+    (blockCount: int64)
+    (read4k: int64 -> byte[] -> int -> bool)
+    (write4k: int64 -> byte[] -> int -> bool)
+    (flush: unit -> bool)
+    : BulkSectorDisk =
+    let maxBlocks = 0x7FFFFFFFFFFFFFFFL / int64 sectorsPerBlock
+    let sectorCount =
+        if blockCount <= 0L || blockCount > maxBlocks then 0L
+        else blockCount * int64 sectorsPerBlock
+    let scratch = Array.zeroCreate<byte> blockBytes
+    let readExtent (lba: int64) (sectors: int) (dst: byte[]) (dstOff: int) : bool =
+        let totalBytes = sectors * ntSectorBytes
+        if sectors <= 0 || lba < 0L || lba > sectorCount - int64 sectors ||
+           dstOff < 0 || dstOff > dst.Length - totalBytes then false
+        else
+            let mutable curLba = lba
+            let mutable left = sectors
+            let mutable off = dstOff
+            let mutable ok = true
+            while ok && left > 0 do
+                let blockIdx = curLba / int64 sectorsPerBlock
+                let secInBlock = int (curLba % int64 sectorsPerBlock)
+                if secInBlock = 0 && left >= sectorsPerBlock then
+                    // Fast path: full 4 KiB block directly into caller buffer (0 copies).
+                    ok <- read4k blockIdx dst off
+                    curLba <- curLba + int64 sectorsPerBlock
+                    left <- left - sectorsPerBlock
+                    off <- off + blockBytes
+                else
+                    let take = min left (sectorsPerBlock - secInBlock)
+                    if not (read4k blockIdx scratch 0) then ok <- false
+                    else
+                        Array.blit scratch (secInBlock * ntSectorBytes) dst off (take * ntSectorBytes)
+                        curLba <- curLba + int64 take
+                        left <- left - take
+                        off <- off + take * ntSectorBytes
+            ok
+    let writeExtent (lba: int64) (sectors: int) (src: byte[]) (srcOff: int) : bool =
+        let totalBytes = sectors * ntSectorBytes
+        if sectors <= 0 || lba < 0L || lba > sectorCount - int64 sectors ||
+           srcOff < 0 || srcOff > src.Length - totalBytes then false
+        else
+            let mutable curLba = lba
+            let mutable left = sectors
+            let mutable off = srcOff
+            let mutable ok = true
+            while ok && left > 0 do
+                let blockIdx = curLba / int64 sectorsPerBlock
+                let secInBlock = int (curLba % int64 sectorsPerBlock)
+                if secInBlock = 0 && left >= sectorsPerBlock then
+                    // Fast path: full 4 KiB block directly from caller buffer (0 copies, 0 RMW).
+                    ok <- write4k blockIdx src off
+                    curLba <- curLba + int64 sectorsPerBlock
+                    left <- left - sectorsPerBlock
+                    off <- off + blockBytes
+                else
+                    let take = min left (sectorsPerBlock - secInBlock)
+                    if not (read4k blockIdx scratch 0) then ok <- false
+                    else
+                        Array.blit src off scratch (secInBlock * ntSectorBytes) (take * ntSectorBytes)
+                        ok <- write4k blockIdx scratch 0
+                        curLba <- curLba + int64 take
+                        left <- left - take
+                        off <- off + take * ntSectorBytes
+            ok
+    let flushDisk () : bool =
+        if sectorCount <= 0L then false
+        else flush ()
+    { SectorCount = sectorCount
+      ReadExtent = readExtent
+      WriteExtent = writeExtent
       Flush = flushDisk }
 
 // ============================================================================
