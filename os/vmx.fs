@@ -590,6 +590,35 @@ let hvNptMapMmio (vendor: int) (root: KPtr) (gpa: int64) (hpa: PAddr) =
             let flags = if vendor = HV_VMX then 3L else (1L <<< 63) ||| 0x1FL
             hvNptInstall4K vendor root gpa ((hpaRaw &&& 0x000FFFFFFFFFF000L) ||| flags)
 
+// Unmap one 4 KiB guest-physical page, splitting a 2 MiB leaf first if needed.
+// Returns the previously mapped host physical address, or 0 if not mapped.
+let hvNptUnmap4K (vendor: int) (root: KPtr) (gpa: int64) : PAddr =
+    if kIsNull root || gpa < 0L || gpa >= (1L <<< 48) || (gpa &&& 0xFFFL) <> 0L then paddrOf 0L
+    else
+        let pml4e = kRd64 root (int ((gpa >>> 39) &&& 511L) * 8<bytes>)
+        if (pml4e &&& 7L) = 0L then paddrOf 0L
+        else
+            let pdpt = kvaOfPaddr (paddrOf (pml4e &&& 0x000FFFFFFFFFF000L))
+            let pdpte = kRd64 pdpt (int ((gpa >>> 30) &&& 511L) * 8<bytes>)
+            if (pdpte &&& 7L) = 0L || (pdpte &&& 0x80L) <> 0L then paddrOf 0L
+            else
+                let pd = kvaOfPaddr (paddrOf (pdpte &&& 0x000FFFFFFFFFF000L))
+                let pdEntry = kAdd pd (int ((gpa >>> 21) &&& 511L) * 8<bytes>)
+                let pde = kRd64 pdEntry 0<bytes>
+                if (pde &&& 7L) = 0L then paddrOf 0L
+                else
+                    let pt =
+                        if (pde &&& 0x80L) <> 0L then hvNptSplit2M vendor pdEntry
+                        else kvaOfPaddr (paddrOf (pde &&& 0x000FFFFFFFFFF000L))
+                    if kIsNull pt then paddrOf 0L
+                    else
+                        let pteAddr = kAdd pt (int ((gpa >>> 12) &&& 511L) * 8<bytes>)
+                        let old = kRd64 pteAddr 0<bytes>
+                        if (old &&& 7L) = 0L then paddrOf 0L
+                        else
+                            kWr64 pteAddr 0<bytes> 0L
+                            paddrOf (old &&& 0x000FFFFFFFFFF000L)
+
 // ============================================================================
 // vCPU allocation
 // ============================================================================

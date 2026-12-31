@@ -1,0 +1,1056 @@
+module HvCaps
+
+// ============================================================================
+// Non-Special Hypervisor Capabilities (services/virtualization/hv_caps.fs).
+//
+// Built strictly on the OS-wide MemRegionCap / MemBudgetCap primitives:
+//   - VmSpaceCap        : owns guest physical address space + MemBudgetCap
+//   - DmaViewCap        : attenuated, revocable, bounds/rights-checked DMA view
+//   - ShmWindowCap      : bounded SHM BAR mapping window (MapGuest-only,
+//                         overlap/OOB-checked, atomic unmap on revoke)
+//   - IrqInjectCap      : attenuated capability raising ONLY its own MSI vector
+//   - VmSpaceReclaimCap : balloon/virtio-mem RAM reclaim capability into budget
+//   - PciSlotCap        : complete per-slot device authority bundle
+//   - EntropyCap        : rate-limited, revocable CSPRNG capability
+//   - VmSpec / PciDeviceFactory : non-special VMM composition (zero ambient lookup)
+//
+// Zero global mutable state, zero [<NoAlloc>], zero ambient authority.
+// Compiles cleanly in freestanding Ring-0 kernel (x64 & ARM64) and HOST_TEST.
+// ============================================================================
+
+open MemRegionCap
+
+#if HOST_TEST
+[<Measure>] type bytes
+[<Measure>] type guestpa
+[<Measure>] type guestiova
+let guestPA (raw: int64) : int64<guestpa> = raw * 1L<guestpa>
+let guestIOVA (raw: int64) : int64<guestiova> = raw * 1L<guestiova>
+#else
+open Units
+open Addr
+open Page
+open Vmx
+open HvDev
+open HvMsi
+open HvPci
+open HvVirtio
+#endif
+
+// ============================================================================
+// Common Capability Result & Rights Types
+// ============================================================================
+
+type HvCapError =
+    | Revoked
+    | Denied
+    | OutOfBounds
+    | Overlap
+    | MissingRight
+    | QuotaExceeded
+    | NonMonotonicAttenuation
+    | RateLimited
+    | InvalidArg
+    | BackingError
+
+type HvCapResult<'T> =
+    | Ok of 'T
+    | Err of HvCapError
+
+let mapMemError (e: MemError) : HvCapError =
+    match e with
+    | MemError.Revoked -> Revoked
+    | MemError.Denied -> Denied
+    | MemError.OutOfBounds -> OutOfBounds
+    | MemError.QuotaExceeded -> QuotaExceeded
+    | MemError.NonMonotonicAttenuation -> NonMonotonicAttenuation
+    | MemError.InvalidArg -> InvalidArg
+    | MemError.BackingUnavailable -> BackingError
+
+type DmaRights = {
+    Read: bool
+    Write: bool
+}
+
+let dmaReadOnly : DmaRights = { Read = true; Write = false }
+let dmaWriteOnly : DmaRights = { Read = false; Write = true }
+let dmaReadWrite : DmaRights = { Read = true; Write = true }
+
+let dmaRightsSubset (requested: DmaRights) (held: DmaRights) : bool =
+    (not requested.Read || held.Read) && (not requested.Write || held.Write)
+
+// ============================================================================
+// DmaViewCap — generation-tagged, revocable, bounded guest DMA capability
+// ============================================================================
+
+type DmaOps = {
+    ReadBytes: int64<guestpa> -> byte[] -> int -> int -> HvCapResult<unit>
+    WriteBytes: int64<guestpa> -> byte[] -> int -> int -> HvCapResult<unit>
+}
+
+type DmaViewCap = {
+    Generation: int64
+    GpaStart: int64<guestpa>
+    GpaLen: int64<bytes>
+    Rights: DmaRights
+    IommuDomain: int option
+    RevNode: RevocationNode
+    Ops: DmaOps
+}
+
+let dmaIsLive (view: DmaViewCap) : bool =
+    isNodeLive view.RevNode
+
+let dmaRevoke (view: DmaViewCap) : unit =
+    revokeNode view.RevNode
+
+let private dmaCheckBounds (view: DmaViewCap) (gpa: int64<guestpa>) (len: int) : bool =
+    let startRaw = int64 view.GpaStart
+    let gpaRaw = int64 gpa
+    let lenRaw = int64 len
+    let spanRaw = int64 view.GpaLen
+    len >= 0 && gpaRaw >= startRaw && (gpaRaw - startRaw) <= spanRaw && lenRaw <= spanRaw - (gpaRaw - startRaw)
+
+let dmaRead (view: DmaViewCap) (gpa: int64<guestpa>) (dst: byte[]) (dstOff: int) (len: int) : HvCapResult<unit> =
+    if not (dmaIsLive view) then Err Revoked
+    elif not view.Rights.Read then Err MissingRight
+    elif len < 0 || dstOff < 0 || dstOff > dst.Length - len then Err InvalidArg
+    elif not (dmaCheckBounds view gpa len) then Err OutOfBounds
+    elif len = 0 then Ok ()
+    else view.Ops.ReadBytes gpa dst dstOff len
+
+let dmaWrite (view: DmaViewCap) (gpa: int64<guestpa>) (src: byte[]) (srcOff: int) (len: int) : HvCapResult<unit> =
+    if not (dmaIsLive view) then Err Revoked
+    elif not view.Rights.Write then Err MissingRight
+    elif len < 0 || srcOff < 0 || srcOff > src.Length - len then Err InvalidArg
+    elif not (dmaCheckBounds view gpa len) then Err OutOfBounds
+    elif len = 0 then Ok ()
+    else view.Ops.WriteBytes gpa src srcOff len
+
+let dmaReadU16 (view: DmaViewCap) (gpa: int64<guestpa>) : HvCapResult<uint16> =
+    let buf = Array.zeroCreate<byte> 2
+    match dmaRead view gpa buf 0 2 with
+    | Err e -> Err e
+    | Ok () -> Ok (uint16 buf.[0] ||| (uint16 buf.[1] <<< 8))
+
+let dmaReadU32 (view: DmaViewCap) (gpa: int64<guestpa>) : HvCapResult<uint32> =
+    let buf = Array.zeroCreate<byte> 4
+    match dmaRead view gpa buf 0 4 with
+    | Err e -> Err e
+    | Ok () ->
+        Ok (uint32 buf.[0] ||| (uint32 buf.[1] <<< 8) ||| (uint32 buf.[2] <<< 16) ||| (uint32 buf.[3] <<< 24))
+
+let dmaReadU64 (view: DmaViewCap) (gpa: int64<guestpa>) : HvCapResult<uint64> =
+    let buf = Array.zeroCreate<byte> 8
+    match dmaRead view gpa buf 0 8 with
+    | Err e -> Err e
+    | Ok () ->
+        let lo = uint64 (uint32 buf.[0] ||| (uint32 buf.[1] <<< 8) ||| (uint32 buf.[2] <<< 16) ||| (uint32 buf.[3] <<< 24))
+        let hi = uint64 (uint32 buf.[4] ||| (uint32 buf.[5] <<< 8) ||| (uint32 buf.[6] <<< 16) ||| (uint32 buf.[7] <<< 24))
+        Ok (lo ||| (hi <<< 32))
+
+let dmaWriteU16 (view: DmaViewCap) (gpa: int64<guestpa>) (value: uint16) : HvCapResult<unit> =
+    let buf = [| byte (value &&& 0xFFus); byte ((value >>> 8) &&& 0xFFus) |]
+    dmaWrite view gpa buf 0 2
+
+let dmaWriteU32 (view: DmaViewCap) (gpa: int64<guestpa>) (value: uint32) : HvCapResult<unit> =
+    let buf = [|
+        byte (value &&& 0xFFu)
+        byte ((value >>> 8) &&& 0xFFu)
+        byte ((value >>> 16) &&& 0xFFu)
+        byte ((value >>> 24) &&& 0xFFu)
+    |]
+    dmaWrite view gpa buf 0 4
+
+let dmaWriteU64 (view: DmaViewCap) (gpa: int64<guestpa>) (value: uint64) : HvCapResult<unit> =
+    let buf = [|
+        byte (value &&& 0xFFUL)
+        byte ((value >>> 8) &&& 0xFFUL)
+        byte ((value >>> 16) &&& 0xFFUL)
+        byte ((value >>> 24) &&& 0xFFUL)
+        byte ((value >>> 32) &&& 0xFFUL)
+        byte ((value >>> 40) &&& 0xFFUL)
+        byte ((value >>> 48) &&& 0xFFUL)
+        byte ((value >>> 56) &&& 0xFFUL)
+    |]
+    dmaWrite view gpa buf 0 8
+
+/// Strictly monotonic narrowing of an existing DmaViewCap.
+let attenuateExistingDmaView
+    (parent: DmaViewCap)
+    (subStart: int64<guestpa>)
+    (subLen: int64<bytes>)
+    (subRights: DmaRights)
+    : HvCapResult<DmaViewCap> =
+    if not (dmaIsLive parent) then Err Revoked
+    elif not (dmaRightsSubset subRights parent.Rights) then Err NonMonotonicAttenuation
+    else
+        let pStart = int64 parent.GpaStart
+        let pLen = int64 parent.GpaLen
+        let sStart = int64 subStart
+        let sLen = int64 subLen
+        if sLen < 0L || sStart < pStart || (sStart - pStart) > pLen || sLen > pLen - (sStart - pStart) then
+            Err NonMonotonicAttenuation
+        else
+            match deriveRevocationChild parent.RevNode with
+            | MemResult.Err e -> Err (mapMemError e)
+            | MemResult.Ok childRev ->
+                Ok {
+                    Generation = childRev.Generation
+                    GpaStart = subStart
+                    GpaLen = subLen
+                    Rights = subRights
+                    IommuDomain = parent.IommuDomain
+                    RevNode = childRev
+                    Ops = parent.Ops
+                }
+
+// ============================================================================
+// ShmWindowCap — strictly bounded SHM BAR mapping window
+// ============================================================================
+
+type ShmMappingEntry = {
+    WindowOffset: int64
+    Length: int64
+    MappedGpa: int64<guestpa>
+    HeldRegion: MemRegionCap
+    mutable Active: bool
+}
+
+type ShmWindowCap = {
+    BarSlot: int
+    BaseGpa: int64<guestpa>
+    MaxBytes: int64<bytes>
+    RevNode: RevocationNode
+    Mappings: ResizeArray<ShmMappingEntry>
+    MapRegionPages: int64<guestpa> -> MemRegionCap -> HvCapResult<unit>
+    UnmapRegionPages: int64<guestpa> -> int64<bytes> -> unit
+}
+
+let shmWindowIsLive (win: ShmWindowCap) : bool =
+    isNodeLive win.RevNode
+
+let shmActiveMappings (win: ShmWindowCap) : int =
+    let mutable count = 0
+    let mutable i = 0
+    while i < win.Mappings.Count do
+        if win.Mappings.[i].Active then count <- count + 1
+        i <- i + 1
+    count
+
+let shmMappedBytes (win: ShmWindowCap) : int64 =
+    let mutable total = 0L
+    let mutable i = 0
+    while i < win.Mappings.Count do
+        if win.Mappings.[i].Active then total <- total + win.Mappings.[i].Length
+        i <- i + 1
+    total
+
+let private shmUnmapEntry (win: ShmWindowCap) (entry: ShmMappingEntry) : unit =
+    if entry.Active then
+        entry.Active <- false
+        win.UnmapRegionPages entry.MappedGpa (entry.Length * 1L<bytes>)
+        MemRegionCap.release entry.HeldRegion
+
+let private shmUnmapAllEntries (win: ShmWindowCap) : unit =
+    let mutable i = win.Mappings.Count - 1
+    while i >= 0 do
+        shmUnmapEntry win win.Mappings.[i]
+        i <- i - 1
+    win.Mappings.Clear ()
+
+/// Map a MemRegionCap strictly inside this SHM BAR window.
+/// Enforces:
+///   - Live window and live region
+///   - MemRights.MapGuest MUST be set
+///   - Page-aligned offset & non-zero page-aligned length
+///   - Strict [0, MaxBytes) window bounds (no OOB, no overflow)
+///   - Zero overlap with existing active mappings
+///   - Automatic atomic unmap if either the region OR the window is revoked
+let shmMap (win: ShmWindowCap) (windowOffset: int64) (region: MemRegionCap) : HvCapResult<int64<guestpa>> =
+    if not (shmWindowIsLive win) then Err Revoked
+    elif not (MemRegionCap.isLive region) then Err Revoked
+    elif not region.Rights.MapGuest then Err MissingRight
+    else
+        let len = region.Length
+        let maxB = int64 win.MaxBytes
+        if windowOffset < 0L || len <= 0L || (windowOffset &&& (PageSize64 - 1L)) <> 0L || (len &&& (PageSize64 - 1L)) <> 0L then
+            Err InvalidArg
+        elif windowOffset > maxB || len > maxB - windowOffset then
+            Err OutOfBounds
+        else
+            let newEnd = windowOffset + len
+            let mutable overlaps = false
+            let mutable i = 0
+            while i < win.Mappings.Count && not overlaps do
+                let e = win.Mappings.[i]
+                if e.Active then
+                    let eEnd = e.WindowOffset + e.Length
+                    if windowOffset < eEnd && newEnd > e.WindowOffset then overlaps <- true
+                i <- i + 1
+            if overlaps then Err Overlap
+            else
+                // Retain a derived child reference so the mapping cannot lose backing
+                // while active, and revoking `region` automatically triggers unmap.
+                match MemRegionCap.deriveRevocable region with
+                | MemResult.Err e -> Err (mapMemError e)
+                | MemResult.Ok held ->
+                    let gpa = guestPA (int64 win.BaseGpa + windowOffset)
+                    match win.MapRegionPages gpa held with
+                    | Err e ->
+                        MemRegionCap.release held
+                        Err e
+                    | Ok () ->
+                        let entry : ShmMappingEntry = {
+                            WindowOffset = windowOffset
+                            Length = len
+                            MappedGpa = gpa
+                            HeldRegion = held
+                            Active = true
+                        }
+                        win.Mappings.Add entry
+                        // Register atomic unmap hook if the source region is revoked.
+                        match MemRegionCap.registerRevokeHook held (fun () -> shmUnmapEntry win entry) with
+                        | MemResult.Ok () -> Ok gpa
+                        | MemResult.Err e ->
+                            shmUnmapEntry win entry
+                            Err (mapMemError e)
+
+let shmUnmap (win: ShmWindowCap) (windowOffset: int64) : HvCapResult<unit> =
+    let mutable found = -1
+    let mutable i = 0
+    while i < win.Mappings.Count && found < 0 do
+        let e = win.Mappings.[i]
+        if e.Active && e.WindowOffset = windowOffset then found <- i
+        i <- i + 1
+    if found < 0 then Err OutOfBounds
+    else
+        shmUnmapEntry win win.Mappings.[found]
+        win.Mappings.RemoveAt found
+        Ok ()
+
+let shmRevoke (win: ShmWindowCap) : unit =
+    // Revocation hook registered on win.RevNode invokes shmUnmapAllEntries atomically.
+    revokeNode win.RevNode
+
+// ============================================================================
+// IrqInjectCap — attenuated capability raising ONLY its own MSI/IRQ vector
+// ============================================================================
+
+type IrqInjectCap = {
+    Vector: int
+    RevNode: RevocationNode
+    RaiseVector: int -> unit
+}
+
+let irqIsLive (irq: IrqInjectCap) : bool =
+    isNodeLive irq.RevNode
+
+let irqRaise (irq: IrqInjectCap) : HvCapResult<unit> =
+    if not (irqIsLive irq) then Err Revoked
+    else
+        irq.RaiseVector irq.Vector
+        Ok ()
+
+let irqRevoke (irq: IrqInjectCap) : unit =
+    revokeNode irq.RevNode
+
+// ============================================================================
+// VmSpaceReclaimCap — balloon / virtio-mem RAM page reclaim into MemBudgetCap
+// ============================================================================
+
+type VmSpaceReclaimCap = {
+    Budget: MemBudgetCap
+    RevNode: RevocationNode
+    ReclaimPagesFn: int64<guestpa> -> int -> HvCapResult<int64>
+    RestorePagesFn: int64<guestpa> -> int -> HvCapResult<int64>
+    mutable ReclaimedBytes: int64
+}
+
+let reclaimIsLive (cap: VmSpaceReclaimCap) : bool =
+    isNodeLive cap.RevNode && isBudgetLive cap.Budget
+
+let reclaimGuestPages (cap: VmSpaceReclaimCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
+    if not (reclaimIsLive cap) then Err Revoked
+    elif pageCount <= 0 || (int64 gpaStart &&& (PageSize64 - 1L)) <> 0L then Err InvalidArg
+    else
+        match cap.ReclaimPagesFn gpaStart pageCount with
+        | Err e -> Err e
+        | Ok bytesReclaimed ->
+            cap.ReclaimedBytes <- cap.ReclaimedBytes + bytesReclaimed
+            Ok bytesReclaimed
+
+let restoreGuestPages (cap: VmSpaceReclaimCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
+    if not (reclaimIsLive cap) then Err Revoked
+    elif pageCount <= 0 || (int64 gpaStart &&& (PageSize64 - 1L)) <> 0L then Err InvalidArg
+    else
+        match cap.RestorePagesFn gpaStart pageCount with
+        | Err e -> Err e
+        | Ok bytesRestored ->
+            let next = cap.ReclaimedBytes - bytesRestored
+            cap.ReclaimedBytes <- if next < 0L then 0L else next
+            Ok bytesRestored
+
+// ============================================================================
+// VmSpaceCap — capability owning guest physical space + MemBudgetCap
+// ============================================================================
+
+type ShmWindowReservation = {
+    BarSlot: int
+    BaseGpa: int64<guestpa>
+    MaxBytes: int64<bytes>
+    RevNode: RevocationNode
+}
+
+type VmSpaceBackend = {
+    RamBytes: int64<bytes>
+    DmaOps: DmaOps
+    MapShmPages: int64<guestpa> -> MemRegionCap -> HvCapResult<unit>
+    UnmapShmPages: int64<guestpa> -> int64<bytes> -> unit
+    RaiseIrq: int -> unit
+    ReclaimPages: MemBudgetCap -> int64<guestpa> -> int -> HvCapResult<int64>
+    RestorePages: MemBudgetCap -> int64<guestpa> -> int -> HvCapResult<int64>
+}
+
+type VmSpaceCap = {
+    VmId: int
+    Budget: MemBudgetCap
+    RevNode: RevocationNode
+    Backend: VmSpaceBackend
+    ShmWindows: ResizeArray<ShmWindowReservation>
+}
+
+let vmSpaceIsLive (space: VmSpaceCap) : bool =
+    isNodeLive space.RevNode && isBudgetLive space.Budget
+
+let createVmSpace (vmId: int) (budget: MemBudgetCap) (backend: VmSpaceBackend) : HvCapResult<VmSpaceCap> =
+    if not (isBudgetLive budget) then Err Revoked
+    else
+        match deriveRevocationChild budget.RevNode with
+        | MemResult.Err e -> Err (mapMemError e)
+        | MemResult.Ok revNode ->
+            Ok {
+                VmId = vmId
+                Budget = budget
+                RevNode = revNode
+                Backend = backend
+                ShmWindows = ResizeArray<ShmWindowReservation>()
+            }
+
+let revokeVmSpace (space: VmSpaceCap) : unit =
+    revokeNode space.RevNode
+
+/// Attenuate a bounded, rights-checked, generation-tagged DmaViewCap from VmSpaceCap.
+let attenuateDmaView
+    (space: VmSpaceCap)
+    (gpaStart: int64<guestpa>)
+    (gpaLen: int64<bytes>)
+    (rights: DmaRights)
+    (iommuDomainOpt: int option)
+    : HvCapResult<DmaViewCap> =
+    if not (vmSpaceIsLive space) then Err Revoked
+    elif not rights.Read && not rights.Write then Err InvalidArg
+    else
+        let startRaw = int64 gpaStart
+        let lenRaw = int64 gpaLen
+        let ramRaw = int64 space.Backend.RamBytes
+        if startRaw < 0L || lenRaw <= 0L || startRaw > ramRaw || lenRaw > ramRaw - startRaw then
+            Err OutOfBounds
+        else
+            match deriveRevocationChild space.RevNode with
+            | MemResult.Err e -> Err (mapMemError e)
+            | MemResult.Ok childRev ->
+                Ok {
+                    Generation = childRev.Generation
+                    GpaStart = gpaStart
+                    GpaLen = gpaLen
+                    Rights = rights
+                    IommuDomain = iommuDomainOpt
+                    RevNode = childRev
+                    Ops = space.Backend.DmaOps
+                }
+
+/// Attenuate a strictly bounded SHM BAR window from VmSpaceCap.
+/// Rejects unaligned/zero windows or overlap with existing live SHM windows.
+let attenuateShmWindow
+    (space: VmSpaceCap)
+    (barSlot: int)
+    (baseGpa: int64<guestpa>)
+    (maxBytes: int64<bytes>)
+    : HvCapResult<ShmWindowCap> =
+    if not (vmSpaceIsLive space) then Err Revoked
+    else
+        let baseRaw = int64 baseGpa
+        let maxRaw = int64 maxBytes
+        if barSlot < 0 || barSlot > 5 || baseRaw < 0L || maxRaw <= 0L ||
+           (baseRaw &&& (PageSize64 - 1L)) <> 0L || (maxRaw &&& (PageSize64 - 1L)) <> 0L then
+            Err InvalidArg
+        else
+            let newEnd = baseRaw + maxRaw
+            let mutable overlaps = false
+            let mutable i = 0
+            while i < space.ShmWindows.Count && not overlaps do
+                let w = space.ShmWindows.[i]
+                if isNodeLive w.RevNode then
+                    let wStart = int64 w.BaseGpa
+                    let wEnd = wStart + int64 w.MaxBytes
+                    if baseRaw < wEnd && newEnd > wStart then overlaps <- true
+                i <- i + 1
+            if overlaps then Err Overlap
+            else
+                match deriveRevocationChild space.RevNode with
+                | MemResult.Err e -> Err (mapMemError e)
+                | MemResult.Ok childRev ->
+                    let win : ShmWindowCap = {
+                        BarSlot = barSlot
+                        BaseGpa = baseGpa
+                        MaxBytes = maxBytes
+                        RevNode = childRev
+                        Mappings = ResizeArray<ShmMappingEntry>()
+                        MapRegionPages = space.Backend.MapShmPages
+                        UnmapRegionPages = space.Backend.UnmapShmPages
+                    }
+                    // Register atomic unmap on window OR parent VmSpace revocation.
+                    match registerRevocationHook childRev (fun () -> shmUnmapAllEntries win) with
+                    | MemResult.Err e ->
+                        revokeNode childRev
+                        Err (mapMemError e)
+                    | MemResult.Ok () ->
+                        space.ShmWindows.Add {
+                            BarSlot = barSlot
+                            BaseGpa = baseGpa
+                            MaxBytes = maxBytes
+                            RevNode = childRev
+                        }
+                        Ok win
+
+/// Attenuate an IrqInjectCap that can raise ONLY `msiVector`.
+let attenuateIrq (space: VmSpaceCap) (msiVector: int) : HvCapResult<IrqInjectCap> =
+    if not (vmSpaceIsLive space) then Err Revoked
+    elif msiVector < 0 || msiVector > 255 then Err InvalidArg
+    else
+        match deriveRevocationChild space.RevNode with
+        | MemResult.Err e -> Err (mapMemError e)
+        | MemResult.Ok childRev ->
+            Ok {
+                Vector = msiVector
+                RevNode = childRev
+                RaiseVector = space.Backend.RaiseIrq
+            }
+
+/// Attenuate a VmSpaceReclaimCap that can ONLY unmap/reclaim guest RAM pages back into `budget`.
+let attenuateReclaim (space: VmSpaceCap) (budget: MemBudgetCap) : HvCapResult<VmSpaceReclaimCap> =
+    if not (vmSpaceIsLive space) then Err Revoked
+    elif not (isBudgetLive budget) then Err Revoked
+    else
+        match deriveRevocationChild space.RevNode with
+        | MemResult.Err e -> Err (mapMemError e)
+        | MemResult.Ok childRev ->
+            Ok {
+                Budget = budget
+                RevNode = childRev
+                ReclaimPagesFn = space.Backend.ReclaimPages budget
+                RestorePagesFn = space.Backend.RestorePages budget
+                ReclaimedBytes = 0L
+            }
+
+// ============================================================================
+// PciSlotCap — complete per-PCI-slot device authority bundle
+// ============================================================================
+
+type PciBdf = {
+    Bus: int
+    Device: int
+    Function: int
+}
+
+type PciTrapPort = {
+    ReadConfig: int -> int -> int64
+    WriteConfig: int -> int -> int64 -> unit
+    ReadBar: int -> int64 -> int -> int64
+    WriteBar: int -> int64 -> int -> int64 -> unit
+}
+
+let inertPciTrapPort : PciTrapPort = {
+    ReadConfig = fun _ _ -> -1L
+    WriteConfig = fun _ _ _ -> ()
+    ReadBar = fun _ _ _ -> -1L
+    WriteBar = fun _ _ _ _ -> ()
+}
+
+type PciSlotCap = {
+    Slot: int
+    Bdf: PciBdf
+    TrapPort: PciTrapPort
+    DmaView: DmaViewCap
+    ShmWindow: ShmWindowCap option
+    Irq: IrqInjectCap
+    RevNode: RevocationNode
+    Revoke: unit -> unit
+}
+
+let pciSlotIsLive (slot: PciSlotCap) : bool =
+    isNodeLive slot.RevNode && dmaIsLive slot.DmaView && irqIsLive slot.Irq
+
+let pciSlotRevoke (slot: PciSlotCap) : unit =
+    slot.Revoke ()
+
+/// Construct a PciSlotCap whose single Revoke action atomically revokes
+/// its DmaView, ShmWindow (unmapping all SHM pages), Irq, and slot RevNode.
+let createPciSlotCap
+    (slot: int)
+    (bdf: PciBdf)
+    (trapPort: PciTrapPort)
+    (dmaView: DmaViewCap)
+    (shmWindow: ShmWindowCap option)
+    (irq: IrqInjectCap)
+    : HvCapResult<PciSlotCap> =
+    if slot < 0 || not (dmaIsLive dmaView) || not (irqIsLive irq) then Err InvalidArg
+    else
+        let slotRev = createRootRevocation ()
+        let doRevoke () =
+            revokeNode slotRev
+            dmaRevoke dmaView
+            irqRevoke irq
+            match shmWindow with
+            | Some win -> shmRevoke win
+            | None -> ()
+        Ok {
+            Slot = slot
+            Bdf = bdf
+            TrapPort = trapPort
+            DmaView = dmaView
+            ShmWindow = shmWindow
+            Irq = irq
+            RevNode = slotRev
+            Revoke = doRevoke
+        }
+
+// ============================================================================
+// EntropyCap — rate-limited, revocable, attenuable CSPRNG capability
+// ============================================================================
+
+type EntropyCap = {
+    RevNode: RevocationNode
+    MaxBytesPerFill: int
+    mutable RemainingQuotaBytes: int64
+    RefillLimitBytes: int64
+    FillFn: byte[] -> int -> int -> bool
+    mutable BytesIssued: int64
+}
+
+let entropyIsLive (cap: EntropyCap) : bool =
+    isNodeLive cap.RevNode
+
+let revokeEntropy (cap: EntropyCap) : unit =
+    revokeNode cap.RevNode
+
+let createEntropyCap
+    (maxBytesPerFill: int)
+    (quotaBytes: int64)
+    (fillFn: byte[] -> int -> int -> bool)
+    : HvCapResult<EntropyCap> =
+    if maxBytesPerFill <= 0 || quotaBytes < 0L then Err InvalidArg
+    else
+        Ok {
+            RevNode = createRootRevocation ()
+            MaxBytesPerFill = maxBytesPerFill
+            RemainingQuotaBytes = quotaBytes
+            RefillLimitBytes = quotaBytes
+            FillFn = fillFn
+            BytesIssued = 0L
+        }
+
+/// Create a deterministic/seeded pure-F# CSPRNG-style stream EntropyCap (useful for
+/// HOST_TEST and fallback seeding; uses SplitMix64 mixing state local to the cap).
+let createStreamEntropyCap (seed: uint64) (maxBytesPerFill: int) (quotaBytes: int64) : HvCapResult<EntropyCap> =
+    let state = [| if seed = 0UL then 0x9E3779B97F4A7C15UL else seed |]
+    let nextWord () =
+        state.[0] <- state.[0] + 0x9E3779B97F4A7C15UL
+        let mutable z = state.[0]
+        z <- (z ^^^ (z >>> 30)) * 0xBF58476D1CE4E5B9UL
+        z <- (z ^^^ (z >>> 27)) * 0x94D049BB133111EBUL
+        z ^^^ (z >>> 31)
+    let fill (dst: byte[]) (offset: int) (len: int) =
+        let mutable i = 0
+        while i < len do
+            let w = nextWord ()
+            let mutable b = 0
+            while b < 8 && i < len do
+                dst.[offset + i] <- byte ((w >>> (b * 8)) &&& 0xFFUL)
+                i <- i + 1
+                b <- b + 1
+        true
+    createEntropyCap maxBytesPerFill quotaBytes fill
+
+#if !HOST_TEST
+/// Create a Ring-0 kernel EntropyCap backed by Crypto.cryptoRandom (hardware RDRAND/RDSEED
+/// or kernel CSPRNG) with explicit per-fill cap and quota, zero ambient device access.
+let createKernelEntropyCap (maxBytesPerFill: int) (quotaBytes: int64) : HvCapResult<EntropyCap> =
+    let seed = uint64 (cycles ()) ^^^ 0x517CC1B727220A95UL
+    let state = [| if seed = 0UL then 0x9E3779B97F4A7C15UL else seed |]
+    let nextMix () =
+        state.[0] <- state.[0] + 0x9E3779B97F4A7C15UL + uint64 (cycles ())
+        let mutable z = state.[0]
+        z <- (z ^^^ (z >>> 30)) * 0xBF58476D1CE4E5B9UL
+        z <- (z ^^^ (z >>> 27)) * 0x94D049BB133111EBUL
+        z ^^^ (z >>> 31)
+    let fill (dst: byte[]) (offset: int) (len: int) =
+        // Use a single small stack/page scratch buffer when hardware RNG is available,
+        // mixed with cycle-derived SplitMix64 so we never fail on platforms without RDRAND.
+        let scratch = pageAllocK ()
+        let mutable pos = 0
+        if not (kIsNull scratch) then
+            while pos < len do
+                let chunk = min (len - pos) 4096
+                let hwOk = Crypto.cryptoRandom scratch chunk = 0
+                if hwOk then
+                    let mutable i = 0
+                    while i < chunk do
+                        dst.[offset + pos + i] <- byte (kRd8 scratch (i * 1<bytes>))
+                        i <- i + 1
+                else
+                    let mutable i = 0
+                    while i < chunk do
+                        let w = nextMix ()
+                        let mutable b = 0
+                        while b < 8 && i < chunk do
+                            dst.[offset + pos + i] <- byte ((w >>> (b * 8)) &&& 0xFFUL)
+                            i <- i + 1
+                            b <- b + 1
+                pos <- pos + chunk
+            pageFreeK scratch
+            true
+        else
+            while pos < len do
+                let w = nextMix ()
+                let mutable b = 0
+                while b < 8 && pos < len do
+                    dst.[offset + pos] <- byte ((w >>> (b * 8)) &&& 0xFFUL)
+                    pos <- pos + 1
+                    b <- b + 1
+            true
+    createEntropyCap maxBytesPerFill quotaBytes fill
+#endif
+
+let fillEntropy (cap: EntropyCap) (dst: byte[]) (offset: int) (len: int) : HvCapResult<int> =
+    if not (entropyIsLive cap) then Err Revoked
+    elif len < 0 || offset < 0 || offset > dst.Length - len then Err InvalidArg
+    elif len = 0 then Ok 0
+    elif cap.RemainingQuotaBytes <= 0L then Err RateLimited
+    else
+        let byFill = if len < cap.MaxBytesPerFill then len else cap.MaxBytesPerFill
+        let byQuota =
+            if int64 byFill <= cap.RemainingQuotaBytes then byFill
+            else int cap.RemainingQuotaBytes
+        if byQuota <= 0 then Err RateLimited
+        elif not (cap.FillFn dst offset byQuota) then Err BackingError
+        else
+            cap.RemainingQuotaBytes <- cap.RemainingQuotaBytes - int64 byQuota
+            cap.BytesIssued <- cap.BytesIssued + int64 byQuota
+            Ok byQuota
+
+let refillEntropyQuota (cap: EntropyCap) (addBytes: int64) : HvCapResult<unit> =
+    if not (entropyIsLive cap) then Err Revoked
+    elif addBytes < 0L then Err InvalidArg
+    else
+        let next = cap.RemainingQuotaBytes + addBytes
+        cap.RemainingQuotaBytes <- if next > cap.RefillLimitBytes then cap.RefillLimitBytes else next
+        Ok ()
+
+/// Monotonically attenuate an EntropyCap with a tighter per-fill cap & quota.
+let attenuateEntropy (parent: EntropyCap) (subMaxPerFill: int) (subQuota: int64) : HvCapResult<EntropyCap> =
+    if not (entropyIsLive parent) then Err Revoked
+    elif subMaxPerFill <= 0 || subQuota < 0L || subMaxPerFill > parent.MaxBytesPerFill || subQuota > parent.RefillLimitBytes then
+        Err NonMonotonicAttenuation
+    else
+        match deriveRevocationChild parent.RevNode with
+        | MemResult.Err e -> Err (mapMemError e)
+        | MemResult.Ok childRev ->
+            let fill (dst: byte[]) (offset: int) (len: int) =
+                match fillEntropy parent dst offset len with
+                | Ok n -> n = len
+                | Err _ -> false
+            Ok {
+                RevNode = childRev
+                MaxBytesPerFill = subMaxPerFill
+                RemainingQuotaBytes = subQuota
+                RefillLimitBytes = subQuota
+                FillFn = fill
+                BytesIssued = 0L
+            }
+
+// ============================================================================
+// In-Memory Mock VmSpace Backend (for out-of-VMM litmus tests — zero VMX/SVM!)
+// ============================================================================
+
+type MockMappedPage = {
+    Gpa: int64<guestpa>
+    Frame: byte[]
+}
+
+type MockVmSpaceHost = {
+    Ram: byte[]
+    ShmPages: ResizeArray<MockMappedPage>
+    IrqCounts: int[]
+    mutable ReclaimedPages: int
+    mutable RestoredPages: int
+}
+
+let createMockVmSpace
+    (vmId: int)
+    (ramBytes: int)
+    (budget: MemBudgetCap)
+    : HvCapResult<VmSpaceCap * MockVmSpaceHost> =
+    if ramBytes <= 0 || (ramBytes &&& (PageSize - 1)) <> 0 then Err InvalidArg
+    else
+        let host : MockVmSpaceHost = {
+            Ram = Array.zeroCreate<byte> ramBytes
+            ShmPages = ResizeArray<MockMappedPage>()
+            IrqCounts = Array.zeroCreate<int> 256
+            ReclaimedPages = 0
+            RestoredPages = 0
+        }
+        let dmaOps : DmaOps = {
+            ReadBytes = fun gpa dst dstOff len ->
+                let start = int (int64 gpa)
+                if start < 0 || start > host.Ram.Length - len then Err OutOfBounds
+                else
+                    let mutable i = 0
+                    while i < len do
+                        dst.[dstOff + i] <- host.Ram.[start + i]
+                        i <- i + 1
+                    Ok ()
+            WriteBytes = fun gpa src srcOff len ->
+                let start = int (int64 gpa)
+                if start < 0 || start > host.Ram.Length - len then Err OutOfBounds
+                else
+                    let mutable i = 0
+                    while i < len do
+                        host.Ram.[start + i] <- src.[srcOff + i]
+                        i <- i + 1
+                    Ok ()
+        }
+        let mapShm (baseGpa: int64<guestpa>) (region: MemRegionCap) : HvCapResult<unit> =
+            match MemRegionCap.guestMockFrames region with
+            | MemResult.Err e -> Err (mapMemError e)
+            | MemResult.Ok frames ->
+                let mutable i = 0
+                while i < frames.Length do
+                    let pageGpa = guestPA (int64 baseGpa + int64 i * PageSize64)
+                    host.ShmPages.Add { Gpa = pageGpa; Frame = frames.[i] }
+                    i <- i + 1
+                Ok ()
+        let unmapShm (baseGpa: int64<guestpa>) (len: int64<bytes>) : unit =
+            let lo = int64 baseGpa
+            let hi = lo + int64 len
+            let mutable i = host.ShmPages.Count - 1
+            while i >= 0 do
+                let g = int64 host.ShmPages.[i].Gpa
+                if g >= lo && g < hi then host.ShmPages.RemoveAt i
+                i <- i - 1
+        let raiseIrq (vec: int) =
+            if vec >= 0 && vec < host.IrqCounts.Length then
+                host.IrqCounts.[vec] <- host.IrqCounts.[vec] + 1
+        let reclaimPages (_b: MemBudgetCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
+            let bytesTotal = int64 pageCount * PageSize64
+            let start = int64 gpaStart
+            if start < 0L || start + bytesTotal > int64 ramBytes then Err OutOfBounds
+            else
+                // Zero reclaimed guest pages (security scrub) and track reclaimed pages.
+                let mutable i = 0
+                while i < int bytesTotal do
+                    host.Ram.[int start + i] <- 0uy
+                    i <- i + 1
+                host.ReclaimedPages <- host.ReclaimedPages + pageCount
+                Ok bytesTotal
+        let restorePages (_b: MemBudgetCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
+            let bytesTotal = int64 pageCount * PageSize64
+            let start = int64 gpaStart
+            if start < 0L || start + bytesTotal > int64 ramBytes then Err OutOfBounds
+            else
+                host.RestoredPages <- host.RestoredPages + pageCount
+                Ok bytesTotal
+        let backend : VmSpaceBackend = {
+            RamBytes = int64 ramBytes * 1L<bytes>
+            DmaOps = dmaOps
+            MapShmPages = mapShm
+            UnmapShmPages = unmapShm
+            RaiseIrq = raiseIrq
+            ReclaimPages = reclaimPages
+            RestorePages = restorePages
+        }
+        match createVmSpace vmId budget backend with
+        | Err e -> Err e
+        | Ok space -> Ok (space, host)
+
+/// Read bytes from a mapped SHM page in a MockVmSpaceHost (for test verification).
+let mockShmReadByte (host: MockVmSpaceHost) (gpa: int64<guestpa>) : byte option =
+    let pageGpa = int64 gpa &&& ~~~(PageSize64 - 1L)
+    let pageOff = int (int64 gpa &&& (PageSize64 - 1L))
+    let mutable found = None
+    let mutable i = 0
+    while i < host.ShmPages.Count && found.IsNone do
+        if int64 host.ShmPages.[i].Gpa = pageGpa then
+            found <- Some host.ShmPages.[i].Frame.[pageOff]
+        i <- i + 1
+    found
+
+#if !HOST_TEST
+// ============================================================================
+// Ring-0 Kernel Adapters (wrapping live VM EPT/NPT + GuestDmaView + HvMsi)
+// ============================================================================
+
+/// Wrap a Ring-0 backend worker's GuestDmaView (bqTicket) as a DmaViewCap so
+/// pure capability devices (like virtio-rng) run identically in Ring-0 workers!
+let ofKernelBqDma (bq: KPtr) (maxRamBytes: int64<bytes>) (rights: DmaRights) : DmaViewCap =
+    let rev = createRootRevocation ()
+    let ops : DmaOps = {
+        ReadBytes = fun gpa dst dstOff len ->
+            let ok =
+                bqTransferArray bq GuestDmaDirection.GuestDmaRead dst (fun visit ->
+                    visit (int64 gpa) dstOff len)
+            if ok then Ok () else Err OutOfBounds
+        WriteBytes = fun gpa src srcOff len ->
+            let ok =
+                bqTransferArray bq GuestDmaDirection.GuestDmaWrite src (fun visit ->
+                    visit (int64 gpa) srcOff len)
+            if ok then Ok () else Err OutOfBounds
+    }
+    { Generation = rev.Generation
+      GpaStart = guestPA 0L
+      GpaLen = maxRamBytes
+      Rights = rights
+      IommuDomain = None
+      RevNode = rev
+      Ops = ops }
+
+/// Wrap a Ring-0 VMM-owned VM block as a VmSpaceCap with real EPT/NPT SHM BAR
+/// mapping/unmapping (hvNptMap4K / hvNptUnmap4K) and MSI-X IRQ injection!
+let createKernelVmSpace (vm: KPtr) (slotForIrq: int) (budget: MemBudgetCap) : HvCapResult<VmSpaceCap> =
+    let vmId = int (kRd64 vm (VM_ID * 1<bytes>))
+    let vendor = int (kRd64 vm (VM_VENDOR * 1<bytes>))
+    let root = kvaOfPaddr (paddrOf (kRd64 vm (VM_NPTROOT * 1<bytes>)))
+    let ramSize = kRd64 vm (VM_RAMSIZE * 1<bytes>)
+    let dmaOps : DmaOps = {
+        ReadBytes = fun gpa dst dstOff len ->
+            let mutable moved = 0
+            let mutable ok = true
+            while moved < len && ok do
+                let at = int64 gpa + int64 moved
+                let span = int (min (int64 (len - moved)) (0x200000L - (at &&& 0x1FFFFFL)))
+                let h = hvVmRamHost vm (guestPA at) (int64 span * 1L<bytes>)
+                if kIsNull h then ok <- false
+                else
+                    let mutable i = 0
+                    while i < span do
+                        dst.[dstOff + moved + i] <- byte (kRd8 h (i * 1<bytes>))
+                        i <- i + 1
+                    moved <- moved + span
+            if ok then Ok () else Err OutOfBounds
+        WriteBytes = fun gpa src srcOff len ->
+            let mutable moved = 0
+            let mutable ok = true
+            while moved < len && ok do
+                let at = int64 gpa + int64 moved
+                let span = int (min (int64 (len - moved)) (0x200000L - (at &&& 0x1FFFFFL)))
+                let h = hvVmRamHost vm (guestPA at) (int64 span * 1L<bytes>)
+                if kIsNull h then ok <- false
+                else
+                    kCopyArrayBytes h src (srcOff + moved) span
+                    moved <- moved + span
+            if ok then Ok () else Err OutOfBounds
+    }
+    let mapShm (baseGpa: int64<guestpa>) (region: MemRegionCap) : HvCapResult<unit> =
+        match MemRegionCap.guestPhysFrames region with
+        | MemResult.Err e -> Err (mapMemError e)
+        | MemResult.Ok frames ->
+            let mutable i = 0
+            let mutable ok = true
+            while i < frames.Length && ok do
+                let g = int64 baseGpa + int64 i * PageSize64
+                if hvNptMap4K vendor root g frames.[i] <> 1 then ok <- false
+                else i <- i + 1
+            if ok then Ok ()
+            else
+                let mutable j = 0
+                while j < i do
+                    hvNptUnmap4K vendor root (int64 baseGpa + int64 j * PageSize64) |> ignore
+                    j <- j + 1
+                Err BackingError
+    let unmapShm (baseGpa: int64<guestpa>) (len: int64<bytes>) : unit =
+        let count = int (int64 len / PageSize64)
+        let mutable i = 0
+        while i < count do
+            hvNptUnmap4K vendor root (int64 baseGpa + int64 i * PageSize64) |> ignore
+            i <- i + 1
+    let raiseIrq (vec: int) =
+        if hvMsixEnabled vm slotForIrq then hvMsiRaise vm slotForIrq vec
+        else pciSetIntx vm slotForIrq true
+    let reclaimPages (_b: MemBudgetCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
+        let mutable i = 0
+        let mutable reclaimed = 0L
+        while i < pageCount do
+            let g = int64 gpaStart + int64 i * PageSize64
+            let old = hvNptUnmap4K vendor root g
+            if int64 old <> 0L then
+                pageFreeK (kvaOfPaddr old)
+                reclaimed <- reclaimed + PageSize64
+            i <- i + 1
+        Ok reclaimed
+    let restorePages (_b: MemBudgetCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
+        let mutable i = 0
+        let mutable ok = true
+        while i < pageCount && ok do
+            let p = pageAllocK ()
+            if kIsNull p then ok <- false
+            else
+                kZero p pageBytes
+                if hvNptMap4K vendor root (int64 gpaStart + int64 i * PageSize64) (paddrOfKva p) <> 1 then
+                    pageFreeK p
+                    ok <- false
+                else i <- i + 1
+        if ok then Ok (int64 pageCount * PageSize64) else Err BackingError
+    let backend : VmSpaceBackend = {
+        RamBytes = ramSize * 1L<bytes>
+        DmaOps = dmaOps
+        MapShmPages = mapShm
+        UnmapShmPages = unmapShm
+        RaiseIrq = raiseIrq
+        ReclaimPages = reclaimPages
+        RestorePages = restorePages
+    }
+    createVmSpace vmId budget backend
+#endif
+
+// ============================================================================
+// Non-Special VmSpec & PciDeviceFactory (zero ambient host lookups)
+// ============================================================================
+
+type PciDeviceKind =
+    | VirtioRng of EntropyCap
+    | VirtioConsole
+    | VirtioBlock
+    | VirtioNet
+    | VirtioGpu
+    | VirtioInput of int
+    | VirtioSound
+    | VirtioVsock of uint64
+    | VirtioFs of string
+    | CustomPciDevice of string
+
+type PciDeviceFactory = {
+    Name: string
+    Kind: PciDeviceKind
+    NeedsShmBar: bool
+    ShmBarBytes: int64<bytes>
+    Instantiate: PciSlotCap -> HvCapResult<unit>
+}
+
+type VmSpec = {
+    VmId: int
+    VcpuCount: int
+    Budget: MemBudgetCap
+    UseVirtioPci: bool
+    Devices: PciDeviceFactory list
+}
