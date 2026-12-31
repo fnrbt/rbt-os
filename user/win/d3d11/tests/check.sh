@@ -38,7 +38,7 @@ EOF
 
 # These import libraries name the public SDK entries. pe.py binds them to the DLLs' real exports.
 printf 'LIBRARY d3d11.dll\nEXPORTS\n    D3D11CreateDevice\n' > "$work/d3d11.def"
-printf 'LIBRARY dxgi.dll\nEXPORTS\n    CreateDXGIFactory1\n' > "$work/dxgi.def"
+printf 'LIBRARY dxgi.dll\nEXPORTS\n    CreateDXGIFactory1\n    CreateDXGIFactory2\n' > "$work/dxgi.def"
 printf 'LIBRARY user32.dll\nEXPORTS\n    RegisterClassW\n    CreateWindowExW\n    DefWindowProcW\n    DestroyWindow\n' > "$work/user32.def"
 for name in d3d11 dxgi user32; do
     llvm-dlltool -m i386:x86-64 -D "$name.dll" -d "$work/$name.def" -l "$work/$name.lib"
@@ -46,7 +46,7 @@ done
 clang -O2 -Wall -Wextra -Werror run.c -o "$work/run"
 
 failed=0
-for name in dxgi d3d11; do
+for name in dxgi d3d11 angle_d3d11_test; do
     "${cc[@]}" -c "$name.c" -o "$work/$name.obj"
     lld-link /machine:x64 /subsystem:windows /nodefaultlib /fixed /nxcompat /timestamp:0 \
         /entry:TestMain /base:0x8000000000 /out:"$work/$name.exe" "$work/$name.obj" \
