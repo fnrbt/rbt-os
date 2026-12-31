@@ -270,3 +270,24 @@ let internal kClearBytes (k: KPtr) (n: int64) =
 /// Overlap-safe, including when the distance is less than one word.
 let kCopy (dst: KPtr) (src: KPtr) (n: int<bytes>) = kMoveBytes dst src (int64 n)
 let kZero (k: KPtr) (n: int<bytes>) = kClearBytes k (int64 n)
+
+// ---- fresh managed stacks (shared by every native target) ----------------------
+/// RuntimeContext size: heap base = ctx + rtCtxBytes.
+[<Literal>]
+let rtCtxBytes = 1584L
+[<Literal>]
+let rtStackCanary = 0x5AFEC0DE0B0075L
+/// Arm the canary at the stack floor (lowest address of the stack area).
+let rtStackCanarySet (floor: KPtr) = if int64 floor <> 0L then kWr64 floor 0<bytes> rtStackCanary
+/// A fresh stack for process_switch: the 16-byte entry record [rt_proc_entry; 0] at its top, which the
+/// first switch consumes, and the canary at its floor. The 24-byte save record is [SP; FP; R3]
+/// (R3 = the runtime's virtual register), with R3 = the closure (absolute), which rt_proc_entry calls.
+let rtStackPrepare (save: int64) (floor: int64) (bytes: int64) (ctx: int64) (closureRef: int64) =
+    rtStackCanarySet (kptrOf floor)
+    let top = kptrOf (floor + bytes - 16L)
+    kWr64 top 0<bytes> (Raw.procEntryAddr ())
+    kWr64 top 8<bytes> 0L
+    let record = kptrOf save
+    kWr64 record 0<bytes> (int64 top)
+    kWr64 record 8<bytes> 0L
+    kWr64 record 16<bytes> (ctx + rtCtxBytes + closureRef)

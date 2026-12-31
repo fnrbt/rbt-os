@@ -1,6 +1,8 @@
 [<AutoOpen>]
 module Page
 
+open PageScalar
+
 // ============================================================================
 // Page allocator — bitmap for 4KB pages above 1MB
 // ============================================================================
@@ -89,48 +91,10 @@ let mutable private kernelPool = PagePool kptrNull
 let pagePoolStore (slot: KPtr) (PagePool state) = kWrPtr slot 0<bytes> state
 let pagePoolLoad (slot: KPtr) = PagePool (kRdPtr slot 0<bytes>)
 
-let private bitmapWord idx = (idx >>> 6) * 8<bytes>
+// Range writes and the forward search are in page_scalar.fs.
 let private bitmapBit idx = 1L <<< (idx &&& 63)
 let private bitmapHas map idx =
     kRd64 map (bitmapWord idx) &&& bitmapBit idx <> 0L
-
-let private lowBits n = if n = 64 then -1L else (1L <<< n) - 1L
-
-let private bitmapWriteRange map start finish value =
-    let mutable i = start
-    while i < finish do
-        let shift = i &&& 63
-        let n = min (64 - shift) (finish - i)
-        let off = bitmapWord i
-        let mask = lowBits n <<< shift
-        if n = 64 then kWr64 map off (if value then -1L else 0L)
-        else
-            let old = kRd64 map off
-            kWr64 map off (if value then old ||| mask else old &&& ~~~mask)
-        i <- i + n
-
-// Find the first bit with the requested value, or finish; skip full words.
-let private bitmapFind map start finish value =
-    let mutable i = start
-    let mutable found = false
-    while i < finish && not found do
-        let off = bitmapWord i
-        let word = kRd64 map off
-        let bits = (if value then word else ~~~word) &&& (-1L <<< (i &&& 63))
-        if bits = 0L then
-            i <- (i ||| 63) + 1
-        else
-            i <- i &&& ~~~63
-            let mutable b = bits
-            // Binary search for the least significant matching bit.
-            if b &&& 0xFFFFFFFFL = 0L then i <- i + 32; b <- b >>> 32
-            if b &&& 0xFFFFL = 0L then i <- i + 16; b <- b >>> 16
-            if b &&& 0xFFL = 0L then i <- i + 8; b <- b >>> 8
-            if b &&& 0xFL = 0L then i <- i + 4; b <- b >>> 4
-            if b &&& 3L = 0L then i <- i + 2; b <- b >>> 2
-            if b &&& 1L = 0L then i <- i + 1
-            found <- true
-    min i finish
 
 // Last matching bit in [start, finish), or start - 1.
 let private bitmapLast map start finish value =

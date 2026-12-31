@@ -535,10 +535,7 @@ let ioapicUnbindIntx route w = intxAck route w true
 // have a non-present guard page and retain the floor canary as an additional check.
 let rtDefaultStackBytes : int64<bytes> = 1048576L<bytes>
 let rtStackBytesOr (b: int64<bytes>) : int64<bytes> = if int64 b <= 0L then rtDefaultStackBytes else b
-let rtStackCanary = 0x5AFEC0DE0B0075L
-/// Arm the canary at the stack floor (lowest address of the stack area).
-let rtStackCanarySet (floor: KPtr) = if int64 floor <> 0L then kWr64 floor 0<bytes> rtStackCanary
-/// Check it; on a broken canary panic naming the pid (no return).
+/// Check the floor canary (addr.fs rtStackCanarySet); on a broken one panic naming the pid (no return).
 [<NoPreempt>]
 let rtStackCanaryCheck (floor: KPtr) (pid: Pid) =
     if not (Raw.scratchCanaryOk ()) then
@@ -572,7 +569,6 @@ let rtCtxAllocPtr = 0
 let rtCtxYoungFrom = 64
 let rtCtxYoungTo = 72
 let rtCtxYoungSize = 80
-let rtCtxBytes = 1584L                  // RuntimeContext size: heap base = ctx + rtCtxBytes
 let rtPreemptPendingOff = 1568L
 let rtPreemptHandlerOff = 1576L
 let rtPreemptSpinDepthOff = 160<bytes>
@@ -866,17 +862,6 @@ let private rtPagesWithExtra (bytes: int64<bytes>) : int<pages> =
 
 let private rtFreePages pool (first: int64) count =
     if not (pagePoolFreeK pool (kptrOf first) count) then kernelPanic "[RT] invalid page release"
-
-/// A fresh stack for process_switch: [rt_proc_entry][r15 = 0] at its top, canary at its floor;
-/// the save area resumes there with RBX = the closure (absolute), which rt_proc_entry calls.
-let rtStackPrepare (save: int64) (floor: int64) (bytes: int64) (ctx: int64) (closureRef: int64) =
-    rtStackCanarySet (kptrOf floor)
-    let top = floor + bytes - 16L
-    Raw.wr64 top (Raw.procEntryAddr ())
-    Raw.wr64 (top + 8L) 0L
-    Raw.wr64 save top
-    Raw.wr64 (save + 8L) 0L
-    Raw.wr64 (save + 16L) (ctx + rtCtxBytes + closureRef)
 
 let private rtReleaseHeap pool (win: int64) =
     if not (pageHeapRelease pool (kptrOf win)) then kernelPanic "[RT] invalid heap release"

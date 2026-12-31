@@ -23,6 +23,7 @@ os/cpuinfo.fs
 os/rt_boot.fs
 os/pci.fs
 os/ioapic.fs
+os/page_scalar.fs
 os/page.fs
 os/clock_page.fs
 # OS layer v1 (track RC): BARs, MSI-X, DMA memory (needs the page tables)
@@ -30,7 +31,9 @@ os/dev.fs
 # Runtime layer (layer v1): the only runtime-aware file
 os/rt.fs
 os/pci_enum.fs
+drivers/virtio/SplitRing.fs
 drivers/virtio/virtio.fs
+os/ipc_scalar.fs
 os/ipc.fs
 os/rbo.fs
 os/rt_heap.fs

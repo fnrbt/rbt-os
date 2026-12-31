@@ -35,8 +35,8 @@ while read -r path rest; do
                 if [[ $src == /* ]]; then files+=("$src"); else files+=("$ROOT/$src"); fi
             done < "$W/contracts.txt"
             continue ;;
-        *:os/rc_attrs.fs|*:os/units.fs|*:os/raw.fs|*:os/addr.fs|*:os/time.fs|*:os/hw.fs|*:os/mem.fs|*:os/stubs.fs|*:os/rt_str.fs|*:os/base.fs|*:os/rt_boot.fs|*:os/page.fs|*:os/dev.fs|*:os/rt.fs|*:os/ipc.fs|*:os/rt_heap.fs|*:os/proc.fs|*:os/addr_k.fs) ;;
-        net:os/kernel.fs|net:os/cpuinfo.fs|net:lib/crypto/crypto.fs|net:drivers/storage/scsi.fs|net:drivers/virtio/virtio.fs|net:os/pci.fs|net:os/pci_enum.fs|net:os/ioapic.fs|net:lib/protocols/acpi_client.fs|net:services/network/netdev.fs|net:services/network/net.fs|net:services/network/udp.fs|net:services/network/ipv6.fs|net:services/network/tcp.fs|net:services/network/netsvc.fs|net:drivers/network/rtl8125.fs|net:drivers/network/e1000.fs|net:drivers/network/vnet.fs|net:harness/probes/ndtest.fs|net:drivers/network/igc.fs|net:models/nic/regs/*.fs) ;;
+        *:os/rc_attrs.fs|*:os/units.fs|*:os/raw.fs|*:os/addr.fs|*:os/time.fs|*:os/hw.fs|*:os/mem.fs|*:os/stubs.fs|*:os/rt_str.fs|*:os/base.fs|*:os/rt_boot.fs|*:os/page_scalar.fs|*:os/page.fs|*:os/dev.fs|*:os/rt.fs|*:os/ipc_scalar.fs|*:os/ipc.fs|*:os/rt_heap.fs|*:os/proc.fs|*:os/addr_k.fs) ;;
+        net:os/kernel.fs|net:os/cpuinfo.fs|net:lib/crypto/crypto.fs|net:drivers/storage/scsi.fs|net:drivers/virtio/SplitRing.fs|net:drivers/virtio/virtio.fs|net:os/pci.fs|net:os/pci_enum.fs|net:os/ioapic.fs|net:lib/protocols/acpi_client.fs|net:services/network/netdev.fs|net:services/network/net.fs|net:services/network/udp.fs|net:services/network/ipv6.fs|net:services/network/tcp.fs|net:services/network/netsvc.fs|net:drivers/network/rtl8125.fs|net:drivers/network/e1000.fs|net:drivers/network/vnet.fs|net:harness/probes/ndtest.fs|net:drivers/network/igc.fs|net:models/nic/regs/*.fs) ;;
         vheap:os/cpuinfo.fs|vheap:os/pci.fs|vheap:os/ioapic.fs|vheap:os/pci_enum.fs|vheap:os/user_cpu.fs) ;;
         vheap:os/ap.fs)
             # CPU start-up only: suspend and the panic screen need the drivers.

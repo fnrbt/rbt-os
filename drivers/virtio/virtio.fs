@@ -17,15 +17,6 @@ let vqAllocPages (count: int<pages>) : KPtr =
 // Page frame number of a ring page, for the legacy QUEUE_PFN register.
 let vqPfn (k: KPtr) : int = int (dmaRaw (dmaOfKva k) >>> 12)
 
-// Descriptor: 16 bytes each: addr(8) + len(4) + flags(2) + next(2)
-// Available ring: flags(2) + idx(2) + ring[size](2 each) + used_event(2)
-// Used ring: flags(2) + idx(2) + ring[size](elem=id(4)+len(4)) + avail_event(2)
-
-let vqDescOff (idx: int) = idx * 16<bytes>
-let vqDescNextOff (idx: int) = (idx * 16 + 14) * 1<bytes>
-let vqAvailOff (idx: int) = (4 + idx * 2) * 1<bytes>
-let vqUsedElemOff (idx: int) = (4 + idx * 8) * 1<bytes>
-
 // Split ring: the legacy transport requires the used ring to start on a page boundary.
 let vqUsedOff (size: int) =
     let mask = int pageBytes - 1
@@ -33,14 +24,6 @@ let vqUsedOff (size: int) =
 let vqPages (size: int) (usedOff: int<bytes>) =
     let n = (int usedOff + int (vqUsedElemOff size) + 2) * 1<bytes>
     bytesToPagesCeil (bytesI64 n)
-
-// One 16-byte descriptor in table `tbl`.
-let vqWriteDesc (tbl: KPtr) (idx: int) (a: DmaAddr) (len: int<bytes>) (flags: int) (next: int) =
-    let d = kAdd tbl (vqDescOff idx)
-    kWr64 d 0<bytes> (dmaRaw a)
-    kWr32 d 8<bytes> (int len)
-    kWr16 d 12<bytes> flags
-    kWr16 d 14<bytes> next
 
 // ============================================================================
 // Generalized virtqueue (multi-queue support)

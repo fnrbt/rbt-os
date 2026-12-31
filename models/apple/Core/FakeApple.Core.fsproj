@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>FakeApple</RootNamespace>
+    <AssemblyName>FakeApple.Core</AssemblyName>
+    <IsAotCompatible>true</IsAotCompatible>
+    <NoWarn>$(NoWarn);9;202</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Types.fs" />
+    <Compile Include="Aic.fs" />
+    <Compile Include="Dart.fs" />
+    <Compile Include="Sart.fs" />
+    <Compile Include="Uart.fs" />
+    <Compile Include="Pmgr.fs" />
+    <Compile Include="Rtkit.fs" />
+    <Compile Include="Smc.fs" />
+    <Compile Include="Ans2Nvme.fs" />
+    <Compile Include="AppleSocModel.fs" />
+  </ItemGroup>
+</Project>
