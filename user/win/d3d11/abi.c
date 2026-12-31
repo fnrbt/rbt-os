@@ -5,7 +5,9 @@
 #define INITGUID
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <d3d11_1.h>
+#include <d3d10.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "../d3d9/rbt_gpu_direct.h"
@@ -30,11 +32,14 @@ struct Object {
     uint32_t size, dirty;
     uint64_t link;
     uint32_t desc[18];
-    uint32_t extra, unused[5];
+    uint32_t extra, extra2;
+    const void *multithread;
+    uint32_t unused[2];
 };
 _Static_assert(offsetof(struct Object, kind) == 16 && offsetof(struct Object, gpu) == 32 &&
                offsetof(struct Object, size) == 48 && offsetof(struct Object, link) == 56 &&
                offsetof(struct Object, desc) == 64 && offsetof(struct Object, extra) == 136 &&
+               offsetof(struct Object, extra2) == 140 && offsetof(struct Object, multithread) == 144 &&
                sizeof(struct Object) == 160, "D3dMemory.fs object layout");
 
 static _Alignas(16) struct State {
@@ -51,6 +56,18 @@ static _Alignas(16) struct State {
     struct { uint64_t buffer; uint32_t stride, offset; } vertex[32];
     uint32_t viewport[16][6], scissor[16][4], grant_bytes[256];
     struct { uint64_t gpu, key[3]; uint32_t topology, unused, stride[16], pad[2]; } pipelines[32];
+    // D3D11.1 + DXGI 1.2 state block
+    uint32_t max_frame_latency;
+    int32_t gpu_thread_priority;
+    uint32_t mt_protected, mt_depth;
+    uint64_t query_clock;
+    uint64_t context_state;
+    uint32_t chain_scaling, chain_alpha, chain_stereo, chain_rotation;
+    uint32_t chain_bg_color[4];
+    uint32_t chain_dirty_count, chain_present_flags;
+    int32_t chain_dirty_rect[4];
+    struct { uint64_t buffer; uint32_t first, count; } cbuf[3][14];
+    uint64_t pad_align;
     struct Object objects[128];
     BYTE stream[32768], payload[32768], frame[32768], arena[196608];
 } state;
@@ -60,11 +77,26 @@ AT(removed, 56); AT(next_pipeline, 76); AT(flags, 80); AT(level, 84); AT(topolog
 AT(vertex_shader, 96); AT(pixel_shader, 104); AT(layout, 112); AT(target, 120); AT(index_buffer, 128);
 AT(index_format, 136); AT(viewports, 144); AT(sample_mask, 152); AT(vtables, 160); AT(interfaces, 168);
 AT(blend, 176); AT(vertex, 192); AT(viewport, 704); AT(scissor, 1088); AT(grant_bytes, 1344);
-AT(pipelines, 2368); AT(objects, 5952); AT(stream, 26432); AT(payload, 59200); AT(frame, 91968);
-AT(arena, 124736);
+AT(pipelines, 2368); AT(max_frame_latency, 5952); AT(gpu_thread_priority, 5956);
+AT(mt_protected, 5960); AT(mt_depth, 5964); AT(query_clock, 5968); AT(context_state, 5976);
+AT(chain_scaling, 5984); AT(chain_alpha, 5988); AT(chain_stereo, 5992); AT(chain_rotation, 5996);
+AT(chain_bg_color, 6000); AT(chain_dirty_count, 6016); AT(chain_present_flags, 6020);
+AT(chain_dirty_rect, 6024); AT(cbuf, 6040); AT(objects, 6720); AT(stream, 27200);
+AT(payload, 59968); AT(frame, 92736); AT(arena, 125504);
 #undef AT
 
-enum { Device = 1, Context, Chain, Texture, View, Buffer, Layout, VertexShader, PixelShader };
+_Static_assert(sizeof(DXGI_SWAP_CHAIN_DESC1) == 48 && sizeof(DXGI_PRESENT_PARAMETERS) == 32 &&
+               sizeof(D3D11_TEXTURE2D_DESC) == 44 && sizeof(D3D11_QUERY_DESC) == 8 &&
+               sizeof(D3D11_QUERY_DATA_TIMESTAMP_DISJOINT) == 16 &&
+               sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS) == 56 &&
+               sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS1) == 16,
+               "D3D11.1 / DXGI 1.2 struct sizes");
+
+enum {
+    Device = 1, Context, Chain, Texture, View, Buffer, Layout, VertexShader, PixelShader,
+    Query, ContextState
+};
+enum { StageVS = 0, StagePS = 1, StageCS = 2 };
 
 #define S ((int64_t)(uintptr_t)&state)
 #define P(pointer) ((int64_t)(uintptr_t)(pointer))
@@ -83,25 +115,40 @@ enum Status {
 int CoreCreateDevice(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                      int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 int CoreCreateSwapChain(int64_t, int64_t, int64_t, int64_t);
+int CoreCreateSwapChainForHwnd(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 int CoreQuery(int64_t, int64_t, int64_t, int64_t);
 int CoreAddRef(int64_t, int64_t);
 int CoreRelease(int64_t, int64_t);
 void CoreGive(int64_t, int64_t, int64_t);
 void CoreZero(int64_t, int64_t);
 int CoreCreateBuffer(int64_t, int64_t, int64_t, int64_t);
+int CoreCreateTexture2D(int64_t, int64_t, int64_t, int64_t);
 int CoreCreateView(int64_t, int64_t, int64_t, int64_t);
 int CoreCreateLayout(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 int CoreCreateShader(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int CoreCreateQuery(int64_t, int64_t, int64_t);
+int CoreCreateContextState(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 int CoreFormatSupport(int64_t, int64_t);
 int CoreMultisampleLevels(int64_t, int64_t, int64_t);
 int CoreFeatureSupport(int64_t, int64_t, int64_t);
 void CoreDescribe(int64_t, int64_t);
+int CoreQueryDataSize(int64_t);
+int CoreSetMaxFrameLatency(int64_t, int64_t);
+int CoreGetMaxFrameLatency(int64_t, int64_t);
+int CoreSetGpuPriority(int64_t, int64_t);
+int CoreGetGpuPriority(int64_t, int64_t);
+void CoreMtEnter(int64_t);
+void CoreMtLeave(int64_t);
+int CoreMtSetProtected(int64_t, int64_t);
+int CoreMtGetProtected(int64_t);
 void CoreUnsupported(int64_t);
 void CoreSetObject(int64_t, int64_t, int64_t, int64_t);
 void CoreSetVertexBuffers(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 void CoreGetVertexBuffers(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 void CoreSetIndexBuffer(int64_t, int64_t, int64_t, int64_t);
 void CoreGetIndexBuffer(int64_t, int64_t, int64_t, int64_t);
+void CoreSetConstantBuffers(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+void CoreGetConstantBuffers(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 void CoreSetTopology(int64_t, int64_t);
 void CoreSetTargets(int64_t, int64_t, int64_t, int64_t);
 void CoreGetTargets(int64_t, int64_t, int64_t, int64_t);
@@ -115,13 +162,29 @@ void CoreSetScissors(int64_t, int64_t, int64_t);
 void CoreGetScissors(int64_t, int64_t, int64_t);
 int CoreMap(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 void CoreUnmap(int64_t, int64_t, int64_t);
-void CoreUpdate(int64_t, int64_t, int64_t, int64_t, int64_t);
+void CoreUpdate(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+void CoreCopySubresourceRegion(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+void CoreCopyResource(int64_t, int64_t, int64_t);
+void CoreDiscardView(int64_t, int64_t, int64_t, int64_t);
+void CoreDiscardResource(int64_t, int64_t);
+void CoreClearView(int64_t, int64_t, int64_t, int64_t, int64_t);
+void CoreSwapContextState(int64_t, int64_t, int64_t);
+void CoreBeginQuery(int64_t, int64_t);
+void CoreEndQuery(int64_t, int64_t);
+int CoreGetData(int64_t, int64_t, int64_t, int64_t, int64_t);
 void CoreClearTarget(int64_t, int64_t, int64_t);
 void CoreClearState(int64_t);
 void CoreDraw(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 int CorePresent(int64_t, int64_t, int64_t, int64_t);
+int CorePresent1(int64_t, int64_t, int64_t, int64_t, int64_t);
 int CoreGetBuffer(int64_t, int64_t, int64_t, int64_t, int64_t);
 int CoreResize(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int CoreGetChainDesc1(int64_t, int64_t, int64_t);
+int CoreGetChainHwnd(int64_t, int64_t);
+int CoreSetBgColor(int64_t, int64_t);
+int CoreGetBgColor(int64_t, int64_t);
+int CoreSetRotation(int64_t, int64_t);
+int CoreGetRotation(int64_t, int64_t);
 
 // Imported by F# as win64:RbtD3d11*.
 int64_t RbtD3d11IsWindow(int64_t window) { return IsWindow((HWND)(uintptr_t)window) != 0; }
@@ -131,6 +194,34 @@ int64_t RbtD3d11Submit(int64_t window, int64_t frame, int64_t bytes)
     if (desc && frame && bytes >= 28) {
         const uint32_t *hdr = (const uint32_t *)(uintptr_t)frame;
         return rbtGpuDirectSubmitBatch(desc, hdr, (uint32_t)bytes, hdr[3]) != 0;
+    }
+    return RbtSubmitGpu((HWND)(uintptr_t)window, (const uint32_t *)(uintptr_t)frame, (UINT)bytes) != 0;
+}
+// Zero-copy dirty-rect-aware Present1 bridge into DirectGpuContext / Render/1.
+int64_t RbtD3d11SubmitPresent1(int64_t window, int64_t frame, int64_t bytes,
+                               int64_t surface, int64_t extentWH, int64_t dirtyFlags)
+{
+    struct RbtDirectGpuDesc *desc = rbtGpuDirectValid(g_rbtDirectGpu);
+    if (desc && frame && bytes >= 28) {
+        const uint32_t *hdr = (const uint32_t *)(uintptr_t)frame;
+        const uint32_t w = (uint32_t)(extentWH & 0xffffffffu);
+        const uint32_t h = (uint32_t)((uint64_t)extentWH >> 32);
+        const uint32_t pflags = (uint32_t)(dirtyFlags & 0xffffffffu);
+        const uint32_t dirtyCount = (uint32_t)((uint64_t)dirtyFlags >> 32);
+        if (!rbtGpuDirectSubmitBatch(desc, hdr, (uint32_t)bytes, 0)) return 0;
+        if (desc->vtbl.ring_present) {
+            const uint32_t ringFlags = RBT_GPU_FLAG_PRESENT | (dirtyCount ? (1u << 4) : 0u) | (pflags & 0x200u);
+            if (dirtyCount > 0 && desc->vtbl.ring_emit_cmd) {
+                const uint64_t dirtyLT = ((uint64_t)(uint32_t)state.chain_dirty_rect[0])
+                                       | (((uint64_t)(uint32_t)state.chain_dirty_rect[1]) << 32);
+                const uint64_t dirtyRB = ((uint64_t)(uint32_t)state.chain_dirty_rect[2])
+                                       | (((uint64_t)(uint32_t)state.chain_dirty_rect[3]) << 32);
+                (void)rbtGpuDirectEmitCmd(desc, RBT_GPU_CMD_PRESENT, ringFlags,
+                                          (uint64_t)surface, dirtyLT, dirtyRB, dirtyCount);
+            }
+            return rbtGpuDirectPresent(desc, (uint64_t)surface, w, h, ringFlags) != 0;
+        }
+        return rbtGpuDirectSubmitBatch(desc, hdr, (uint32_t)bytes, (uint32_t)surface) != 0;
     }
     return RbtSubmitGpu((HWND)(uintptr_t)window, (const uint32_t *)(uintptr_t)frame, (UINT)bytes) != 0;
 }
@@ -145,6 +236,20 @@ int64_t RbtD3d11DmaUploadBuf(int64_t gpuHandle, int64_t cpuPtr, int64_t bytes)
     const uint64_t gpuVa = rbtGpuDirectDmaGpuVa(desc, (const void *)(uintptr_t)cpuPtr);
     if (!gpuVa) return 0;
     return rbtGpuDirectEmitDmaBuf(desc, (uint64_t)gpuHandle, gpuVa, 0, (uint64_t)bytes) != 0;
+}
+int64_t RbtD3d11DmaUploadTex(int64_t gpuHandle, int64_t cpuPtr, int64_t xy, int64_t wh, int64_t pitchFmt)
+{
+    struct RbtDirectGpuDesc *desc = rbtGpuDirectValid(g_rbtDirectGpu);
+    if (!desc || !gpuHandle || !cpuPtr) return 0;
+    const uint64_t gpuVa = rbtGpuDirectDmaGpuVa(desc, (const void *)(uintptr_t)cpuPtr);
+    if (!gpuVa) return 0;
+    const uint32_t x = (uint32_t)(xy & 0xffffffffu);
+    const uint32_t y = (uint32_t)((uint64_t)xy >> 32);
+    const uint32_t w = (uint32_t)(wh & 0xffffffffu);
+    const uint32_t h = (uint32_t)((uint64_t)wh >> 32);
+    const uint32_t pitch = (uint32_t)(pitchFmt & 0xffffffffu);
+    const uint32_t fmt = (uint32_t)((uint64_t)pitchFmt >> 32);
+    return rbtGpuDirectEmitDmaTex(desc, (uint64_t)gpuHandle, gpuVa, x, y, w, h, pitch, fmt) != 0;
 }
 int64_t RbtD3d11DirectCacheLookup(int64_t keyA, int64_t keyB, int64_t keyC)
 {
@@ -164,7 +269,6 @@ static ULONG WINAPI release(void *self) { return (ULONG)CoreRelease(S, P(self));
 static void WINAPI getDevice(void *, ID3D11Device **out) { CoreGive(S, P(state.device), P(out)); }
 
 static HRESULT WINAPI notImplemented(void) { return E_NOTIMPL; }
-// There is no private data store: storing fails, so nothing is ever found.
 static HRESULT WINAPI getPrivateData(void *, REFGUID, UINT *size, void *)
 {
     CoreZero(P(size), sizeof *size);
@@ -181,6 +285,7 @@ static UINT WINAPI getPriority(void *self) { return ((struct Object *)self)->ext
 static void WINAPI bufferType(void *, D3D11_RESOURCE_DIMENSION *out) { *out = D3D11_RESOURCE_DIMENSION_BUFFER; }
 static void WINAPI textureType(void *, D3D11_RESOURCE_DIMENSION *out) { *out = D3D11_RESOURCE_DIMENSION_TEXTURE2D; }
 static void WINAPI describe(void *self, void *out) { CoreDescribe(P(self), P(out)); }
+static UINT WINAPI queryDataSize(ID3D11Query *self) { return (UINT)CoreQueryDataSize(P(self)); }
 static void WINAPI viewResource(void *self, ID3D11Resource **out)
 {
     CoreGive(S, (int64_t)((struct Object *)self)->link, P(out));
@@ -200,95 +305,148 @@ static const ID3D11RenderTargetViewVtbl viewMethods = {
 static const ID3D11InputLayoutVtbl layoutMethods = {CHILD};
 static const ID3D11VertexShaderVtbl vertexShaderMethods = {CHILD};
 static const ID3D11PixelShaderVtbl pixelShaderMethods = {CHILD};
+static const ID3D11QueryVtbl queryMethods = {
+    CHILD, .GetDataSize = queryDataSize, .GetDesc = ANY(describe),
+};
+static const ID3DDeviceContextStateVtbl contextStateMethods = {CHILD};
 
-// --- ID3D11Device -----------------------------------------------------------
+// --- ID3D10Multithread (shared sub-interface on Device and Context) ---------
 
-static HRESULT WINAPI createBuffer(ID3D11Device *, const D3D11_BUFFER_DESC *desc,
+#define MT_OBJ(self) (P(self) - (int64_t)offsetof(struct Object, multithread))
+static HRESULT WINAPI mtQuery(ID3D10Multithread *self, REFIID iid, void **out)
+{
+    return CoreQuery(S, MT_OBJ(self), P(iid), P(out));
+}
+static ULONG WINAPI mtAddRef(ID3D10Multithread *self) { return (ULONG)CoreAddRef(S, MT_OBJ(self)); }
+static ULONG WINAPI mtRelease(ID3D10Multithread *self) { return (ULONG)CoreRelease(S, MT_OBJ(self)); }
+static void WINAPI mtEnter(ID3D10Multithread *) { CoreMtEnter(S); }
+static void WINAPI mtLeave(ID3D10Multithread *) { CoreMtLeave(S); }
+static BOOL WINAPI mtSetProtected(ID3D10Multithread *, BOOL enable)
+{
+    return CoreMtSetProtected(S, enable != 0) != 0;
+}
+static BOOL WINAPI mtGetProtected(ID3D10Multithread *) { return CoreMtGetProtected(S) != 0; }
+
+static const ID3D10MultithreadVtbl multithreadMethods = {
+    .QueryInterface = mtQuery, .AddRef = mtAddRef, .Release = mtRelease,
+    .Enter = mtEnter, .Leave = mtLeave,
+    .SetMultithreadProtected = mtSetProtected, .GetMultithreadProtected = mtGetProtected,
+};
+
+// --- ID3D11Device1 ----------------------------------------------------------
+
+static HRESULT WINAPI createBuffer(ID3D11Device1 *, const D3D11_BUFFER_DESC *desc,
                                    const D3D11_SUBRESOURCE_DATA *data, ID3D11Buffer **out)
 {
     return CoreCreateBuffer(S, P(desc), P(data), P(out));
 }
 
-static HRESULT WINAPI createView(ID3D11Device *, ID3D11Resource *resource,
+static HRESULT WINAPI createTexture2D(ID3D11Device1 *, const D3D11_TEXTURE2D_DESC *desc,
+                                      const D3D11_SUBRESOURCE_DATA *data, ID3D11Texture2D **out)
+{
+    return CoreCreateTexture2D(S, P(desc), P(data), P(out));
+}
+
+static HRESULT WINAPI createView(ID3D11Device1 *, ID3D11Resource *resource,
                                  const D3D11_RENDER_TARGET_VIEW_DESC *desc, ID3D11RenderTargetView **out)
 {
     return CoreCreateView(S, P(resource), P(desc), P(out));
 }
 
-static HRESULT WINAPI createLayout(ID3D11Device *, const D3D11_INPUT_ELEMENT_DESC *elements, UINT count,
+static HRESULT WINAPI createLayout(ID3D11Device1 *, const D3D11_INPUT_ELEMENT_DESC *elements, UINT count,
                                    const void *code, SIZE_T length, ID3D11InputLayout **out)
 {
     return CoreCreateLayout(S, P(elements), U(count), P(code), (int64_t)length, P(out));
 }
 
-static HRESULT WINAPI createVertexShader(ID3D11Device *, const void *code, SIZE_T length,
+static HRESULT WINAPI createVertexShader(ID3D11Device1 *, const void *code, SIZE_T length,
                                          ID3D11ClassLinkage *linkage, ID3D11VertexShader **out)
 {
     return CoreCreateShader(S, VertexShader, P(code), (int64_t)length, P(linkage), P(out));
 }
 
-static HRESULT WINAPI createPixelShader(ID3D11Device *, const void *code, SIZE_T length,
+static HRESULT WINAPI createPixelShader(ID3D11Device1 *, const void *code, SIZE_T length,
                                         ID3D11ClassLinkage *linkage, ID3D11PixelShader **out)
 {
     return CoreCreateShader(S, PixelShader, P(code), (int64_t)length, P(linkage), P(out));
 }
 
-static HRESULT WINAPI formatSupport(ID3D11Device *, DXGI_FORMAT format, UINT *out)
+static HRESULT WINAPI createQuery(ID3D11Device1 *, const D3D11_QUERY_DESC *desc, ID3D11Query **out)
+{
+    return CoreCreateQuery(S, P(desc), P(out));
+}
+
+static HRESULT WINAPI formatSupport(ID3D11Device1 *, DXGI_FORMAT format, UINT *out)
 {
     return CoreFormatSupport(U(format), P(out));
 }
 
-static HRESULT WINAPI multisampleLevels(ID3D11Device *, DXGI_FORMAT format, UINT count, UINT *out)
+static HRESULT WINAPI multisampleLevels(ID3D11Device1 *, DXGI_FORMAT format, UINT count, UINT *out)
 {
     return CoreMultisampleLevels(U(format), U(count), P(out));
 }
 
-static void WINAPI counterInfo(ID3D11Device *, D3D11_COUNTER_INFO *out) { CoreZero(P(out), sizeof *out); }
+static void WINAPI counterInfo(ID3D11Device1 *, D3D11_COUNTER_INFO *out) { CoreZero(P(out), sizeof *out); }
 
-static HRESULT WINAPI featureSupport(ID3D11Device *, D3D11_FEATURE feature, void *data, UINT size)
+static HRESULT WINAPI featureSupport(ID3D11Device1 *, D3D11_FEATURE feature, void *data, UINT size)
 {
     return CoreFeatureSupport(U(feature), P(data), U(size));
 }
 
-static D3D_FEATURE_LEVEL WINAPI featureLevel(ID3D11Device *) { return (D3D_FEATURE_LEVEL)state.level; }
-static UINT WINAPI creationFlags(ID3D11Device *) { return state.flags; }
-static HRESULT WINAPI removedReason(ID3D11Device *) { return (HRESULT)state.removed; }
-static void WINAPI getContext(ID3D11Device *, ID3D11DeviceContext **out) { CoreGive(S, P(state.context), P(out)); }
-// Raising structured exceptions is not supported; the default mode raises none.
-static HRESULT WINAPI setExceptionMode(ID3D11Device *, UINT flags) { return flags ? E_NOTIMPL : S_OK; }
-static UINT WINAPI getExceptionMode(ID3D11Device *) { return 0; }
+static D3D_FEATURE_LEVEL WINAPI featureLevel(ID3D11Device1 *) { return (D3D_FEATURE_LEVEL)state.level; }
+static UINT WINAPI creationFlags(ID3D11Device1 *) { return state.flags; }
+static HRESULT WINAPI removedReason(ID3D11Device1 *) { return (HRESULT)state.removed; }
+static void WINAPI getContext(ID3D11Device1 *, ID3D11DeviceContext **out) { CoreGive(S, P(state.context), P(out)); }
+static void WINAPI getContext1(ID3D11Device1 *, ID3D11DeviceContext1 **out) { CoreGive(S, P(state.context), P(out)); }
+static HRESULT WINAPI setExceptionMode(ID3D11Device1 *, UINT flags) { return flags ? E_NOTIMPL : S_OK; }
+static UINT WINAPI getExceptionMode(ID3D11Device1 *) { return 0; }
+static HRESULT WINAPI createContextState(ID3D11Device1 *, UINT flags, const D3D_FEATURE_LEVEL *levels,
+                                         UINT count, UINT sdk, REFIID emulated,
+                                         D3D_FEATURE_LEVEL *chosen, ID3DDeviceContextState **out)
+{
+    return CoreCreateContextState(S, U(flags), P(levels), U(count), U(sdk), P(emulated), P(chosen), P(out));
+}
 
-static const ID3D11DeviceVtbl deviceMethods = {
+static const ID3D11Device1Vtbl deviceMethods = {
     UNKNOWN, PRIVATE_DATA,
-    .CreateBuffer = createBuffer, .CreateRenderTargetView = createView, .CreateInputLayout = createLayout,
+    .CreateBuffer = createBuffer, .CreateTexture2D = createTexture2D,
+    .CreateRenderTargetView = createView, .CreateInputLayout = createLayout,
     .CreateVertexShader = createVertexShader, .CreatePixelShader = createPixelShader,
+    .CreateQuery = createQuery,
     .CheckFormatSupport = formatSupport, .CheckMultisampleQualityLevels = multisampleLevels,
     .CheckCounterInfo = counterInfo, .CheckFeatureSupport = featureSupport,
     .GetFeatureLevel = featureLevel, .GetCreationFlags = creationFlags,
     .GetDeviceRemovedReason = removedReason, .GetImmediateContext = getContext,
     .SetExceptionMode = setExceptionMode, .GetExceptionMode = getExceptionMode,
-    .CreateTexture1D = ANY(notImplemented), .CreateTexture2D = ANY(notImplemented),
-    .CreateTexture3D = ANY(notImplemented), .CreateShaderResourceView = ANY(notImplemented),
-    .CreateUnorderedAccessView = ANY(notImplemented), .CreateDepthStencilView = ANY(notImplemented),
-    .CreateGeometryShader = ANY(notImplemented), .CreateGeometryShaderWithStreamOutput = ANY(notImplemented),
-    .CreateHullShader = ANY(notImplemented), .CreateDomainShader = ANY(notImplemented),
-    .CreateComputeShader = ANY(notImplemented), .CreateClassLinkage = ANY(notImplemented),
-    .CreateBlendState = ANY(notImplemented), .CreateDepthStencilState = ANY(notImplemented),
-    .CreateRasterizerState = ANY(notImplemented), .CreateSamplerState = ANY(notImplemented),
-    .CreateQuery = ANY(notImplemented), .CreatePredicate = ANY(notImplemented),
+    .CreateTexture1D = ANY(notImplemented), .CreateTexture3D = ANY(notImplemented),
+    .CreateShaderResourceView = ANY(notImplemented), .CreateUnorderedAccessView = ANY(notImplemented),
+    .CreateDepthStencilView = ANY(notImplemented), .CreateGeometryShader = ANY(notImplemented),
+    .CreateGeometryShaderWithStreamOutput = ANY(notImplemented), .CreateHullShader = ANY(notImplemented),
+    .CreateDomainShader = ANY(notImplemented), .CreateComputeShader = ANY(notImplemented),
+    .CreateClassLinkage = ANY(notImplemented), .CreateBlendState = ANY(notImplemented),
+    .CreateDepthStencilState = ANY(notImplemented), .CreateRasterizerState = ANY(notImplemented),
+    .CreateSamplerState = ANY(notImplemented), .CreatePredicate = ANY(notImplemented),
     .CreateCounter = ANY(notImplemented), .CreateDeferredContext = ANY(notImplemented),
     .OpenSharedResource = ANY(notImplemented), .CheckCounter = ANY(notImplemented),
+    // ID3D11Device1
+    .GetImmediateContext1 = getContext1,
+    .CreateDeferredContext1 = ANY(notImplemented),
+    .CreateBlendState1 = ANY(notImplemented),
+    .CreateRasterizerState1 = ANY(notImplemented),
+    .CreateDeviceContextState = createContextState,
+    .OpenSharedResource1 = ANY(notImplemented),
+    .OpenSharedResourceByName = ANY(notImplemented),
 };
 
-// --- IDXGIDevice, the device's second interface -----------------------------
+// --- IDXGIDevice2, the device's DXGI interface ------------------------------
 
 #define DEVICE(self) (P(self) - (int64_t)offsetof(struct Object, dxgi))
-static HRESULT WINAPI dxgiQuery(IDXGIDevice *self, REFIID iid, void **out)
+static HRESULT WINAPI dxgiQuery(IDXGIDevice2 *self, REFIID iid, void **out)
 {
     return CoreQuery(S, DEVICE(self), P(iid), P(out));
 }
-static ULONG WINAPI dxgiAddRef(IDXGIDevice *self) { return (ULONG)CoreAddRef(S, DEVICE(self)); }
-static ULONG WINAPI dxgiRelease(IDXGIDevice *self) { return (ULONG)CoreRelease(S, DEVICE(self)); }
+static ULONG WINAPI dxgiAddRef(IDXGIDevice2 *self) { return (ULONG)CoreAddRef(S, DEVICE(self)); }
+static ULONG WINAPI dxgiRelease(IDXGIDevice2 *self) { return (ULONG)CoreRelease(S, DEVICE(self)); }
 
 // Objects of dxgi.dll are called from here, never from F#: they may call back.
 static HRESULT queryParent(void *object, REFIID iid, void **out)
@@ -297,143 +455,260 @@ static HRESULT queryParent(void *object, REFIID iid, void **out)
     *out = NULL;
     return object ? IUnknown_QueryInterface((IUnknown *)object, iid, out) : NotFound;
 }
-static HRESULT WINAPI dxgiParent(IDXGIDevice *, REFIID iid, void **out) { return queryParent(state.adapter, iid, out); }
-static HRESULT WINAPI dxgiAdapter(IDXGIDevice *, IDXGIAdapter **out)
+static HRESULT WINAPI dxgiParent(IDXGIDevice2 *, REFIID iid, void **out) { return queryParent(state.adapter, iid, out); }
+static HRESULT WINAPI dxgiAdapter(IDXGIDevice2 *, IDXGIAdapter **out)
 {
     return queryParent(state.adapter, &IID_IDXGIAdapter, (void **)out);
 }
+static HRESULT WINAPI dxgiSetPriority(IDXGIDevice2 *, INT priority) { return CoreSetGpuPriority(S, priority); }
+static HRESULT WINAPI dxgiGetPriority(IDXGIDevice2 *, INT *out) { return CoreGetGpuPriority(S, P(out)); }
+static HRESULT WINAPI dxgiSetMaxLatency(IDXGIDevice2 *, UINT maxLatency)
+{
+    return CoreSetMaxFrameLatency(S, U(maxLatency));
+}
+static HRESULT WINAPI dxgiGetMaxLatency(IDXGIDevice2 *, UINT *out) { return CoreGetMaxFrameLatency(S, P(out)); }
+static HRESULT WINAPI dxgiOfferResources(IDXGIDevice2 *, UINT count, IDXGIResource *const *resources,
+                                         DXGI_OFFER_RESOURCE_PRIORITY)
+{
+    return (count && !resources) ? E_INVALIDARG : S_OK;
+}
+static HRESULT WINAPI dxgiReclaimResources(IDXGIDevice2 *, UINT count, IDXGIResource *const *resources, BOOL *discarded)
+{
+    if (count && !resources) return E_INVALIDARG;
+    if (discarded) CoreZero(P(discarded), U(count) * sizeof(BOOL));
+    return S_OK;
+}
+static HRESULT WINAPI dxgiEnqueueSetEvent(IDXGIDevice2 *, HANDLE event) { return event ? S_OK : E_INVALIDARG; }
 
-static const IDXGIDeviceVtbl dxgiMethods = {
+static const IDXGIDevice2Vtbl dxgiMethods = {
     .QueryInterface = dxgiQuery, .AddRef = dxgiAddRef, .Release = dxgiRelease, PRIVATE_DATA,
     .GetParent = dxgiParent, .GetAdapter = dxgiAdapter, .CreateSurface = ANY(notImplemented),
-    .QueryResourceResidency = ANY(notImplemented), .SetGPUThreadPriority = ANY(notImplemented),
-    .GetGPUThreadPriority = ANY(notImplemented),
+    .QueryResourceResidency = ANY(notImplemented),
+    .SetGPUThreadPriority = dxgiSetPriority, .GetGPUThreadPriority = dxgiGetPriority,
+    .SetMaximumFrameLatency = dxgiSetMaxLatency, .GetMaximumFrameLatency = dxgiGetMaxLatency,
+    .OfferResources = dxgiOfferResources, .ReclaimResources = dxgiReclaimResources,
+    .EnqueueSetEvent = dxgiEnqueueSetEvent,
 };
 
-// --- IDXGISwapChain ---------------------------------------------------------
+// --- IDXGISwapChain1 --------------------------------------------------------
 
-static HRESULT WINAPI chainParent(IDXGISwapChain *, REFIID iid, void **out) { return queryParent(state.factory, iid, out); }
-static HRESULT WINAPI chainDevice(IDXGISwapChain *, REFIID iid, void **out)
+static HRESULT WINAPI chainParent(IDXGISwapChain1 *, REFIID iid, void **out) { return queryParent(state.factory, iid, out); }
+static HRESULT WINAPI chainDevice(IDXGISwapChain1 *, REFIID iid, void **out)
 {
     return CoreQuery(S, P(state.device), P(iid), P(out));
 }
-static HRESULT WINAPI present(IDXGISwapChain *self, UINT interval, UINT flags)
+static HRESULT WINAPI present(IDXGISwapChain1 *self, UINT interval, UINT flags)
 {
     return CorePresent(S, P(self), U(interval), U(flags));
 }
-static HRESULT WINAPI getBuffer(IDXGISwapChain *self, UINT index, REFIID iid, void **out)
+static HRESULT WINAPI getBuffer(IDXGISwapChain1 *self, UINT index, REFIID iid, void **out)
 {
     return CoreGetBuffer(S, P(self), U(index), P(iid), P(out));
 }
-static HRESULT WINAPI setFullscreen(IDXGISwapChain *, BOOL fullscreen, IDXGIOutput *)
+static HRESULT WINAPI setFullscreen(IDXGISwapChain1 *, BOOL fullscreen, IDXGIOutput *)
 {
     return fullscreen ? Unavailable : S_OK;
 }
-static HRESULT WINAPI getFullscreen(IDXGISwapChain *, BOOL *fullscreen, IDXGIOutput **output)
+static HRESULT WINAPI getFullscreen(IDXGISwapChain1 *, BOOL *fullscreen, IDXGIOutput **output)
 {
     CoreZero(P(fullscreen), sizeof *fullscreen);
     CoreZero(P(output), sizeof *output);
     return S_OK;
 }
-static HRESULT WINAPI chainDesc(IDXGISwapChain *self, DXGI_SWAP_CHAIN_DESC *out)
+static HRESULT WINAPI chainDesc(IDXGISwapChain1 *self, DXGI_SWAP_CHAIN_DESC *out)
 {
     if (!out) return E_INVALIDARG;
     CoreDescribe(P(self), P(out));
     return S_OK;
 }
-static HRESULT WINAPI resizeBuffers(IDXGISwapChain *self, UINT count, UINT width, UINT height,
+static HRESULT WINAPI resizeBuffers(IDXGISwapChain1 *self, UINT count, UINT width, UINT height,
                                     DXGI_FORMAT format, UINT flags)
 {
     return CoreResize(S, P(self), U(count), U(width), U(height), U(format), U(flags));
 }
 static HRESULT WINAPI unavailable(void) { return Unavailable; }
 static HRESULT WINAPI notSupported(void) { return NotSupported; }
-static HRESULT WINAPI presentCount(IDXGISwapChain *self, UINT *out)
+static HRESULT WINAPI presentCount(IDXGISwapChain1 *self, UINT *out)
 {
     if (!out) return E_INVALIDARG;
     *out = ((struct Object *)self)->extra;
     return S_OK;
 }
+static HRESULT WINAPI chainDesc1(IDXGISwapChain1 *self, DXGI_SWAP_CHAIN_DESC1 *out)
+{
+    return CoreGetChainDesc1(S, P(self), P(out));
+}
+static HRESULT WINAPI chainFullscreenDesc(IDXGISwapChain1 *, DXGI_SWAP_CHAIN_FULLSCREEN_DESC *out)
+{
+    if (!out) return (HRESULT)0x887A0001;
+    CoreZero(P(out), sizeof *out);
+    out->RefreshRate.Numerator = 60;
+    out->RefreshRate.Denominator = 1;
+    out->Windowed = TRUE;
+    return S_OK;
+}
+static HRESULT WINAPI chainHwnd(IDXGISwapChain1 *self, HWND *out) { return CoreGetChainHwnd(P(self), P(out)); }
+static HRESULT WINAPI chainCoreWindow(IDXGISwapChain1 *, REFIID, void **out)
+{
+    if (out) *out = NULL;
+    return (HRESULT)0x887A0001;
+}
+static HRESULT WINAPI present1(IDXGISwapChain1 *self, UINT interval, UINT flags,
+                               const DXGI_PRESENT_PARAMETERS *params)
+{
+    return CorePresent1(S, P(self), U(interval), U(flags), P(params));
+}
+static BOOL WINAPI isTempMono(IDXGISwapChain1 *) { return FALSE; }
+static HRESULT WINAPI restrictOutput(IDXGISwapChain1 *, IDXGIOutput **out)
+{
+    if (out) *out = NULL;
+    return NotFound;
+}
+static HRESULT WINAPI setBgColor(IDXGISwapChain1 *, const DXGI_RGBA *color) { return CoreSetBgColor(S, P(color)); }
+static HRESULT WINAPI getBgColor(IDXGISwapChain1 *, DXGI_RGBA *out) { return CoreGetBgColor(S, P(out)); }
+static HRESULT WINAPI setRotation(IDXGISwapChain1 *, DXGI_MODE_ROTATION rot) { return CoreSetRotation(S, U(rot)); }
+static HRESULT WINAPI getRotation(IDXGISwapChain1 *, DXGI_MODE_ROTATION *out) { return CoreGetRotation(S, P(out)); }
 
-static const IDXGISwapChainVtbl chainMethods = {
+static const IDXGISwapChain1Vtbl chainMethods = {
     UNKNOWN, PRIVATE_DATA, .GetParent = chainParent, .GetDevice = chainDevice,
     .Present = present, .GetBuffer = getBuffer, .SetFullscreenState = setFullscreen,
     .GetFullscreenState = getFullscreen, .GetDesc = chainDesc, .ResizeBuffers = resizeBuffers,
     .ResizeTarget = ANY(unavailable), .GetContainingOutput = ANY(notSupported),
     .GetFrameStatistics = ANY(notSupported), .GetLastPresentCount = presentCount,
+    // IDXGISwapChain1
+    .GetDesc1 = chainDesc1, .GetFullscreenDesc = chainFullscreenDesc,
+    .GetHwnd = chainHwnd, .GetCoreWindow = chainCoreWindow,
+    .Present1 = present1, .IsTemporaryMonoSupported = isTempMono,
+    .GetRestrictToOutput = restrictOutput, .SetBackgroundColor = setBgColor,
+    .GetBackgroundColor = getBgColor, .SetRotation = setRotation, .GetRotation = getRotation,
 };
 
-// --- ID3D11DeviceContext ----------------------------------------------------
+// --- ID3D11DeviceContext1 ---------------------------------------------------
 
-static void WINAPI setVertexShader(ID3D11DeviceContext *, ID3D11VertexShader *shader, ID3D11ClassInstance *const *, UINT)
+static void WINAPI setVertexShader(ID3D11DeviceContext1 *, ID3D11VertexShader *shader, ID3D11ClassInstance *const *, UINT)
 {
     CoreSetObject(S, FIELD(vertex_shader), VertexShader, P(shader));
 }
-static void WINAPI setPixelShader(ID3D11DeviceContext *, ID3D11PixelShader *shader, ID3D11ClassInstance *const *, UINT)
+static void WINAPI setPixelShader(ID3D11DeviceContext1 *, ID3D11PixelShader *shader, ID3D11ClassInstance *const *, UINT)
 {
     CoreSetObject(S, FIELD(pixel_shader), PixelShader, P(shader));
 }
-static void WINAPI setLayout(ID3D11DeviceContext *, ID3D11InputLayout *layout)
+static void WINAPI setLayout(ID3D11DeviceContext1 *, ID3D11InputLayout *layout)
 {
     CoreSetObject(S, FIELD(layout), Layout, P(layout));
 }
-// No class instance can exist, so none is ever bound.
-static void WINAPI getVertexShader(ID3D11DeviceContext *, ID3D11VertexShader **out, ID3D11ClassInstance **, UINT *count)
+static void WINAPI getVertexShader(ID3D11DeviceContext1 *, ID3D11VertexShader **out, ID3D11ClassInstance **, UINT *count)
 {
     CoreGive(S, (int64_t)state.vertex_shader, P(out));
     CoreZero(P(count), sizeof *count);
 }
-static void WINAPI getPixelShader(ID3D11DeviceContext *, ID3D11PixelShader **out, ID3D11ClassInstance **, UINT *count)
+static void WINAPI getPixelShader(ID3D11DeviceContext1 *, ID3D11PixelShader **out, ID3D11ClassInstance **, UINT *count)
 {
     CoreGive(S, (int64_t)state.pixel_shader, P(out));
     CoreZero(P(count), sizeof *count);
 }
-static void WINAPI getLayout(ID3D11DeviceContext *, ID3D11InputLayout **out)
+static void WINAPI getLayout(ID3D11DeviceContext1 *, ID3D11InputLayout **out)
 {
     CoreGive(S, (int64_t)state.layout, P(out));
 }
 
-static void WINAPI setVertexBuffers(ID3D11DeviceContext *, UINT start, UINT count, ID3D11Buffer *const *buffers,
+// Constant buffers (D3D11 & D3D11.1 with offset slicing)
+static void WINAPI vsSetCB(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer *const *bufs)
+{
+    CoreSetConstantBuffers(S, StageVS, U(start), U(count), P(bufs), 0, 0);
+}
+static void WINAPI psSetCB(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer *const *bufs)
+{
+    CoreSetConstantBuffers(S, StagePS, U(start), U(count), P(bufs), 0, 0);
+}
+static void WINAPI csSetCB(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer *const *bufs)
+{
+    CoreSetConstantBuffers(S, StageCS, U(start), U(count), P(bufs), 0, 0);
+}
+static void WINAPI vsGetCB(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer **bufs)
+{
+    CoreGetConstantBuffers(S, StageVS, U(start), U(count), P(bufs), 0, 0);
+}
+static void WINAPI psGetCB(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer **bufs)
+{
+    CoreGetConstantBuffers(S, StagePS, U(start), U(count), P(bufs), 0, 0);
+}
+static void WINAPI csGetCB(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer **bufs)
+{
+    CoreGetConstantBuffers(S, StageCS, U(start), U(count), P(bufs), 0, 0);
+}
+static void WINAPI vsSetCB1(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer *const *bufs,
+                            const UINT *first, const UINT *num)
+{
+    CoreSetConstantBuffers(S, StageVS, U(start), U(count), P(bufs), P(first), P(num));
+}
+static void WINAPI psSetCB1(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer *const *bufs,
+                            const UINT *first, const UINT *num)
+{
+    CoreSetConstantBuffers(S, StagePS, U(start), U(count), P(bufs), P(first), P(num));
+}
+static void WINAPI csSetCB1(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer *const *bufs,
+                            const UINT *first, const UINT *num)
+{
+    CoreSetConstantBuffers(S, StageCS, U(start), U(count), P(bufs), P(first), P(num));
+}
+static void WINAPI vsGetCB1(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer **bufs,
+                            UINT *first, UINT *num)
+{
+    CoreGetConstantBuffers(S, StageVS, U(start), U(count), P(bufs), P(first), P(num));
+}
+static void WINAPI psGetCB1(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer **bufs,
+                            UINT *first, UINT *num)
+{
+    CoreGetConstantBuffers(S, StagePS, U(start), U(count), P(bufs), P(first), P(num));
+}
+static void WINAPI csGetCB1(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer **bufs,
+                            UINT *first, UINT *num)
+{
+    CoreGetConstantBuffers(S, StageCS, U(start), U(count), P(bufs), P(first), P(num));
+}
+
+static void WINAPI setVertexBuffers(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer *const *buffers,
                                     const UINT *strides, const UINT *offsets)
 {
     CoreSetVertexBuffers(S, U(start), U(count), P(buffers), P(strides), P(offsets));
 }
-static void WINAPI getVertexBuffers(ID3D11DeviceContext *, UINT start, UINT count, ID3D11Buffer **buffers,
+static void WINAPI getVertexBuffers(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer **buffers,
                                     UINT *strides, UINT *offsets)
 {
     CoreGetVertexBuffers(S, U(start), U(count), P(buffers), P(strides), P(offsets));
 }
-static void WINAPI setIndexBuffer(ID3D11DeviceContext *, ID3D11Buffer *buffer, DXGI_FORMAT format, UINT offset)
+static void WINAPI setIndexBuffer(ID3D11DeviceContext1 *, ID3D11Buffer *buffer, DXGI_FORMAT format, UINT offset)
 {
     CoreSetIndexBuffer(S, P(buffer), U(format), U(offset));
 }
-static void WINAPI getIndexBuffer(ID3D11DeviceContext *, ID3D11Buffer **buffer, DXGI_FORMAT *format, UINT *offset)
+static void WINAPI getIndexBuffer(ID3D11DeviceContext1 *, ID3D11Buffer **buffer, DXGI_FORMAT *format, UINT *offset)
 {
     CoreGetIndexBuffer(S, P(buffer), P(format), P(offset));
 }
-static void WINAPI setTopology(ID3D11DeviceContext *, D3D11_PRIMITIVE_TOPOLOGY topology) { CoreSetTopology(S, U(topology)); }
-static void WINAPI getTopology(ID3D11DeviceContext *, D3D11_PRIMITIVE_TOPOLOGY *out)
+static void WINAPI setTopology(ID3D11DeviceContext1 *, D3D11_PRIMITIVE_TOPOLOGY topology) { CoreSetTopology(S, U(topology)); }
+static void WINAPI getTopology(ID3D11DeviceContext1 *, D3D11_PRIMITIVE_TOPOLOGY *out)
 {
     *out = (D3D11_PRIMITIVE_TOPOLOGY)state.topology;
 }
 
-static void WINAPI setTargets(ID3D11DeviceContext *, UINT count, ID3D11RenderTargetView *const *views,
+static void WINAPI setTargets(ID3D11DeviceContext1 *, UINT count, ID3D11RenderTargetView *const *views,
                               ID3D11DepthStencilView *depth)
 {
     CoreSetTargets(S, U(count), P(views), P(depth));
 }
-static void WINAPI setTargetsAndUavs(ID3D11DeviceContext *, UINT count, ID3D11RenderTargetView *const *views,
+static void WINAPI setTargetsAndUavs(ID3D11DeviceContext1 *, UINT count, ID3D11RenderTargetView *const *views,
                                      ID3D11DepthStencilView *depth, UINT, UINT,
                                      ID3D11UnorderedAccessView *const *, const UINT *)
 {
     CoreSetTargets(S, U(count), P(views), P(depth));
 }
-static void WINAPI getTargets(ID3D11DeviceContext *, UINT count, ID3D11RenderTargetView **views,
+static void WINAPI getTargets(ID3D11DeviceContext1 *, UINT count, ID3D11RenderTargetView **views,
                               ID3D11DepthStencilView **depth)
 {
     CoreGetTargets(S, U(count), P(views), P(depth));
 }
-static void WINAPI getTargetsAndUavs(ID3D11DeviceContext *, UINT count, ID3D11RenderTargetView **views,
+static void WINAPI getTargetsAndUavs(ID3D11DeviceContext1 *, UINT count, ID3D11RenderTargetView **views,
                                      ID3D11DepthStencilView **depth, UINT, UINT uavs,
                                      ID3D11UnorderedAccessView **out)
 {
@@ -441,114 +716,164 @@ static void WINAPI getTargetsAndUavs(ID3D11DeviceContext *, UINT count, ID3D11Re
     CoreZero(P(out), U(uavs) * 8);
 }
 
-static void WINAPI setBlend(ID3D11DeviceContext *, ID3D11BlendState *blend, const FLOAT *factor, UINT mask)
+static void WINAPI setBlend(ID3D11DeviceContext1 *, ID3D11BlendState *blend, const FLOAT *factor, UINT mask)
 {
     CoreSetBlend(S, P(blend), P(factor), U(mask));
 }
-static void WINAPI getBlend(ID3D11DeviceContext *, ID3D11BlendState **blend, FLOAT *factor, UINT *mask)
+static void WINAPI getBlend(ID3D11DeviceContext1 *, ID3D11BlendState **blend, FLOAT *factor, UINT *mask)
 {
     CoreGetBlend(S, P(blend), P(factor), P(mask));
 }
-static void WINAPI setDepthState(ID3D11DeviceContext *, ID3D11DepthStencilState *depth, UINT reference)
+static void WINAPI setDepthState(ID3D11DeviceContext1 *, ID3D11DepthStencilState *depth, UINT reference)
 {
     CoreSetDepthState(S, P(depth), U(reference));
 }
-static void WINAPI getDepthState(ID3D11DeviceContext *, ID3D11DepthStencilState **depth, UINT *reference)
+static void WINAPI getDepthState(ID3D11DeviceContext1 *, ID3D11DepthStencilState **depth, UINT *reference)
 {
     CoreGetDepthState(S, P(depth), P(reference));
 }
-static void WINAPI setViewports(ID3D11DeviceContext *, UINT count, const D3D11_VIEWPORT *viewports)
+static void WINAPI setViewports(ID3D11DeviceContext1 *, UINT count, const D3D11_VIEWPORT *viewports)
 {
     CoreSetViewports(S, U(count), P(viewports));
 }
-static void WINAPI getViewports(ID3D11DeviceContext *, UINT *count, D3D11_VIEWPORT *out)
+static void WINAPI getViewports(ID3D11DeviceContext1 *, UINT *count, D3D11_VIEWPORT *out)
 {
     CoreGetViewports(S, P(count), P(out));
 }
-static void WINAPI setScissors(ID3D11DeviceContext *, UINT count, const D3D11_RECT *rects)
+static void WINAPI setScissors(ID3D11DeviceContext1 *, UINT count, const D3D11_RECT *rects)
 {
     CoreSetScissors(S, U(count), P(rects));
 }
-static void WINAPI getScissors(ID3D11DeviceContext *, UINT *count, D3D11_RECT *out)
+static void WINAPI getScissors(ID3D11DeviceContext1 *, UINT *count, D3D11_RECT *out)
 {
     CoreGetScissors(S, P(count), P(out));
 }
 
-static HRESULT WINAPI map(ID3D11DeviceContext *, ID3D11Resource *resource, UINT subresource, D3D11_MAP type,
+static HRESULT WINAPI map(ID3D11DeviceContext1 *, ID3D11Resource *resource, UINT subresource, D3D11_MAP type,
                           UINT flags, D3D11_MAPPED_SUBRESOURCE *out)
 {
     return CoreMap(S, P(resource), U(subresource), U(type), U(flags), P(out));
 }
-static void WINAPI unmap(ID3D11DeviceContext *, ID3D11Resource *resource, UINT subresource)
+static void WINAPI unmap(ID3D11DeviceContext1 *, ID3D11Resource *resource, UINT subresource)
 {
     CoreUnmap(S, P(resource), U(subresource));
 }
-static void WINAPI update(ID3D11DeviceContext *, ID3D11Resource *resource, UINT subresource, const D3D11_BOX *box,
-                          const void *source, UINT, UINT)
+static void WINAPI update(ID3D11DeviceContext1 *, ID3D11Resource *resource, UINT subresource, const D3D11_BOX *box,
+                          const void *source, UINT rowPitch, UINT depthPitch)
 {
-    CoreUpdate(S, P(resource), U(subresource), P(box), P(source));
+    CoreUpdate(S, P(resource), U(subresource), P(box), P(source), U(rowPitch), U(depthPitch));
 }
-static void WINAPI clearTarget(ID3D11DeviceContext *, ID3D11RenderTargetView *view, const FLOAT *color)
+static void WINAPI update1(ID3D11DeviceContext1 *, ID3D11Resource *resource, UINT subresource, const D3D11_BOX *box,
+                           const void *source, UINT rowPitch, UINT depthPitch, UINT)
+{
+    CoreUpdate(S, P(resource), U(subresource), P(box), P(source), U(rowPitch), U(depthPitch));
+}
+static void WINAPI copySubresourceRegion(ID3D11DeviceContext1 *, ID3D11Resource *dst, UINT dstSub,
+                                         UINT dstX, UINT dstY, UINT dstZ,
+                                         ID3D11Resource *src, UINT srcSub, const D3D11_BOX *srcBox)
+{
+    CoreCopySubresourceRegion(S, P(dst), U(dstSub), U(dstX), U(dstY), U(dstZ), P(src), U(srcSub), P(srcBox));
+}
+static void WINAPI copySubresourceRegion1(ID3D11DeviceContext1 *, ID3D11Resource *dst, UINT dstSub,
+                                          UINT dstX, UINT dstY, UINT dstZ,
+                                          ID3D11Resource *src, UINT srcSub, const D3D11_BOX *srcBox, UINT)
+{
+    CoreCopySubresourceRegion(S, P(dst), U(dstSub), U(dstX), U(dstY), U(dstZ), P(src), U(srcSub), P(srcBox));
+}
+static void WINAPI copyResource(ID3D11DeviceContext1 *, ID3D11Resource *dst, ID3D11Resource *src)
+{
+    CoreCopyResource(S, P(dst), P(src));
+}
+static void WINAPI discardView(ID3D11DeviceContext1 *, ID3D11View *view) { CoreDiscardView(S, P(view), 0, 0); }
+static void WINAPI discardView1(ID3D11DeviceContext1 *, ID3D11View *view, const D3D11_RECT *rects, UINT num)
+{
+    CoreDiscardView(S, P(view), P(rects), U(num));
+}
+static void WINAPI discardResource(ID3D11DeviceContext1 *, ID3D11Resource *res) { CoreDiscardResource(S, P(res)); }
+static void WINAPI clearView(ID3D11DeviceContext1 *, ID3D11View *view, const FLOAT color[4],
+                             const D3D11_RECT *rects, UINT num)
+{
+    CoreClearView(S, P(view), P(color), P(rects), U(num));
+}
+static void WINAPI swapContextState(ID3D11DeviceContext1 *, ID3DDeviceContextState *next,
+                                    ID3DDeviceContextState **prev)
+{
+    CoreSwapContextState(S, P(next), P(prev));
+}
+static void WINAPI beginQuery(ID3D11DeviceContext1 *, ID3D11Asynchronous *async) { CoreBeginQuery(S, P(async)); }
+static void WINAPI endQuery(ID3D11DeviceContext1 *, ID3D11Asynchronous *async) { CoreEndQuery(S, P(async)); }
+static HRESULT WINAPI getData(ID3D11DeviceContext1 *, ID3D11Asynchronous *async, void *data, UINT size, UINT flags)
+{
+    return CoreGetData(S, P(async), P(data), U(size), U(flags));
+}
+static void WINAPI clearTarget(ID3D11DeviceContext1 *, ID3D11RenderTargetView *view, const FLOAT *color)
 {
     CoreClearTarget(S, P(view), P(color));
 }
 
-static void WINAPI draw(ID3D11DeviceContext *, UINT count, UINT first)
+static void WINAPI draw(ID3D11DeviceContext1 *, UINT count, UINT first)
 {
     CoreDraw(S, 0, U(count), 1, U(first), 0, 0);
 }
-static void WINAPI drawIndexed(ID3D11DeviceContext *, UINT count, UINT first, INT base)
+static void WINAPI drawIndexed(ID3D11DeviceContext1 *, UINT count, UINT first, INT base)
 {
     CoreDraw(S, 1, U(count), 1, U(first), base, 0);
 }
-static void WINAPI drawInstanced(ID3D11DeviceContext *, UINT count, UINT instances, UINT first, UINT firstInstance)
+static void WINAPI drawInstanced(ID3D11DeviceContext1 *, UINT count, UINT instances, UINT first, UINT firstInstance)
 {
     CoreDraw(S, 0, U(count), U(instances), U(first), 0, U(firstInstance));
 }
-static void WINAPI drawIndexedInstanced(ID3D11DeviceContext *, UINT count, UINT instances, UINT first, INT base,
+static void WINAPI drawIndexedInstanced(ID3D11DeviceContext1 *, UINT count, UINT instances, UINT first, INT base,
                                         UINT firstInstance)
 {
     CoreDraw(S, 1, U(count), U(instances), U(first), base, U(firstInstance));
 }
 
-static void WINAPI clearState(ID3D11DeviceContext *) { CoreClearState(S); }
-// Work reaches the GPU at Present, and nothing here can observe it earlier.
-static void WINAPI flush(ID3D11DeviceContext *) {}
-static D3D11_DEVICE_CONTEXT_TYPE WINAPI contextType(ID3D11DeviceContext *) { return D3D11_DEVICE_CONTEXT_IMMEDIATE; }
-static UINT WINAPI contextFlags(ID3D11DeviceContext *) { return 0; }
+static void WINAPI clearState(ID3D11DeviceContext1 *) { CoreClearState(S); }
+static void WINAPI flush(ID3D11DeviceContext1 *) {}
+static D3D11_DEVICE_CONTEXT_TYPE WINAPI contextType(ID3D11DeviceContext1 *) { return D3D11_DEVICE_CONTEXT_IMMEDIATE; }
+static UINT WINAPI contextFlags(ID3D11DeviceContext1 *) { return 0; }
 
-// Setters for objects whose creation always fails: the only value an
-// application can hold is null, which is what is bound already.
 static void WINAPI bindNothing(void) {}
-static void WINAPI getNothing(ID3D11DeviceContext *, UINT, UINT count, void **out) { CoreZero(P(out), U(count) * 8); }
-static void WINAPI getNoTargets(ID3D11DeviceContext *, UINT count, void **out) { CoreZero(P(out), U(count) * 8); }
-static void WINAPI getNoState(ID3D11DeviceContext *, void **out) { CoreZero(P(out), 8); }
-static void WINAPI getNoShader(ID3D11DeviceContext *, void **out, ID3D11ClassInstance **, UINT *count)
+static void WINAPI getNothing(ID3D11DeviceContext1 *, UINT, UINT count, void **out) { CoreZero(P(out), U(count) * 8); }
+static void WINAPI getNothing1(ID3D11DeviceContext1 *, UINT, UINT count, void **out, UINT *first, UINT *num)
+{
+    CoreZero(P(out), U(count) * 8);
+    CoreZero(P(first), U(count) * 4);
+    CoreZero(P(num), U(count) * 4);
+}
+static void WINAPI getNoTargets(ID3D11DeviceContext1 *, UINT count, void **out) { CoreZero(P(out), U(count) * 8); }
+static void WINAPI getNoState(ID3D11DeviceContext1 *, void **out) { CoreZero(P(out), 8); }
+static void WINAPI getNoShader(ID3D11DeviceContext1 *, void **out, ID3D11ClassInstance **, UINT *count)
 {
     CoreZero(P(out), 8);
     CoreZero(P(count), sizeof *count);
 }
-static void WINAPI getNoPredicate(ID3D11DeviceContext *, ID3D11Predicate **out, BOOL *value)
+static void WINAPI getNoPredicate(ID3D11DeviceContext1 *, ID3D11Predicate **out, BOOL *value)
 {
     CoreZero(P(out), 8);
     CoreZero(P(value), sizeof *value);
 }
-static FLOAT WINAPI getMinLod(ID3D11DeviceContext *, ID3D11Resource *) { return 0.f; }
-// Work that cannot be done and cannot be refused: lose the device.
+static FLOAT WINAPI getMinLod(ID3D11DeviceContext1 *, ID3D11Resource *) { return 0.f; }
 static void WINAPI unsupported(void) { CoreUnsupported(S); }
 
-#define SET_NOTHING(stage) \
+#define SET_NO_SRV_SAMPLER(stage) \
     .stage##SetShaderResources = ANY(bindNothing), .stage##SetSamplers = ANY(bindNothing), \
-    .stage##SetConstantBuffers = ANY(bindNothing), .stage##GetShaderResources = ANY(getNothing), \
-    .stage##GetSamplers = ANY(getNothing), .stage##GetConstantBuffers = ANY(getNothing)
+    .stage##GetShaderResources = ANY(getNothing), .stage##GetSamplers = ANY(getNothing)
 #define NO_STAGE(stage) \
-    SET_NOTHING(stage), .stage##SetShader = ANY(bindNothing), .stage##GetShader = ANY(getNoShader)
+    SET_NO_SRV_SAMPLER(stage), .stage##SetConstantBuffers = ANY(bindNothing), \
+    .stage##GetConstantBuffers = ANY(getNothing), \
+    .stage##SetShader = ANY(bindNothing), .stage##GetShader = ANY(getNoShader)
 
-static const ID3D11DeviceContextVtbl contextMethods = {
+static const ID3D11DeviceContext1Vtbl contextMethods = {
     CHILD,
-    SET_NOTHING(VS), .VSSetShader = setVertexShader, .VSGetShader = getVertexShader,
-    SET_NOTHING(PS), .PSSetShader = setPixelShader, .PSGetShader = getPixelShader,
-    NO_STAGE(GS), NO_STAGE(HS), NO_STAGE(DS), NO_STAGE(CS),
+    SET_NO_SRV_SAMPLER(VS), .VSSetConstantBuffers = vsSetCB, .VSGetConstantBuffers = vsGetCB,
+    .VSSetShader = setVertexShader, .VSGetShader = getVertexShader,
+    SET_NO_SRV_SAMPLER(PS), .PSSetConstantBuffers = psSetCB, .PSGetConstantBuffers = psGetCB,
+    .PSSetShader = setPixelShader, .PSGetShader = getPixelShader,
+    NO_STAGE(GS), NO_STAGE(HS), NO_STAGE(DS),
+    SET_NO_SRV_SAMPLER(CS), .CSSetConstantBuffers = csSetCB, .CSGetConstantBuffers = csGetCB,
+    .CSSetShader = ANY(bindNothing), .CSGetShader = ANY(getNoShader),
     .CSSetUnorderedAccessViews = ANY(bindNothing), .CSGetUnorderedAccessViews = ANY(getNothing),
     .IASetInputLayout = setLayout, .IAGetInputLayout = getLayout,
     .IASetVertexBuffers = setVertexBuffers, .IAGetVertexBuffers = getVertexBuffers,
@@ -564,43 +889,71 @@ static const ID3D11DeviceContextVtbl contextMethods = {
     .RSSetScissorRects = setScissors, .RSGetScissorRects = getScissors,
     .SOSetTargets = ANY(bindNothing), .SOGetTargets = ANY(getNoTargets),
     .SetPredication = ANY(bindNothing), .GetPredication = getNoPredicate,
-    .Map = map, .Unmap = unmap, .UpdateSubresource = update, .ClearRenderTargetView = clearTarget,
+    .Map = map, .Unmap = unmap, .UpdateSubresource = update,
+    .CopySubresourceRegion = copySubresourceRegion, .CopyResource = copyResource,
+    .ClearRenderTargetView = clearTarget,
     .Draw = draw, .DrawIndexed = drawIndexed, .DrawInstanced = drawInstanced,
     .DrawIndexedInstanced = drawIndexedInstanced,
+    .Begin = beginQuery, .End = endQuery, .GetData = getData,
     .ClearState = clearState, .Flush = flush, .GetType = contextType, .GetContextFlags = contextFlags,
     .GetResourceMinLOD = getMinLod,
     .DrawAuto = ANY(unsupported), .DrawIndexedInstancedIndirect = ANY(unsupported),
     .DrawInstancedIndirect = ANY(unsupported), .Dispatch = ANY(unsupported),
-    .DispatchIndirect = ANY(unsupported), .CopySubresourceRegion = ANY(unsupported),
-    .CopyResource = ANY(unsupported), .CopyStructureCount = ANY(unsupported),
+    .DispatchIndirect = ANY(unsupported), .CopyStructureCount = ANY(unsupported),
     .ClearUnorderedAccessViewUint = ANY(unsupported), .ClearUnorderedAccessViewFloat = ANY(unsupported),
     .ClearDepthStencilView = ANY(unsupported), .GenerateMips = ANY(unsupported),
     .SetResourceMinLOD = ANY(unsupported), .ResolveSubresource = ANY(unsupported),
-    .ExecuteCommandList = ANY(unsupported), .Begin = ANY(unsupported), .End = ANY(unsupported),
-    .GetData = ANY(notImplemented), .FinishCommandList = ANY(notImplemented),
+    .ExecuteCommandList = ANY(unsupported), .FinishCommandList = ANY(notImplemented),
+    // ID3D11DeviceContext1
+    .CopySubresourceRegion1 = copySubresourceRegion1,
+    .UpdateSubresource1 = update1,
+    .DiscardResource = discardResource,
+    .DiscardView = discardView,
+    .VSSetConstantBuffers1 = vsSetCB1,
+    .HSSetConstantBuffers1 = ANY(bindNothing),
+    .DSSetConstantBuffers1 = ANY(bindNothing),
+    .GSSetConstantBuffers1 = ANY(bindNothing),
+    .PSSetConstantBuffers1 = psSetCB1,
+    .CSSetConstantBuffers1 = csSetCB1,
+    .VSGetConstantBuffers1 = vsGetCB1,
+    .HSGetConstantBuffers1 = ANY(getNothing1),
+    .DSGetConstantBuffers1 = ANY(getNothing1),
+    .GSGetConstantBuffers1 = ANY(getNothing1),
+    .PSGetConstantBuffers1 = psGetCB1,
+    .CSGetConstantBuffers1 = csGetCB1,
+    .SwapDeviceContextState = swapContextState,
+    .ClearView = clearView,
+    .DiscardView1 = discardView1,
 };
 
 // --- identity tables --------------------------------------------------------
 
-// Indexed by object kind; the first entry is the device's IDXGIDevice.
+// Indexed by object kind; slot 0 is IDXGIDevice2, slot 12 is ID3D10Multithread.
 static const void *const vtables[] = {
     &dxgiMethods, &deviceMethods, &contextMethods, &chainMethods, &textureMethods,
     &viewMethods, &bufferMethods, &layoutMethods, &vertexShaderMethods, &pixelShaderMethods,
+    &queryMethods, &contextStateMethods, &multithreadMethods,
 };
 
 struct Interface { const IID *iid; uint32_t kinds, offset; };
 _Static_assert(sizeof(struct Interface) == 16, "D3dObjects.fs interface layout");
 #define K(kind) (1u << (kind))
 #define RESOURCES (K(Texture) | K(Buffer))
-#define CHILDREN (RESOURCES | K(Context) | K(View) | K(Layout) | K(VertexShader) | K(PixelShader))
+#define CHILDREN (RESOURCES | K(Context) | K(View) | K(Layout) | K(VertexShader) | K(PixelShader) | K(Query) | K(ContextState))
 #define DXGI offsetof(struct Object, dxgi)
+#define MT offsetof(struct Object, multithread)
 static const struct Interface interfaces[] = {
     {&IID_IUnknown, K(Device) | K(Chain) | CHILDREN, 0},
     {&IID_ID3D11Device, K(Device), 0},
+    {&IID_ID3D11Device1, K(Device), 0},
     {&IID_IDXGIObject, K(Device), DXGI},
     {&IID_IDXGIDevice, K(Device), DXGI},
+    {&IID_IDXGIDevice1, K(Device), DXGI},
+    {&IID_IDXGIDevice2, K(Device), DXGI},
+    {&IID_ID3D10Multithread, K(Device) | K(Context), MT},
     {&IID_ID3D11DeviceChild, CHILDREN, 0},
     {&IID_ID3D11DeviceContext, K(Context), 0},
+    {&IID_ID3D11DeviceContext1, K(Context), 0},
     {&IID_ID3D11Resource, RESOURCES, 0},
     {&IID_ID3D11Texture2D, K(Texture), 0},
     {&IID_ID3D11Buffer, K(Buffer), 0},
@@ -609,9 +962,13 @@ static const struct Interface interfaces[] = {
     {&IID_ID3D11InputLayout, K(Layout), 0},
     {&IID_ID3D11VertexShader, K(VertexShader), 0},
     {&IID_ID3D11PixelShader, K(PixelShader), 0},
+    {&IID_ID3D11Asynchronous, K(Query), 0},
+    {&IID_ID3D11Query, K(Query), 0},
+    {&IID_ID3DDeviceContextState, K(ContextState), 0},
     {&IID_IDXGIObject, K(Chain), 0},
     {&IID_IDXGIDeviceSubObject, K(Chain), 0},
     {&IID_IDXGISwapChain, K(Chain), 0},
+    {&IID_IDXGISwapChain1, K(Chain), 0},
     {NULL, 0, 0},
 };
 
@@ -635,9 +992,7 @@ HRESULT WINAPI D3D11CreateDevice(
                             P(levels), U(levelCount), U(sdk), 0, 0, P(device), P(level), P(context));
 }
 
-// Private contract with dxgi.dll, which imports this library. It registers its
-// static adapter and factory (no references are taken) before returning a
-// factory, and forwards IDXGIFactory::CreateSwapChain to the second function.
+// Private contract with dxgi.dll, which imports this library.
 HRESULT WINAPI RbtD3D11RegisterDxgi(IDXGIAdapter *adapter, IDXGIFactory *factory)
 {
     if (!adapter != !factory) return E_INVALIDARG;
@@ -649,4 +1004,11 @@ HRESULT WINAPI RbtD3D11RegisterDxgi(IDXGIAdapter *adapter, IDXGIFactory *factory
 HRESULT WINAPI RbtD3D11CreateSwapChain(IUnknown *device, const DXGI_SWAP_CHAIN_DESC *desc, IDXGISwapChain **out)
 {
     return CoreCreateSwapChain(S, P(device), P(desc), P(out));
+}
+
+HRESULT WINAPI RbtD3D11CreateSwapChainHwnd(
+    IUnknown *device, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 *desc,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fsDesc, IDXGIOutput *restrictOut, IDXGISwapChain1 **out)
+{
+    return CoreCreateSwapChainForHwnd(S, P(device), P(hwnd), P(desc), P(fsDesc), P(restrictOut), P(out));
 }

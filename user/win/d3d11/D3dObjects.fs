@@ -54,7 +54,7 @@ let rec private destroyIfUnused (s: int64) (o: int64) : unit =
         if kind = KTexture then
             if read64 (s + SPass) = o then closePass s
             if gpu <> 0L then
-                handleCommand s 0x0009 (read64 (o + OLink)) // DestroyTextureView
+                if read64 (o + OLink) <> 0L then handleCommand s 0x0009 (read64 (o + OLink)) // DestroyTextureView
                 handleCommand s 0x0006 gpu // DestroyTexture
         elif kind = KBuffer then
             if gpu <> 0L then handleCommand s 0x0002 gpu // DestroyBuffer
@@ -91,6 +91,11 @@ let clearState (s: int64) : unit =
         let slot = s + SVertex + 16L * int64 i
         replace s slot 0L
         write64 (slot + 8L) 0L
+    for stage in 0 .. 2 do
+        for i in 0 .. MaxCBufSlots - 1 do
+            let slot = s + SCBuf + int64 stage * CBufStageBytes + int64 i * CBufSlotBytes
+            replace s slot 0L
+            write64 (slot + 8L) 0L
     write32 (s + STopology) 0
     write32 (s + SViewports) 0
     write32 (s + SScissors) 0
@@ -100,6 +105,7 @@ let clearState (s: int64) : unit =
 
 let private closeDevice (s: int64) : unit =
     clearState s
+    replace s (s + SContextState) 0L
     closePass s
     // Pending destroy commands stay queued for the next device, unless this one
     // was lost and the stream is incomplete.

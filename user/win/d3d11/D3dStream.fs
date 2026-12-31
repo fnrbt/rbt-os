@@ -1,8 +1,8 @@
 /// Encodes Rbt.Gpu.Render.Codec commands and submits Render/1 frames.
 ///
-/// Commands are encoded in the order the application issues them. A buffer
-/// upload first closes and submits the open pass, so earlier draws keep the
-/// contents they were issued with.
+/// Commands are encoded in the order the application issues them. A buffer or
+/// texture upload first closes and submits the open pass, so earlier draws
+/// keep the contents they were issued with.
 module D3dStream
 
 open D3dMemory
@@ -75,21 +75,46 @@ let closePass (s: int64) : unit =
         put32 s 1
         put64 s id
 
-let private createTexture (s: int64) (texture: int64) : unit =
+let private wireTextureFormat (texture: int64) : int =
+    if read32 (texture + OTexFlags) &&& 1 <> 0 then 2 // Swap chain: BGRA8Unorm
+    else
+        match read32 (texture + OTexFormat) with
+        | 28 -> 0  // RGBA8Unorm
+        | 29 -> 1  // RGBA8UnormSrgb
+        | 87 -> 2  // BGRA8Unorm
+        | 91 -> 3  // BGRA8UnormSrgb
+        | 61 -> 4  // R8Unorm
+        | 49 -> 5  // RG8Unorm
+        | 10 -> 6  // RGBA16Float
+        | 2  -> 7  // RGBA32Float
+        | 55 -> 8  // Depth16Unorm
+        | 40 -> 10 // Depth32Float
+        | 45 -> 11 // Depth24PlusStencil8
+        | _  -> 2
+
+let createTexture (s: int64) (texture: int64) : unit =
     let id = newHandle s
     let view = newHandle s
     // The frame header names the presented texture with 32 bits.
     if view > 0xffffffffL then fail s DriverError
     write64 (texture + OGpu) id
     write64 (texture + OLink) view
+    let w = read32 (texture + OTexWidth)
+    let h = read32 (texture + OTexHeight)
+    let isBack = read32 (texture + OTexFlags) &&& 1 <> 0
+    let bind = read32 (texture + OTexBind)
+    // TextureUsage: CopySrc=1, CopyDst=2, TextureBinding=4, RenderAttachment=16.
+    let usage =
+        if isBack then 19
+        else 3 ||| (if bind &&& 8 <> 0 then 4 else 0) ||| (if bind &&& 0x20 <> 0 then 16 else 0)
     handleCommand s 0x0005 id // CreateTexture
-    put32 s Width
-    put32 s Height
+    put32 s (if w > 0 then w else Width)
+    put32 s (if h > 0 then h else Height)
     put32 s 1
     put32 s 1
     put8 s 1 // D2
-    put8 s 2 // BGRA8Unorm
-    put32 s 17 // CopySrc ||| RenderAttachment
+    put8 s (wireTextureFormat texture)
+    put32 s usage
     put32 s 0
     handleCommand s 0x0008 view // CreateTextureView
     put64 s id
@@ -99,53 +124,96 @@ let private createTexture (s: int64) (texture: int64) : unit =
     put32 s 0
     put32 s 1
 
+/// Upload CPU-backed texture contents to the GPU texture if modified.
+let prepareTexture (s: int64) (texture: int64) : unit =
+    if read32 (texture + OTexUsage) <> 3 then
+        if read64 (texture + OGpu) = 0L then createTexture s texture
+        if read32 (texture + ODirty) &&& 2 <> 0 && read64 (texture + OData) <> 0L then
+            let w = read32 (texture + OTexWidth)
+            let h = read32 (texture + OTexHeight)
+            let pitch = read32 (texture + OTexPitch)
+            let fmt = read32 (texture + OTexFormat)
+            let size = readU32 (texture + OSize)
+            let wh = (int64 w &&& 0xffffffffL) ||| ((int64 h &&& 0xffffffffL) <<< 32)
+            let pitchFmt = (int64 pitch &&& 0xffffffffL) ||| ((int64 (fmt &&& 0x7fffffff)) <<< 32)
+            if dmaUploadTex (read64 (texture + OGpu)) (read64 (texture + OData)) 0L wh pitchFmt = 1L then
+                write32 (texture + ODirty) (read32 (texture + ODirty) &&& ~~~2)
+            elif size <= FrameBytes then
+                closePass s
+                let grant = read32 (s + SGrants)
+                let used = readU32 (s + SPayloadBytes)
+                if grant < MaxGrants && used + size <= FrameBytes then
+                    copy (s + SPayload + used) (read64 (texture + OData)) size
+                    write32 (s + SGrantBytes + 4L * int64 grant) (int size)
+                    write32 (s + SGrants) (grant + 1)
+                    write32 (s + SPayloadBytes) (int (used + size))
+                    handleCommand s 0x0017 (read64 (texture + OGpu)) // WriteTextureLayer
+                    put32 s 0 // layer
+                    put32 s grant
+                    put64 s 0L // offset
+                    put32 s pitch
+                    put32 s 0 // x
+                    put32 s 0 // y
+                    put32 s w
+                    put32 s h
+                    write32 (texture + ODirty) (read32 (texture + ODirty) &&& ~~~2)
+
 /// Make `texture` the target of the open pass, performing its pending clear.
 let openPass (s: int64) (texture: int64) : unit =
-    if read64 (s + SPass) <> texture || read32 (texture + ODirty) <> 0 then
+    let clearPending = read32 (texture + ODirty) &&& 1
+    if read64 (s + SPass) <> texture || clearPending <> 0 then
         closePass s
         if read64 (texture + OGpu) = 0L then createTexture s texture
         command s 0x0101 // BeginEncoder
         command s 0x0103 // BeginRenderPass
         put32 s 1
         put64 s (read64 (texture + OLink))
-        put8 s (read32 (texture + ODirty)) // Load = 0, Clear = 1
+        put8 s clearPending // Load = 0, Clear = 1
         put8 s 0 // Store
-        for i in 0 .. 3 do put32 s (read32 (texture + ODesc + 4L * int64 i))
+        for i in 0 .. 3 do put32 s (read32 (texture + OTexClearColor + 4L * int64 i))
         put8 s 0
         put32 s 0
-        write32 (texture + ODirty) 0
+        write32 (texture + ODirty) (read32 (texture + ODirty) &&& ~~~1)
         write64 (s + SPass) texture
 
 /// Create a buffer on first use and upload its current contents if they changed.
 let prepareBuffer (s: int64) (buffer: int64) : unit =
-    let size = readU32 (buffer + OSize)
-    if read64 (buffer + OGpu) = 0L then
-        let id = newHandle s
-        write64 (buffer + OGpu) id
-        handleCommand s 0x0001 id // CreateBuffer
-        put64 s size
-        // D3D11_BIND_VERTEX_BUFFER = 1, D3D11_BIND_INDEX_BUFFER = 2.
-        let bind = read32 (buffer + ODesc + 8L)
-        put32 s (2 ||| (if bind &&& 1 <> 0 then 8 else 0) ||| (if bind &&& 2 <> 0 then 4 else 0))
-        put32 s 0
-    if read32 (buffer + ODirty) <> 0 then
-        // Zero-copy GPU DMA upload path when buffer is backed by DirectGpuContext DMA staging memory.
-        if dmaUploadBuf (read64 (buffer + OGpu)) (read64 (buffer + OData)) size = 1L then
-            write32 (buffer + ODirty) 0
-        else
-            closePass s
-            let grant = read32 (s + SGrants)
-            let used = readU32 (s + SPayloadBytes)
-            if grant >= MaxGrants || used + size > FrameBytes then fail s DriverError
-            else
-                copy (s + SPayload + used) (read64 (buffer + OData)) size
-                write32 (s + SGrantBytes + 4L * int64 grant) (int size)
-                write32 (s + SGrants) (grant + 1)
-                write32 (s + SPayloadBytes) (int (used + size))
-                handleCommand s 0x0003 (read64 (buffer + OGpu)) // WriteBuffer
-                put64 s 0L
-                put32 s grant
+    if read32 (buffer + ODesc + 4L) <> 3 then
+        let size = readU32 (buffer + OSize)
+        if read64 (buffer + OGpu) = 0L then
+            let id = newHandle s
+            write64 (buffer + OGpu) id
+            handleCommand s 0x0001 id // CreateBuffer
+            put64 s size
+            // D3D11_BIND: VERTEX=1, INDEX=2, CONSTANT=4, SHADER_RESOURCE=8.
+            // BufferUsage: CopySrc=1, CopyDst=2, Index=4, Vertex=8, Uniform=16, Storage=32.
+            let bind = read32 (buffer + ODesc + 8L)
+            let usage =
+                3
+                ||| (if bind &&& 1 <> 0 then 8 else 0)
+                ||| (if bind &&& 2 <> 0 then 4 else 0)
+                ||| (if bind &&& 4 <> 0 then 16 else 0)
+                ||| (if bind &&& 8 <> 0 then 32 else 0)
+            put32 s usage
+            put32 s 0
+        if read32 (buffer + ODirty) <> 0 then
+            // Zero-copy GPU DMA upload path when buffer is backed by DirectGpuContext DMA staging memory.
+            if dmaUploadBuf (read64 (buffer + OGpu)) (read64 (buffer + OData)) size = 1L then
                 write32 (buffer + ODirty) 0
+            else
+                closePass s
+                let grant = read32 (s + SGrants)
+                let used = readU32 (s + SPayloadBytes)
+                if grant >= MaxGrants || used + size > FrameBytes then fail s DriverError
+                else
+                    copy (s + SPayload + used) (read64 (buffer + OData)) size
+                    write32 (s + SGrantBytes + 4L * int64 grant) (int size)
+                    write32 (s + SGrants) (grant + 1)
+                    write32 (s + SPayloadBytes) (int (used + size))
+                    handleCommand s 0x0003 (read64 (buffer + OGpu)) // WriteBuffer
+                    put64 s 0L
+                    put32 s grant
+                    write32 (buffer + ODirty) 0
 
 /// The application's DXBC container goes to the provider byte for byte, in the
 /// length-prefixed field that otherwise holds RGIR.
@@ -164,17 +232,20 @@ let resetStream (s: int64) : unit =
     write32 (s + SPayloadBytes) 0
     write32 (s + SGrants) 0
 
-/// Submit everything encoded so far and present `texture`.
-let submit (s: int64) (window: int64) (texture: int64) : unit =
-    if read64 (texture + OGpu) = 0L || read32 (texture + ODirty) <> 0 then openPass s texture
+let private encodeFrame (s: int64) (texture: int64) : int64 =
+    if read64 (texture + OGpu) = 0L || read32 (texture + ODirty) &&& 1 <> 0 then openPass s texture
+    if read32 (texture + ODirty) &&& 2 <> 0 then prepareTexture s texture
     closePass s
     let grants = read32 (s + SGrants)
     let stream = readU32 (s + SStreamBytes)
     let payload = readU32 (s + SPayloadBytes)
     let commands = 16L + 4L * int64 grants
     let total = commands + 12L + stream + payload
-    if total > FrameBytes then fail s DriverError
-    if read32 (s + SRemoved) = 0 then
+    if total > FrameBytes then
+        fail s DriverError
+        0L
+    elif read32 (s + SRemoved) <> 0 then 0L
+    else
         let frame = s + SFrame
         write32 frame 0x31444e52
         write32 (frame + 4L) (int (12L + stream))
@@ -188,5 +259,24 @@ let submit (s: int64) (window: int64) (texture: int64) : unit =
         copy (frame + commands + 12L + stream) (s + SPayload) payload
         let padded = (total + 3L) &&& -4L
         zero (frame + total) (padded - total)
-        if submitFrame window frame padded = 1L then resetStream s
+        padded
+
+/// Submit everything encoded so far and present `texture`.
+let submit (s: int64) (window: int64) (texture: int64) : unit =
+    let padded = encodeFrame s texture
+    if padded > 0L then
+        if submitFrame window (s + SFrame) padded = 1L then resetStream s
+        else fail s DeviceHung
+
+/// Dirty-rect-aware zero-copy Present1 submission into direct rbt-gpu or Render/1.
+let submitPresent1 (s: int64) (window: int64) (texture: int64) (presentFlags: int) : unit =
+    let padded = encodeFrame s texture
+    if padded > 0L then
+        let surface = read64 (texture + OGpu)
+        let w = readU32 (texture + OTexWidth)
+        let h = readU32 (texture + OTexHeight)
+        let extentWH = w ||| (h <<< 32)
+        let dirtyCount = readU32 (s + SChainDirtyCount)
+        let dirtyFlags = (int64 presentFlags &&& 0xffffffffL) ||| (dirtyCount <<< 32)
+        if submitFramePresent1 window (s + SFrame) padded surface extentWH dirtyFlags = 1L then resetStream s
         else fail s DeviceHung

@@ -3,4 +3,5 @@ EXPORTS
     D3D11CreateDevice
     D3D11CreateDeviceAndSwapChain
     RbtD3D11CreateSwapChain
+    RbtD3D11CreateSwapChainHwnd
     RbtD3D11RegisterDxgi

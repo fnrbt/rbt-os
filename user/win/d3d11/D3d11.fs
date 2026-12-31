@@ -19,6 +19,11 @@ let internalCreateDevice (s: int64) (vtables: int64) (interfaces: int64)
 let internalCreateSwapChain (s: int64) (device: int64) (desc: int64) (out: int64) : int =
     D3dDevice.createChain s device desc out
 
+[<UnmanagedCallersOnly(EntryPoint="CoreCreateSwapChainForHwnd")>]
+let internalCreateSwapChainForHwnd (s: int64) (device: int64) (hwnd: int64) (desc1: int64)
+                                   (fsDesc: int64) (restrictOut: int64) (out: int64) : int =
+    D3dDevice.createChainForHwnd s device hwnd desc1 fsDesc restrictOut out
+
 [<UnmanagedCallersOnly(EntryPoint="CoreQuery")>]
 let internalQuery (s: int64) (o: int64) (iid: int64) (out: int64) : int = D3dObjects.query s o iid out
 
@@ -36,11 +41,15 @@ let internalGive (s: int64) (o: int64) (out: int64) : unit = D3dObjects.giveObje
 [<UnmanagedCallersOnly(EntryPoint="CoreZero")>]
 let internalZero (address: int64) (bytes: int64) : unit = zero address bytes
 
-// --- device -----------------------------------------------------------------
+// --- device & DXGI device ---------------------------------------------------
 
 [<UnmanagedCallersOnly(EntryPoint="CoreCreateBuffer")>]
 let internalCreateBuffer (s: int64) (desc: int64) (initial: int64) (out: int64) : int =
     D3dDevice.createBuffer s desc initial out
+
+[<UnmanagedCallersOnly(EntryPoint="CoreCreateTexture2D")>]
+let internalCreateTexture2D (s: int64) (desc: int64) (initial: int64) (out: int64) : int =
+    D3dDevice.createTexture2D s desc initial out
 
 [<UnmanagedCallersOnly(EntryPoint="CoreCreateView")>]
 let internalCreateView (s: int64) (resource: int64) (desc: int64) (out: int64) : int =
@@ -53,6 +62,15 @@ let internalCreateLayout (s: int64) (descs: int64) (count: int64) (code: int64) 
 [<UnmanagedCallersOnly(EntryPoint="CoreCreateShader")>]
 let internalCreateShader (s: int64) (kind: int64) (code: int64) (length: int64) (linkage: int64) (out: int64) : int =
     D3dShader.createShader s (int kind) code length linkage out
+
+[<UnmanagedCallersOnly(EntryPoint="CoreCreateQuery")>]
+let internalCreateQuery (s: int64) (desc: int64) (out: int64) : int =
+    D3dDevice.createQuery s desc out
+
+[<UnmanagedCallersOnly(EntryPoint="CoreCreateContextState")>]
+let internalCreateContextState (s: int64) (flags: int64) (levels: int64) (levelCount: int64)
+                               (sdk: int64) (emulatedIid: int64) (chosenOut: int64) (out: int64) : int =
+    D3dDevice.createContextState s (int flags) levels levelCount (int sdk) emulatedIid chosenOut out
 
 [<UnmanagedCallersOnly(EntryPoint="CoreFormatSupport")>]
 let internalFormatSupport (format: int64) (out: int64) : int = D3dDevice.formatSupport (int format) out
@@ -67,6 +85,39 @@ let internalFeatureSupport (feature: int64) (data: int64) (size: int64) : int =
 
 [<UnmanagedCallersOnly(EntryPoint="CoreDescribe")>]
 let internalDescribe (o: int64) (out: int64) : unit = D3dDevice.describe o out
+
+[<UnmanagedCallersOnly(EntryPoint="CoreQueryDataSize")>]
+let internalQueryDataSize (o: int64) : int = D3dContext.queryDataSize (read32 (o + ODesc))
+
+[<UnmanagedCallersOnly(EntryPoint="CoreSetMaxFrameLatency")>]
+let internalSetMaxFrameLatency (s: int64) (maxLatency: int64) : int =
+    D3dDevice.setMaxFrameLatency s (int maxLatency)
+
+[<UnmanagedCallersOnly(EntryPoint="CoreGetMaxFrameLatency")>]
+let internalGetMaxFrameLatency (s: int64) (out: int64) : int =
+    D3dDevice.getMaxFrameLatency s out
+
+[<UnmanagedCallersOnly(EntryPoint="CoreSetGpuPriority")>]
+let internalSetGpuPriority (s: int64) (priority: int64) : int =
+    D3dDevice.setGpuPriority s (int priority)
+
+[<UnmanagedCallersOnly(EntryPoint="CoreGetGpuPriority")>]
+let internalGetGpuPriority (s: int64) (out: int64) : int =
+    D3dDevice.getGpuPriority s out
+
+// --- ID3D10Multithread ------------------------------------------------------
+
+[<UnmanagedCallersOnly(EntryPoint="CoreMtEnter")>]
+let internalMtEnter (s: int64) : unit = D3dDevice.mtEnter s
+
+[<UnmanagedCallersOnly(EntryPoint="CoreMtLeave")>]
+let internalMtLeave (s: int64) : unit = D3dDevice.mtLeave s
+
+[<UnmanagedCallersOnly(EntryPoint="CoreMtSetProtected")>]
+let internalMtSetProtected (s: int64) (enable: int64) : int = D3dDevice.mtSetProtected s (int enable)
+
+[<UnmanagedCallersOnly(EntryPoint="CoreMtGetProtected")>]
+let internalMtGetProtected (s: int64) : int = D3dDevice.mtGetProtected s
 
 // --- context ----------------------------------------------------------------
 
@@ -92,6 +143,16 @@ let internalSetIndexBuffer (s: int64) (buffer: int64) (format: int64) (offset: i
 [<UnmanagedCallersOnly(EntryPoint="CoreGetIndexBuffer")>]
 let internalGetIndexBuffer (s: int64) (buffer: int64) (format: int64) (offset: int64) : unit =
     D3dContext.getIndexBuffer s buffer format offset
+
+[<UnmanagedCallersOnly(EntryPoint="CoreSetConstantBuffers")>]
+let internalSetConstantBuffers (s: int64) (stage: int64) (start: int64) (count: int64)
+                               (buffers: int64) (firstConstants: int64) (numConstants: int64) : unit =
+    D3dContext.setConstantBuffers s (int stage) start count buffers firstConstants numConstants
+
+[<UnmanagedCallersOnly(EntryPoint="CoreGetConstantBuffers")>]
+let internalGetConstantBuffers (s: int64) (stage: int64) (start: int64) (count: int64)
+                               (buffers: int64) (firstConstants: int64) (numConstants: int64) : unit =
+    D3dContext.getConstantBuffers s (int stage) start count buffers firstConstants numConstants
 
 [<UnmanagedCallersOnly(EntryPoint="CoreSetTopology")>]
 let internalSetTopology (s: int64) (topology: int64) : unit = write32 (s + STopology) (int topology)
@@ -141,8 +202,44 @@ let internalUnmap (s: int64) (resource: int64) (subresource: int64) : unit =
     D3dContext.unmap s resource (int subresource)
 
 [<UnmanagedCallersOnly(EntryPoint="CoreUpdate")>]
-let internalUpdate (s: int64) (resource: int64) (subresource: int64) (box: int64) (source: int64) : unit =
-    D3dContext.update s resource (int subresource) box source
+let internalUpdate (s: int64) (resource: int64) (subresource: int64) (box: int64)
+                   (source: int64) (srcRowPitch: int64) (srcDepthPitch: int64) : unit =
+    D3dContext.update s resource (int subresource) box source srcRowPitch srcDepthPitch
+
+[<UnmanagedCallersOnly(EntryPoint="CoreCopySubresourceRegion")>]
+let internalCopySubresourceRegion (s: int64) (dst: int64) (dstSub: int64) (dstX: int64) (dstY: int64) (dstZ: int64)
+                                  (src: int64) (srcSub: int64) (srcBox: int64) : unit =
+    D3dContext.copySubresourceRegion s dst (int dstSub) dstX dstY dstZ src (int srcSub) srcBox
+
+[<UnmanagedCallersOnly(EntryPoint="CoreCopyResource")>]
+let internalCopyResource (s: int64) (dst: int64) (src: int64) : unit =
+    D3dContext.copyResource s dst src
+
+[<UnmanagedCallersOnly(EntryPoint="CoreDiscardView")>]
+let internalDiscardView (s: int64) (view: int64) (rects: int64) (numRects: int64) : unit =
+    D3dContext.discardView s view rects numRects
+
+[<UnmanagedCallersOnly(EntryPoint="CoreDiscardResource")>]
+let internalDiscardResource (s: int64) (resource: int64) : unit =
+    D3dContext.discardResource s resource
+
+[<UnmanagedCallersOnly(EntryPoint="CoreClearView")>]
+let internalClearView (s: int64) (view: int64) (color: int64) (rects: int64) (numRects: int64) : unit =
+    D3dContext.clearView s view color rects numRects
+
+[<UnmanagedCallersOnly(EntryPoint="CoreSwapContextState")>]
+let internalSwapContextState (s: int64) (nextState: int64) (prevOut: int64) : unit =
+    D3dContext.swapDeviceContextState s nextState prevOut
+
+[<UnmanagedCallersOnly(EntryPoint="CoreBeginQuery")>]
+let internalBeginQuery (s: int64) (asyncObj: int64) : unit = D3dContext.beginQuery s asyncObj
+
+[<UnmanagedCallersOnly(EntryPoint="CoreEndQuery")>]
+let internalEndQuery (s: int64) (asyncObj: int64) : unit = D3dContext.endQuery s asyncObj
+
+[<UnmanagedCallersOnly(EntryPoint="CoreGetData")>]
+let internalGetData (s: int64) (asyncObj: int64) (data: int64) (dataSize: int64) (flags: int64) : int =
+    D3dContext.getData s asyncObj data (int dataSize) (int flags)
 
 [<UnmanagedCallersOnly(EntryPoint="CoreClearTarget")>]
 let internalClearTarget (s: int64) (view: int64) (color: int64) : unit = D3dContext.clearTarget s view color
@@ -160,6 +257,10 @@ let internalDraw (s: int64) (indexed: int64) (count: int64) (instances: int64) (
 let internalPresent (s: int64) (chain: int64) (interval: int64) (flags: int64) : int =
     D3dDevice.present s chain interval (int flags)
 
+[<UnmanagedCallersOnly(EntryPoint="CorePresent1")>]
+let internalPresent1 (s: int64) (chain: int64) (interval: int64) (flags: int64) (parameters: int64) : int =
+    D3dDevice.present1 s chain interval (int flags) parameters
+
 [<UnmanagedCallersOnly(EntryPoint="CoreGetBuffer")>]
 let internalGetBuffer (s: int64) (chain: int64) (index: int64) (iid: int64) (out: int64) : int =
     D3dDevice.getBuffer s chain (int index) iid out
@@ -167,3 +268,23 @@ let internalGetBuffer (s: int64) (chain: int64) (index: int64) (iid: int64) (out
 [<UnmanagedCallersOnly(EntryPoint="CoreResize")>]
 let internalResize (s: int64) (chain: int64) (count: int64) (width: int64) (height: int64) (format: int64) (flags: int64) : int =
     D3dDevice.resize s chain (int count) (int width) (int height) (int format) (int flags)
+
+[<UnmanagedCallersOnly(EntryPoint="CoreGetChainDesc1")>]
+let internalGetChainDesc1 (s: int64) (chain: int64) (out: int64) : int =
+    D3dDevice.getChainDesc1 s chain out
+
+[<UnmanagedCallersOnly(EntryPoint="CoreGetChainHwnd")>]
+let internalGetChainHwnd (chain: int64) (out: int64) : int =
+    D3dDevice.getChainHwnd chain out
+
+[<UnmanagedCallersOnly(EntryPoint="CoreSetBgColor")>]
+let internalSetBgColor (s: int64) (color: int64) : int = D3dDevice.setBackgroundColor s color
+
+[<UnmanagedCallersOnly(EntryPoint="CoreGetBgColor")>]
+let internalGetBgColor (s: int64) (out: int64) : int = D3dDevice.getBackgroundColor s out
+
+[<UnmanagedCallersOnly(EntryPoint="CoreSetRotation")>]
+let internalSetRotation (s: int64) (rotation: int64) : int = D3dDevice.setRotation s (int rotation)
+
+[<UnmanagedCallersOnly(EntryPoint="CoreGetRotation")>]
+let internalGetRotation (s: int64) (out: int64) : int = D3dDevice.getRotation s out

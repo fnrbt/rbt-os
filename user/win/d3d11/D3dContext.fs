@@ -1,4 +1,5 @@
-/// Immediate context: pipeline state, buffer updates, clears and draws.
+/// Immediate context: pipeline state, constant buffers, dynamic/staging maps,
+/// subresource updates/copies, queries, clears and draws.
 ///
 /// Void methods cannot report an error. Calls that D3D11 defines to do nothing
 /// do nothing; calls this library cannot carry out lose the device, so the next
@@ -49,6 +50,38 @@ let getIndexBuffer (s: int64) (buffer: int64) (format: int64) (offset: int64) : 
     giveObject s (read64 (s + SIndexBuffer)) buffer
     if format <> 0L then write32 format (read32 (s + SIndexFormat))
     if offset <> 0L then write32 offset (read32 (s + SIndexOffset))
+
+// --- constant buffers (D3D11 + D3D11.1 offset slicing) ----------------------
+
+let setConstantBuffers (s: int64) (stage: int) (start: int64) (count: int64)
+                       (buffers: int64) (firstConstants: int64) (numConstants: int64) : unit =
+    if stage >= 0 && stage <= 2 && start >= 0L && count >= 0L && start + count <= int64 MaxCBufSlots then
+        for i in 0 .. int count - 1 do
+            let buf = if buffers = 0L then 0L else read64 (buffers + 8L * int64 i)
+            let slot = s + SCBuf + int64 stage * CBufStageBytes + (start + int64 i) * CBufSlotBytes
+            if buf <> 0L && (not (isKind s buf KBuffer) || (read32 (buf + ODesc + 8L) &&& 4) = 0) then
+                unsupported s
+            else
+                replace s slot buf
+                if buf = 0L then
+                    write32 (slot + 8L) 0
+                    write32 (slot + 12L) 0
+                else
+                    let first = if firstConstants = 0L then 0 else read32 (firstConstants + 4L * int64 i)
+                    let num = if numConstants = 0L then 4096 else read32 (numConstants + 4L * int64 i)
+                    write32 (slot + 8L) first
+                    write32 (slot + 12L) num
+
+let getConstantBuffers (s: int64) (stage: int) (start: int64) (count: int64)
+                       (buffers: int64) (firstConstants: int64) (numConstants: int64) : unit =
+    if stage >= 0 && stage <= 2 && start >= 0L && count >= 0L && start + count <= int64 MaxCBufSlots then
+        for i in 0 .. int count - 1 do
+            let slot = s + SCBuf + int64 stage * CBufStageBytes + (start + int64 i) * CBufSlotBytes
+            if buffers <> 0L then giveObject s (read64 slot) (buffers + 8L * int64 i)
+            if firstConstants <> 0L then write32 (firstConstants + 4L * int64 i) (read32 (slot + 8L))
+            if numConstants <> 0L then write32 (numConstants + 4L * int64 i) (read32 (slot + 12L))
+
+// --- render targets, blend, depth, viewports, scissors ----------------------
 
 let setTargets (s: int64) (count: int64) (views: int64) (depth: int64) : unit =
     // D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL
@@ -117,8 +150,6 @@ let setViewports (s: int64) (count: int64) (source: int64) : unit =
         copy (s + SViewport) source (24L * count)
         write32 (s + SViewports) (int count)
 
-/// The default rasterizer state has scissoring disabled, so these are only
-/// kept for RSGetScissorRects.
 let setScissors (s: int64) (count: int64) (source: int64) : unit =
     if count <= 16L && (count = 0L || source <> 0L) then
         copy (s + SScissor) source (16L * count)
@@ -139,46 +170,254 @@ let getViewports (s: int64) (count: int64) (target: int64) : unit =
 let getScissors (s: int64) (count: int64) (target: int64) : unit =
     getArray (read32 (s + SScissors)) (s + SScissor) 16L count target
 
-// --- buffer contents --------------------------------------------------------
+// --- Map / Unmap on dynamic buffers and staging/dynamic 2D textures ---------
 
-/// D3D11_MAP_WRITE_DISCARD and WRITE_NO_OVERWRITE on a dynamic buffer. Uploads
-/// take the whole buffer, so both keep the bytes the application leaves alone.
+let private mapAllowed (usage: int) (access: int) (kind: int) : bool =
+    match kind with
+    | 1 -> usage = 3 && (access &&& 0x20000) <> 0             // D3D11_MAP_READ
+    | 2 -> usage = 3 && (access &&& 0x10000) <> 0             // D3D11_MAP_WRITE
+    | 3 -> usage = 3 && (access &&& 0x30000) = 0x30000        // D3D11_MAP_READ_WRITE
+    | 4 -> usage = 2 && (access &&& 0x10000) <> 0             // D3D11_MAP_WRITE_DISCARD
+    | 5 -> usage = 2 && (access &&& 0x10000) <> 0             // D3D11_MAP_WRITE_NO_OVERWRITE
+    | _ -> false
+
 let map (s: int64) (resource: int64) (subresource: int) (kind: int) (flags: int) (out: int64) : int =
     zero out 16L
-    if out = 0L || not (isKind s resource KBuffer) || subresource <> 0 || flags <> 0
-       || (kind <> 4 && kind <> 5) || read32 (resource + ODesc + 4L) <> 2
+    let isBuf = isKind s resource KBuffer
+    let isTex = isKind s resource KTexture
+    if out = 0L || (not isBuf && not isTex) || subresource <> 0 || (flags &&& ~~~0x100000) <> 0
        || read32 (resource + OFlags) <> 0 then InvalidArgument
     elif read32 (s + SRemoved) <> 0 then DeviceRemoved
+    elif isBuf then
+        let usage = read32 (resource + ODesc + 4L)
+        let access = read32 (resource + ODesc + 12L)
+        if not (mapAllowed usage access kind) || read64 (resource + OData) = 0L then InvalidArgument
+        else
+            write32 (resource + OFlags) kind
+            write64 out (read64 (resource + OData))
+            write32 (out + 8L) (read32 (resource + ODesc))
+            write32 (out + 12L) (read32 (resource + ODesc))
+            Ok
     else
-        write32 (resource + OFlags) 1
-        write64 out (read64 (resource + OData))
-        write32 (out + 8L) (read32 (resource + ODesc))
-        write32 (out + 12L) (read32 (resource + ODesc))
-        Ok
+        let usage = read32 (resource + OTexUsage)
+        let access = read32 (resource + OTexCpuAccess)
+        if not (mapAllowed usage access kind) || read64 (resource + OData) = 0L then InvalidArgument
+        else
+            let pitch = read32 (resource + OTexPitch)
+            let h = read32 (resource + OTexHeight)
+            write32 (resource + OFlags) kind
+            write64 out (read64 (resource + OData))
+            write32 (out + 8L) pitch
+            write32 (out + 12L) (pitch * h)
+            Ok
 
 let unmap (s: int64) (resource: int64) (subresource: int) : unit =
-    if isKind s resource KBuffer && subresource = 0 && read32 (resource + OFlags) <> 0 then
-        write32 (resource + OFlags) 0
-        let gpu = read64 (resource + OGpu)
-        if gpu <> 0L && dmaUploadBuf gpu (read64 (resource + OData)) (readU32 (resource + OSize)) = 1L then
-            write32 (resource + ODirty) 0
-        else
-            write32 (resource + ODirty) 1
+    if subresource = 0 then
+        if isKind s resource KBuffer && read32 (resource + OFlags) <> 0 then
+            let kind = read32 (resource + OFlags)
+            write32 (resource + OFlags) 0
+            if kind <> 1 && read32 (resource + ODesc + 4L) <> 3 then
+                let gpu = read64 (resource + OGpu)
+                if gpu <> 0L && dmaUploadBuf gpu (read64 (resource + OData)) (readU32 (resource + OSize)) = 1L then
+                    write32 (resource + ODirty) 0
+                else
+                    write32 (resource + ODirty) 1
+        elif isKind s resource KTexture && read32 (resource + OFlags) <> 0 then
+            let kind = read32 (resource + OFlags)
+            write32 (resource + OFlags) 0
+            if kind <> 1 && read32 (resource + OTexUsage) <> 3 then
+                let gpu = read64 (resource + OGpu)
+                let w = readU32 (resource + OTexWidth)
+                let h = readU32 (resource + OTexHeight)
+                let pitch = readU32 (resource + OTexPitch)
+                let fmt = readU32 (resource + OTexFormat)
+                let wh = w ||| (h <<< 32)
+                let pitchFmt = pitch ||| ((fmt &&& 0x7fffffffL) <<< 32)
+                if gpu <> 0L && dmaUploadTex gpu (read64 (resource + OData)) 0L wh pitchFmt = 1L then
+                    write32 (resource + ODirty) (read32 (resource + ODirty) &&& ~~~2)
+                else
+                    write32 (resource + ODirty) (read32 (resource + ODirty) ||| 2)
 
-/// UpdateSubresource on a default-usage buffer. As in D3D11, an update that is
-/// out of range or not allowed by the usage is dropped.
-let update (s: int64) (resource: int64) (subresource: int) (box: int64) (source: int64) : unit =
-    if not (isKind s resource KBuffer) then unsupported s
-    elif subresource = 0 && source <> 0L && read32 (resource + ODesc + 4L) = 0 then
-        let size = readU32 (resource + ODesc)
-        let first = if box = 0L then 0L else readU32 box
-        let last = if box = 0L then size else readU32 (box + 12L)
-        let flat =
-            box = 0L || (read32 (box + 4L) = 0 && read32 (box + 8L) = 0
-                         && read32 (box + 16L) = 1 && read32 (box + 20L) = 1)
-        if flat && first < last && last <= size then
-            copy (read64 (resource + OData) + first) source (last - first)
-            write32 (resource + ODirty) 1
+// --- UpdateSubresource & CopySubresourceRegion / CopyResource ---------------
+
+/// UpdateSubresource on a default-usage buffer or 2D texture (honoring D3D11_BOX sub-rects).
+let update (s: int64) (resource: int64) (subresource: int) (box: int64) (source: int64) (srcRowPitch: int64) (_srcDepthPitch: int64) : unit =
+    if isKind s resource KBuffer then
+        if subresource = 0 && source <> 0L && read32 (resource + ODesc + 4L) = 0 then
+            let size = readU32 (resource + ODesc)
+            let first = if box = 0L then 0L else readU32 box
+            let last = if box = 0L then size else readU32 (box + 12L)
+            let flat =
+                box = 0L || (read32 (box + 4L) = 0 && read32 (box + 8L) = 0
+                             && read32 (box + 16L) = 1 && read32 (box + 20L) = 1)
+            if flat && first < last && last <= size && read64 (resource + OData) <> 0L then
+                copy (read64 (resource + OData) + first) source (last - first)
+                write32 (resource + ODirty) 1
+    elif isKind s resource KTexture then
+        if subresource = 0 && source <> 0L && read32 (resource + OTexUsage) = 0 then
+            let texW = readU32 (resource + OTexWidth)
+            let texH = readU32 (resource + OTexHeight)
+            let dstPitch = readU32 (resource + OTexPitch)
+            let bpp = readU32 (resource + OTexBpp)
+            let data = read64 (resource + OData)
+            let left = if box = 0L then 0L else readU32 box
+            let top = if box = 0L then 0L else readU32 (box + 4L)
+            let front = if box = 0L then 0L else readU32 (box + 8L)
+            let right = if box = 0L then texW else readU32 (box + 12L)
+            let bottom = if box = 0L then texH else readU32 (box + 16L)
+            let back = if box = 0L then 1L else readU32 (box + 20L)
+            if bpp > 0L && data <> 0L && front = 0L && back = 1L
+               && left < right && top < bottom && right <= texW && bottom <= texH then
+                let copyW = right - left
+                let copyH = bottom - top
+                let rowBytes = copyW * bpp
+                let stride = if srcRowPitch > 0L then srcRowPitch else rowBytes
+                for row in 0 .. int copyH - 1 do
+                    let dstRow = data + (top + int64 row) * dstPitch + left * bpp
+                    let srcRow = source + int64 row * stride
+                    copy dstRow srcRow rowBytes
+                let gpu = read64 (resource + OGpu)
+                let xy = left ||| (top <<< 32)
+                let wh = copyW ||| (copyH <<< 32)
+                let fmt = readU32 (resource + OTexFormat)
+                let pitchFmt = dstPitch ||| ((fmt &&& 0x7fffffffL) <<< 32)
+                if gpu <> 0L && dmaUploadTex gpu (data + top * dstPitch + left * bpp) xy wh pitchFmt = 1L then
+                    ()
+                else
+                    write32 (resource + ODirty) (read32 (resource + ODirty) ||| 2)
+    else unsupported s
+
+let copySubresourceRegion (s: int64) (dst: int64) (dstSub: int) (dstX: int64) (dstY: int64) (dstZ: int64)
+                          (src: int64) (srcSub: int) (srcBox: int64) : unit =
+    if dstSub <> 0 || srcSub <> 0 || dstZ <> 0L then ()
+    elif isKind s dst KBuffer && isKind s src KBuffer then
+        if dstY = 0L && read32 (dst + ODesc + 4L) <> 1
+           && read32 (dst + OFlags) = 0 && read32 (src + OFlags) = 0 then
+            let srcSize = readU32 (src + ODesc)
+            let dstSize = readU32 (dst + ODesc)
+            let left = if srcBox = 0L then 0L else readU32 srcBox
+            let right = if srcBox = 0L then srcSize else readU32 (srcBox + 12L)
+            let flat =
+                srcBox = 0L || (read32 (srcBox + 4L) = 0 && read32 (srcBox + 8L) = 0
+                                && read32 (srcBox + 16L) = 1 && read32 (srcBox + 20L) = 1)
+            let count = right - left
+            if flat && count > 0L && right <= srcSize && dstX + count <= dstSize
+               && read64 (dst + OData) <> 0L && read64 (src + OData) <> 0L then
+                copyMove (read64 (dst + OData) + dstX) (read64 (src + OData) + left) count
+                if read32 (dst + ODesc + 4L) <> 3 then write32 (dst + ODirty) 1
+    elif isKind s dst KTexture && isKind s src KTexture then
+        if read32 (dst + OTexUsage) <> 1 && read32 (dst + OFlags) = 0 && read32 (src + OFlags) = 0 then
+            let srcW = readU32 (src + OTexWidth)
+            let srcH = readU32 (src + OTexHeight)
+            let dstW = readU32 (dst + OTexWidth)
+            let dstH = readU32 (dst + OTexHeight)
+            let srcBpp = readU32 (src + OTexBpp)
+            let dstBpp = readU32 (dst + OTexBpp)
+            let left = if srcBox = 0L then 0L else readU32 srcBox
+            let top = if srcBox = 0L then 0L else readU32 (srcBox + 4L)
+            let front = if srcBox = 0L then 0L else readU32 (srcBox + 8L)
+            let right = if srcBox = 0L then srcW else readU32 (srcBox + 12L)
+            let bottom = if srcBox = 0L then srcH else readU32 (srcBox + 16L)
+            let back = if srcBox = 0L then 1L else readU32 (srcBox + 20L)
+            let copyW = right - left
+            let copyH = bottom - top
+            if srcBpp > 0L && srcBpp = dstBpp && front = 0L && back = 1L
+               && copyW > 0L && copyH > 0L && right <= srcW && bottom <= srcH
+               && dstX + copyW <= dstW && dstY + copyH <= dstH then
+                let srcData = read64 (src + OData)
+                let dstData = read64 (dst + OData)
+                let srcPitch = readU32 (src + OTexPitch)
+                let dstPitch = readU32 (dst + OTexPitch)
+                if srcData <> 0L && dstData <> 0L then
+                    let rowBytes = copyW * dstBpp
+                    if dst = src && dstY > top then
+                        let mutable row = int copyH - 1
+                        while row >= 0 do
+                            copyMove (dstData + (dstY + int64 row) * dstPitch + dstX * dstBpp)
+                                     (srcData + (top + int64 row) * srcPitch + left * srcBpp) rowBytes
+                            row <- row - 1
+                    else
+                        for row in 0 .. int copyH - 1 do
+                            copyMove (dstData + (dstY + int64 row) * dstPitch + dstX * dstBpp)
+                                     (srcData + (top + int64 row) * srcPitch + left * srcBpp) rowBytes
+                if read32 (dst + OTexUsage) <> 3 then
+                    let gpu = read64 (dst + OGpu)
+                    let xy = dstX ||| (dstY <<< 32)
+                    let wh = copyW ||| (copyH <<< 32)
+                    let fmt = readU32 (dst + OTexFormat)
+                    let pitchFmt = dstPitch ||| ((fmt &&& 0x7fffffffL) <<< 32)
+                    if gpu <> 0L && dstData <> 0L
+                       && dmaUploadTex gpu (dstData + dstY * dstPitch + dstX * dstBpp) xy wh pitchFmt = 1L then
+                        ()
+                    else
+                        write32 (dst + ODirty) (read32 (dst + ODirty) ||| 2)
+
+let copyResource (s: int64) (dst: int64) (src: int64) : unit =
+    if dst <> 0L && src <> 0L && dst <> src then
+        copySubresourceRegion s dst 0 0L 0L 0L src 0 0L
+
+// --- D3D11.1 DiscardView / DiscardView1 / DiscardResource / ClearView / SwapState ---
+
+let discardView (s: int64) (view: int64) (rects: int64) (numRects: int64) : unit =
+    if view <> 0L && isKind s view KView then
+        if numRects = 0L || rects = 0L then
+            let texture = read64 (view + OLink)
+            if read64 (s + SPass) = texture then closePass s
+
+let discardResource (s: int64) (resource: int64) : unit =
+    if resource <> 0L && isKind s resource KTexture then
+        if read64 (s + SPass) = resource then closePass s
+
+let swapDeviceContextState (s: int64) (nextState: int64) (prevStateOut: int64) : unit =
+    if prevStateOut <> 0L then giveObject s (read64 (s + SContextState)) prevStateOut
+    if nextState = 0L || isKind s nextState KContextState then
+        replace s (s + SContextState) nextState
+    else unsupported s
+
+// --- Queries (ID3D11Query: EVENT, TIMESTAMP, TIMESTAMP_DISJOINT, OCCLUSION) -
+
+let queryDataSize (qType: int) : int =
+    match qType with
+    | 0 -> 4   // D3D11_QUERY_EVENT (BOOL)
+    | 1 -> 8   // D3D11_QUERY_OCCLUSION (UINT64)
+    | 2 -> 8   // D3D11_QUERY_TIMESTAMP (UINT64)
+    | 3 -> 16  // D3D11_QUERY_TIMESTAMP_DISJOINT ({ UINT64 Frequency; BOOL Disjoint; })
+    | 5 -> 4   // D3D11_QUERY_OCCLUSION_PREDICATE (BOOL)
+    | _ -> 0
+
+let beginQuery (s: int64) (asyncObj: int64) : unit =
+    if isKind s asyncObj KQuery then
+        let qType = read32 (asyncObj + ODesc)
+        // EVENT (0) and TIMESTAMP (2) do not use Begin; D3D11 ignores Begin on them.
+        if qType <> 0 && qType <> 2 then
+            write32 (asyncObj + OFlags) 1
+
+let endQuery (s: int64) (asyncObj: int64) : unit =
+    if isKind s asyncObj KQuery then
+        let ts = read64 (s + SQueryClock) + 1000L
+        write64 (s + SQueryClock) ts
+        write64 (asyncObj + OGpu) ts
+        write32 (asyncObj + OFlags) 2
+
+let getData (s: int64) (asyncObj: int64) (data: int64) (dataSize: int) (flags: int) : int =
+    if not (isKind s asyncObj KQuery) || (flags &&& ~~~1) <> 0 then InvalidArgument
+    else
+        let qType = read32 (asyncObj + ODesc)
+        let expected = queryDataSize qType
+        if dataSize <> 0 && (data = 0L || dataSize < expected) then InvalidArgument
+        elif read32 (asyncObj + OFlags) <> 2 then False // S_FALSE: End() not yet called.
+        else
+            if data <> 0L && dataSize >= expected then
+                match qType with
+                | 0 | 5 -> write32 data 1
+                | 1 -> write64 data 1L
+                | 2 -> write64 data (read64 (asyncObj + OGpu))
+                | 3 ->
+                    write64 data 1000000000L // 1 GHz GPU timestamp frequency
+                    write32 (data + 8L) 0    // Disjoint = FALSE
+                    write32 (data + 12L) 0
+                | _ -> ()
+            Ok
 
 // --- clears and draws -------------------------------------------------------
 
@@ -193,8 +432,12 @@ let clearTarget (s: int64) (view: int64) (color: int64) : unit =
             // The wire requires finite values: positive infinity saturates to
             // one in a UNORM target, negative infinity and NaN to zero.
             let value = if isFinite bits then bits elif bits = 0x7f800000 then 0x3f800000 else 0
-            write32 (texture + ODesc + 4L * int64 i) value
-        write32 (texture + ODirty) 1
+            write32 (texture + OTexClearColor + 4L * int64 i) value
+        write32 (texture + ODirty) (read32 (texture + ODirty) ||| 1)
+
+let clearView (s: int64) (view: int64) (color: int64) (_rects: int64) (_numRects: int64) : unit =
+    if color <> 0L && isKind s view KView then
+        clearTarget s view color
 
 /// All elements of a slot have the same step mode.
 let private isInstanced (layout: int64) (slot: int) : bool =
@@ -234,9 +477,6 @@ let private indexBufferFits (s: int64) (indexEnd: int64) : bool =
     buffer <> 0L && size <> 0L && read32 (buffer + OFlags) = 0
     && read32 (buffer + ODesc + 8L) &&& 2 <> 0 && offset &&& (size - 1L) = 0L
     && offset + indexEnd * size <= readU32 (buffer + OSize)
-
-// The functions below read the CPU copy, which is what the draw uploads. They
-// need indexBufferFits to hold for the positions they are given.
 
 /// The index at a position, zero-extended.
 let private readIndex (s: int64) (position: int64) : int64 =
@@ -386,6 +626,10 @@ let private recordDraw (s: int64) (indexed: bool) (count: int64) (instances: int
     for slot in 0 .. 31 do
         if slotExtent layout slot >= 0L then prepareBuffer s (read64 (s + SVertex + 16L * int64 slot))
     if indexed then prepareBuffer s (read64 (s + SIndexBuffer))
+    for stage in 0 .. 1 do
+        for slot in 0 .. MaxCBufSlots - 1 do
+            let cb = read64 (s + SCBuf + int64 stage * CBufStageBytes + int64 slot * CBufSlotBytes)
+            if cb <> 0L && read32 (cb + OFlags) = 0 then prepareBuffer s cb
     prepareShader s vertex
     prepareShader s pixel
     let pipeline = preparePipeline s vertex pixel layout topology
