@@ -351,14 +351,19 @@ let private advance (child: Child) (slice: int64 option) : struct (bool * int64)
         if live then
             child.Served <- false
             let onSyscall : UserProcess.SyscallHandler =
-                fun rax rdi rsi rdx r10 r8 _ ->
+                fun rax rdi rsi rdx r10 r8 r9 ->
                     if rax = memorySyscall then
                         child.Served <- true
                         EnvMemory.call child.Memory rdi rsi rdx r10 r8
                     else
-                        // The mask keeps a guest from reporting -1, "still running".
-                        if rax = exitSyscall then child.Status <- int (rdi &&& 0x7FFFFFFFL)
-                        0L
+                        match UserProcess.dispatchSmpSyscall child.Process None rax rdi rsi rdx r10 r8 r9 with
+                        | Some ret ->
+                            child.Served <- true
+                            ret
+                        | None ->
+                            // The mask keeps a guest from reporting -1, "still running".
+                            if rax = exitSyscall then child.Status <- int (rdi &&& 0x7FFFFFFFL)
+                            0L
             let stop =
                 match slice with
                 | None -> UserProcess.resumeSliceWithGate child.Gate child.Process onSyscall

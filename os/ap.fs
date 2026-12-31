@@ -185,6 +185,9 @@ let private apInitLocal (tb: KPtr) =
 
 let private apActivate () =
     hwEnableInterrupts ()
+    // Register logical CPU index BEFORE marking online so targeted
+    // pageTlbShootdownMask calls never observe cpuIdx = -1 for an online AP.
+    pageGuardRegisterCpu (cpuIndex ())
     pageGuardCpuOnline ()
 
 let private apEntry (tb: KPtr) =
@@ -211,6 +214,7 @@ let apSend (id: int) (cmd: int) =
     irqRestore enabled
 
 let apPrepareCpu (tb: KPtr) (id: int) =
+    if id < 0 || id >= 256 then kernelPanic "[SMP] invalid APIC ID"
     let cpu = cpuIndexFor id
     startCpu cpu (heapSize 1048576L<bytes>) (fun () -> apEntry tb)
     kWrPtr tb ((0x600 + id * 8) * 1<bytes>) (perCpuBlock cpu)
@@ -436,8 +440,8 @@ let cpuSleepVector (phys: PAddr) (ctx: KPtr) =
            0x66; 0xB8; 0x10; 0; 0x8E; 0xD8; 0x8E; 0xC0; 0x8E; 0xD0
            0x0F; 0x01; 0x57; 26                     // lgdt [rdi+26]
            0x48; 0x8B; 0x47; 28                     // mov rax,[rdi+28] (GDT base)
-           0x80; 0x60; 45; 0xFD                     // clear TSS busy bit
-           0x66; 0xB8; 0x28; 0; 0x0F; 0x00; 0xD8  // mov ax,0x28; ltr ax
+           0x80; 0x60; 61; 0xFD                     // clear TSS busy bit (0x38 + 5)
+           0x66; 0xB8; 0x38; 0; 0x0F; 0x00; 0xD8  // mov ax,0x38; ltr ax
            0x0F; 0x01; 0x5F; 16                     // lidt [rdi+16]
            0x48; 0x0F; 0xAE; 0x4F; 64               // fxrstor64 [rdi+64]
            0xFC; 0x48; 0x8B; 0x27                   // cld; mov rsp,[rdi]
@@ -455,6 +459,9 @@ let private apSleepAwait (ctx: KPtr) (phase: int) (until: Deadline) =
 
 let private apSleepAtBoundary (ctx: KPtr) (park: CodePtr) =
     if kRd32 ctx cpuSleepPhase = cpuSleepRequest then
+        // Exit pageGuardState BEFORE masking interrupts so in-flight shootdowns
+        // complete and no remote CPU spins on this parked AP with IF=0.
+        pageGuardCpuOffline ()
         let enabled = irqSaveDisable ()
         let saved = cpuSleepSave ()
         procTimerStop ()
@@ -471,6 +478,8 @@ let private apSleepAtBoundary (ctx: KPtr) (park: CodePtr) =
         // No dispatch until all CPUs have acknowledged restart.
         while kRd32 ctx cpuSleepPhase <> cpuSleepRunning do cpuRelax ()
         irqRestore enabled
+        pageGuardRegisterCpu cpu
+        pageGuardCpuOnline ()
 
 let private apStartAt (id: int) (phys: PAddr) =
     let vector = int (int64 phys / 4096L)

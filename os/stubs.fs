@@ -32,9 +32,14 @@ let mutable stubArena = 0L
 let mutable stubArenaEnd = 0L
 let mutable stubArenaNext = 0L
 // Class 0 is unused: its word locks the bump cursor and the 63 free lists.
+[<NoPreempt>]
 let stubLock () =
+    spinDepthDelta 1L
     while Raw.xchg64 stubArena 1L <> 0L do Raw.pause ()
-let stubUnlock () = Raw.xchg64 stubArena 0L |> ignore
+[<NoPreempt>]
+let stubUnlock () =
+    Raw.xchg64 stubArena 0L |> ignore
+    spinDepthDelta -1L
 
 let stubFreeHead (units: int) : int64 = stubArena + int64 units * 8L
 
@@ -143,6 +148,13 @@ let wakeWaiterCpu (cell: KPtr) =
     if doorbell <> kptrNull then notifyIdleCpu doorbell
 
 let private stubIoapicLockOff = 512L
+// Raw 64-entry table of post-SWAPGS IRETQ RIPs (512 bytes: +520..+1031) plus
+// 8-byte count at +1032. Lives in raw stubArena memory so [<NoAlloc>] rtExcEntry
+// can scan it via Raw.rd64 with zero F# array bounds-check exception paths.
+let private stubIretqTableOff = 520L
+let private stubIretqCountOff = 1032L
+let private stubIretqMax = 64L
+let private stubArenaHeaderEnd = 1088L
 let ioapicLock () : SpinLock = kptrOf (stubArena + stubIoapicLockOff)
 
 let stubsInit (idtBase: KPtr) (cs: int) (lapicEoi: MmioBase) (arena: KPtr) (arenaBytes: int<bytes>) : unit =
@@ -151,21 +163,27 @@ let stubsInit (idtBase: KPtr) (cs: int) (lapicEoi: MmioBase) (arena: KPtr) (aren
     stubEoi <- int64 lapicEoi
     let a = int64 arena
     let mutable i = 0L
-    while i <= stubIoapicLockOff do
+    while i < stubArenaHeaderEnd do
         Raw.wr64 (a + i) 0L
         i <- i + 8L
     stubArena <- a
-    stubArenaNext <- a + stubIoapicLockOff + int64 stubUnit
+    stubArenaNext <- a + stubArenaHeaderEnd
     stubArenaEnd <- a + int64 arenaBytes
     // PUSHFQ; POP RAX; CLI; RET. Enter through the runtime's native call ABI.
     stubIrqSave <- int64 (stubInstall "irqSave" [| 0x9Cuy; 0x58uy; 0xFAuy; 0xC3uy |] [])
     stubSignal <- int64 (stubInstall "irqSignal" stubSignalTemplate [])
+    // Lock-free atomic 64-bit AND / XADD stubs for spinDepthDelta and ActiveCpuMask.
+    let andStub = stubInstall "atomicAnd64" [| 0xF0uy; 0x48uy; 0x21uy; 0x37uy; 0x31uy; 0xC0uy; 0xC3uy |] []
+    let xaddStub = stubInstall "atomicXadd64" [| 0x48uy; 0x89uy; 0xF0uy; 0xF0uy; 0x48uy; 0x0Fuy; 0xC1uy; 0x07uy; 0xC3uy |] []
+    atomicStubsInit (int64 andStub) (int64 xaddStub)
 
 /// Disable local IRQs before acquiring a lock shared with an ISR. Return the
 /// previous interrupt-enable state; the release restores it, including nesting.
 let irqSaveDisable () : bool =
-    let flags = Raw.callRaw1 stubIrqSave 0L
-    flags &&& 0x200L <> 0L
+    if stubIrqSave = 0L then false
+    else
+        let flags = Raw.callRaw1 stubIrqSave 0L
+        flags &&& 0x200L <> 0L
 
 let irqRestore (wasEnabled: bool) =
     if wasEnabled then Raw.sti ()
@@ -212,34 +230,40 @@ let addressSpaceCurrent () : PAddr = paddrOf (Raw.readCr3 () &&& 0x000FFFFFFFFFF
 // IRQ cell: +0 cumulative count, +8 waiter state pointer (or null).
 // Mask level interrupts before publishing work to another CPU. Only transition
 // SLEEPING -> READY: a competing event may already have dispatched the waiter.
+// Guards CPL3 entry/exit with conditional SWAPGS so external IRQs interrupting
+// Ring-3 always run with kernel IA32_GS_BASE and restore user GS before IRETQ.
 [<Immutable>]
 let stubWakeTemplate : byte[] =
-    [| 0x50uy
-       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +3 optional mask register
+    [| 0xF6uy; 0x44uy; 0x24uy; 0x08uy; 0x03uy; 0x74uy; 0x03uy; 0x0Fuy; 0x01uy; 0xF8uy // CPL3 swapgs
+       0x50uy
+       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +13 optional mask register
        0x48uy; 0x85uy; 0xC0uy; 0x74uy; 6uy                       // test rax,rax; jz count
-       0xC7uy; 0x00uy; 0uy; 0uy; 0uy; 0uy                        // +18 mask value
-       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +24 counter
-       0x52uy; 0x48uy; 0xBAuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy // +35 shared signal entry
+       0xC7uy; 0x00uy; 0uy; 0uy; 0uy; 0uy                        // +28 mask value
+       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +34 counter
+       0x52uy; 0x48uy; 0xBAuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy // +45 shared signal entry
        0xFFuy; 0xD2uy; 0x5Auy                                    // call rdx; pop rdx
-       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +48 EOI
+       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +58 EOI
        0xC7uy; 0x00uy; 0uy; 0uy; 0uy; 0uy
-       0x58uy; 0x48uy; 0xCFuy |]
+       0x58uy
+       0xF6uy; 0x44uy; 0x24uy; 0x08uy; 0x03uy; 0x74uy; 0x03uy; 0x0Fuy; 0x01uy; 0xF8uy // CPL3 swapgs
+       0x48uy; 0xCFuy |]
 
 let isrWakeMaskStub (vector: int<vector>) (counter: KPtr) (reg: MmioBase) (off: int<regoff>) (value: int) : unit =
     let c = stubInstall "isrWake" stubWakeTemplate
-                [ (3<bytes>, int64 reg + int64 off); (24<bytes>, int64 counter)
-                  (35<bytes>, stubSignal); (48<bytes>, stubEoi) ]
-    Raw.wr32 (int64 c + 18L) value
+                [ (13<bytes>, int64 reg + int64 off); (34<bytes>, int64 counter)
+                  (45<bytes>, stubSignal); (58<bytes>, stubEoi) ]
+    Raw.wr32 (int64 c + 28L) value
     idtSetEntry vector c
 
 let isrWakeStub (vector: int<vector>) (counter: KPtr) : unit =
     isrWakeMaskStub vector counter (mmioOf 0L) 0<regoff> 0
 
 // Runs entirely in the interrupted context; no heap, stack switch or F# call.
-// PCIDE must be disabled on every participating CPU.
+// PCIDE must be disabled on every participating CPU. Guards CPL3 SWAPGS.
 [<Immutable>]
 let stubGuardTlbTemplate : byte[] =
-    [| 0x50uy; 0x51uy
+    [| 0xF6uy; 0x44uy; 0x24uy; 0x08uy; 0x03uy; 0x74uy; 0x03uy; 0x0Fuy; 0x01uy; 0xF8uy // CPL3 swapgs
+       0x50uy; 0x51uy
        0x0Fuy; 0x20uy; 0xE0uy
        0x48uy; 0x89uy; 0xC1uy
        0x48uy; 0x0Fuy; 0xBAuy; 0xF1uy; 0x07uy
@@ -247,15 +271,17 @@ let stubGuardTlbTemplate : byte[] =
        0x0Fuy; 0x22uy; 0xE0uy
        0x0Fuy; 0x20uy; 0xD8uy
        0x0Fuy; 0x22uy; 0xD8uy
-       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +37 counter
        0xF0uy; 0x48uy; 0xFFuy; 0x00uy
-       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +51 EOI
        0xC7uy; 0x00uy; 0uy; 0uy; 0uy; 0uy
-       0x59uy; 0x58uy; 0x48uy; 0xCFuy |]
+       0x59uy; 0x58uy
+       0xF6uy; 0x44uy; 0x24uy; 0x08uy; 0x03uy; 0x74uy; 0x03uy; 0x0Fuy; 0x01uy; 0xF8uy // CPL3 swapgs
+       0x48uy; 0xCFuy |]
 
 let isrGuardTlbStub (vector: int<vector>) (counter: KPtr) : unit =
     let c = stubInstall "guardTlb" stubGuardTlbTemplate
-                [ (27<bytes>, int64 counter); (41<bytes>, stubEoi) ]
+                [ (37<bytes>, int64 counter); (51<bytes>, stubEoi) ]
     idtSetEntry vector c
 
 // IOAPIC REDTBL is accessed through an indexed MMIO window. Mask under the
@@ -283,9 +309,9 @@ let isrWakePrefixed (code: byte[]) (counter: KPtr) =
     let c = stubReserve (prefix + stubWakeTemplate.Length * 1<bytes>)
     stubCopy c 0<bytes> code
     stubCopy c prefix stubWakeTemplate
-    stubPatch64 c (prefix + 24<bytes>) (int64 counter)
-    stubPatch64 c (prefix + 35<bytes>) stubSignal
-    stubPatch64 c (prefix + 48<bytes>) stubEoi
+    stubPatch64 c (prefix + 34<bytes>) (int64 counter)
+    stubPatch64 c (prefix + 45<bytes>) stubSignal
+    stubPatch64 c (prefix + 58<bytes>) stubEoi
     c
 
 let isrWakeIoapicStub (vector: int<vector>) (counter: KPtr) (controller: MmioBase) (lock: SpinLock) (reg: int<regoff>) (maskedValue: int) =
@@ -299,11 +325,13 @@ let isrWakeIoapicStub (vector: int<vector>) (counter: KPtr) (controller: MmioBas
 // A PCI pin can feed several independent processes. Walk the native list
 // under the indexed-window lock (also serializes removal and rearm). Each
 // member has its own counted wake and owes one device acknowledgement.
+// Guards CPL3 entry (CS at [rsp+40] above rax,rcx,rdx,rsi) and exit (CS at [rsp+8]).
 [<Immutable>]
 let private stubIntxFanout : byte[] =
-    [| 0x52uy                                                    // save lock address
-       0x48uy; 0xBEuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +3 list head
-       0x48uy; 0xB9uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +13 signal entry
+    [| 0xF6uy; 0x44uy; 0x24uy; 0x28uy; 0x03uy; 0x74uy; 0x03uy; 0x0Fuy; 0x01uy; 0xF8uy // CPL3 swapgs ([rsp+40]=CS)
+       0x52uy                                                    // save lock address
+       0x48uy; 0xBEuy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +13 list head
+       0x48uy; 0xB9uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +23 signal entry
        0x48uy; 0x8Buy; 0x36uy                                    // next: mov rsi,[rsi]
        0x48uy; 0x85uy; 0xF6uy; 0x74uy; 12uy                       // test rsi,rsi; jz done
        0xC6uy; 0x46uy; 16uy; 1uy                                 // member.pending = 1
@@ -311,9 +339,11 @@ let private stubIntxFanout : byte[] =
        0xFFuy; 0xD1uy; 0xEBuy; 0xECuy                            // call rcx; jmp next
        0x5Auy                                                    // done: pop rdx
        0x48uy; 0xC7uy; 0x02uy; 0uy; 0uy; 0uy; 0uy               // release lock
-       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +51 EOI
+       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy   // +61 EOI
        0xC7uy; 0x00uy; 0uy; 0uy; 0uy; 0uy
-       0x5Euy; 0x5Auy; 0x59uy; 0x58uy; 0x48uy; 0xCFuy |]
+       0x5Euy; 0x5Auy; 0x59uy; 0x58uy
+       0xF6uy; 0x44uy; 0x24uy; 0x08uy; 0x03uy; 0x74uy; 0x03uy; 0x0Fuy; 0x01uy; 0xF8uy // CPL3 swapgs ([rsp+8]=CS)
+       0x48uy; 0xCFuy |]
 
 let isrIntxStub (vector: int<vector>) (head: KPtr) (controller: MmioBase) (reg: int) (masked: int) =
     // Replace the unlock/restore suffix of the single-source prefix.
@@ -325,9 +355,9 @@ let isrIntxStub (vector: int<vector>) (head: KPtr) (controller: MmioBase) (reg: 
     stubPatch64 c 33<bytes> (int64 controller)
     Raw.wr32 (int64 c + 45L) reg
     Raw.wr32 (int64 c + 52L) masked
-    stubPatch64 c (off + 3<bytes>) (int64 head)
-    stubPatch64 c (off + 13<bytes>) stubSignal
-    stubPatch64 c (off + 51<bytes>) stubEoi
+    stubPatch64 c (off + 13<bytes>) (int64 head)
+    stubPatch64 c (off + 23<bytes>) stubSignal
+    stubPatch64 c (off + 61<bytes>) stubEoi
     idtSetEntry vector c
 
 // Preempt timer ISR prefix: looks up this CPU's curCtx at
@@ -382,28 +412,31 @@ let callCode3 (c: CodePtr) (a: int64) (b: int64) (d: int64) : int64 = Raw.callRa
 // ---- shared: the F# ISR template (installed by rt.fs isrFsharp) ----
 // Saves the caller-saved GPRs (the entry saves the callee-saved ones), FXSAVE into an aligned
 // 512-byte area, CLD, calls the handler's entry with RDI = 0, FXRSTOR, EOI, restores, IRETQ.
-// Patch slots: +37 entry, +53 EOI register.
+// Guards CPL3 entry/exit with conditional SWAPGS.
+// Patch slots: +47 entry, +63 EOI register.
 let stubIsrTemplate : byte[] =
-    [| 0x50uy; 0x51uy; 0x52uy; 0x56uy; 0x57uy                     // push rax rcx rdx rsi rdi
+    [| 0xF6uy; 0x44uy; 0x24uy; 0x08uy; 0x03uy; 0x74uy; 0x03uy; 0x0Fuy; 0x01uy; 0xF8uy // CPL3 swapgs
+       0x50uy; 0x51uy; 0x52uy; 0x56uy; 0x57uy                     // push rax rcx rdx rsi rdi
        0x41uy; 0x50uy; 0x41uy; 0x51uy; 0x41uy; 0x52uy; 0x41uy; 0x53uy   // push r8..r11
        0x55uy; 0x48uy; 0x89uy; 0xE5uy                             // push rbp; mov rbp, rsp
        0x48uy; 0x81uy; 0xECuy; 0x00uy; 0x02uy; 0x00uy; 0x00uy     // sub rsp, 512
        0x48uy; 0x83uy; 0xE4uy; 0xF0uy                             // and rsp, -16
        0x0Fuy; 0xAEuy; 0x04uy; 0x24uy                             // fxsave [rsp]
        0xFCuy; 0x31uy; 0xFFuy                                     // cld; xor edi, edi
-       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy     // +37 mov rax, entry
+       0x48uy; 0xB8uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy     // +47 mov rax, entry
        0xFFuy; 0xD0uy                                             // call rax
        0x0Fuy; 0xAEuy; 0x0Cuy; 0x24uy                             // fxrstor [rsp]
-       0x48uy; 0xB9uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy     // +53 mov rcx, eoi
+       0x48uy; 0xB9uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy     // +63 mov rcx, eoi
        0x31uy; 0xC0uy; 0x89uy; 0x01uy                             // xor eax, eax; mov [rcx], eax
        0x48uy; 0x89uy; 0xECuy; 0x5Duy                             // mov rsp, rbp; pop rbp
        0x41uy; 0x5Buy; 0x41uy; 0x5Auy; 0x41uy; 0x59uy; 0x41uy; 0x58uy   // pop r11..r8
        0x5Fuy; 0x5Euy; 0x5Auy; 0x59uy; 0x58uy                     // pop rdi rsi rdx rcx rax
+       0xF6uy; 0x44uy; 0x24uy; 0x08uy; 0x03uy; 0x74uy; 0x03uy; 0x0Fuy; 0x01uy; 0xF8uy // CPL3 swapgs
        0x48uy; 0xCFuy |]                                          // iretq
 
 /// Install the F# ISR template for vector, calling entry (a fsharpEntry1 code pointer).
 let isrEntryStub (vector: int<vector>) (entry: CodePtr) : unit =
-    let c = stubInstall "isrFsharp" stubIsrTemplate [ (37<bytes>, int64 entry); (53<bytes>, stubEoi) ]
+    let c = stubInstall "isrFsharp" stubIsrTemplate [ (47<bytes>, int64 entry); (63<bytes>, stubEoi) ]
     idtSetEntry vector c
 
 // ---- shared: CPU exception stubs (vectors 0..31) ----
@@ -458,7 +491,9 @@ let excStubInstall (vector: int<vector>) (entry: CodePtr) : unit =
                   ((n + 79) * 1<bytes>, int64 entry) ]
     Raw.wr32 (int64 c + int64 (n + 58)) v
     idtSetEntry vector c
-    if v = 8 then Raw.wr8 (stubIdt + 8L * 16L + 4L) 1
+    // Route NMI (2), #DF (8) and #MC (18) to IST1 so fatal traps never touch
+    // an interrupted kernel stack or clobber [rsp-8] during exception entry.
+    if v = 2 || v = 8 || v = 18 then Raw.wr8 (stubIdt + int64 v * 16L + 4L) 1
 
 
 // ---- process heap #PF (ring 0) ----
@@ -557,73 +592,67 @@ let cpuLeaf1Edx () : int =
 [<Struct>]
 type Ring3Gate = { Ring3Entry: CodePtr; Ring3State: KPtr }
 
-// Generated from the x86-64 transition: entry +0, SYSCALL +146, timer +272.
-// The timer checks the interrupted CS and tail-chains the original kernel gate.
+// Generated from the x86-64 transition: entry +0 (SWAPGS before IRETQ),
+// SYSCALL +149 (SWAPGS on entry), timer +278 (SWAPGS on CPL3 only).
+// The timer checks the interrupted CS and tail-chains the original kernel gate
+// without executing SWAPGS, keeping kernel IA32_GS_BASE intact on every core.
 // The raw-call entry saves SysV callee-saved GPRs, RFLAGS, CR3 and FXSAVE64;
 // both exits restore those and return 1 (SYSCALL) or 2 (timer).
 let private ring3Template : byte[] =
-    [| 0x9cuy; 0xfauy; 0x53uy; 0x55uy; 0x41uy; 0x54uy; 0x41uy; 0x55uy; 0x41uy; 0x56uy; 0x41uy; 0x57uy
-       0x48uy; 0x89uy; 0xf8uy; 0x48uy; 0x89uy; 0xa0uy; 0xb0uy; 0x04uy; 0x00uy; 0x00uy; 0x0fuy; 0x20uy
-       0xdauy; 0x48uy; 0x89uy; 0x90uy; 0xb8uy; 0x04uy; 0x00uy; 0x00uy; 0x48uy; 0x0fuy; 0xaeuy; 0x80uy
-       0xb0uy; 0x02uy; 0x00uy; 0x00uy; 0x48uy; 0x0fuy; 0xaeuy; 0x88uy; 0xb0uy; 0x00uy; 0x00uy; 0x00uy
-       0xffuy; 0xb0uy; 0x98uy; 0x00uy; 0x00uy; 0x00uy; 0xffuy; 0x70uy; 0x38uy; 0xffuy; 0xb0uy; 0x88uy
-       0x00uy; 0x00uy; 0x00uy; 0xffuy; 0xb0uy; 0x90uy; 0x00uy; 0x00uy; 0x00uy; 0xffuy; 0xb0uy; 0x80uy
-       0x00uy; 0x00uy; 0x00uy; 0x48uy; 0x8buy; 0x90uy; 0xa0uy; 0x00uy; 0x00uy; 0x00uy; 0x0fuy; 0x22uy
-       0xdauy; 0x48uy; 0x8buy; 0x58uy; 0x08uy; 0x48uy; 0x8buy; 0x48uy; 0x10uy; 0x48uy; 0x8buy; 0x50uy
-       0x18uy; 0x48uy; 0x8buy; 0x70uy; 0x20uy; 0x48uy; 0x8buy; 0x78uy; 0x28uy; 0x48uy; 0x8buy; 0x68uy
-       0x30uy; 0x4cuy; 0x8buy; 0x40uy; 0x40uy; 0x4cuy; 0x8buy; 0x48uy; 0x48uy; 0x4cuy; 0x8buy; 0x50uy
-       0x50uy; 0x4cuy; 0x8buy; 0x58uy; 0x58uy; 0x4cuy; 0x8buy; 0x60uy; 0x60uy; 0x4cuy; 0x8buy; 0x68uy
-       0x68uy; 0x4cuy; 0x8buy; 0x70uy; 0x70uy; 0x4cuy; 0x8buy; 0x78uy; 0x78uy; 0x48uy; 0x8buy; 0x00uy
-       0x48uy; 0xcfuy; 0x48uy; 0xa3uy; 0x88uy; 0x77uy; 0x66uy; 0x55uy; 0x44uy; 0x33uy; 0x22uy; 0x11uy
-       0x48uy; 0xb8uy; 0x88uy; 0x77uy; 0x66uy; 0x55uy; 0x44uy; 0x33uy; 0x22uy; 0x11uy; 0x48uy; 0x89uy
-       0x58uy; 0x08uy; 0x48uy; 0x89uy; 0x48uy; 0x10uy; 0x48uy; 0x89uy; 0x50uy; 0x18uy; 0x48uy; 0x89uy
-       0x70uy; 0x20uy; 0x48uy; 0x89uy; 0x78uy; 0x28uy; 0x48uy; 0x89uy; 0x68uy; 0x30uy; 0x4cuy; 0x89uy
-       0x40uy; 0x40uy; 0x4cuy; 0x89uy; 0x48uy; 0x48uy; 0x4cuy; 0x89uy; 0x50uy; 0x50uy; 0x4cuy; 0x89uy
-       0x58uy; 0x58uy; 0x4cuy; 0x89uy; 0x60uy; 0x60uy; 0x4cuy; 0x89uy; 0x68uy; 0x68uy; 0x4cuy; 0x89uy
-       0x70uy; 0x70uy; 0x4cuy; 0x89uy; 0x78uy; 0x78uy; 0x48uy; 0x89uy; 0x60uy; 0x38uy; 0x48uy; 0x89uy
-       0x88uy; 0x80uy; 0x00uy; 0x00uy; 0x00uy; 0x4cuy; 0x89uy; 0x98uy; 0x88uy; 0x00uy; 0x00uy; 0x00uy
-       0x48uy; 0xc7uy; 0x80uy; 0x90uy; 0x00uy; 0x00uy; 0x00uy; 0x23uy; 0x00uy; 0x00uy; 0x00uy; 0x48uy
-       0xc7uy; 0x80uy; 0x98uy; 0x00uy; 0x00uy; 0x00uy; 0x1buy; 0x00uy; 0x00uy; 0x00uy; 0xbauy; 0x01uy
-       0x00uy; 0x00uy; 0x00uy; 0xe9uy; 0xb2uy; 0x00uy; 0x00uy; 0x00uy; 0xf6uy; 0x44uy; 0x24uy; 0x08uy
-       0x03uy; 0x0fuy; 0x84uy; 0xd6uy; 0x00uy; 0x00uy; 0x00uy; 0x48uy; 0xa3uy; 0x88uy; 0x77uy; 0x66uy
-       0x55uy; 0x44uy; 0x33uy; 0x22uy; 0x11uy; 0x48uy; 0xb8uy; 0x88uy; 0x77uy; 0x66uy; 0x55uy; 0x44uy
-       0x33uy; 0x22uy; 0x11uy; 0x48uy; 0x89uy; 0x58uy; 0x08uy; 0x48uy; 0x89uy; 0x48uy; 0x10uy; 0x48uy
-       0x89uy; 0x50uy; 0x18uy; 0x48uy; 0x89uy; 0x70uy; 0x20uy; 0x48uy; 0x89uy; 0x78uy; 0x28uy; 0x48uy
-       0x89uy; 0x68uy; 0x30uy; 0x4cuy; 0x89uy; 0x40uy; 0x40uy; 0x4cuy; 0x89uy; 0x48uy; 0x48uy; 0x4cuy
-       0x89uy; 0x50uy; 0x50uy; 0x4cuy; 0x89uy; 0x58uy; 0x58uy; 0x4cuy; 0x89uy; 0x60uy; 0x60uy; 0x4cuy
-       0x89uy; 0x68uy; 0x68uy; 0x4cuy; 0x89uy; 0x70uy; 0x70uy; 0x4cuy; 0x89uy; 0x78uy; 0x78uy; 0x48uy
-       0x8buy; 0x14uy; 0x24uy; 0x48uy; 0x89uy; 0x90uy; 0x80uy; 0x00uy; 0x00uy; 0x00uy; 0x48uy; 0x8buy
-       0x54uy; 0x24uy; 0x08uy; 0x48uy; 0x89uy; 0x90uy; 0x90uy; 0x00uy; 0x00uy; 0x00uy; 0x48uy; 0x8buy
-       0x54uy; 0x24uy; 0x10uy; 0x48uy; 0x89uy; 0x90uy; 0x88uy; 0x00uy; 0x00uy; 0x00uy; 0x48uy; 0x8buy
-       0x54uy; 0x24uy; 0x18uy; 0x48uy; 0x89uy; 0x50uy; 0x38uy; 0x48uy; 0x8buy; 0x54uy; 0x24uy; 0x20uy
-       0x48uy; 0x89uy; 0x90uy; 0x98uy; 0x00uy; 0x00uy; 0x00uy; 0x48uy; 0xbauy; 0x99uy; 0x88uy; 0x77uy
-       0x66uy; 0x55uy; 0x44uy; 0x33uy; 0x22uy; 0xf0uy; 0x48uy; 0xffuy; 0x02uy; 0x48uy; 0xbauy; 0xaauy
-       0x99uy; 0x88uy; 0x77uy; 0x66uy; 0x55uy; 0x44uy; 0x33uy; 0xc7uy; 0x02uy; 0x00uy; 0x00uy; 0x00uy
-       0x00uy; 0xbauy; 0x02uy; 0x00uy; 0x00uy; 0x00uy; 0x48uy; 0x0fuy; 0xaeuy; 0x80uy; 0xb0uy; 0x00uy
-       0x00uy; 0x00uy; 0x48uy; 0x8buy; 0x88uy; 0xb8uy; 0x04uy; 0x00uy; 0x00uy; 0x0fuy; 0x22uy; 0xd9uy
-       0x48uy; 0x0fuy; 0xaeuy; 0x88uy; 0xb0uy; 0x02uy; 0x00uy; 0x00uy; 0x48uy; 0x8buy; 0xa0uy; 0xb0uy
-       0x04uy; 0x00uy; 0x00uy; 0x89uy; 0xd0uy; 0x41uy; 0x5fuy; 0x41uy; 0x5euy; 0x41uy; 0x5duy; 0x41uy
-       0x5cuy; 0x5duy; 0x5buy; 0x9duy; 0xc3uy; 0xffuy; 0x25uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy; 0xbbuy
-       0xaauy; 0x99uy; 0x88uy; 0x77uy; 0x66uy; 0x55uy; 0x44uy |]
+    [| 0x9cuy; 0xfauy; 0x53uy; 0x55uy; 0x41uy; 0x54uy; 0x41uy; 0x55uy; 0x41uy; 0x56uy; 0x41uy; 0x57uy; 0x48uy; 0x89uy; 0xf8uy; 0x48uy
+       0x89uy; 0xa0uy; 0xb0uy; 0x04uy; 0x00uy; 0x00uy; 0x0fuy; 0x20uy; 0xdauy; 0x48uy; 0x89uy; 0x90uy; 0xb8uy; 0x04uy; 0x00uy; 0x00uy
+       0x48uy; 0x0fuy; 0xaeuy; 0x80uy; 0xb0uy; 0x02uy; 0x00uy; 0x00uy; 0x48uy; 0x0fuy; 0xaeuy; 0x88uy; 0xb0uy; 0x00uy; 0x00uy; 0x00uy
+       0xffuy; 0xb0uy; 0x98uy; 0x00uy; 0x00uy; 0x00uy; 0xffuy; 0x70uy; 0x38uy; 0xffuy; 0xb0uy; 0x88uy; 0x00uy; 0x00uy; 0x00uy; 0xffuy
+       0xb0uy; 0x90uy; 0x00uy; 0x00uy; 0x00uy; 0xffuy; 0xb0uy; 0x80uy; 0x00uy; 0x00uy; 0x00uy; 0x48uy; 0x8buy; 0x90uy; 0xa0uy; 0x00uy
+       0x00uy; 0x00uy; 0x0fuy; 0x22uy; 0xdauy; 0x48uy; 0x8buy; 0x58uy; 0x08uy; 0x48uy; 0x8buy; 0x48uy; 0x10uy; 0x48uy; 0x8buy; 0x50uy
+       0x18uy; 0x48uy; 0x8buy; 0x70uy; 0x20uy; 0x48uy; 0x8buy; 0x78uy; 0x28uy; 0x48uy; 0x8buy; 0x68uy; 0x30uy; 0x4cuy; 0x8buy; 0x40uy
+       0x40uy; 0x4cuy; 0x8buy; 0x48uy; 0x48uy; 0x4cuy; 0x8buy; 0x50uy; 0x50uy; 0x4cuy; 0x8buy; 0x58uy; 0x58uy; 0x4cuy; 0x8buy; 0x60uy
+       0x60uy; 0x4cuy; 0x8buy; 0x68uy; 0x68uy; 0x4cuy; 0x8buy; 0x70uy; 0x70uy; 0x4cuy; 0x8buy; 0x78uy; 0x78uy; 0x48uy; 0x8buy; 0x00uy
+       0x0fuy; 0x01uy; 0xf8uy; 0x48uy; 0xcfuy; 0x0fuy; 0x01uy; 0xf8uy; 0x48uy; 0xa3uy; 0x88uy; 0x77uy; 0x66uy; 0x55uy; 0x44uy; 0x33uy
+       0x22uy; 0x11uy; 0x48uy; 0xb8uy; 0x88uy; 0x77uy; 0x66uy; 0x55uy; 0x44uy; 0x33uy; 0x22uy; 0x11uy; 0x48uy; 0x89uy; 0x58uy; 0x08uy
+       0x48uy; 0x89uy; 0x48uy; 0x10uy; 0x48uy; 0x89uy; 0x50uy; 0x18uy; 0x48uy; 0x89uy; 0x70uy; 0x20uy; 0x48uy; 0x89uy; 0x78uy; 0x28uy
+       0x48uy; 0x89uy; 0x68uy; 0x30uy; 0x4cuy; 0x89uy; 0x40uy; 0x40uy; 0x4cuy; 0x89uy; 0x48uy; 0x48uy; 0x4cuy; 0x89uy; 0x50uy; 0x50uy
+       0x4cuy; 0x89uy; 0x58uy; 0x58uy; 0x4cuy; 0x89uy; 0x60uy; 0x60uy; 0x4cuy; 0x89uy; 0x68uy; 0x68uy; 0x4cuy; 0x89uy; 0x70uy; 0x70uy
+       0x4cuy; 0x89uy; 0x78uy; 0x78uy; 0x48uy; 0x89uy; 0x60uy; 0x38uy; 0x48uy; 0x89uy; 0x88uy; 0x80uy; 0x00uy; 0x00uy; 0x00uy; 0x4cuy
+       0x89uy; 0x98uy; 0x88uy; 0x00uy; 0x00uy; 0x00uy; 0x48uy; 0xc7uy; 0x80uy; 0x90uy; 0x00uy; 0x00uy; 0x00uy; 0x33uy; 0x00uy; 0x00uy
+       0x00uy; 0x48uy; 0xc7uy; 0x80uy; 0x98uy; 0x00uy; 0x00uy; 0x00uy; 0x2buy; 0x00uy; 0x00uy; 0x00uy; 0xbauy; 0x01uy; 0x00uy; 0x00uy
+       0x00uy; 0xe9uy; 0xb5uy; 0x00uy; 0x00uy; 0x00uy; 0xf6uy; 0x44uy; 0x24uy; 0x08uy; 0x03uy; 0x0fuy; 0x84uy; 0xd9uy; 0x00uy; 0x00uy
+       0x00uy; 0x0fuy; 0x01uy; 0xf8uy; 0x48uy; 0xa3uy; 0x88uy; 0x77uy; 0x66uy; 0x55uy; 0x44uy; 0x33uy; 0x22uy; 0x11uy; 0x48uy; 0xb8uy
+       0x88uy; 0x77uy; 0x66uy; 0x55uy; 0x44uy; 0x33uy; 0x22uy; 0x11uy; 0x48uy; 0x89uy; 0x58uy; 0x08uy; 0x48uy; 0x89uy; 0x48uy; 0x10uy
+       0x48uy; 0x89uy; 0x50uy; 0x18uy; 0x48uy; 0x89uy; 0x70uy; 0x20uy; 0x48uy; 0x89uy; 0x78uy; 0x28uy; 0x48uy; 0x89uy; 0x68uy; 0x30uy
+       0x4cuy; 0x89uy; 0x40uy; 0x40uy; 0x4cuy; 0x89uy; 0x48uy; 0x48uy; 0x4cuy; 0x89uy; 0x50uy; 0x50uy; 0x4cuy; 0x89uy; 0x58uy; 0x58uy
+       0x4cuy; 0x89uy; 0x60uy; 0x60uy; 0x4cuy; 0x89uy; 0x68uy; 0x68uy; 0x4cuy; 0x89uy; 0x70uy; 0x70uy; 0x4cuy; 0x89uy; 0x78uy; 0x78uy
+       0x48uy; 0x8buy; 0x14uy; 0x24uy; 0x48uy; 0x89uy; 0x90uy; 0x80uy; 0x00uy; 0x00uy; 0x00uy; 0x48uy; 0x8buy; 0x54uy; 0x24uy; 0x08uy
+       0x48uy; 0x89uy; 0x90uy; 0x90uy; 0x00uy; 0x00uy; 0x00uy; 0x48uy; 0x8buy; 0x54uy; 0x24uy; 0x10uy; 0x48uy; 0x89uy; 0x90uy; 0x88uy
+       0x00uy; 0x00uy; 0x00uy; 0x48uy; 0x8buy; 0x54uy; 0x24uy; 0x18uy; 0x48uy; 0x89uy; 0x50uy; 0x38uy; 0x48uy; 0x8buy; 0x54uy; 0x24uy
+       0x20uy; 0x48uy; 0x89uy; 0x90uy; 0x98uy; 0x00uy; 0x00uy; 0x00uy; 0x48uy; 0xbauy; 0x99uy; 0x88uy; 0x77uy; 0x66uy; 0x55uy; 0x44uy
+       0x33uy; 0x22uy; 0xf0uy; 0x48uy; 0xffuy; 0x02uy; 0x48uy; 0xbauy; 0xaauy; 0x99uy; 0x88uy; 0x77uy; 0x66uy; 0x55uy; 0x44uy; 0x33uy
+       0xc7uy; 0x02uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy; 0xbauy; 0x02uy; 0x00uy; 0x00uy; 0x00uy; 0x48uy; 0x0fuy; 0xaeuy; 0x80uy; 0xb0uy
+       0x00uy; 0x00uy; 0x00uy; 0x48uy; 0x8buy; 0x88uy; 0xb8uy; 0x04uy; 0x00uy; 0x00uy; 0x0fuy; 0x22uy; 0xd9uy; 0x48uy; 0x0fuy; 0xaeuy
+       0x88uy; 0xb0uy; 0x02uy; 0x00uy; 0x00uy; 0x48uy; 0x8buy; 0xa0uy; 0xb0uy; 0x04uy; 0x00uy; 0x00uy; 0x89uy; 0xd0uy; 0x41uy; 0x5fuy
+       0x41uy; 0x5euy; 0x41uy; 0x5duy; 0x41uy; 0x5cuy; 0x5duy; 0x5buy; 0x9duy; 0xc3uy; 0xffuy; 0x25uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy
+       0xbbuy; 0xaauy; 0x99uy; 0x88uy; 0x77uy; 0x66uy; 0x55uy; 0x44uy |]
 
 /// Set an isolated process's physical page-table root, without integer pointers.
 let ring3SetCr3 (state: KPtr) (root: PAddr) : unit =
     kWr64 state 160<bytes> (int64 root)
 
 // Exception wrapper for vector v. Absolute slots: +13 gate for a CPL0
-// interruption, +27 and +37 state page, last 8 bytes the exit at +450.
+// interruption, +30 and +40 state page, last 8 bytes the exit at +459.
 let private ring3ExceptionWrapper (v: int) : byte[] =
     let hasError = excHasErrorCode v
     let ripOff = if hasError then 8 else 0
     let csOff = ripOff + 8
-    // Reuse the timer's CPL3 register save (before its counter and
-    // EOI). A process host can inspect and resume a software trap;
-    // an ordinary fault still exits through the fatal path.
+    // Reuse the timer's CPL3 register save (before its counter and EOI).
+    // Execute SWAPGS strictly on CPL3 entry so kernel GS_BASE is never touched
+    // on a CPL0 exception. Always populate faultAddr (CR2 for #PF, else 0) and
+    // faultError ([rsp-8] when hardware pushed an error code, else 0).
     let prefix = [|
         0xF6uy; 0x44uy; 0x24uy; byte csOff; 0x03uy
         0x75uy; 14uy
         0xFFuy; 0x25uy; 0uy; 0uy; 0uy; 0uy
         0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
+        0x0Fuy; 0x01uy; 0xF8uy                              // swapgs (CPL3 only)
         0x48uy; 0x83uy; 0xC4uy; byte ripOff |]
     let suffix = [|
         0xC7uy; 0x80uy; 0xD0uy; 0x04uy; 0uy; 0uy; byte v; 0uy; 0uy; 0uy
@@ -631,20 +660,27 @@ let private ring3ExceptionWrapper (v: int) : byte[] =
         0xFFuy; 0x25uy; 0uy; 0uy; 0uy; 0uy
         0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |]
     // All user registers have been saved. RAX addresses the gate state;
-    // the prefix skipped #PF's error word, so it is now at [rsp-8].
-    let fault =
+    // the prefix skipped any hardware error word, so it is at [rsp-8].
+    let faultAddrCode =
         if v = 14 then
-            [| 0x0Fuy; 0x20uy; 0xD2uy
-               0x48uy; 0x89uy; 0x90uy; 0xE0uy; 0x04uy; 0uy; 0uy
-               0x48uy; 0x8Buy; 0x54uy; 0x24uy; 0xF8uy
+            [| 0x0Fuy; 0x20uy; 0xD2uy                       // mov rdx, cr2
+               0x48uy; 0x89uy; 0x90uy; 0xE0uy; 0x04uy; 0uy; 0uy |]
+        else
+            [| 0x48uy; 0xC7uy; 0x80uy; 0xE0uy; 0x04uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |]
+    let faultErrCode =
+        if hasError then
+            [| 0x48uy; 0x8Buy; 0x54uy; 0x24uy; 0xF8uy       // mov rdx, [rsp-8]
                0x48uy; 0x89uy; 0x90uy; 0xE8uy; 0x04uy; 0uy; 0uy |]
-        else [||]
-    let saved = 415 - 283
-    let wrapper : byte[] = Array.zeroCreate (prefix.Length + saved + fault.Length + suffix.Length)
+        else
+            [| 0x48uy; 0xC7uy; 0x80uy; 0xE8uy; 0x04uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |]
+    let saved = 424 - 292
+    let faultLen = faultAddrCode.Length + faultErrCode.Length
+    let wrapper : byte[] = Array.zeroCreate (prefix.Length + saved + faultLen + suffix.Length)
     for i = 0 to prefix.Length - 1 do wrapper.[i] <- prefix.[i]
-    for i = 0 to saved - 1 do wrapper.[prefix.Length+i] <- ring3Template.[283+i]
-    for i = 0 to fault.Length - 1 do wrapper.[prefix.Length+saved+i] <- fault.[i]
-    for i = 0 to suffix.Length - 1 do wrapper.[prefix.Length+saved+fault.Length+i] <- suffix.[i]
+    for i = 0 to saved - 1 do wrapper.[prefix.Length + i] <- ring3Template.[292 + i]
+    for i = 0 to faultAddrCode.Length - 1 do wrapper.[prefix.Length + saved + i] <- faultAddrCode.[i]
+    for i = 0 to faultErrCode.Length - 1 do wrapper.[prefix.Length + saved + faultAddrCode.Length + i] <- faultErrCode.[i]
+    for i = 0 to suffix.Length - 1 do wrapper.[prefix.Length + saved + faultLen + i] <- suffix.[i]
     wrapper
 
 // NMI, double fault and machine check keep the panic path from any CPL.
@@ -656,14 +692,38 @@ let private ring3InitFx (state: KPtr) =
     kWr16 state 176<bytes> 0x037F
     kWr32 state 200<bytes> 0x1F80
 
+// Track every ring3Template's post-SWAPGS IRETQ instruction address (+147) in raw
+// stubArena memory so [<NoAlloc>] CPL0 exception entry (rtExcEntry) can detect user
+// GS_BASE after SWAPGS without any F# array bounds check.
+let private ring3RecordIretqRip (templateBase: CodePtr) =
+    if stubArena <> 0L then
+        let cnt = Raw.rd64 (stubArena + stubIretqCountOff)
+        if cnt >= 0L && cnt < stubIretqMax then
+            Raw.wr64 (stubArena + stubIretqTableOff + cnt * 8L) (int64 templateBase + 147L)
+            Raw.wr64 (stubArena + stubIretqCountOff) (cnt + 1L)
+
+/// True if `rip` lies at the post-SWAPGS IRETQ of any installed ring-3 gate.
+[<NoAlloc>]
+let isRing3PostSwapgsRip (rip: int64) : bool =
+    if stubArena = 0L then false
+    else
+        let cnt = Raw.rd64 (stubArena + stubIretqCountOff)
+        let limit = if cnt > stubIretqMax then stubIretqMax else cnt
+        let mutable found = false
+        let mutable i = 0L
+        while i < limit && not found do
+            if Raw.rd64 (stubArena + stubIretqTableOff + i * 8L) = rip then found <- true
+            i <- i + 1L
+        found
+
 // Program this CPU's SYSCALL MSRs for the template at c.
 let private ring3SetMsrs (c: CodePtr) =
-    // STAR's user base 0x13 gives SS=0x1b, CS=0x23 on SYSRET;
-    // this implementation resumes with IRETQ but uses the same selector ABI.
-    cpuWriteMsr 0xC0000081 ((0x13L <<< 48) ||| (0x08L <<< 32))
-    cpuWriteMsr 0xC0000082 (int64 c + 146L)
-    // Clear TF, IF, DF and AC before touching kernel state on SYSCALL.
-    cpuWriteMsr 0xC0000084 0x40700L
+    // STAR's user base 0x23 gives CS32=0x23, SS=0x2B, CS64=0x33 on SYSRET;
+    // IRETQ preserves CS=0x23 (32-bit WoW64 compat) or CS=0x33 (64-bit long mode).
+    cpuWriteMsr 0xC0000081 ((0x23L <<< 48) ||| (0x08L <<< 32))
+    cpuWriteMsr 0xC0000082 (int64 c + 149L)
+    // Clear TF, IF, DF, NT and AC before touching kernel state on SYSCALL.
+    cpuWriteMsr 0xC0000084 0x44700L
     cpuWriteMsr 0xC0000080 (cpuReadMsr 0xC0000080 ||| 1L)
 
 /// Install once on the BSP after the normal timer gate and user GDT exist.
@@ -673,11 +733,12 @@ let ring3Install (state: KPtr) (kernelTimerCounter: KPtr) : Ring3Gate =
     let previous = int64 (Raw.rd16 e) ||| (int64 (Raw.rd16 (e + 6L)) <<< 16) ||| (int64 (uint32 (Raw.rd32 (e + 8L))) <<< 32)
     ring3InitFx state
     let c = stubInstall "ring3" ring3Template
-                [ (148<bytes>, int64 state); (158<bytes>, int64 state)
-                  (285<bytes>, int64 state); (295<bytes>, int64 state)
-                  (417<bytes>, int64 kernelTimerCounter); (431<bytes>, stubEoi)
-                  (503<bytes>, previous) ]
-    idtSetEntry 48<vector> (codeOf (int64 c + 272L))
+                [ (154<bytes>, int64 state); (164<bytes>, int64 state)
+                  (294<bytes>, int64 state); (304<bytes>, int64 state)
+                  (426<bytes>, int64 kernelTimerCounter); (440<bytes>, stubEoi)
+                  (512<bytes>, previous) ]
+    ring3RecordIretqRip c
+    idtSetEntry 48<vector> (codeOf (int64 c + 278L))
     // Exceptions from CPL3 must leave on the dispatcher's saved kernel stack,
     // before the normal exception stub takes the global panic lock. Kernel
     // exceptions, NMI, double fault and machine check retain the panic path.
@@ -687,8 +748,8 @@ let ring3Install (state: KPtr) (kernelTimerCounter: KPtr) : Ring3Gate =
             let old = int64 (Raw.rd16 e) ||| (int64 (Raw.rd16 (e + 6L)) <<< 16) ||| (int64 (uint32 (Raw.rd32 (e + 8L))) <<< 32)
             let wrapper = ring3ExceptionWrapper v
             let w = stubInstall "ring3-exception" wrapper
-                        [ (13<bytes>, old); (27<bytes>, int64 state); (37<bytes>, int64 state)
-                          ((wrapper.Length - 8) * 1<bytes>, int64 c + 450L) ]
+                        [ (13<bytes>, old); (30<bytes>, int64 state); (40<bytes>, int64 state)
+                          ((wrapper.Length - 8) * 1<bytes>, int64 c + 459L) ]
             idtSetEntry (v * 1<vector>) w
     ring3SetMsrs c
     { Ring3Entry = c; Ring3State = state }
@@ -711,7 +772,7 @@ let private ring3SavedIdtrOff = 3088
 let private ring3ForwardOff = 4096
 let private ring3EnterOff = 4160
 let private ring3TemplateOff = 4224
-let private ring3WrapperOff = 4736
+let private ring3WrapperOff = 4800
 let private ring3WrapperSlot = 256
 let private ring3ProbeOff = ring3WrapperOff + 29 * ring3WrapperSlot
 let ring3LocalCodePages = 3
@@ -760,7 +821,7 @@ let ring3LocalSupported (code: KPtr) : bool =
 
 /// SYSCALL target this CPU must hold for a gate made by ring3InstallLocal.
 let ring3LocalSyscall (gate: Ring3Gate) : int64 =
-    int64 gate.Ring3Entry - int64 ring3EnterOff + int64 ring3TemplateOff + 146L
+    int64 gate.Ring3Entry - int64 ring3EnterOff + int64 ring3TemplateOff + 149L
 
 /// Build a gate for the calling CPU only, with interrupts masked and before it
 /// can run a process. `state` and `idt` are zeroed pages; `code` is
@@ -780,21 +841,24 @@ let ring3InstallLocal (state: KPtr) (kernelTimerCounter: KPtr) (idt: KPtr) (code
         Raw.wr8 (f + 5L) 0xE9                                    // jmp common tail
         Raw.wr32 (f + 6L) (ring3ForwardOff - (v * 16 + 10))
         idtWriteGate (int64 idt) (v * 1<vector>) (forward v)
-    // #DF keeps its interrupt stack; IST1 is this CPU's own.
+    // NMI (2), #DF (8) and #MC (18) keep IST1 on this CPU's private IDT.
+    Raw.wr8 (int64 idt + 2L * 16L + 4L) 1
     Raw.wr8 (int64 idt + 8L * 16L + 4L) 1
+    Raw.wr8 (int64 idt + 18L * 16L + 4L) 1
     ring3InitFx state
     let c = at ring3TemplateOff
     stubCopy c 0<bytes> ring3Template
-    stubPatch64 c 148<bytes> (int64 state)
-    stubPatch64 c 158<bytes> (int64 state)
-    stubPatch64 c 285<bytes> (int64 state)
-    stubPatch64 c 295<bytes> (int64 state)
-    stubPatch64 c 417<bytes> (int64 kernelTimerCounter)
-    stubPatch64 c 431<bytes> stubEoi
+    ring3RecordIretqRip c
+    stubPatch64 c 154<bytes> (int64 state)
+    stubPatch64 c 164<bytes> (int64 state)
+    stubPatch64 c 294<bytes> (int64 state)
+    stubPatch64 c 304<bytes> (int64 state)
+    stubPatch64 c 426<bytes> (int64 kernelTimerCounter)
+    stubPatch64 c 440<bytes> stubEoi
     // CPL0 interruptions reach the shared gate, whose own CPL0 path is the
     // kernel handler.
-    stubPatch64 c 503<bytes> (int64 (forward 48))
-    idtWriteGate (int64 idt) 48<vector> (codeOf (int64 c + 272L))
+    stubPatch64 c 512<bytes> (int64 (forward 48))
+    idtWriteGate (int64 idt) 48<vector> (codeOf (int64 c + 278L))
     let mutable slot = ring3WrapperOff
     for v in 0 .. 31 do
         if ring3Traps v then
@@ -802,9 +866,9 @@ let ring3InstallLocal (state: KPtr) (kernelTimerCounter: KPtr) (idt: KPtr) (code
             let w = at slot
             stubCopy w 0<bytes> wrapper
             stubPatch64 w 13<bytes> (int64 (forward v))
-            stubPatch64 w 27<bytes> (int64 state)
-            stubPatch64 w 37<bytes> (int64 state)
-            stubPatch64 w ((wrapper.Length - 8) * 1<bytes>) (int64 c + 450L)
+            stubPatch64 w 30<bytes> (int64 state)
+            stubPatch64 w 40<bytes> (int64 state)
+            stubPatch64 w ((wrapper.Length - 8) * 1<bytes>) (int64 c + 459L)
             idtWriteGate (int64 idt) (v * 1<vector>) w
             slot <- slot + ring3WrapperSlot
     kWr16 state (ring3IdtrOff * 1<bytes>) (256 * 16 - 1)

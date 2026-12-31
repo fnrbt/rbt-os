@@ -246,6 +246,27 @@ let internal supervisionGateLocal (gate: Ring3Gate) : bool =
         kRdPtr row 0<bytes> = gate.Ring3State && kRd64 row 8<bytes> = int64 gate.Ring3Entry &&
         hwReadMsr 0xC0000082 = ring3LocalSyscall gate
 
+/// Enable per-AP private ring-3 gates for SMP user threads.
+let smpRing3Enable (bsp: Ring3Gate) : unit =
+    supervisionApEnable bsp
+
+/// Resolve the Ring3Gate for logical CPU `cpu`: `Some bsp` on CPU 0, or the
+/// admitted AP's private gate on CPU > 0.
+let ring3GateForCpu (bsp: Ring3Gate) (cpu: int) : Ring3Gate option =
+    if bsp.Ring3State = kptrNull || cpu < 0 || cpu >= rtMaxCpus then None
+    elif cpu = 0 then Some bsp
+    else trySupervisionGate bsp cpu
+
+/// Resolve and verify the calling CPU's own Ring3Gate (BSP or admitted AP).
+let ring3GateForCurrentCpu (bsp: Ring3Gate) : Ring3Gate option =
+    let cpu = cpuIndex ()
+    if cpu = 0 then
+        if bsp.Ring3State = kptrNull then None else Some bsp
+    else
+        match trySupervisionGate bsp cpu with
+        | Some apGate when supervisionGateLocal apGate -> Some apGate
+        | _ -> None
+
 // Only the assigned CPU dispatches the process. Sleep is published before
 // arming events; checking again afterwards closes the lost-wakeup window.
 let private procDispatchResident (cpu: int) (pid: Pid) reclaim =

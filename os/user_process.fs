@@ -34,6 +34,21 @@ let private pageMask = 4095L
 let userWindowBase : int64 = 0x8000000000L
 let defaultStackVa : int64 = userWindowBase + 0x3FF00000L
 let private nxFlag : int64 = 1L <<< 63
+let mutable hostLowVaEnabled = false
+let mutable hostFixedExeEnabled = false
+let mutable hostCurrentCpu = 0
+let mutable hostMonotonicUs : int64 = 1000L
+/// Optional host-test hook invoked on cross-core TLB shootdown:
+/// `(spaceId, tlbGen, activeCpuMask) -> remoteAckCount`.
+let mutable hostShootdownHook : (int64 -> int64 -> int64 -> int) option = None
+let pageLowBase : int64 = 0x90000000L
+let pageLowLimit : int64 = 0xC0000000L
+let pageFixedExeBase : int64 = 0x140000000L
+let pageFixedExeLimit : int64 = 0x180000000L
+let private pageLowActive () = hostLowVaEnabled
+let private pageFixedExeActive () = hostFixedExeEnabled
+let private currentCpuIndex () = hostCurrentCpu
+let private monotonicNowUs () = hostMonotonicUs
 #else
 let userWindowBase : int64 = int64 umUserWindowBase
 let defaultStackVa : int64 = int64 umUserWindowBase + 0x3FF00000L
@@ -42,6 +57,8 @@ let private nxFlag : int64 = umNx
 let private faultVectorOff = 1232<bytes>
 let private faultAddrOff = 1248<bytes>
 let private faultErrorOff = 1256<bytes>
+let private currentCpuIndex () = cpuIndex ()
+let private monotonicNowUs () = int64 (nowUs ())
 #endif
 
 // Lower canonical x86-64 user virtual address bounds (4 KiB granularity).
@@ -73,8 +90,15 @@ let isAllowedUserVaRange (_sbRoot: nativeint) (userVa: int64) (pages: int) : boo
             let mutable ok = true
             let mutable slot = firstSlot
             while ok && slot <= lastSlot do
-                if slot = 0 || slot > 255 then
+                if slot > 255 then
                     ok <- false
+                elif slot = 0 then
+                    let slotLo = max userVa 0L
+                    let slotHi = min rangeEnd (1L <<< 39)
+                    let inLow = pageLowActive () && slotLo >= pageLowBase && slotHi <= pageLowLimit
+                    let inFixed = pageFixedExeActive () && slotLo >= pageFixedExeBase && slotHi <= pageFixedExeLimit
+                    if not (inLow || inFixed) then
+                        ok <- false
                 elif slot = 1 then
                     let slotLo = max userVa (1L <<< 39)
                     let slotHi = min rangeEnd (2L <<< 39)
@@ -99,8 +123,15 @@ let isAllowedUserVaRange (sbRoot: KPtr) (userVa: int64) (pages: int) : bool =
             let mutable ok = true
             let mutable slot = firstSlot
             while ok && slot <= lastSlot do
-                if slot = 0 || slot > 255 then
+                if slot > 255 then
                     ok <- false
+                elif slot = 0 then
+                    let slotLo = max userVa 0L
+                    let slotHi = min rangeEnd (1L <<< 39)
+                    let inLow = pageLowActive () && slotLo >= pageLowBase && slotHi <= pageLowLimit
+                    let inFixed = pageFixedExeActive () && slotLo >= pageFixedExeBase && slotHi <= pageFixedExeLimit
+                    if not (inLow || inFixed) then
+                        ok <- false
                 elif slot = 1 then
                     let slotLo = max userVa (1L <<< 39)
                     let slotHi = min rangeEnd (2L <<< 39)
@@ -118,12 +149,16 @@ let isAllowedUserVaRange (sbRoot: KPtr) (userVa: int64) (pages: int) : bool =
             ok
 #endif
 
-// x86-64 leaf PTE flags:
-//   0x400L        = Non-present reserved software bit (NoAccess guard page)
-//   5L            = Present | User (RX-only: writable=0, NX=0)
-//   nxFlag ||| 5L = Present | User | NoExecute (RO+NX)
-//   nxFlag ||| 7L = Present | ReadWrite | User | NoExecute (RW+NX)
+// x86-64 leaf PTE flags (strict W^X: RWX never exists):
+//   0x400L                = Non-present reserved software bit (NoAccess)
+//   nxFlag ||| 0xC00L     = Non-present PAGE_GUARD | RO (preserves frame; one-shot #PF)
+//   nxFlag ||| 0xC02L     = Non-present PAGE_GUARD | RW (preserves frame; one-shot #PF)
+//   5L                    = Present | User (RX-only: writable=0, NX=0)
+//   nxFlag ||| 5L         = Present | User | NoExecute (RO+NX)
+//   nxFlag ||| 7L         = Present | ReadWrite | User | NoExecute (RW+NX)
 let private noAccessPteFlags : int64 = 0x400L
+let private guardRoPteFlags : int64 = nxFlag ||| 0xC00L
+let private guardRwPteFlags : int64 = nxFlag ||| 0xC02L
 let private rxPteFlags : int64 = 5L
 let private roNxPteFlags : int64 = nxFlag ||| 5L
 let private rwNxPteFlags : int64 = nxFlag ||| 7L
@@ -160,6 +195,152 @@ type PagePerm =
     | ReadOnly
     | ReadWrite
     | ExecRead
+    | GuardReadOnly
+    | GuardReadWrite
+
+// ---- Syscall numbers & ABI constants for SMP ring-3 primitives -------------
+[<Literal>]
+let sysFutexNr = 0x64L
+[<Literal>]
+let sysThreadCtlNr = 0x65L
+[<Literal>]
+let sysExceptionCtlNr = 0x66L
+
+// SYS_FUTEX (0x64) operations
+[<Literal>]
+let futexOpWait = 0L
+[<Literal>]
+let futexOpWake = 1L
+[<Literal>]
+let futexOpWaitBitset = 2L
+[<Literal>]
+let futexOpWakeBitset = 3L
+[<Literal>]
+let futexOpRequeue = 4L
+
+// SYS_THREAD_CTL (0x65) operations
+[<Literal>]
+let threadOpGetTid = 0L
+[<Literal>]
+let threadOpSetFsBase = 1L
+[<Literal>]
+let threadOpSetGsBase = 2L
+[<Literal>]
+let threadOpCreateThread = 3L
+[<Literal>]
+let threadOpExitThread = 4L
+[<Literal>]
+let threadOpYield = 5L
+[<Literal>]
+let threadOpGetFsBase = 6L
+[<Literal>]
+let threadOpGetGsBase = 7L
+
+// SYS_EXCEPTION_CTL (0x66) operations
+[<Literal>]
+let excOpSetHandler = 0L
+[<Literal>]
+let excOpGetHandler = 1L
+[<Literal>]
+let excOpSetAltStack = 2L
+[<Literal>]
+let excOpReturn = 3L
+
+// RbtUserExceptionFrame binary ABI constants (224 bytes, 16-byte aligned).
+[<Literal>]
+let userExceptionFrameMagic = 0x5242544558434631L // "RBTEXCF1"
+[<Literal>]
+let userExceptionFrameVersion = 1
+[<Literal>]
+let userExceptionFrameSize = 224
+[<Literal>]
+let userExceptionFlagAltStack = 1L
+[<Literal>]
+let userExceptionFlagGuardCleared = 2L
+
+// NT-compatible exception status codes delivered in RbtUserExceptionFrame.ExceptionCode.
+[<Literal>]
+let statusGuardPageViolation = 0x80000001L
+[<Literal>]
+let statusDatatypeMisalignment = 0x80000002L
+[<Literal>]
+let statusBreakpoint = 0x80000003L
+[<Literal>]
+let statusSingleStep = 0x80000004L
+[<Literal>]
+let statusAccessViolation = 0xC0000005L
+[<Literal>]
+let statusIllegalInstruction = 0xC000001DL
+[<Literal>]
+let statusFloatInvalidOperation = 0xC000008DL
+[<Literal>]
+let statusIntegerDivideByZero = 0xC0000094L
+[<Literal>]
+let statusStackOverflow = 0xC00000FDL
+
+// Standard negative errno values for SMP ring-3 syscalls.
+[<Literal>]
+let errnoEperm = -1L
+[<Literal>]
+let errnoEnoent = -2L
+[<Literal>]
+let errnoEintr = -4L
+[<Literal>]
+let errnoEagain = -11L
+[<Literal>]
+let errnoEnomem = -12L
+[<Literal>]
+let errnoEacces = -13L
+[<Literal>]
+let errnoEinval = -22L
+[<Literal>]
+let errnoEnosys = -38L
+[<Literal>]
+let errnoEtimedout = -110L
+
+[<Literal>]
+let private futexBucketCount = 64
+[<Literal>]
+let private futexBucketMask = 63
+
+type RbtUserExceptionFrame = {
+    Magic: int64
+    Version: int
+    Vector: int
+    ExceptionCode: int64
+    ErrorCode: int64
+    Cr2: int64
+    Rip: int64
+    Rsp: int64
+    Rflags: int64
+    Rax: int64
+    Rbx: int64
+    Rcx: int64
+    Rdx: int64
+    Rsi: int64
+    Rdi: int64
+    Rbp: int64
+    R8: int64
+    R9: int64
+    R10: int64
+    R11: int64
+    R12: int64
+    R13: int64
+    R14: int64
+    R15: int64
+    FsBase: int64
+    GsBase: int64
+    ThreadId: int64
+    Flags: int64
+    Reserved: int64
+}
+
+type VmQueryInfo = {
+    BaseVa: int64
+    SizeBytes: int64
+    State: int64
+    Perm: PagePerm
+}
 
 [<RequireQualifiedAccess>]
 type ThreadState =
@@ -208,9 +389,19 @@ let siginfoSize = 48
 [<Literal>]
 let sigRedZoneBytes = 128L
 [<Literal>]
-let userCs = 0x23L
+let userCs32 = 0x23L
 [<Literal>]
-let userSs = 0x1BL
+let userCs64 = 0x33L
+[<Literal>]
+let userCs = 0x33L
+[<Literal>]
+let userSs = 0x2BL
+[<Literal>]
+let compat32VaLimit = 0x100000000L // 4 GiB (PML4[0] low-VA boundary for WoW64 CS=0x23)
+
+let isValidUserCs (cs: int64) : bool = cs = userCs64 || cs = userCs32
+let isValidUserSs (ss: int64) : bool = ss = userSs || ss = 0x1BL
+let isCompat32UserVa (va: int64) : bool = va >= minCanonicalUserVa && va < compat32VaLimit
 // User arithmetic flags (CF|PF|AF|ZF|SF|DF|OF) and forced bits (IF|Reserved1).
 // Privileged/system bits (IOPL, NT, VM, VIF, VIP, RF, AC, TF, ID) are always stripped.
 [<Literal>]
@@ -354,6 +545,8 @@ type SharedRegion = {
     Pages: int
     mutable RefCount: int
     mutable RwMapCount: int
+    mutable RxMapCount: int
+    mutable Sealed: bool
     mutable HandleLive: bool
     mutable Freed: bool
     mutable FreeCount: int
@@ -398,6 +591,7 @@ and Domain = {
     Processes: ResizeArray<UserProc>
     SharedRegions: ResizeArray<SharedRegion>
     mutable Mark: int
+    mutable NextSpaceId: int64
     /// Fixed at derivation, before the domain is published; never rebound.
     Supervision: SupervisionBinding option
 #if !HOST_TEST
@@ -405,7 +599,55 @@ and Domain = {
 #endif
 }
 
+/// Shared address-space state separated from per-thread execution state (`UserThread`).
+/// Multiple `UserThread`s may execute concurrently on BSP + APs against one `AddressSpace`,
+/// synchronized via its spinlock, `ActiveCpuMask` bitmask, `TlbGen` generation counter,
+/// and per-bucket futex wait queues keyed on `(AddressSpace.Id, userVa)`.
+and AddressSpace = {
+    Id: int64
+    mutable Generation: int64
+    mutable Owner: Domain
+    Regions: ResizeArray<Region>
+    mutable PageCount: int
+    mutable Alive: bool
+    mutable ActiveCpuMask: int64
+    mutable TlbGen: int64
+    mutable ShootdownCount: int64
+    mutable ShootdownAcks: int64
+    mutable ExceptionHandlerVa: int64
+    FutexBuckets: ResizeArray<FutexWaiter>[]
+#if HOST_TEST
+    SpaceLock: obj
+    mutable SpaceLockOwner: int
+    FutexLocks: obj[]
+#else
+    mutable Root: KPtr
+    /// Raw non-moving page shared across all CPUs:
+    ///   +0:  AddressSpace spinlock
+    ///   +8:  ActiveCpuMask (bit c = CPU c running ring-3 in this CR3)
+    ///   +16: TlbGen (monotonic TLB generation)
+    ///   +24: ShootdownCount
+    ///   +32: ShootdownAcks
+    ///   +40: ExceptionHandlerVa
+    ///   +64..575: 64 per-bucket futex SpinLock words (8 bytes each)
+    mutable RawMeta: KPtr
+    mutable SyncedSupervisorEpoch: int64
+#endif
+}
+
+and FutexWaiter = {
+    SpaceId: int64
+    mutable UserVa: int64
+    Thread: UserThread
+    Bitset: uint32
+    DeadlineUs: int64
+    mutable Woken: bool
+    mutable TimedOut: bool
+    mutable Cancelled: bool
+}
+
 and UserProc = {
+    Space: AddressSpace
     mutable Generation: int64
     mutable Owner: Domain
     Regions: ResizeArray<Region>
@@ -419,6 +661,11 @@ and UserProc = {
     Threads: ResizeArray<UserThread>
     mutable NextThreadId: int
     mutable LiveThreadCount: int
+    mutable FsBase: int64
+    mutable GsBase: int64
+    mutable ExceptionStackTop: int64
+    mutable ExceptionStackSize: int64
+    mutable InExceptionHandler: bool
     mutable FaultUpcallVa: int64 option
     mutable InFaultUpcall: bool
     SigHandlers: SigAction[]
@@ -440,13 +687,23 @@ and UserProc = {
 
 and UserThread = {
     Id: int
+    Space: AddressSpace
     UserProc: UserProc
     Generation: int64
     EntryVa: int64
     StackVa: int64
     Arg0: int64
     mutable FsBase: int64
+    mutable GsBase: int64
+    mutable ExceptionRip: int64
+    mutable ExceptionStackTop: int64
+    mutable ExceptionStackSize: int64
+    mutable InExceptionHandler: bool
+    mutable RunningCpu: int
+    mutable LastTlbGen: int64
     mutable State: ThreadState
+    mutable FutexWaiter: FutexWaiter option
+    mutable FutexTimedOut: bool
     mutable PendingSignals: int64
     mutable SignalMask: int64
     mutable InSignalFrame: bool
@@ -952,6 +1209,7 @@ let createRootWithThreads (memBudgetPages: int) (maxProcesses: int) (maxThreads:
         Processes = ResizeArray<UserProc>()
         SharedRegions = ResizeArray<SharedRegion>()
         Mark = 0
+        NextSpaceId = 1L
         Supervision = None
 #if !HOST_TEST
         Gate = None
@@ -1012,6 +1270,7 @@ let private deriveBound
             Processes = ResizeArray<UserProc>()
             SharedRegions = ResizeArray<SharedRegion>()
             Mark = 0
+            NextSpaceId = 1L
             Supervision = binding
 #if !HOST_TEST
             Gate = parent.Gate
@@ -1105,13 +1364,243 @@ let mintAdopt
 let revokeAdopt (cap: AdoptCap) : unit =
     cap.Active <- false
 
-#if !HOST_TEST
+// ---- AddressSpace SMP lock, ActiveCpuMask, TLB shootdown & Futex cancel ----
+
+let private rootDomainOf (d: Domain) : Domain =
+    let mutable cur = d
+    let mutable keep = true
+    while keep do
+        match cur.Parent with
+        | Some p -> cur <- p
+        | None -> keep <- false
+    cur
+
+let private allocSpaceId (d: Domain) : int64 =
+    let root = rootDomainOf d
+    let id = root.NextSpaceId
+    root.NextSpaceId <- id + 1L
+    id
+
+#if HOST_TEST
+/// Non-reentrant AddressSpace lock in HOST_TEST: fails immediately if the
+/// current thread attempts to re-enter spaceLock, matching kernel spinLockK.
+let private spaceLock (space: AddressSpace) : unit =
+    let tid = System.Threading.Thread.CurrentThread.ManagedThreadId
+    if System.Threading.Volatile.Read(&space.SpaceLockOwner) = tid then
+        failwith "DEADLOCK: non-reentrant spaceLock re-entered on same thread"
+    System.Threading.Monitor.Enter space.SpaceLock
+    System.Threading.Volatile.Write(&space.SpaceLockOwner, tid)
+
+let private spaceUnlock (space: AddressSpace) : unit =
+    System.Threading.Volatile.Write(&space.SpaceLockOwner, 0)
+    System.Threading.Monitor.Exit space.SpaceLock
+
+let addressSpaceActiveCpuMask (space: AddressSpace) : int64 =
+    System.Threading.Volatile.Read(&space.ActiveCpuMask)
+
+let addressSpaceTlbGen (space: AddressSpace) : int64 =
+    System.Threading.Volatile.Read(&space.TlbGen)
+
+/// Lock-free atomic bit set on `ActiveCpuMask` (zero spaceLock spin under IF=0).
+let enterAddressSpaceCpu (space: AddressSpace) (cpu: int) : unit =
+    if cpu >= 0 && cpu < 64 then
+        let bit = 1L <<< cpu
+        let mutable doneCas = false
+        while not doneCas do
+            let cur = System.Threading.Volatile.Read(&space.ActiveCpuMask)
+            let next = cur ||| bit
+            if System.Threading.Interlocked.CompareExchange(&space.ActiveCpuMask, next, cur) = cur then
+                doneCas <- true
+
+/// Lock-free atomic bit clear on `ActiveCpuMask` (zero spaceLock spin under IF=0).
+let leaveAddressSpaceCpu (space: AddressSpace) (cpu: int) : unit =
+    if cpu >= 0 && cpu < 64 then
+        let clear = ~~~(1L <<< cpu)
+        let mutable doneCas = false
+        while not doneCas do
+            let cur = System.Threading.Volatile.Read(&space.ActiveCpuMask)
+            let next = cur &&& clear
+            if System.Threading.Interlocked.CompareExchange(&space.ActiveCpuMask, next, cur) = cur then
+                doneCas <- true
+
+/// Increment `space.TlbGen` and snapshot `ActiveCpuMask` under `spaceLock`,
+/// DROP `spaceLock` BEFORE issuing shootdown IPIs / waiting for acks.
+let shootdownAddressSpace (space: AddressSpace) : int =
+    spaceLock space
+    let nextGen = space.TlbGen + 1L
+    space.TlbGen <- nextGen
+    let mask = System.Threading.Volatile.Read(&space.ActiveCpuMask)
+    spaceUnlock space
+    let self = currentCpuIndex ()
+    let remoteMask = if self >= 0 && self < 64 then mask &&& ~~~(1L <<< self) else mask
+    let acks =
+        if remoteMask = 0L then 0
+        else
+            match hostShootdownHook with
+            | Some hook -> hook space.Id nextGen mask
+            | None ->
+                let mutable cnt = 0
+                for c = 0 to 63 do
+                    if (remoteMask &&& (1L <<< c)) <> 0L then cnt <- cnt + 1
+                cnt
+    if remoteMask <> 0L then
+        System.Threading.Interlocked.Increment(&space.ShootdownCount) |> ignore
+        System.Threading.Interlocked.Add(&space.ShootdownAcks, int64 acks) |> ignore
+    acks
+
+let private futexBucketIndex (spaceId: int64) (userVa: int64) : int =
+    let h = (spaceId * 0x9E3779B97F4A7C15L) ^^^ (userVa >>> 2)
+    int ((h ^^^ (h >>> 16)) &&& int64 futexBucketMask)
+
+let private futexLockBucket (space: AddressSpace) (bucket: int) : unit =
+    System.Threading.Monitor.Enter space.FutexLocks.[bucket]
+
+let private futexUnlockBucket (space: AddressSpace) (bucket: int) : unit =
+    System.Threading.Monitor.Exit space.FutexLocks.[bucket]
+#else
+let private rawMetaActiveMaskOff = 8<bytes>
+let private rawMetaTlbGenOff = 16<bytes>
+let private rawMetaShootCountOff = 24<bytes>
+let private rawMetaShootAcksOff = 32<bytes>
+let private rawMetaExcHandlerOff = 40<bytes>
+let private rawMetaFutexLockBase = 64
+
+let private spaceLock (space: AddressSpace) : unit =
+    if space.RawMeta <> kptrNull then
+        spinLockK space.RawMeta
+
+let private spaceUnlock (space: AddressSpace) : unit =
+    if space.RawMeta <> kptrNull then
+        spinUnlockK space.RawMeta
+
+let addressSpaceActiveCpuMask (space: AddressSpace) : int64 =
+    if space.RawMeta <> kptrNull then kRd64 space.RawMeta rawMetaActiveMaskOff
+    else space.ActiveCpuMask
+
+let addressSpaceTlbGen (space: AddressSpace) : int64 =
+    if space.RawMeta <> kptrNull then kRd64 space.RawMeta rawMetaTlbGenOff
+    else space.TlbGen
+
+/// Lock-free atomic bit set on `ActiveCpuMask` (zero spaceLock spin under IF=0).
+let enterAddressSpaceCpu (space: AddressSpace) (cpu: int) : unit =
+    if cpu >= 0 && cpu < 64 then
+        let bit = 1L <<< cpu
+        if space.RawMeta <> kptrNull then
+            kAtomicOr64 space.RawMeta rawMetaActiveMaskOff bit
+        else
+            space.ActiveCpuMask <- space.ActiveCpuMask ||| bit
+        dmaRmb ()
+
+/// Lock-free atomic bit clear on `ActiveCpuMask` (zero spaceLock spin under IF=0).
+let leaveAddressSpaceCpu (space: AddressSpace) (cpu: int) : unit =
+    if cpu >= 0 && cpu < 64 then
+        let clear = ~~~(1L <<< cpu)
+        dmaRmb ()
+        if space.RawMeta <> kptrNull then
+            kAtomicAnd64 space.RawMeta rawMetaActiveMaskOff clear
+        else
+            space.ActiveCpuMask <- space.ActiveCpuMask &&& clear
+
+/// Bump `space.TlbGen` and snapshot `ActiveCpuMask` under `spaceLock`,
+/// DROP `spaceLock` BEFORE sending LAPIC IPIs / waiting for acks.
+/// Always flushes local TLB. Returns remote CPU ack count.
+let shootdownAddressSpace (space: AddressSpace) : int =
+    dmaRmb ()
+    let mask =
+        if space.RawMeta <> kptrNull then
+            spaceLock space
+            let nextGen = kRd64 space.RawMeta rawMetaTlbGenOff + 1L
+            kWr64 space.RawMeta rawMetaTlbGenOff nextGen
+            space.TlbGen <- nextGen
+            let m = kRd64 space.RawMeta rawMetaActiveMaskOff
+            spaceUnlock space
+            m
+        else
+            space.TlbGen <- space.TlbGen + 1L
+            space.ActiveCpuMask
+    let self = currentCpuIndex ()
+    let remoteMask = if self >= 0 && self < 64 then mask &&& ~~~(1L <<< self) else mask
+    let acks = pageTlbShootdownMask remoteMask
+    if remoteMask <> 0L then
+        if space.RawMeta <> kptrNull then
+            let sc = kAtomicXadd64 space.RawMeta rawMetaShootCountOff 1L + 1L
+            let sa = kAtomicXadd64 space.RawMeta rawMetaShootAcksOff (int64 acks) + int64 acks
+            space.ShootdownCount <- sc
+            space.ShootdownAcks <- sa
+        else
+            space.ShootdownCount <- space.ShootdownCount + 1L
+            space.ShootdownAcks <- space.ShootdownAcks + int64 acks
+    acks
+
+let private futexBucketIndex (spaceId: int64) (userVa: int64) : int =
+    let h = (spaceId * 0x9E3779B97F4A7C15L) ^^^ (userVa >>> 2)
+    int ((h ^^^ (h >>> 16)) &&& int64 futexBucketMask)
+
+let private futexLockBucket (space: AddressSpace) (bucket: int) : unit =
+    if space.RawMeta <> kptrNull then
+        spinLockK (kAdd space.RawMeta ((rawMetaFutexLockBase + bucket * 8) * 1<bytes>))
+
+let private futexUnlockBucket (space: AddressSpace) (bucket: int) : unit =
+    if space.RawMeta <> kptrNull then
+        spinUnlockK (kAdd space.RawMeta ((rawMetaFutexLockBase + bucket * 8) * 1<bytes>))
+
 let private syncSupervisorIfNeeded (sb: UserProc) : unit =
     let epoch = pageKernelMapEpoch
     if sb.SyncedSupervisorEpoch <> epoch then
-        umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) sb.Root
-        sb.SyncedSupervisorEpoch <- epoch
+        spaceLock sb.Space
+        if sb.SyncedSupervisorEpoch <> epoch && sb.Root <> kptrNull then
+            umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) sb.Root
+            sb.SyncedSupervisorEpoch <- epoch
+            sb.Space.SyncedSupervisorEpoch <- epoch
+        spaceUnlock sb.Space
 #endif
+
+/// Remove and mark cancelled any futex waiter currently queued for `th`.
+/// Loops and re-verifies `waiter.UserVa` under the bucket lock so a concurrent
+/// `futexRequeueEx` moving the waiter from bucket b1 -> b2 can never orphan it.
+let futexCancelThread (th: UserThread) : unit =
+    let mutable finished = false
+    while not finished do
+        match th.FutexWaiter with
+        | None -> finished <- true
+        | Some waiter ->
+            let space = th.Space
+            let observedVa = waiter.UserVa
+            let b = futexBucketIndex space.Id observedVa
+            futexLockBucket space b
+            if waiter.UserVa <> observedVa && not waiter.Cancelled && not waiter.Woken && not waiter.TimedOut then
+                // Concurrent futexRequeueEx moved this waiter to another bucket; retry.
+                futexUnlockBucket space b
+            else
+                let q = space.FutexBuckets.[b]
+                let mutable i = q.Count - 1
+                while i >= 0 do
+                    if q.[i].Thread.Id = th.Id && q.[i].Thread.Generation = th.Generation then
+                        q.[i].Cancelled <- true
+                        q.RemoveAt i
+                    i <- i - 1
+                waiter.Cancelled <- true
+                th.FutexWaiter <- None
+                futexUnlockBucket space b
+                finished <- true
+
+/// Cancel and drain every queued futex waiter across all buckets in `space`.
+let futexCancelSpace (space: AddressSpace) : int =
+    let mutable cancelled = 0
+    for b = 0 to futexBucketCount - 1 do
+        futexLockBucket space b
+        let q = space.FutexBuckets.[b]
+        for i = 0 to q.Count - 1 do
+            let w = q.[i]
+            w.Cancelled <- true
+            w.Thread.FutexWaiter <- None
+            cancelled <- cancelled + 1
+        q.Clear()
+        futexUnlockBucket space b
+    cancelled
+
+let private isWritablePerm (perm: PagePerm) : bool =
+    perm = ReadWrite || perm = GuardReadWrite
 
 let private sharedRegionDecRef (sr: SharedRegion) : unit =
     if sr.RefCount > 0 then
@@ -1148,16 +1637,47 @@ let private freeThreadState (th: UserThread) : unit =
         th.HwState <- kptrNull
 #endif
 
+/// Wait until every thread in `sb` has exited ring-3 (`th.RunningCpu = -1`)
+/// and no CPU remains marked active in `sb.Space.ActiveCpuMask`.
+let private waitForThreadsQuiescent (sb: UserProc) : unit =
+    let hasActive () =
+        let mutable active = addressSpaceActiveCpuMask sb.Space <> 0L
+        let mutable i = 0
+        while not active && i < sb.Threads.Count do
+            if sb.Threads.[i].RunningCpu >= 0 then active <- true
+            i <- i + 1
+        active
+    let mutable spins = 0
+    while hasActive () && spins < 1000000 do
+#if HOST_TEST
+        System.Threading.Thread.Yield () |> ignore
+#else
+        yield_ ()
+#endif
+        spins <- spins + 1
+
 /// Free a user process's backing pages, kill all live threads, bump generation, and mark it dead.
-/// Does NOT touch owner accounting (except releasing shared-region refs when their last ref drops).
+/// Strictly orders SMP teardown to prevent Ring-0 UAF:
+///   1. Mark dead, cancel futexes, and WAIT for every thread `RunningCpu = -1` & `ActiveCpuMask = 0`.
+///   2. Unmap / clear all PTEs (including 0xC00L guard and 0x400L transitional leaves).
+///   3. Issue TLB shootdown AFTER unmapping and BEFORE freeing frames / Root / RawMeta / HwState.
 let private reapProcessPages (sb: UserProc) : int =
     if sb.Alive then
         sb.Alive <- false
         sb.Running <- false
         sb.InSyscall <- false
         sb.Generation <- sb.Generation + 1L
+        sb.FsBase <- 0L
+        sb.GsBase <- 0L
+        sb.ExceptionStackTop <- 0L
+        sb.ExceptionStackSize <- 0L
+        sb.InExceptionHandler <- false
         sb.FaultUpcallVa <- None
         sb.InFaultUpcall <- false
+        sb.Space.Alive <- false
+        sb.Space.Generation <- sb.Generation
+        sb.Space.ExceptionHandlerVa <- 0L
+        futexCancelSpace sb.Space |> ignore
         for s = 0 to sigTableSize - 1 do
             sb.SigHandlers.[s] <- emptySigAction
         for i = 0 to sb.SupvEndpoints.Count - 1 do
@@ -1169,6 +1689,13 @@ let private reapProcessPages (sb: UserProc) : int =
             let th = sb.Threads.[i]
             supvAbort th.SupvPending
             th.SupvPending <- None
+            th.FutexWaiter <- None
+            th.FutexTimedOut <- false
+            th.GsBase <- 0L
+            th.ExceptionRip <- 0L
+            th.ExceptionStackTop <- 0L
+            th.ExceptionStackSize <- 0L
+            th.InExceptionHandler <- false
             match th.State with
             | ThreadState.Ready | ThreadState.BlockedOnFutex _ ->
                 th.State <- ThreadState.Killed
@@ -1177,12 +1704,14 @@ let private reapProcessPages (sb: UserProc) : int =
                 th.SignalMask <- 0L
                 th.InSignalFrame <- false
             | ThreadState.Exited _ | ThreadState.Killed -> ()
-#if !HOST_TEST
-            freeThreadState th
-#endif
+        // Step 1: Wait until all threads have left ring-3 (RunningCpu = -1)
+        // before unmapping or freeing any hardware state, page tables, or RawMeta.
+        waitForThreadsQuiescent sb
         let killedThreads = sb.LiveThreadCount
         sb.LiveThreadCount <- 0
 #if HOST_TEST
+        // Step 2 (HOST_TEST): Clear region references, shoot down, then drop shared refs.
+        let sharedToDrop = ResizeArray<SharedRegion>()
         for i = 0 to sb.Regions.Count - 1 do
             let r = sb.Regions.[i]
             let pages = r.HostPages
@@ -1190,40 +1719,106 @@ let private reapProcessPages (sb: UserProc) : int =
                 pages.[p] <- [||]
             match r.Shared with
             | Some sr ->
-                if r.DefaultPerm = ReadWrite && sr.RwMapCount > 0 then
+                if isWritablePerm r.DefaultPerm && sr.RwMapCount > 0 then
                     sr.RwMapCount <- sr.RwMapCount - 1
+                if r.DefaultPerm = ExecRead && sr.RxMapCount > 0 then
+                    sr.RxMapCount <- sr.RxMapCount - 1
                 r.Shared <- None
-                sharedRegionDecRef sr
+                sharedToDrop.Add sr
             | None -> ()
             r.LazyHostPages.Clear()
             r.CommittedPages <- 0
+        // Step 3: Shoot down AFTER unmapping and BEFORE releasing backing pages.
+        shootdownAddressSpace sb.Space |> ignore
+        for i = 0 to sharedToDrop.Count - 1 do
+            sharedRegionDecRef sharedToDrop.[i]
 #else
+        let sharedToDrop = ResizeArray<SharedRegion>()
+        let deferredFrames = ResizeArray<KPtr>()
         if sb.Root <> kptrNull then
-            // releaseUserPages skips non-present 0x400L (NoAccess) and umLoan (SharedAlias) leaves.
-            // Release shared-region refs and free owned NoAccess frames explicitly first.
+            // Step 2: Unmap all PTEs (including non-present 0xC00L guard and 0x400L transitional
+            // decommit leaves) BEFORE shooting down TLBs and BEFORE freeing any physical frame.
             for i = 0 to sb.Regions.Count - 1 do
                 let r = sb.Regions.[i]
                 match r.Shared with
                 | Some sr ->
-                    if r.DefaultPerm = ReadWrite && sr.RwMapCount > 0 then
+                    if isWritablePerm r.DefaultPerm && sr.RwMapCount > 0 then
                         sr.RwMapCount <- sr.RwMapCount - 1
+                    if r.DefaultPerm = ExecRead && sr.RxMapCount > 0 then
+                        sr.RxMapCount <- sr.RxMapCount - 1
+                    for p = 0 to r.Pages - 1 do
+                        let slot = umLeafSlot sb.Root ((r.UserVa + int64 p * pageSize64) * 1L<userva>)
+                        if slot <> kptrNull then kWr64 slot 0<bytes> 0L
                     r.Shared <- None
-                    sharedRegionDecRef sr
+                    sharedToDrop.Add sr
                 | None ->
-                    for p = 0 to r.Frames.Length - 1 do
-                        if r.Perms.[p] = NoAccess && r.Frames.[p] <> kptrNull then
-                            pageFreeK r.Frames.[p]
-                            r.Frames.[p] <- kptrNull
+                    if r.Kind = LazyRwNx then
+                        // Clear non-present 0xC00L (PAGE_GUARD) and 0x400L (transitional decommit) leaves.
+                        let endVa = r.UserVa + int64 r.Pages * pageSize64
+                        let mutable pml4Cur = r.UserVa
+                        while pml4Cur < endVa do
+                            let pml4e = kRd64 sb.Root ((int ((pml4Cur >>> 39) &&& 0x1FFL) * 8) * 1<bytes>)
+                            if pml4e &&& 1L = 0L || pml4e &&& 4L = 0L then
+                                pml4Cur <- min endVa (((pml4Cur >>> 39) + 1L) <<< 39)
+                            else
+                                let pdpt = kvaOfPaddr (paddrOf (pml4e &&& umPageAddressMask))
+                                let pdpte = kRd64 pdpt ((int ((pml4Cur >>> 30) &&& 0x1FFL) * 8) * 1<bytes>)
+                                if pdpte &&& 1L = 0L || pdpte &&& 0x80L <> 0L || pdpte &&& 4L = 0L then
+                                    pml4Cur <- min endVa (((pml4Cur >>> 30) + 1L) <<< 30)
+                                else
+                                    let pd = kvaOfPaddr (paddrOf (pdpte &&& umPageAddressMask))
+                                    let pde = kRd64 pd ((int ((pml4Cur >>> 21) &&& 0x1FFL) * 8) * 1<bytes>)
+                                    if pde &&& 1L = 0L || pde &&& 0x80L <> 0L || pde &&& 4L = 0L then
+                                        pml4Cur <- min endVa (((pml4Cur >>> 21) + 1L) <<< 21)
+                                    else
+                                        let pt = kvaOfPaddr (paddrOf (pde &&& umPageAddressMask))
+                                        let pti = int ((pml4Cur >>> 12) &&& 0x1FFL)
+                                        let ptEndVa = min endVa (((pml4Cur >>> 21) + 1L) <<< 21)
+                                        let ptiEnd = pti + int ((ptEndVa - pml4Cur) / pageSize64)
+                                        for k = pti to ptiEnd - 1 do
+                                            let off = (k * 8) * 1<bytes>
+                                            let pte = kRd64 pt off
+                                            if (pte &&& umLoan) = 0L && (pte &&& umPageAddressMask) <> 0L then
+                                                if (pte &&& 1L) <> 0L then
+                                                    kWr64 pt off (pte &&& ~~~1L)
+                                                    deferredFrames.Add (kvaOfPaddr (paddrOf (pte &&& umPageAddressMask)))
+                                                    kWr64 pt off 0L
+                                                elif (pte &&& 0x400L) <> 0L then
+                                                    deferredFrames.Add (kvaOfPaddr (paddrOf (pte &&& umPageAddressMask)))
+                                                    kWr64 pt off 0L
+                                        pml4Cur <- ptEndVa
+                    else
+                        for p = 0 to r.Frames.Length - 1 do
+                            let va = (r.UserVa + int64 p * pageSize64) * 1L<userva>
+                            let slot = umLeafSlot sb.Root va
+                            if slot <> kptrNull then kWr64 slot 0<bytes> 0L
+                            if r.Frames.[p] <> kptrNull then
+                                deferredFrames.Add r.Frames.[p]
+                                r.Frames.[p] <- kptrNull
                 r.CommittedPages <- 0
+        // Step 3: Synchronous TLB shootdown AFTER all PTEs are cleared and BEFORE any frame/Root/RawMeta is freed.
+        shootdownAddressSpace sb.Space |> ignore
+        // Step 4: Now safe to free physical frames, page tables, thread HwStates, State, and RawMeta.
+        for i = 0 to sharedToDrop.Count - 1 do
+            sharedRegionDecRef sharedToDrop.[i]
+        for i = 0 to deferredFrames.Count - 1 do
+            pageFreeK deferredFrames.[i]
+        for i = 0 to sb.Threads.Count - 1 do
+            freeThreadState sb.Threads.[i]
+        if sb.Root <> kptrNull then
             let entries = releaseUserEntries sb.Root 4
             let root = if pageTryFreeK sb.Root then 1 else 0
             let cell = accountCell sb
             cellAdd cell cellRootsFreed root
             cellAdd cell cellPagesFreed (entries + root)
             sb.Root <- kptrNull
+            sb.Space.Root <- kptrNull
         if sb.State <> kptrNull then
             pageFreeK sb.State
             sb.State <- kptrNull
+        if sb.Space.RawMeta <> kptrNull then
+            pageFreeK sb.Space.RawMeta
+            sb.Space.RawMeta <- kptrNull
         for i = 0 to sb.Regions.Count - 1 do
             let frames = sb.Regions.[i].Frames
             for p = 0 to frames.Length - 1 do
@@ -1323,6 +1918,7 @@ let reparentProcess (sb: UserProc) (adopt: AdoptCap) : Result<unit, UserProcessE
             target.UsedProcesses <- target.UsedProcesses + 1
             target.UsedThreads <- target.UsedThreads + sb.LiveThreadCount
             sb.Owner <- target
+            sb.Space.Owner <- target
             target.Processes.Add sb
             if adopt.SingleUse then adopt.Used <- true
             Ok ()
@@ -1434,12 +2030,32 @@ let private defaultPermForKind (kind: SegmentKind) : PagePerm =
     | PrivateRwNx | LazyRwNx -> ReadWrite
     | SharedAlias -> ReadOnly
 
+let private isGuardPerm (perm: PagePerm) : bool =
+    perm = GuardReadOnly || perm = GuardReadWrite
+
+let private unguardPerm (perm: PagePerm) : PagePerm =
+    match perm with
+    | GuardReadOnly -> ReadOnly
+    | GuardReadWrite -> ReadWrite
+    | _ -> perm
+
+let private isPermTightening (oldPerm: PagePerm) (newPerm: PagePerm) : bool =
+    if oldPerm = newPerm then false
+    elif oldPerm = NoAccess || isGuardPerm oldPerm then false
+    else
+        newPerm = NoAccess
+        || isGuardPerm newPerm
+        || (oldPerm = ReadWrite && newPerm <> ReadWrite)
+        || (oldPerm = ExecRead && newPerm <> ExecRead)
+
 let private pteFlagsForPerm (perm: PagePerm) : int64 =
     match perm with
     | NoAccess -> noAccessPteFlags
     | ReadOnly -> roNxPteFlags
     | ReadWrite -> rwNxPteFlags
     | ExecRead -> rxPteFlags
+    | GuardReadOnly -> guardRoPteFlags
+    | GuardReadWrite -> guardRwPteFlags
 
 /// Return the effective guest PTE flags for a `PagePerm` (strictly no RWX).
 let sharedPteFlags (perm: PagePerm) : int64 = pteFlagsForPerm perm
@@ -1565,10 +2181,16 @@ let private commitLazyPage (sb: UserProc) (r: Region) (pg: int) : Result<unit, U
         r.LazyHostPages.Add (struct (pg, Array.zeroCreate<byte> pageSize))
         r.CommittedPages <- r.CommittedPages + 1
         sb.PageCount <- sb.PageCount + 1
+        sb.Space.PageCount <- sb.PageCount
         sb.Owner.UsedPages <- sb.Owner.UsedPages + 1
         Ok ()
 
-let private uncommitLazyRange (sb: UserProc) (r: Region) (startPg: int) (count: int) : unit =
+let private isLazyPageCommitted (sb: UserProc) (r: Region) (pg: int) : bool =
+    ignore sb
+    findLazyHostPage r pg >= 0
+
+/// Phase 1 (called under spaceLock): detach host pages without calling shootdownAddressSpace.
+let private uncommitLazyPhase1Locked (sb: UserProc) (r: Region) (startPg: int) (count: int) : int =
     let endPg = startPg + count
     let arr = r.LazyHostPages
     let mutable freed = 0
@@ -1582,8 +2204,12 @@ let private uncommitLazyRange (sb: UserProc) (r: Region) (startPg: int) (count: 
     if freed > 0 then
         r.CommittedPages <- r.CommittedPages - freed
         sb.PageCount <- sb.PageCount - freed
+        sb.Space.PageCount <- sb.PageCount
         if sb.Owner.Active then
             sb.Owner.UsedPages <- sb.Owner.UsedPages - freed
+    freed
+
+let private uncommitLazyPhase3Locked (_sb: UserProc) (_r: Region) (_startPg: int) (_count: int) : int = 0
 #else
 let private lazyLeafKva (sb: UserProc) (r: Region) (pg: int) : KPtr =
     if sb.Root = kptrNull then kptrNull
@@ -1596,6 +2222,24 @@ let private lazyLeafKva (sb: UserProc) (r: Region) (pg: int) : KPtr =
             if pte &&& 1L = 0L then kptrNull
             else kvaOfPaddr (paddrOf (pte &&& umPageAddressMask))
 
+let private isOwnedLazyLeaf (pte: int64) : bool =
+    if (pte &&& umLoan) <> 0L then false
+    elif (pte &&& 1L) <> 0L then true
+    else (pte &&& 0xC00L) = 0xC00L && (pte &&& umPageAddressMask) <> 0L
+
+/// True if `pte` is in phase-1 decommit transition (`P=0, 0x400L set, 0x800L clear, phys != 0`).
+/// A concurrent demand `#PF` MUST NOT overwrite a transitional decommit leaf.
+let private isTransitionalDecommitLeaf (pte: int64) : bool =
+    (pte &&& umLoan) = 0L && (pte &&& 1L) = 0L && (pte &&& 0xC00L) = 0x400L && (pte &&& umPageAddressMask) <> 0L
+
+let private isLazyPageCommitted (sb: UserProc) (r: Region) (pg: int) : bool =
+    if sb.Root = kptrNull then false
+    else
+        let va = (r.UserVa + int64 pg * pageSize64) * 1L<userva>
+        let slot = umLeafSlot sb.Root va
+        if slot = kptrNull then false
+        else isOwnedLazyLeaf (kRd64 slot 0<bytes>)
+
 let private commitLazyPage (sb: UserProc) (r: Region) (pg: int) : Result<unit, UserProcessError> =
     let perm = regionPermAt r pg
     if perm = NoAccess || perm = ExecRead then Error Denied
@@ -1603,7 +2247,8 @@ let private commitLazyPage (sb: UserProc) (r: Region) (pg: int) : Result<unit, U
     else
         let va = (r.UserVa + int64 pg * pageSize64) * 1L<userva>
         let slot = umLeafSlot sb.Root va
-        if slot <> kptrNull && (kRd64 slot 0<bytes> &&& 1L) <> 0L then Ok ()
+        if slot <> kptrNull && isTransitionalDecommitLeaf (kRd64 slot 0<bytes>) then Error BackendError
+        elif slot <> kptrNull && isOwnedLazyLeaf (kRd64 slot 0<bytes>) then Ok ()
         elif sb.Owner.UsedPages >= sb.Owner.MemBudgetPages then Error BudgetExceeded
         else
             let page = umTryNewPage ()
@@ -1614,11 +2259,16 @@ let private commitLazyPage (sb: UserProc) (r: Region) (pg: int) : Result<unit, U
             else
                 r.CommittedPages <- r.CommittedPages + 1
                 sb.PageCount <- sb.PageCount + 1
+                sb.Space.PageCount <- sb.PageCount
                 sb.Owner.UsedPages <- sb.Owner.UsedPages + 1
                 Ok ()
 
 let private walkLazyLeaves (root: KPtr) (startVa: int64) (endVa: int64) (mode: int) (newFlags: int64) : int =
-    // mode: 0 = count only, 1 = uncommit & free, 2 = update flags on present leaves
+    // mode:
+    //   0 = count committed owned leaves (present or PAGE_GUARD)
+    //   1 = free unmapped/cleared transitional leaves (after shootdown) and zero PTEs
+    //   2 = update flags on committed owned leaves (present or PAGE_GUARD)
+    //   3 = phase-1 unmap: clear Present bit (keep phys addr + 0x400L marker) before shootdown
     let mutable count = 0
     if root <> kptrNull && startVa < endVa then
         let mutable curVa = startVa
@@ -1651,11 +2301,16 @@ let private walkLazyLeaves (root: KPtr) (startVa: int64) (endVa: int64) (mode: i
                         while k < ptiEnd do
                             let off = (k * 8) * 1<bytes>
                             let pte = kRd64 pt off
-                            if pte &&& 1L <> 0L && pte &&& umLoan = 0L then
-                                if mode = 1 then
+                            if mode = 1 then
+                                if isTransitionalDecommitLeaf pte then
                                     let frame = kvaOfPaddr (paddrOf (pte &&& umPageAddressMask))
                                     kWr64 pt off 0L
                                     pageFreeK frame
+                                    count <- count + 1
+                            elif isOwnedLazyLeaf pte then
+                                if mode = 3 then
+                                    let phys = pte &&& umPageAddressMask
+                                    kWr64 pt off (phys ||| 0x400L)
                                 elif mode = 2 then
                                     let phys = pte &&& umPageAddressMask
                                     kWr64 pt off (phys ||| newFlags)
@@ -1664,16 +2319,29 @@ let private walkLazyLeaves (root: KPtr) (startVa: int64) (endVa: int64) (mode: i
                         curVa <- ptEndVa
     count
 
-let private uncommitLazyRange (sb: UserProc) (r: Region) (startPg: int) (count: int) : unit =
+/// Phase 1 (under spaceLock): clear Present bit and mark transitional 0x400L.
+/// NEVER calls shootdownAddressSpace while holding spaceLock.
+let private uncommitLazyPhase1Locked (sb: UserProc) (r: Region) (startPg: int) (count: int) : int =
     if sb.Root <> kptrNull && r.CommittedPages > 0 && count > 0 then
+        let startVa = r.UserVa + int64 startPg * pageSize64
+        let endVa = startVa + int64 count * pageSize64
+        walkLazyLeaves sb.Root startVa endVa 3 0L
+    else 0
+
+/// Phase 3 (under spaceLock AFTER shootdownAddressSpace): zero transitional PTEs and free frames.
+let private uncommitLazyPhase3Locked (sb: UserProc) (r: Region) (startPg: int) (count: int) : int =
+    if sb.Root <> kptrNull && count > 0 then
         let startVa = r.UserVa + int64 startPg * pageSize64
         let endVa = startVa + int64 count * pageSize64
         let freed = walkLazyLeaves sb.Root startVa endVa 1 0L
         if freed > 0 then
-            r.CommittedPages <- r.CommittedPages - freed
-            sb.PageCount <- sb.PageCount - freed
+            r.CommittedPages <- max 0 (r.CommittedPages - freed)
+            sb.PageCount <- max 0 (sb.PageCount - freed)
+            sb.Space.PageCount <- sb.PageCount
             if sb.Owner.Active then
-                sb.Owner.UsedPages <- sb.Owner.UsedPages - freed
+                sb.Owner.UsedPages <- max 0 (sb.Owner.UsedPages - freed)
+        freed
+    else 0
 #endif
 
 let private isAllowedForProcess (sb: UserProc) (userVa: int64) (pages: int) : bool =
@@ -1751,9 +2419,37 @@ let private validateSpawnSpec
             Ok (struct (stackCovered, totalPages))
 
 /// Record a constructed process in `d` and charge it. The caller has checked the budgets.
-let private publishProcess (d: Domain) (regions: ResizeArray<Region>) (entryVa: int64) (stackVa: int64)
-                           (pageCount: int) (root: KernelPage) (state: KernelPage) : UserProc =
+let private publishProcessWithMeta (d: Domain) (regions: ResizeArray<Region>) (entryVa: int64) (stackVa: int64)
+                                   (pageCount: int) (root: KernelPage) (state: KernelPage) (rawMeta: KernelPage) : UserProc =
+    let space : AddressSpace = {
+        Id = allocSpaceId d
+        Generation = 1L
+        Owner = d
+        Regions = regions
+        PageCount = pageCount
+        Alive = true
+        ActiveCpuMask = 0L
+        TlbGen = 1L
+        ShootdownCount = 0L
+        ShootdownAcks = 0L
+        ExceptionHandlerVa = 0L
+        FutexBuckets = Array.init futexBucketCount (fun _ -> ResizeArray<FutexWaiter>())
+#if HOST_TEST
+        SpaceLock = obj ()
+        SpaceLockOwner = 0
+        FutexLocks = Array.init futexBucketCount (fun _ -> obj ())
+#else
+        Root = root
+        RawMeta = rawMeta
+        SyncedSupervisorEpoch = pageKernelMapEpoch
+#endif
+    }
+#if !HOST_TEST
+    if rawMeta <> kptrNull then
+        kWr64 rawMeta rawMetaTlbGenOff 1L
+#endif
     let sb = {
+        Space = space
         Generation = 1L
         Owner = d
         Regions = regions
@@ -1767,6 +2463,11 @@ let private publishProcess (d: Domain) (regions: ResizeArray<Region>) (entryVa: 
         Threads = ResizeArray<UserThread>()
         NextThreadId = 1
         LiveThreadCount = 0
+        FsBase = 0L
+        GsBase = 0L
+        ExceptionStackTop = 0L
+        ExceptionStackSize = 0L
+        InExceptionHandler = false
         FaultUpcallVa = None
         InFaultUpcall = false
         SigHandlers = Array.create sigTableSize emptySigAction
@@ -1785,6 +2486,10 @@ let private publishProcess (d: Domain) (regions: ResizeArray<Region>) (entryVa: 
     d.UsedProcesses <- d.UsedProcesses + 1
     d.Processes.Add sb
     sb
+
+let private publishProcess (d: Domain) (regions: ResizeArray<Region>) (entryVa: int64) (stackVa: int64)
+                           (pageCount: int) (root: KernelPage) (state: KernelPage) : UserProc =
+    publishProcessWithMeta d regions entryVa stackVa pageCount root state noPage
 
 /// Spawn an isolated ring-3 user process charged against `d`.
 let spawn
@@ -1936,9 +2641,15 @@ let spawn
                             pageFreeK state
                             Error BackendError
                         else
-                            let sp = stackVa + pageSize64 - 8L
-                            umInitState state (paddrOfKva root) (entryVa * 1L<userva>) sp 0L
-                            Ok (publishProcess d regions entryVa stackVa totalPages root state)
+                            let rawMeta = umTryNewPage ()
+                            if rawMeta = kptrNull then
+                                umFreeUserTable root 4
+                                pageFreeK state
+                                Error BackendError
+                            else
+                                let sp = stackVa + pageSize64 - 8L
+                                umInitState state (paddrOfKva root) (entryVa * 1L<userva>) sp 0L
+                                Ok (publishProcessWithMeta d regions entryVa stackVa totalPages root state rawMeta)
 #endif
 
 // ---- Region & guest memory access ------------------------------------------
@@ -2012,7 +2723,7 @@ let private validateGuestRange (sb: UserProc) (userVa: int64) (len: int) (requir
                         if requireWritable then
                             if (r.Kind <> PrivateRwNx && r.Kind <> LazyRwNx && r.Kind <> SharedAlias) || perm <> ReadWrite then
                                 err <- Some Denied
-                        elif perm = NoAccess then
+                        elif perm = NoAccess || isGuardPerm perm then
                             err <- Some Denied
                         if err = None then
                             let avail = pageSize - within
@@ -2067,25 +2778,276 @@ let protectPages (sb: UserProc) (userVa: int64) (pageCount: int) (perm: PagePerm
             Error InvalidAddress
         else
             let endVa = userVa + int64 pageCount * pageSize64
-            // Pass 1: validate every region slice atomically before mutating any state or PTE.
+            let phase3Slices = ResizeArray<struct (Region * int * int)>()
+            let mutable needShootdown = false
+            spaceLock sb.Space
+            let res =
+                // Pass 1: validate every region slice atomically before mutating any state or PTE.
+                let mutable err : UserProcessError option = None
+                let mutable curVa = userVa
+                while curVa < endVa && err = None do
+                    let rIdx = findRegionForVa sb curVa
+                    if rIdx < 0 then
+                        err <- Some InvalidAddress
+                    else
+                        let r = sb.Regions.[rIdx]
+                        let rEnd = r.UserVa + int64 r.Pages * pageSize64
+                        let sliceEnd = min endVa rEnd
+                        if isWritablePerm perm && (r.Kind = CodeRx || r.Kind = DualCodeWx) then
+                            err <- Some Denied
+                        elif r.Kind = LazyRwNx && perm = ExecRead then
+                            err <- Some Denied
+                        elif r.Kind = SharedAlias &&
+                             ((r.DefaultPerm = ExecRead && isWritablePerm perm) ||
+                              (isWritablePerm r.DefaultPerm && perm = ExecRead) ||
+                              (r.DefaultPerm = ReadOnly && (isWritablePerm perm || perm = ExecRead))) then
+                            err <- Some Denied
+#if !HOST_TEST
+                        elif r.Kind <> LazyRwNx then
+                            let mutable va = curVa
+                            while va < sliceEnd && err = None do
+                                if sb.Root = kptrNull || umLeafSlot sb.Root (va * 1L<userva>) = kptrNull then
+                                    err <- Some BackendError
+                                va <- va + pageSize64
+#endif
+                        curVa <- sliceEnd
+                match err with
+                | Some e -> Error e
+                | None ->
+                    let flags = pteFlagsForPerm perm
+                    let mutable applyVa = userVa
+                    while applyVa < endVa do
+                        let r = sb.Regions.[findRegionForVa sb applyVa]
+                        let rEnd = r.UserVa + int64 r.Pages * pageSize64
+                        let sliceEnd = min endVa rEnd
+                        let startPg = int ((applyVa - r.UserVa) / pageSize64)
+                        let slicePages = int ((sliceEnd - applyVa) / pageSize64)
+                        if r.Kind = LazyRwNx then
+                            if perm = NoAccess then
+                                setLazyPermRange r startPg slicePages perm
+                                if uncommitLazyPhase1Locked sb r startPg slicePages > 0 then
+                                    needShootdown <- true
+                                    phase3Slices.Add (struct (r, startPg, slicePages))
+                            else
+                                if r.CommittedPages > 0 then
+                                    if isGuardPerm perm || perm = ReadOnly then
+                                        needShootdown <- true
+                                    else
+                                        let mutable p = 0
+                                        while p < slicePages && not needShootdown do
+                                            if isPermTightening (regionPermAt r (startPg + p)) perm then
+                                                needShootdown <- true
+                                            p <- p + 1
+                                setLazyPermRange r startPg slicePages perm
+#if !HOST_TEST
+                                walkLazyLeaves sb.Root applyVa sliceEnd 2 flags |> ignore
+#else
+                                ignore flags
+#endif
+                        else
+                            for p = 0 to slicePages - 1 do
+                                let pg = startPg + p
+                                if isPermTightening r.Perms.[pg] perm then
+                                    needShootdown <- true
+                                r.Perms.[pg] <- perm
+#if !HOST_TEST
+                                let va = applyVa + int64 p * pageSize64
+                                let slot = umLeafSlot sb.Root (va * 1L<userva>)
+                                let phys = int64 (paddrOfKva r.Frames.[pg]) &&& umPageAddressMask
+                                let loanBit = if r.Kind = SharedAlias then umLoan else 0L
+                                kWr64 slot 0<bytes> (phys ||| flags ||| loanBit)
+#else
+                                ignore flags
+#endif
+                        applyVa <- sliceEnd
+                    Ok ()
+            spaceUnlock sb.Space
+            // Always perform TLB shootdown OUTSIDE spaceLock (never self-deadlock).
+            if needShootdown then
+                shootdownAddressSpace sb.Space |> ignore
+            if phase3Slices.Count > 0 then
+                spaceLock sb.Space
+                for k = 0 to phase3Slices.Count - 1 do
+                    let struct (r, startPg, slicePages) = phase3Slices.[k]
+                    uncommitLazyPhase3Locked sb r startPg slicePages |> ignore
+                spaceUnlock sb.Space
+            res
+
+/// Eagerly commit zero-filled physical frames into a reserved `LazyRwNx` range
+/// with strict-W^X data permission (`ReadOnly`, `ReadWrite`, `GuardReadOnly`, or `GuardReadWrite`).
+/// Charges `sb.Owner.UsedPages` atomically with rollback on budget/allocator failure.
+let commitVirtualRange (sb: UserProc) (userVa: int64) (pages: int) (perm: PagePerm) : Result<unit, UserProcessError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif perm = NoAccess || perm = ExecRead then Error Denied
+    elif pages <= 0 || (userVa &&& pageMask) <> 0L || not (isAllowedForProcess sb userVa pages) then Error InvalidAddress
+    else
+        let mutable needShootdown = false
+        let rollbackSlices = ResizeArray<struct (Region * int)>()
+        spaceLock sb.Space
+        let res =
+            let endVa = userVa + int64 pages * pageSize64
+            let mutable curVa = userVa
             let mutable err : UserProcessError option = None
+            let mutable newlyNeeded = 0
+            while curVa < endVa && err = None do
+                let rIdx = findRegionForVa sb curVa
+                if rIdx < 0 then err <- Some InvalidAddress
+                else
+                    let r = sb.Regions.[rIdx]
+                    if r.Kind <> LazyRwNx then err <- Some Denied
+                    else
+                        let pg = int ((curVa - r.UserVa) / pageSize64)
+                        if isLazyPageCommitted sb r pg then
+                            // Strict W^X: reject overwriting an already-committed ExecRead page via commit.
+                            if regionPermAt r pg = ExecRead then err <- Some Denied
+                        else
+                            newlyNeeded <- newlyNeeded + 1
+                        curVa <- curVa + pageSize64
+            match err with
+            | Some e -> Error e
+            | None ->
+                if newlyNeeded > sb.Owner.MemBudgetPages - sb.Owner.UsedPages then
+                    Error BudgetExceeded
+                else
+                    let committedNow = ResizeArray<struct (Region * int * PagePerm)>()
+                    let mutable applyVa = userVa
+                    let mutable commitErr : UserProcessError option = None
+                    while applyVa < endVa && commitErr = None do
+                        let r = sb.Regions.[findRegionForVa sb applyVa]
+                        let pg = int ((applyVa - r.UserVa) / pageSize64)
+                        let prevPerm = regionPermAt r pg
+                        let wasCommitted = isLazyPageCommitted sb r pg
+                        setLazyPermRange r pg 1 perm
+                        if not wasCommitted then
+                            match commitLazyPage sb r pg with
+                            | Ok () ->
+                                committedNow.Add (struct (r, pg, prevPerm))
+                            | Error e ->
+                                setLazyPermRange r pg 1 prevPerm
+                                commitErr <- Some e
+                        else
+                            if isPermTightening prevPerm perm || isGuardPerm perm then
+                                needShootdown <- true
+#if !HOST_TEST
+                            let va = applyVa * 1L<userva>
+                            let slot = umLeafSlot sb.Root va
+                            if slot <> kptrNull then
+                                let phys = kRd64 slot 0<bytes> &&& umPageAddressMask
+                                kWr64 slot 0<bytes> (phys ||| pteFlagsForPerm perm)
+#endif
+                        applyVa <- applyVa + pageSize64
+                    match commitErr with
+                    | Some e ->
+                        // Phase-1 rollback newly committed frames under spaceLock; shootdown + phase-3 outside.
+                        for k = committedNow.Count - 1 downto 0 do
+                            let struct (r, pg, prevPerm) = committedNow.[k]
+                            if uncommitLazyPhase1Locked sb r pg 1 > 0 then
+                                rollbackSlices.Add (struct (r, pg))
+                            setLazyPermRange r pg 1 prevPerm
+                        Error e
+                    | None ->
+                        if isGuardPerm perm then
+                            needShootdown <- true
+                        Ok ()
+        spaceUnlock sb.Space
+        if rollbackSlices.Count > 0 then
+            shootdownAddressSpace sb.Space |> ignore
+            spaceLock sb.Space
+            for k = 0 to rollbackSlices.Count - 1 do
+                let struct (r, pg) = rollbackSlices.[k]
+                uncommitLazyPhase3Locked sb r pg 1 |> ignore
+            spaceUnlock sb.Space
+        elif needShootdown then
+            shootdownAddressSpace sb.Space |> ignore
+        res
+
+/// Unmap and return physical frames for a page-aligned range inside reserved `LazyRwNx` region(s),
+/// issuing a synchronous cross-core TLB shootdown OUTSIDE spaceLock before freeing frames.
+let decommitVirtualRange (sb: UserProc) (userVa: int64) (pages: int) : Result<unit, UserProcessError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif pages <= 0 || (userVa &&& pageMask) <> 0L || not (isAllowedForProcess sb userVa pages) then Error InvalidAddress
+    else
+        let phase3Slices = ResizeArray<struct (Region * int * int)>()
+        spaceLock sb.Space
+        let res =
+            let endVa = userVa + int64 pages * pageSize64
+            let mutable curVa = userVa
+            let mutable err : UserProcessError option = None
+            while curVa < endVa && err = None do
+                let rIdx = findRegionForVa sb curVa
+                if rIdx < 0 then err <- Some InvalidAddress
+                else
+                    let r = sb.Regions.[rIdx]
+                    if r.Kind <> LazyRwNx then err <- Some Denied
+                    else curVa <- min endVa (r.UserVa + int64 r.Pages * pageSize64)
+            match err with
+            | Some e -> Error e
+            | None ->
+                let mutable applyVa = userVa
+                while applyVa < endVa do
+                    let r = sb.Regions.[findRegionForVa sb applyVa]
+                    let rEnd = r.UserVa + int64 r.Pages * pageSize64
+                    let sliceEnd = min endVa rEnd
+                    let startPg = int ((applyVa - r.UserVa) / pageSize64)
+                    let slicePages = int ((sliceEnd - applyVa) / pageSize64)
+                    setLazyPermRange r startPg slicePages NoAccess
+                    if uncommitLazyPhase1Locked sb r startPg slicePages > 0 then
+                        phase3Slices.Add (struct (r, startPg, slicePages))
+                    applyVa <- sliceEnd
+                Ok ()
+        spaceUnlock sb.Space
+        if phase3Slices.Count > 0 then
+            // Phase 2: shoot down TLBs strictly OUTSIDE spaceLock.
+            shootdownAddressSpace sb.Space |> ignore
+            // Phase 3: free unmapped frames under spaceLock.
+            spaceLock sb.Space
+            for k = 0 to phase3Slices.Count - 1 do
+                let struct (r, startPg, slicePages) = phase3Slices.[k]
+                uncommitLazyPhase3Locked sb r startPg slicePages |> ignore
+            spaceUnlock sb.Space
+        res
+
+/// Change protection on a mapped range (including committed `LazyRwNx` VM pages -> `ExecRead`
+/// for strict-W^X JIT/PE loaders, or `GuardReadOnly` / `GuardReadWrite`).
+/// Returns the previous `PagePerm` of the first page. Triggers TLB shootdown OUTSIDE spaceLock.
+let protectVirtualRange (sb: UserProc) (userVa: int64) (pages: int) (perm: PagePerm) : Result<PagePerm, UserProcessError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif pages <= 0 || (userVa &&& pageMask) <> 0L || not (isAllowedForProcess sb userVa pages) then Error InvalidAddress
+    else
+        let phase3Slices = ResizeArray<struct (Region * int * int)>()
+        let mutable needShootdown = false
+        spaceLock sb.Space
+        let res =
+            let endVa = userVa + int64 pages * pageSize64
+            let mutable err : UserProcessError option = None
+            let mutable firstPrev = NoAccess
+            let mutable havePrev = false
             let mutable curVa = userVa
             while curVa < endVa && err = None do
                 let rIdx = findRegionForVa sb curVa
-                if rIdx < 0 then
-                    err <- Some InvalidAddress
+                if rIdx < 0 then err <- Some InvalidAddress
                 else
                     let r = sb.Regions.[rIdx]
                     let rEnd = r.UserVa + int64 r.Pages * pageSize64
                     let sliceEnd = min endVa rEnd
-                    if perm = ReadWrite && (r.Kind = CodeRx || r.Kind = DualCodeWx) then
+                    let startPg = int ((curVa - r.UserVa) / pageSize64)
+                    let slicePages = int ((sliceEnd - curVa) / pageSize64)
+                    if not havePrev then
+                        firstPrev <- regionPermAt r startPg
+                        havePrev <- true
+                    if isWritablePerm perm && (r.Kind = CodeRx || r.Kind = DualCodeWx) then
                         err <- Some Denied
                     elif r.Kind = LazyRwNx && perm = ExecRead then
-                        err <- Some Denied
+                        // Strict W^X: allow RX transition on LazyRwNx ONLY if every page is already committed.
+                        let mutable p = 0
+                        while p < slicePages && err = None do
+                            if not (isLazyPageCommitted sb r (startPg + p)) then
+                                err <- Some Denied
+                            p <- p + 1
                     elif r.Kind = SharedAlias &&
-                         ((r.DefaultPerm = ExecRead && perm = ReadWrite) ||
-                          (r.DefaultPerm = ReadWrite && perm = ExecRead) ||
-                          (r.DefaultPerm = ReadOnly && (perm = ReadWrite || perm = ExecRead))) then
+                         ((r.DefaultPerm = ExecRead && isWritablePerm perm) ||
+                          (isWritablePerm r.DefaultPerm && perm = ExecRead) ||
+                          (r.DefaultPerm = ReadOnly && (isWritablePerm perm || perm = ExecRead))) then
                         err <- Some Denied
 #if !HOST_TEST
                     elif r.Kind <> LazyRwNx then
@@ -2108,10 +3070,17 @@ let protectPages (sb: UserProc) (userVa: int64) (pageCount: int) (perm: PagePerm
                     let startPg = int ((applyVa - r.UserVa) / pageSize64)
                     let slicePages = int ((sliceEnd - applyVa) / pageSize64)
                     if r.Kind = LazyRwNx then
-                        setLazyPermRange r startPg slicePages perm
                         if perm = NoAccess then
-                            uncommitLazyRange sb r startPg slicePages
+                            setLazyPermRange r startPg slicePages perm
+                            if uncommitLazyPhase1Locked sb r startPg slicePages > 0 then
+                                needShootdown <- true
+                                phase3Slices.Add (struct (r, startPg, slicePages))
                         else
+                            if r.CommittedPages > 0 then
+                                for p = 0 to slicePages - 1 do
+                                    if isPermTightening (regionPermAt r (startPg + p)) perm then
+                                        needShootdown <- true
+                            setLazyPermRange r startPg slicePages perm
 #if !HOST_TEST
                             walkLazyLeaves sb.Root applyVa sliceEnd 2 flags |> ignore
 #else
@@ -2120,6 +3089,8 @@ let protectPages (sb: UserProc) (userVa: int64) (pageCount: int) (perm: PagePerm
                     else
                         for p = 0 to slicePages - 1 do
                             let pg = startPg + p
+                            if isPermTightening r.Perms.[pg] perm then
+                                needShootdown <- true
                             r.Perms.[pg] <- perm
 #if !HOST_TEST
                             let va = applyVa + int64 p * pageSize64
@@ -2131,7 +3102,120 @@ let protectPages (sb: UserProc) (userVa: int64) (pageCount: int) (perm: PagePerm
                             ignore flags
 #endif
                     applyVa <- sliceEnd
-                Ok ()
+                Ok firstPrev
+        spaceUnlock sb.Space
+        if needShootdown then
+            shootdownAddressSpace sb.Space |> ignore
+        if phase3Slices.Count > 0 then
+            spaceLock sb.Space
+            for k = 0 to phase3Slices.Count - 1 do
+                let struct (r, startPg, slicePages) = phase3Slices.[k]
+                uncommitLazyPhase3Locked sb r startPg slicePages |> ignore
+            spaceUnlock sb.Space
+        res
+
+/// Query virtual memory state (0 = Free, 1 = Reserved, 2 = Committed), base VA,
+/// contiguous span size in bytes, and protection for `userVa`.
+let queryVirtualRange (sb: UserProc) (userVa: int64) : Result<VmQueryInfo, UserProcessError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif userVa < minCanonicalUserVa || userVa >= canonicalUserEnd then Error InvalidAddress
+    else
+        let pageVa = userVa &&& ~~~pageMask
+        let rIdx = findRegionForVa sb pageVa
+        if rIdx < 0 then
+            Ok { BaseVa = pageVa; SizeBytes = pageSize64; State = 0L; Perm = NoAccess }
+        else
+            let r = sb.Regions.[rIdx]
+            let pg = int ((pageVa - r.UserVa) / pageSize64)
+            let perm = regionPermAt r pg
+            let stateOf (p: int) =
+                if r.Kind <> LazyRwNx then 2L
+                elif isLazyPageCommitted sb r p then 2L
+                else 1L
+            let st = stateOf pg
+            // Coalesce contiguous pages in this region with the same (state, perm).
+            let mutable firstPg = pg
+            let mutable lastPg = pg + 1
+            if r.Kind <> LazyRwNx then
+                while firstPg > 0 && r.Perms.[firstPg - 1] = perm do firstPg <- firstPg - 1
+                while lastPg < r.Pages && r.Perms.[lastPg] = perm do lastPg <- lastPg + 1
+            elif r.CommittedPages = 0 && r.SparsePerms.Count = 0 then
+                firstPg <- 0
+                lastPg <- r.Pages
+            else
+                // Bound scan on huge sparse regions to avoid O(GiB) loops.
+                let scanLimit = 4096
+                let mutable steps = 0
+                while firstPg > 0 && steps < scanLimit && regionPermAt r (firstPg - 1) = perm && stateOf (firstPg - 1) = st do
+                    firstPg <- firstPg - 1
+                    steps <- steps + 1
+                steps <- 0
+                while lastPg < r.Pages && steps < scanLimit && regionPermAt r lastPg = perm && stateOf lastPg = st do
+                    lastPg <- lastPg + 1
+                    steps <- steps + 1
+            Ok {
+                BaseVa = r.UserVa + int64 firstPg * pageSize64
+                SizeBytes = int64 (lastPg - firstPg) * pageSize64
+                State = st
+                Perm = perm
+            }
+
+/// Atomically check whether `faultVa` hit a `PAGE_GUARD` page (`GuardReadOnly` or `GuardReadWrite`).
+/// If so, clears the one-shot `PAGE_GUARD` bit (restoring `ReadOnly`/`ReadWrite` in region metadata
+/// and hardware PTE, committing a zeroed frame if lazy uncommitted), flushes + shoots down TLB,
+/// and returns `true` so the caller delivers `STATUS_GUARD_PAGE_VIOLATION` (`0x80000001`).
+let tryClearGuardPage (sb: UserProc) (faultVa: int64) : bool =
+    if not sb.Alive || not (domainChainActive sb.Owner) then false
+    else
+        let pageVa = faultVa &&& ~~~pageMask
+        if not (isAllowedForProcess sb pageVa 1) then false
+        else
+            spaceLock sb.Space
+            let cleared =
+                let rIdx = findRegionForVa sb pageVa
+                if rIdx < 0 then false
+                else
+                    let r = sb.Regions.[rIdx]
+                    let pg = int ((pageVa - r.UserVa) / pageSize64)
+                    let perm = regionPermAt r pg
+                    if not (isGuardPerm perm) then false
+                    else
+                        let restored = unguardPerm perm
+                        let sharedSealedBlock =
+                            match r.Shared with
+                            | Some sr when restored = ReadWrite && sr.Sealed -> true
+                            | _ -> false
+                        if sharedSealedBlock then false
+                        elif r.Kind = LazyRwNx then
+                            setLazyPermRange r pg 1 restored
+                            if not (isLazyPageCommitted sb r pg) then
+                                match commitLazyPage sb r pg with
+                                | Ok () -> true
+                                | Error _ ->
+                                    setLazyPermRange r pg 1 perm
+                                    false
+                            else
+#if !HOST_TEST
+                                let slot = umLeafSlot sb.Root (pageVa * 1L<userva>)
+                                if slot <> kptrNull then
+                                    let phys = kRd64 slot 0<bytes> &&& umPageAddressMask
+                                    kWr64 slot 0<bytes> (phys ||| pteFlagsForPerm restored)
+#endif
+                                true
+                        else
+                            r.Perms.[pg] <- restored
+#if !HOST_TEST
+                            let slot = umLeafSlot sb.Root (pageVa * 1L<userva>)
+                            if slot <> kptrNull then
+                                let phys = int64 (paddrOfKva r.Frames.[pg]) &&& umPageAddressMask
+                                let loanBit = if r.Kind = SharedAlias then umLoan else 0L
+                                kWr64 slot 0<bytes> (phys ||| pteFlagsForPerm restored ||| loanBit)
+#endif
+                            true
+            spaceUnlock sb.Space
+            if cleared then
+                shootdownAddressSpace sb.Space |> ignore
+            cleared
 
 /// Reserve a new non-overlapping `LazyRwNx` virtual region with zero eager physical
 /// frames or page tables. Strictly rejects `ExecRead` (data reservations are NX).
@@ -2159,25 +3243,46 @@ let freeVirtualRegion (sb: UserProc) (userVa: int64) (pages: int) : Result<unit,
     elif pages <= 0 || (userVa &&& pageMask) <> 0L || not (isAllowedForProcess sb userVa pages) then Error InvalidAddress
     else
         let endVa = userVa + int64 pages * pageSize64
-        // Pass 1: confirm full coverage by LazyRwNx regions only.
-        let mutable curVa = userVa
-        let mutable ok = true
-        let mutable err = InvalidAddress
-        while curVa < endVa && ok do
-            let rIdx = findRegionForVa sb curVa
-            if rIdx < 0 then
-                ok <- false
-                err <- InvalidAddress
-            else
-                let r = sb.Regions.[rIdx]
-                if r.Kind <> LazyRwNx then
-                    ok <- false
-                    err <- Denied
+        let phase3Slices = ResizeArray<struct (Region * int * int)>()
+        spaceLock sb.Space
+        let validateErr =
+            let mutable curVa = userVa
+            let mutable err : UserProcessError option = None
+            while curVa < endVa && err = None do
+                let rIdx = findRegionForVa sb curVa
+                if rIdx < 0 then
+                    err <- Some InvalidAddress
                 else
-                    let rEnd = r.UserVa + int64 r.Pages * pageSize64
-                    curVa <- min endVa rEnd
-        if not ok then Error err
-        else
+                    let r = sb.Regions.[rIdx]
+                    if r.Kind <> LazyRwNx then
+                        err <- Some Denied
+                    else
+                        let rEnd = r.UserVa + int64 r.Pages * pageSize64
+                        curVa <- min endVa rEnd
+            if err = None then
+                for i = sb.Regions.Count - 1 downto 0 do
+                    let r = sb.Regions.[i]
+                    if r.Kind = LazyRwNx then
+                        let rEnd = r.UserVa + int64 r.Pages * pageSize64
+                        let ovStart = max userVa r.UserVa
+                        let ovEnd = min endVa rEnd
+                        if ovStart < ovEnd then
+                            let ovStartPg = int ((ovStart - r.UserVa) / pageSize64)
+                            let ovCountPg = int ((ovEnd - ovStart) / pageSize64)
+                            setLazyPermRange r ovStartPg ovCountPg NoAccess
+                            if uncommitLazyPhase1Locked sb r ovStartPg ovCountPg > 0 then
+                                phase3Slices.Add (struct (r, ovStartPg, ovCountPg))
+            err
+        spaceUnlock sb.Space
+        match validateErr with
+        | Some e -> Error e
+        | None ->
+            if phase3Slices.Count > 0 then
+                shootdownAddressSpace sb.Space |> ignore
+            spaceLock sb.Space
+            for k = 0 to phase3Slices.Count - 1 do
+                let struct (r, ovStartPg, ovCountPg) = phase3Slices.[k]
+                uncommitLazyPhase3Locked sb r ovStartPg ovCountPg |> ignore
             let mutable i = sb.Regions.Count - 1
             while i >= 0 do
                 let r = sb.Regions.[i]
@@ -2186,9 +3291,6 @@ let freeVirtualRegion (sb: UserProc) (userVa: int64) (pages: int) : Result<unit,
                     let ovStart = max userVa r.UserVa
                     let ovEnd = min endVa rEnd
                     if ovStart < ovEnd then
-                        let ovStartPg = int ((ovStart - r.UserVa) / pageSize64)
-                        let ovCountPg = int ((ovEnd - ovStart) / pageSize64)
-                        uncommitLazyRange sb r ovStartPg ovCountPg
                         let hasLeft = ovStart > r.UserVa
                         let hasRight = ovEnd < rEnd
                         if not hasLeft && not hasRight then
@@ -2246,12 +3348,11 @@ let freeVirtualRegion (sb: UserProc) (userVa: int64) (pages: int) : Result<unit,
                             else
                                 sb.Regions.[i] <- makeSub ovEnd rightStartPg rightPages
                 i <- i - 1
+            spaceUnlock sb.Space
             Ok ()
 
 /// Demand zero-fill a non-present user `#PF` on a `LazyRwNx` page whose policy permits
-/// the attempted read/write. Strictly rejects present-page faults, supervisor faults,
-/// reserved-bit faults, instruction fetches (NX), `NoAccess`, writes to `ReadOnly`,
-/// non-lazy regions, and budget exhaustion (returning `false` to propagate `#PF`).
+/// the attempted read/write. Serialized under `spaceLock` against `decommitVirtualRange`.
 let tryHandleDemandPageFault (sb: UserProc) (faultVa: int64) (errCode: int64) : bool =
     if not sb.Alive || not (domainChainActive sb.Owner) then false
     // Require P=0 (not present), U=1 (user), RSVD=0, I/D=0 (not instruction fetch).
@@ -2260,23 +3361,29 @@ let tryHandleDemandPageFault (sb: UserProc) (faultVa: int64) (errCode: int64) : 
         let pageVa = faultVa &&& ~~~pageMask
         if not (isAllowedForProcess sb pageVa 1) then false
         else
-            let rIdx = findRegionForVa sb pageVa
-            if rIdx < 0 then false
-            else
-                let r = sb.Regions.[rIdx]
-                if r.Kind <> LazyRwNx then false
+            spaceLock sb.Space
+            let handled =
+                if not sb.Alive || not (domainChainActive sb.Owner) then false
                 else
-                    let pg = int ((pageVa - r.UserVa) / pageSize64)
-                    let perm = regionPermAt r pg
-                    let isWrite = (errCode &&& 2L) <> 0L
-                    let allowed =
-                        if isWrite then perm = ReadWrite
-                        else perm = ReadOnly || perm = ReadWrite
-                    if not allowed then false
+                    let rIdx = findRegionForVa sb pageVa
+                    if rIdx < 0 then false
                     else
-                        match commitLazyPage sb r pg with
-                        | Ok () -> true
-                        | Error _ -> false
+                        let r = sb.Regions.[rIdx]
+                        if r.Kind <> LazyRwNx then false
+                        else
+                            let pg = int ((pageVa - r.UserVa) / pageSize64)
+                            let perm = regionPermAt r pg
+                            let isWrite = (errCode &&& 2L) <> 0L
+                            let allowed =
+                                if isWrite then perm = ReadWrite
+                                else perm = ReadOnly || perm = ReadWrite
+                            if not allowed then false
+                            else
+                                match commitLazyPage sb r pg with
+                                | Ok () -> true
+                                | Error _ -> false
+            spaceUnlock sb.Space
+            handled
 
 /// Allocate a new non-overlapping `DualCodeWx` region in a live user process, charging
 /// `sb.Owner.MemBudgetPages`. Returns the regionId for `writeDualCode` and `sealRegionRx`.
@@ -2433,6 +3540,8 @@ let createSharedRegion (d: Domain) (pages: int) : Result<SharedRegion, UserProce
             Pages = pages
             RefCount = 1
             RwMapCount = 0
+            RxMapCount = 0
+            Sealed = false
             HandleLive = true
             Freed = false
             FreeCount = 0
@@ -2462,6 +3571,8 @@ let createSharedRegion (d: Domain) (pages: int) : Result<SharedRegion, UserProce
                 Pages = pages
                 RefCount = 1
                 RwMapCount = 0
+                RxMapCount = 0
+                Sealed = false
                 HandleLive = true
                 Freed = false
                 FreeCount = 0
@@ -2496,7 +3607,8 @@ let private hasRegionOverlap (sb: UserProc) (userVa: int64) (pages: int) : bool 
 /// Map a subrange `[offsetPages, offsetPages + mapPages)` of `sr` into `sb` at `userVa`
 /// with a single strict-W^X `PagePerm` (`ExecRead`, `ReadWrite`, `ReadOnly`, or `NoAccess`).
 /// On kernel builds, leaf PTEs carry `umLoan` so `umFreeUserTable` never double-frees shared frames.
-let mapSharedRegion
+let private mapSharedRegionInternal
+    (allowDualExec: bool)
     (sb: UserProc)
     (sr: SharedRegion)
     (userVa: int64)
@@ -2509,52 +3621,17 @@ let mapSharedRegion
     elif mapPages <= 0 || offsetPages < 0 || offsetPages > sr.Pages - mapPages then Error InvalidSegment
     elif (userVa &&& pageMask) <> 0L then Error InvalidSegment
     elif not (isAllowedForProcess sb userVa mapPages) then Error InvalidAddress
-    elif hasRegionOverlap sb userVa mapPages then Error InvalidSegment
+    // Strict W^X: reject simultaneous RW (including GuardReadWrite) + RX unless explicitly dual-exec.
+    elif isWritablePerm perm && sr.Sealed then Error Denied
+    elif not allowDualExec && perm = ExecRead && sr.RwMapCount > 0 then Error Denied
+    elif not allowDualExec && isWritablePerm perm && sr.RxMapCount > 0 then Error Denied
     else
-#if HOST_TEST
-        let aliasPages = Array.init mapPages (fun p -> sr.HostPages.[offsetPages + p])
-        let region = {
-            UserVa = userVa
-            Pages = mapPages
-            Kind = SharedAlias
-            IsImplicitStack = false
-            Perms = Array.create mapPages perm
-            DefaultPerm = perm
-            SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
-            CommittedPages = 0
-            Shared = Some sr
-            SharedOffsetPages = offsetPages
-            HostPages = aliasPages
-            LazyHostPages = ResizeArray<struct (int * byte[])>()
-        }
-        sr.RefCount <- sr.RefCount + 1
-        if perm = ReadWrite then
-            sr.RwMapCount <- sr.RwMapCount + 1
-        sb.Regions.Add region
-        Ok (sb.Regions.Count - 1)
-#else
-        if sb.Root = kptrNull then Error BackendError
-        else
-            let flags = pteFlagsForPerm perm ||| umLoan
-            let aliasFrames = Array.create mapPages kptrNull
-            let mutable ok = true
-            let mutable p = 0
-            while ok && p < mapPages do
-                let frame = sr.Frames.[offsetPages + p]
-                let va = (userVa + int64 p * pageSize64) * 1L<userva>
-                if frame = kptrNull || not (umTryMapUserPage sb.Root va (paddrOfKva frame) flags) then
-                    ok <- false
-                else
-                    aliasFrames.[p] <- frame
-                    p <- p + 1
-            if not ok then
-                for q = 0 to p - 1 do
-                    let va = (userVa + int64 q * pageSize64) * 1L<userva>
-                    let slot = umLeafSlot sb.Root va
-                    if slot <> kptrNull then
-                        kWr64 slot 0<bytes> 0L
-                Error BackendError
+        spaceLock sb.Space
+        let res =
+            if hasRegionOverlap sb userVa mapPages then Error InvalidSegment
             else
+#if HOST_TEST
+                let aliasPages = Array.init mapPages (fun p -> sr.HostPages.[offsetPages + p])
                 let region = {
                     UserVa = userVa
                     Pages = mapPages
@@ -2566,49 +3643,128 @@ let mapSharedRegion
                     CommittedPages = 0
                     Shared = Some sr
                     SharedOffsetPages = offsetPages
-                    Frames = aliasFrames
+                    HostPages = aliasPages
+                    LazyHostPages = ResizeArray<struct (int * byte[])>()
                 }
                 sr.RefCount <- sr.RefCount + 1
-                if perm = ReadWrite then
+                if isWritablePerm perm then
                     sr.RwMapCount <- sr.RwMapCount + 1
+                if perm = ExecRead then
+                    sr.RxMapCount <- sr.RxMapCount + 1
                 sb.Regions.Add region
                 Ok (sb.Regions.Count - 1)
+#else
+                if sb.Root = kptrNull then Error BackendError
+                else
+                    let flags = pteFlagsForPerm perm ||| umLoan
+                    let aliasFrames = Array.create mapPages kptrNull
+                    let mutable ok = true
+                    let mutable p = 0
+                    while ok && p < mapPages do
+                        let frame = sr.Frames.[offsetPages + p]
+                        let va = (userVa + int64 p * pageSize64) * 1L<userva>
+                        if frame = kptrNull || not (umTryMapUserPage sb.Root va (paddrOfKva frame) flags) then
+                            ok <- false
+                        else
+                            aliasFrames.[p] <- frame
+                            p <- p + 1
+                    if not ok then
+                        for q = 0 to p - 1 do
+                            let va = (userVa + int64 q * pageSize64) * 1L<userva>
+                            let slot = umLeafSlot sb.Root va
+                            if slot <> kptrNull then
+                                kWr64 slot 0<bytes> 0L
+                        Error BackendError
+                    else
+                        let region = {
+                            UserVa = userVa
+                            Pages = mapPages
+                            Kind = SharedAlias
+                            IsImplicitStack = false
+                            Perms = Array.create mapPages perm
+                            DefaultPerm = perm
+                            SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
+                            CommittedPages = 0
+                            Shared = Some sr
+                            SharedOffsetPages = offsetPages
+                            Frames = aliasFrames
+                        }
+                        sr.RefCount <- sr.RefCount + 1
+                        if isWritablePerm perm then
+                            sr.RwMapCount <- sr.RwMapCount + 1
+                        if perm = ExecRead then
+                            sr.RxMapCount <- sr.RxMapCount + 1
+                        sb.Regions.Add region
+                        Ok (sb.Regions.Count - 1)
 #endif
+        spaceUnlock sb.Space
+        res
+
+let mapSharedRegion
+    (sb: UserProc)
+    (sr: SharedRegion)
+    (userVa: int64)
+    (offsetPages: int)
+    (mapPages: int)
+    (perm: PagePerm)
+    : Result<int, UserProcessError> =
+    mapSharedRegionInternal false sb sr userVa offsetPages mapPages perm
+
+let mapSharedRegionAllowDual
+    (sb: UserProc)
+    (sr: SharedRegion)
+    (userVa: int64)
+    (offsetPages: int)
+    (mapPages: int)
+    (perm: PagePerm)
+    : Result<int, UserProcessError> =
+    mapSharedRegionInternal true sb sr userVa offsetPages mapPages perm
 
 /// Unmap a `SharedAlias` region whose base matches `userVa`, clearing its leaf PTEs
-/// and decrementing the backing `SharedRegion` refcount.
+/// under spaceLock, issuing TLB shootdown OUTSIDE spaceLock, then decrementing refcount.
 let unmapSharedRegion (sb: UserProc) (userVa: int64) : Result<unit, UserProcessError> =
     if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
     elif (userVa &&& pageMask) <> 0L || not (isAllowedForProcess sb userVa 1) then Error InvalidAddress
     else
-        let mutable idx = -1
-        let mutable i = 0
-        while i < sb.Regions.Count && idx < 0 do
-            let r = sb.Regions.[i]
-            if r.UserVa = userVa && r.Kind = SharedAlias then
-                idx <- i
-            i <- i + 1
-        if idx < 0 then Error NotFound
-        else
-            let r = sb.Regions.[idx]
-            sb.Regions.RemoveAt idx
+        spaceLock sb.Space
+        let removed =
+            let mutable idx = -1
+            let mutable i = 0
+            while i < sb.Regions.Count && idx < 0 do
+                let r = sb.Regions.[i]
+                if r.UserVa = userVa && r.Kind = SharedAlias then
+                    idx <- i
+                i <- i + 1
+            if idx < 0 then None
+            else
+                let r = sb.Regions.[idx]
+                sb.Regions.RemoveAt idx
 #if HOST_TEST
-            for p = 0 to r.HostPages.Length - 1 do
-                r.HostPages.[p] <- [||]
+                for p = 0 to r.HostPages.Length - 1 do
+                    r.HostPages.[p] <- [||]
 #else
-            if sb.Root <> kptrNull then
-                for p = 0 to r.Pages - 1 do
-                    let va = (r.UserVa + int64 p * pageSize64) * 1L<userva>
-                    let slot = umLeafSlot sb.Root va
-                    if slot <> kptrNull then
-                        kWr64 slot 0<bytes> 0L
-            for p = 0 to r.Frames.Length - 1 do
-                r.Frames.[p] <- kptrNull
+                if sb.Root <> kptrNull then
+                    for p = 0 to r.Pages - 1 do
+                        let va = (r.UserVa + int64 p * pageSize64) * 1L<userva>
+                        let slot = umLeafSlot sb.Root va
+                        if slot <> kptrNull then
+                            kWr64 slot 0<bytes> 0L
+                for p = 0 to r.Frames.Length - 1 do
+                    r.Frames.[p] <- kptrNull
 #endif
+                Some r
+        spaceUnlock sb.Space
+        match removed with
+        | None -> Error NotFound
+        | Some r ->
+            // Synchronous cross-core TLB shootdown OUTSIDE spaceLock before dropping refcount.
+            shootdownAddressSpace sb.Space |> ignore
             match r.Shared with
             | Some sr ->
-                if r.DefaultPerm = ReadWrite && sr.RwMapCount > 0 then
+                if isWritablePerm r.DefaultPerm && sr.RwMapCount > 0 then
                     sr.RwMapCount <- sr.RwMapCount - 1
+                if r.DefaultPerm = ExecRead && sr.RxMapCount > 0 then
+                    sr.RxMapCount <- sr.RxMapCount - 1
                 r.Shared <- None
                 sharedRegionDecRef sr
             | None -> ()
@@ -2632,10 +3788,10 @@ let mapDualSharedPair
     elif not (isAllowedForProcess sb rxVa mapPages) || not (isAllowedForProcess sb rwVa mapPages) then Error InvalidAddress
     elif rangesOverlap rxVa mapPages rwVa mapPages then Error InvalidSegment
     else
-        match mapSharedRegion sb sr rxVa offsetPages mapPages ExecRead with
+        match mapSharedRegionAllowDual sb sr rxVa offsetPages mapPages ExecRead with
         | Error e -> Error e
         | Ok rxId ->
-            match mapSharedRegion sb sr rwVa offsetPages mapPages ReadWrite with
+            match mapSharedRegionAllowDual sb sr rwVa offsetPages mapPages ReadWrite with
             | Error e ->
                 unmapSharedRegion sb rxVa |> ignore
                 Error e
@@ -2666,18 +3822,28 @@ let simulateFaultDelivery (sb: UserProc) (faultLocation: int64) (errorCode: int6
             sb.InFaultUpcall <- true
             DeliverToUpcall (handlerVa, faultLocation, errorCode)
 
-// ---- Multi-thread shared CR3 & futex wait/wake -----------------------------
+// ---- Multi-thread shared CR3, TLS (FS/GS), & bucketed futex ----------------
 
 let private publishThread (sb: UserProc) (entryVa: int64) (stackVa: int64) (arg0: int64) (hwState: KernelPage) : UserThread =
     let th = {
         Id = sb.NextThreadId
+        Space = sb.Space
         UserProc = sb
         Generation = sb.Generation
         EntryVa = entryVa
         StackVa = stackVa
         Arg0 = arg0
         FsBase = 0L
+        GsBase = 0L
+        ExceptionRip = 0L
+        ExceptionStackTop = 0L
+        ExceptionStackSize = 0L
+        InExceptionHandler = false
+        RunningCpu = -1
+        LastTlbGen = addressSpaceTlbGen sb.Space
         State = ThreadState.Ready
+        FutexWaiter = None
+        FutexTimedOut = false
         PendingSignals = 0L
         SignalMask = 0L
         InSignalFrame = false
@@ -2709,10 +3875,19 @@ let spawnThread (sb: UserProc) (entryVa: int64) (stackVa: int64) (arg0: int64) :
             if thState = kptrNull then Error BackendError
             else
                 umInitState thState (paddrOfKva sb.Root) (entryVa * 1L<userva>) stackVa arg0
-                Ok (publishThread sb entryVa stackVa arg0 thState)
+                spaceLock sb.Space
+                let th = publishThread sb entryVa stackVa arg0 thState
+                spaceUnlock sb.Space
+                Ok th
 #else
-        Ok (publishThread sb entryVa stackVa arg0 noPage)
+        spaceLock sb.Space
+        let th = publishThread sb entryVa stackVa arg0 noPage
+        spaceUnlock sb.Space
+        Ok th
 #endif
+
+let private isValidTlsBase (baseVa: int64) : bool =
+    baseVa = 0L || (baseVa >= minCanonicalUserVa && baseVa <= maxCanonicalUserVa)
 
 /// Set a live thread's x86-64 `%fs` TLS base (MSR 0xC0000100).
 /// Accepts 0L (cleared) or any canonical user VA in `minCanonicalUserVa .. maxCanonicalUserVa`.
@@ -2723,29 +3898,70 @@ let setThreadFsBase (th: UserThread) (fsBase: int64) : Result<unit, UserProcessE
         match th.State with
         | ThreadState.Exited _ | ThreadState.Killed -> Error Revoked
         | ThreadState.Ready | ThreadState.BlockedOnFutex _ ->
-            if fsBase = 0L || (fsBase >= minCanonicalUserVa && fsBase <= maxCanonicalUserVa) then
+            if isValidTlsBase fsBase then
                 th.FsBase <- fsBase
                 Ok ()
             else
                 Error InvalidAddress
 
-/// Mark a thread exited, free its hardware state page, and release its thread budget slot.
-/// Idempotent: calling on an already exited or killed thread is a no-op.
+/// Set a live thread's user x86-64 `%gs` TLS/TEB base (staged in IA32_KERNEL_GS_BASE 0xC0000102
+/// and swapped into user `%gs` via SWAPGS on ring-3 entry so kernel GS_BASE stays per-CPU).
+/// Accepts 0L (cleared) or any canonical user VA in `minCanonicalUserVa .. maxCanonicalUserVa`.
+let setThreadGsBase (th: UserThread) (gsBase: int64) : Result<unit, UserProcessError> =
+    let sb = th.UserProc
+    if not sb.Alive || not (domainChainActive sb.Owner) || th.Generation <> sb.Generation then Error Revoked
+    else
+        match th.State with
+        | ThreadState.Exited _ | ThreadState.Killed -> Error Revoked
+        | ThreadState.Ready | ThreadState.BlockedOnFutex _ ->
+            if isValidTlsBase gsBase then
+                th.GsBase <- gsBase
+                Ok ()
+            else
+                Error InvalidAddress
+
+/// Set the main thread's `%fs` base on a single-threaded `UserProc`.
+let setProcessFsBase (sb: UserProc) (fsBase: int64) : Result<unit, UserProcessError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif isValidTlsBase fsBase then
+        sb.FsBase <- fsBase
+        Ok ()
+    else Error InvalidAddress
+
+/// Set the main thread's user `%gs` base (TEB) on a single-threaded `UserProc`.
+let setProcessGsBase (sb: UserProc) (gsBase: int64) : Result<unit, UserProcessError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif isValidTlsBase gsBase then
+        sb.GsBase <- gsBase
+        Ok ()
+    else Error InvalidAddress
+
+/// Mark a thread exited, cancel any queued futex wait, free its hardware state page,
+/// and release its thread budget slot. Idempotent on already exited/killed threads.
 let exitThread (th: UserThread) (code: int64) : unit =
     match th.State with
     | ThreadState.Ready | ThreadState.BlockedOnFutex _ ->
+        futexCancelThread th
         th.State <- ThreadState.Exited code
         supvAbort th.SupvPending
         th.SupvPending <- None
         th.FsBase <- 0L
+        th.GsBase <- 0L
+        th.RunningCpu <- -1
+        th.ExceptionRip <- 0L
+        th.ExceptionStackTop <- 0L
+        th.ExceptionStackSize <- 0L
+        th.InExceptionHandler <- false
 #if !HOST_TEST
         freeThreadState th
 #endif
         let sb = th.UserProc
+        spaceLock sb.Space
         if sb.LiveThreadCount > 0 then
             sb.LiveThreadCount <- sb.LiveThreadCount - 1
         if sb.Alive && sb.Owner.Active && sb.Owner.UsedThreads > 0 then
             sb.Owner.UsedThreads <- sb.Owner.UsedThreads - 1
+        spaceUnlock sb.Space
     | ThreadState.Exited _ | ThreadState.Killed -> ()
 
 let private readGuestInt32Le (sb: UserProc) (userVa: int64) : Result<int32, UserProcessError> =
@@ -2785,44 +4001,203 @@ let private readGuestInt32Le (sb: UserProc) (userVa: int64) : Result<int32, User
             i <- i + 1
         Ok (int32 ((int b.[0] &&& 0xFF) ||| ((int b.[1] &&& 0xFF) <<< 8) ||| ((int b.[2] &&& 0xFF) <<< 16) ||| ((int b.[3] &&& 0xFF) <<< 24)))
 
-/// Park `th` on `wordVa` if the 32-bit little-endian value at `wordVa` equals `expected`.
-/// Returns `Ok true` if parked, `Ok false` if the value did not match.
-let futexWait (sb: UserProc) (th: UserThread) (wordVa: int64) (expected: int32) : Result<bool, UserProcessError> =
+/// Atomic space-locked + bucket-locked futex wait with bitset and overflow-safe
+/// monotonic-clock timeout (`timeoutNs`: `0L` = infinite, `> 0L` = relative ns).
+/// Acquires `spaceLock -> futexBucketLock` so reading `*wordVa` never races decommit/free.
+let futexWaitEx (sb: UserProc) (th: UserThread) (wordVa: int64) (expected: int32) (timeoutNs: int64) (bitset: uint32) : Result<bool, UserProcessError> =
     if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
     elif not (sameProcess th.UserProc sb) || th.Generation <> sb.Generation then Error Denied
+    elif (wordVa &&& 3L) <> 0L || timeoutNs < 0L || bitset = 0u then Error InvalidAddress
     else
         match th.State with
         | ThreadState.Exited _ | ThreadState.Killed -> Error Revoked
         | ThreadState.BlockedOnFutex _ -> Error Denied
         | ThreadState.Ready ->
-            if (wordVa &&& 3L) <> 0L then Error InvalidAddress
-            else
-                match readGuestInt32Le sb wordVa with
-                | Error e -> Error e
-                | Ok actual ->
-                    if actual = expected then
-                        th.State <- ThreadState.BlockedOnFutex wordVa
-                        Ok true
-                    else
-                        Ok false
+            let space = sb.Space
+            let b = futexBucketIndex space.Id wordVa
+            spaceLock space
+            futexLockBucket space b
+            let res =
+                if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+                else
+                    match readGuestInt32Le sb wordVa with
+                    | Error e -> Error e
+                    | Ok actual ->
+                        if actual <> expected then
+                            Ok false
+                        else
+                            let deadlineUs =
+                                if timeoutNs = 0L then 0L
+                                else
+                                    // Overflow-safe ceil(timeoutNs / 1000) + saturating deadline add.
+                                    let delayUs =
+                                        if timeoutNs > System.Int64.MaxValue - 999L then System.Int64.MaxValue / 1000L
+                                        else max 1L ((timeoutNs + 999L) / 1000L)
+                                    let now = monotonicNowUs ()
+                                    if delayUs > System.Int64.MaxValue - now then System.Int64.MaxValue
+                                    else now + delayUs
+                            let waiter : FutexWaiter = {
+                                SpaceId = space.Id
+                                UserVa = wordVa
+                                Thread = th
+                                Bitset = bitset
+                                DeadlineUs = deadlineUs
+                                Woken = false
+                                TimedOut = false
+                                Cancelled = false
+                            }
+                            space.FutexBuckets.[b].Add waiter
+                            th.FutexWaiter <- Some waiter
+                            th.FutexTimedOut <- false
+                            th.State <- ThreadState.BlockedOnFutex wordVa
+                            Ok true
+            futexUnlockBucket space b
+            spaceUnlock space
+            res
 
-/// Wake up to `maxWake` threads in `sb` blocked on `wordVa`, returning the count woken.
-let futexWake (sb: UserProc) (wordVa: int64) (maxWake: int) : Result<int, UserProcessError> =
+/// Wake up to `maxWake` threads in `sb` blocked on `(sb.Space.Id, wordVa)` whose wait bitset
+/// intersects `bitset` (FIFO order under bucket spinlock). Returns count woken.
+let futexWakeEx (sb: UserProc) (wordVa: int64) (maxWake: int) (bitset: uint32) : Result<int, UserProcessError> =
     if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
-    elif (wordVa &&& 3L) <> 0L then Error InvalidAddress
-    elif maxWake <= 0 then Ok 0
+    elif (wordVa &&& 3L) <> 0L || bitset = 0u || maxWake < 0 then Error InvalidAddress
+    elif maxWake = 0 then Ok 0
     else
+        let space = sb.Space
+        let b = futexBucketIndex space.Id wordVa
+        futexLockBucket space b
+        let q = space.FutexBuckets.[b]
         let mutable woken = 0
         let mutable i = 0
-        while i < sb.Threads.Count && woken < maxWake do
-            let th = sb.Threads.[i]
-            match th.State with
-            | ThreadState.BlockedOnFutex va when va = wordVa ->
-                th.State <- ThreadState.Ready
+        while i < q.Count && woken < maxWake do
+            let w = q.[i]
+            if not w.Cancelled && w.SpaceId = space.Id && w.UserVa = wordVa && (w.Bitset &&& bitset) <> 0u then
+                q.RemoveAt i
+                w.Woken <- true
+                w.Thread.FutexWaiter <- None
+                match w.Thread.State with
+                | ThreadState.BlockedOnFutex _ -> w.Thread.State <- ThreadState.Ready
+                | _ -> ()
                 woken <- woken + 1
-            | _ -> ()
-            i <- i + 1
+            else
+                i <- i + 1
+        futexUnlockBucket space b
         Ok woken
+
+/// Wake up to `wakeCount` waiters on `uaddr` and atomically requeue up to `requeueCount`
+/// remaining waiters from `uaddr` onto `uaddr2` under `spaceLock -> ascending bucket locks`.
+/// Skips cancelled/non-blocked waiters so exited threads can never be resurrected.
+let futexRequeueEx (sb: UserProc) (uaddr: int64) (wakeCount: int) (requeueCount: int) (uaddr2: int64) : Result<int, UserProcessError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif (uaddr &&& 3L) <> 0L || (uaddr2 &&& 3L) <> 0L || wakeCount < 0 || requeueCount < 0 then Error InvalidAddress
+    else
+        let space = sb.Space
+        spaceLock space
+        let validRes =
+            match validateGuestRange sb uaddr 4 false, validateGuestRange sb uaddr2 4 false with
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+            | Ok (), Ok () -> Ok ()
+        match validRes with
+        | Error e ->
+            spaceUnlock space
+            Error e
+        | Ok () ->
+            let b1 = futexBucketIndex space.Id uaddr
+            let b2 = futexBucketIndex space.Id uaddr2
+            // Acquire in strict ascending bucket order to prevent ABBA deadlocks.
+            if b1 = b2 then
+                futexLockBucket space b1
+            elif b1 < b2 then
+                futexLockBucket space b1
+                futexLockBucket space b2
+            else
+                futexLockBucket space b2
+                futexLockBucket space b1
+            let q1 = space.FutexBuckets.[b1]
+            let q2 = space.FutexBuckets.[b2]
+            let mutable woken = 0
+            let mutable requeued = 0
+            let mutable i = 0
+            while i < q1.Count && (woken < wakeCount || (uaddr <> uaddr2 && requeued < requeueCount)) do
+                let w = q1.[i]
+                let isLiveBlocked =
+                    not w.Cancelled && not w.Woken && not w.TimedOut
+                    && (match w.Thread.State with ThreadState.BlockedOnFutex va when va = uaddr -> true | _ -> false)
+                if not isLiveBlocked then
+                    if w.Cancelled then q1.RemoveAt i else i <- i + 1
+                elif w.SpaceId = space.Id && w.UserVa = uaddr then
+                    if woken < wakeCount then
+                        q1.RemoveAt i
+                        w.Woken <- true
+                        w.Thread.FutexWaiter <- None
+                        w.Thread.State <- ThreadState.Ready
+                        woken <- woken + 1
+                    elif uaddr <> uaddr2 && requeued < requeueCount then
+                        w.UserVa <- uaddr2
+                        w.Thread.State <- ThreadState.BlockedOnFutex uaddr2
+                        if b1 <> b2 then
+                            q1.RemoveAt i
+                            q2.Add w
+                        else
+                            i <- i + 1
+                        requeued <- requeued + 1
+                    else
+                        i <- i + 1
+                else
+                    i <- i + 1
+            if b1 = b2 then
+                futexUnlockBucket space b1
+            elif b1 < b2 then
+                futexUnlockBucket space b2
+                futexUnlockBucket space b1
+            else
+                futexUnlockBucket space b1
+                futexUnlockBucket space b2
+            spaceUnlock space
+            Ok (woken + requeued)
+
+/// Poll all futex buckets in `space` against monotonic timestamp `nowMicros` and wake
+/// any waiter whose finite deadline has expired (`TimedOut <- true`, `th.FutexTimedOut <- true`).
+/// NEVER writes directly to `w.Thread.HwState` (eliminates Ring-0 HwState UAF); `runThread`
+/// delivers `-ETIMEDOUT` into `HwState[0]` safely while owning `RunningCpu`.
+let futexPollTimeouts (space: AddressSpace) (nowMicros: int64) : int =
+    let mutable expired = 0
+    for b = 0 to futexBucketCount - 1 do
+        futexLockBucket space b
+        let q = space.FutexBuckets.[b]
+        let mutable i = q.Count - 1
+        while i >= 0 do
+            let w = q.[i]
+            if w.Cancelled then
+                q.RemoveAt i
+            elif w.DeadlineUs > 0L && nowMicros >= w.DeadlineUs then
+                q.RemoveAt i
+                w.TimedOut <- true
+                w.Thread.FutexWaiter <- None
+                match w.Thread.State with
+                | ThreadState.BlockedOnFutex _ ->
+                    w.Thread.FutexTimedOut <- true
+                    w.Thread.State <- ThreadState.Ready
+                | _ -> ()
+                expired <- expired + 1
+            i <- i - 1
+        futexUnlockBucket space b
+    expired
+
+/// Park `th` on `wordVa` if the 32-bit little-endian value at `wordVa` equals `expected`.
+/// Backwards-compatible wrapper over bucket-locked `futexWaitEx` (infinite timeout, full bitset).
+let futexWait (sb: UserProc) (th: UserThread) (wordVa: int64) (expected: int32) : Result<bool, UserProcessError> =
+    futexWaitEx sb th wordVa expected 0L 0xFFFFFFFFu
+
+/// Wake up to `maxWake` threads in `sb` blocked on `wordVa`, returning the count woken.
+/// Backwards-compatible wrapper over bucket-locked `futexWakeEx` (full bitset).
+let futexWake (sb: UserProc) (wordVa: int64) (maxWake: int) : Result<int, UserProcessError> =
+    if maxWake <= 0 then
+        if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+        elif (wordVa &&& 3L) <> 0L then Error InvalidAddress
+        else Ok 0
+    else
+        futexWakeEx sb wordVa maxWake 0xFFFFFFFFu
 
 /// Read guest memory from a stopped user process with full bounds and mapping validation.
 let readGuest (sb: UserProc) (userVa: int64) (dst: byte[]) (dstOff: int) (len: int) : Result<unit, UserProcessError> =
@@ -3130,6 +4505,7 @@ let threadSignal (caller: UserThread) (target: UserThread) (signo: int) : Result
             else
                 target.PendingSignals <- target.PendingSignals ||| (1L <<< signo)
                 if hasSigHandler targetSb signo && (target.SignalMask &&& (1L <<< signo)) = 0L then
+                    futexCancelThread target
                     target.State <- ThreadState.Ready
 #if !HOST_TEST
                     if target.HwState <> kptrNull then
@@ -3236,19 +4612,20 @@ let pushSignalFrame (sb: UserProc) (th: UserThread) (signo: int) (faultAddr: int
                     Ok (entryCtx, layout)
 
 /// Strictly validate a candidate `UContext` before restoring into ring-3 hardware state.
-/// Rejects wrong magic/version, non-user CS/SS, non-canonical or non-executable RIP,
-/// and non-canonical or non-writable RSP. Always sanitizes RFLAGS and signal mask.
+/// Preserves valid `CS = 0x23` (WoW64 32-bit compat) vs `CS = 0x33` (64-bit) and enforces
+/// `< 4 GiB` canonical RIP/RSP whenever `CS = 0x23`.
 let validateUContextForRestore (sb: UserProc) (uc: UContext) : Result<UContext, UserProcessError> =
     if not sb.Alive then Error Revoked
     elif uc.Magic <> ucontextMagic || uc.Version <> ucontextVersion then Error InvalidAddress
-    elif uc.Cs <> userCs || uc.Ss <> userSs then Error InvalidAddress
+    elif not (isValidUserCs uc.Cs) || not (isValidUserSs uc.Ss) then Error InvalidAddress
+    elif uc.Cs = userCs32 && (not (isCompat32UserVa uc.Rip) || not (isCompat32UserVa uc.Rsp)) then Error InvalidAddress
     elif not (isCanonicalUserVa uc.Rip) || not (isExecutableVa sb uc.Rip) then Error InvalidAddress
     elif not (isCanonicalUserVa uc.Rsp) || not (isWritableVa sb uc.Rsp) then Error InvalidAddress
     else
         Ok {
             uc with
                 Rflags = sanitizeRflags uc.Rflags
-                Cs = userCs
+                Cs = uc.Cs
                 Ss = userSs
                 SigMask = uc.SigMask &&& supportedSignalMask
                 Reserved = 0L
@@ -3304,6 +4681,490 @@ let tryDeliverPendingSignal (sb: UserProc) (th: UserThread) (ctx: UContext) : Re
                 | Ok (entryCtx, _) ->
                     th.PendingSignals <- th.PendingSignals &&& ~~~(1L <<< picked)
                     Ok (Some entryCtx)
+
+// ---- User-Mode Exception Trampoline (PAGE_GUARD / SEH / Signals, 0x66) -----
+
+/// True iff hardware exception vector `vec` is eligible for ring-3 exception trampoline delivery.
+let isTrampolineVector (vec: int) : bool =
+    match vec with
+    | 0 | 1 | 3 | 6 | 12 | 13 | 14 | 16 | 17 | 19 -> true
+    | _ -> false
+
+/// Map hardware exception vector + guard-page flag to NT-compatible exception status code.
+let vectorToExceptionCode (vec: int) (wasGuardPage: bool) : int64 =
+    match vec with
+    | 14 when wasGuardPage -> statusGuardPageViolation
+    | 14 | 13 -> statusAccessViolation
+    | 12 -> statusStackOverflow
+    | 6 -> statusIllegalInstruction
+    | 0 -> statusIntegerDivideByZero
+    | 3 -> statusBreakpoint
+    | 1 -> statusSingleStep
+    | 16 | 19 -> statusFloatInvalidOperation
+    | 17 -> statusDatatypeMisalignment
+    | _ -> statusAccessViolation
+
+/// Encode `RbtUserExceptionFrame` into its exact 224-byte little-endian binary ABI.
+let encodeUserExceptionFrame (f: RbtUserExceptionFrame) : byte[] =
+    let buf = Array.zeroCreate<byte> userExceptionFrameSize
+    putSigI64LE buf 0 f.Magic
+    putSigI32LE buf 8 f.Version
+    putSigI32LE buf 12 f.Vector
+    putSigI64LE buf 16 f.ExceptionCode
+    putSigI64LE buf 24 f.ErrorCode
+    putSigI64LE buf 32 f.Cr2
+    putSigI64LE buf 40 f.Rip
+    putSigI64LE buf 48 f.Rsp
+    putSigI64LE buf 56 f.Rflags
+    putSigI64LE buf 64 f.Rax
+    putSigI64LE buf 72 f.Rbx
+    putSigI64LE buf 80 f.Rcx
+    putSigI64LE buf 88 f.Rdx
+    putSigI64LE buf 96 f.Rsi
+    putSigI64LE buf 104 f.Rdi
+    putSigI64LE buf 112 f.Rbp
+    putSigI64LE buf 120 f.R8
+    putSigI64LE buf 128 f.R9
+    putSigI64LE buf 136 f.R10
+    putSigI64LE buf 144 f.R11
+    putSigI64LE buf 152 f.R12
+    putSigI64LE buf 160 f.R13
+    putSigI64LE buf 168 f.R14
+    putSigI64LE buf 176 f.R15
+    putSigI64LE buf 184 f.FsBase
+    putSigI64LE buf 192 f.GsBase
+    putSigI64LE buf 200 f.ThreadId
+    putSigI64LE buf 208 f.Flags
+    putSigI64LE buf 216 f.Reserved
+    buf
+
+/// Decode a 224-byte little-endian `RbtUserExceptionFrame` from `buf.[off..]`.
+let decodeUserExceptionFrame (buf: byte[]) (off: int) : Result<RbtUserExceptionFrame, UserProcessError> =
+    if off < 0 || off > buf.Length - userExceptionFrameSize then
+        Error InvalidAddress
+    else
+        Ok {
+            Magic = getSigI64LE buf (off + 0)
+            Version = getSigI32LE buf (off + 8)
+            Vector = getSigI32LE buf (off + 12)
+            ExceptionCode = getSigI64LE buf (off + 16)
+            ErrorCode = getSigI64LE buf (off + 24)
+            Cr2 = getSigI64LE buf (off + 32)
+            Rip = getSigI64LE buf (off + 40)
+            Rsp = getSigI64LE buf (off + 48)
+            Rflags = getSigI64LE buf (off + 56)
+            Rax = getSigI64LE buf (off + 64)
+            Rbx = getSigI64LE buf (off + 72)
+            Rcx = getSigI64LE buf (off + 80)
+            Rdx = getSigI64LE buf (off + 88)
+            Rsi = getSigI64LE buf (off + 96)
+            Rdi = getSigI64LE buf (off + 104)
+            Rbp = getSigI64LE buf (off + 112)
+            R8  = getSigI64LE buf (off + 120)
+            R9  = getSigI64LE buf (off + 128)
+            R10 = getSigI64LE buf (off + 136)
+            R11 = getSigI64LE buf (off + 144)
+            R12 = getSigI64LE buf (off + 152)
+            R13 = getSigI64LE buf (off + 160)
+            R14 = getSigI64LE buf (off + 168)
+            R15 = getSigI64LE buf (off + 176)
+            FsBase = getSigI64LE buf (off + 184)
+            GsBase = getSigI64LE buf (off + 192)
+            ThreadId = getSigI64LE buf (off + 200)
+            Flags = getSigI64LE buf (off + 208)
+            Reserved = getSigI64LE buf (off + 216)
+        }
+
+/// Register or clear (`handlerRip = 0L`) the per-AddressSpace user exception trampoline RIP.
+/// Validates `handlerRip` is canonical and lies in an executable (`ExecRead`) user region.
+let registerExceptionHandler (sb: UserProc) (handlerRip: int64) : Result<unit, UserProcessError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif handlerRip = 0L then
+        spaceLock sb.Space
+        sb.Space.ExceptionHandlerVa <- 0L
+#if !HOST_TEST
+        if sb.Space.RawMeta <> kptrNull then
+            kWr64 sb.Space.RawMeta rawMetaExcHandlerOff 0L
+#endif
+        spaceUnlock sb.Space
+        Ok ()
+    elif not (isCanonicalUserVa handlerRip) || not (isExecutableVa sb handlerRip) then
+        Error InvalidAddress
+    else
+        spaceLock sb.Space
+        sb.Space.ExceptionHandlerVa <- handlerRip
+#if !HOST_TEST
+        if sb.Space.RawMeta <> kptrNull then
+            kWr64 sb.Space.RawMeta rawMetaExcHandlerOff handlerRip
+#endif
+        spaceUnlock sb.Space
+        Ok ()
+
+/// Return the currently registered per-AddressSpace exception handler RIP (0L if none).
+let getExceptionHandler (sb: UserProc) : int64 =
+    if not sb.Alive then 0L
+    else
+#if !HOST_TEST
+        if sb.Space.RawMeta <> kptrNull then kRd64 sb.Space.RawMeta rawMetaExcHandlerOff
+        else sb.Space.ExceptionHandlerVa
+#else
+        sb.Space.ExceptionHandlerVa
+#endif
+
+let private validateAltStack (sb: UserProc) (altStackTop: int64) (altStackSize: int64) : Result<unit, UserProcessError> =
+    if altStackTop = 0L && altStackSize = 0L then Ok ()
+    elif altStackSize < pageSize64 || altStackSize > 0x4000000L then Error InvalidAddress
+    elif (altStackTop &&& 15L) <> 0L then Error InvalidAddress
+    elif altStackTop < minCanonicalUserVa + altStackSize || altStackTop > canonicalUserEnd then Error InvalidAddress
+    else
+        let stackLow = altStackTop - altStackSize
+        validateGuestRange sb stackLow (int altStackSize) true
+
+/// Configure or clear (`top = 0L, size = 0L`) a thread's exception alt-stack.
+let setThreadExceptionAltStack (th: UserThread) (altStackTop: int64) (altStackSize: int64) : Result<unit, UserProcessError> =
+    let sb = th.UserProc
+    if not sb.Alive || not (domainChainActive sb.Owner) || th.Generation <> sb.Generation then Error Revoked
+    else
+        match th.State with
+        | ThreadState.Exited _ | ThreadState.Killed -> Error Revoked
+        | ThreadState.Ready | ThreadState.BlockedOnFutex _ ->
+            match validateAltStack sb altStackTop altStackSize with
+            | Error e -> Error e
+            | Ok () ->
+                th.ExceptionStackTop <- altStackTop
+                th.ExceptionStackSize <- altStackSize
+                Ok ()
+
+/// Configure or clear (`top = 0L, size = 0L`) the main thread's exception alt-stack on `sb`.
+let setProcessExceptionAltStack (sb: UserProc) (altStackTop: int64) (altStackSize: int64) : Result<unit, UserProcessError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    else
+        match validateAltStack sb altStackTop altStackSize with
+        | Error e -> Error e
+        | Ok () ->
+            sb.ExceptionStackTop <- altStackTop
+            sb.ExceptionStackSize <- altStackSize
+            Ok ()
+
+/// Deliver a ring-3 CPU fault (`#PF` incl. `PAGE_GUARD`, `#GP`, `#UD`, `#DE`, `#XM`, `#BP`, `#SS`, etc.)
+/// to the registered user exception trampoline by pushing a 224-byte `RbtUserExceptionFrame` onto
+/// the thread's alt-stack (if configured) or red-zone-safe thread stack.
+///
+/// One-shot `PAGE_GUARD`: if `vector = 14` hit a `GuardReadOnly` or `GuardReadWrite` page, atomically
+/// clears the `PAGE_GUARD` bit (restoring underlying `RO`/`RW` + TLB shootdown) and sets
+/// `ExceptionCode = STATUS_GUARD_PAGE_VIOLATION (0x80000001)`.
+///
+/// Fail-closed: returns `Error` (leaving caller to immediately terminate the process) if:
+///   - No exception handler is registered or the handler is no longer executable,
+///   - The thread is already inside an exception handler (double-fault inside handler!), or
+///   - Pushing the frame faults (unmapped/overflowed/read-only/guarded stack).
+let deliverUserException
+    (sb: UserProc)
+    (thOpt: UserThread option)
+    (vector: int)
+    (errorCode: int64)
+    (cr2: int64)
+    (ctx: UContext)
+    : Result<UContext * int64, UserProcessError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif not (isTrampolineVector vector) then Error Denied
+    else
+        let wasGuard = (vector = 14) && tryClearGuardPage sb cr2
+        let excCode = vectorToExceptionCode vector wasGuard
+        let alreadyInHandler, altTop, altSize, tid, fsBase, gsBase, thRipOverride =
+            match thOpt with
+            | Some th ->
+                (th.InExceptionHandler, th.ExceptionStackTop, th.ExceptionStackSize,
+                 int64 th.Id, th.FsBase, th.GsBase, th.ExceptionRip)
+            | None ->
+                (sb.InExceptionHandler, sb.ExceptionStackTop, sb.ExceptionStackSize,
+                 0L, sb.FsBase, sb.GsBase, 0L)
+        let handlerVa =
+            if thRipOverride <> 0L then thRipOverride else getExceptionHandler sb
+        if alreadyInHandler then
+            // Double-fault inside exception handler -> fail closed!
+            Error Denied
+        elif handlerVa = 0L || not (isCanonicalUserVa handlerVa) || not (isExecutableVa sb handlerVa) then
+            Error NotFound
+        else
+            let useAlt = altTop <> 0L && altSize >= pageSize64
+            let minStackLow = if useAlt then altTop - altSize else minCanonicalUserVa
+            let baseSp = if useAlt then altTop else ctx.Rsp - sigRedZoneBytes
+            let minNeed = int64 userExceptionFrameSize + 8L
+            if not (isCanonicalUserVa baseSp) && baseSp <> canonicalUserEnd then
+                Error InvalidAddress
+            elif baseSp < minStackLow + minNeed then
+                Error InvalidAddress
+            else
+                let frameVa = (baseSp - int64 userExceptionFrameSize) &&& ~~~15L
+                let retSlotVa = frameVa - 8L
+                if retSlotVa < minStackLow || frameVa + int64 userExceptionFrameSize > canonicalUserEnd then
+                    Error InvalidAddress
+                else
+                    let flags =
+                        (if useAlt then userExceptionFlagAltStack else 0L)
+                        ||| (if wasGuard then userExceptionFlagGuardCleared else 0L)
+                    let frame : RbtUserExceptionFrame = {
+                        Magic = userExceptionFrameMagic
+                        Version = userExceptionFrameVersion
+                        Vector = vector
+                        ExceptionCode = excCode
+                        ErrorCode = errorCode
+                        Cr2 = if vector = 14 then cr2 else 0L
+                        Rip = ctx.Rip
+                        Rsp = ctx.Rsp
+                        Rflags = sanitizeRflags ctx.Rflags
+                        Rax = ctx.Rax
+                        Rbx = ctx.Rbx
+                        Rcx = ctx.Rcx
+                        Rdx = ctx.Rdx
+                        Rsi = ctx.Rsi
+                        Rdi = ctx.Rdi
+                        Rbp = ctx.Rbp
+                        R8  = ctx.R8
+                        R9  = ctx.R9
+                        R10 = ctx.R10
+                        R11 = ctx.R11
+                        R12 = ctx.R12
+                        R13 = ctx.R13
+                        R14 = ctx.R14
+                        R15 = ctx.R15
+                        FsBase = fsBase
+                        GsBase = gsBase
+                        ThreadId = tid
+                        Flags = flags
+                        Reserved = 0L
+                    }
+                    let totalBytes = 8 + userExceptionFrameSize
+                    let wire = Array.zeroCreate<byte> totalBytes
+                    putSigI64LE wire 0 0L // sentinel return slot
+                    let frameBytes = encodeUserExceptionFrame frame
+                    Array.blit frameBytes 0 wire 8 userExceptionFrameSize
+                    let wasInSyscall = sb.InSyscall
+                    sb.InSyscall <- true
+                    let writeRes = writeGuest sb retSlotVa wire 0 totalBytes
+                    sb.InSyscall <- wasInSyscall
+                    match writeRes with
+                    | Error e -> Error e
+                    | Ok () ->
+                        match thOpt with
+                        | Some th -> th.InExceptionHandler <- true
+                        | None -> sb.InExceptionHandler <- true
+                        let entryCtx = {
+                            ctx with
+                                Magic = ucontextMagic
+                                Version = ucontextVersion
+                                Signo = vectorToSignal vector
+                                // Pass frameVa in BOTH RDI (SysV arg1) and RCX (Win64 arg1).
+                                Rdi = frameVa
+                                Rcx = frameVa
+                                Rsi = excCode
+                                Rdx = int64 vector
+                                Rsp = retSlotVa
+                                Rip = handlerVa
+                                Rflags = rflagsForcedBits
+                                Cs = userCs
+                                Ss = userSs
+                                FaultAddr = if vector = 14 then cr2 else 0L
+                                ErrCode = errorCode
+                        }
+                        Ok (entryCtx, frameVa)
+
+/// Read, strictly validate, and restore a `RbtUserExceptionFrame` from guest memory
+/// (`SYS_EXCEPTION_CTL` `EXC_OP_RETURN`). Clears `InExceptionHandler` only on success.
+let returnFromUserException (sb: UserProc) (thOpt: UserThread option) (frameVa: int64) : Result<UContext, UserProcessError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif not (isCanonicalUserVa frameVa) || (frameVa &&& 7L) <> 0L then Error InvalidAddress
+    else
+        let buf = Array.zeroCreate<byte> userExceptionFrameSize
+        match readGuest sb frameVa buf 0 userExceptionFrameSize with
+        | Error e -> Error e
+        | Ok () ->
+            match decodeUserExceptionFrame buf 0 with
+            | Error e -> Error e
+            | Ok f ->
+                let targetCs = if f.Reserved = 0L then userCs64 else f.Reserved
+                if f.Magic <> userExceptionFrameMagic || f.Version <> userExceptionFrameVersion then
+                    Error InvalidAddress
+                elif not (isValidUserCs targetCs) then
+                    Error InvalidAddress
+                elif targetCs = userCs32 && (not (isCompat32UserVa f.Rip) || not (isCompat32UserVa f.Rsp)) then
+                    Error InvalidAddress
+                elif not (isCanonicalUserVa f.Rip) || not (isExecutableVa sb f.Rip) then
+                    Error InvalidAddress
+                elif not (isCanonicalUserVa f.Rsp) || not (isWritableVa sb f.Rsp) then
+                    Error InvalidAddress
+                else
+                    match thOpt with
+                    | Some th -> th.InExceptionHandler <- false
+                    | None -> sb.InExceptionHandler <- false
+                    let sigMask = match thOpt with Some th -> th.SignalMask | None -> 0L
+                    Ok {
+                        Magic = ucontextMagic
+                        Version = ucontextVersion
+                        Signo = 0
+                        Rax = f.Rax
+                        Rbx = f.Rbx
+                        Rcx = f.Rcx
+                        Rdx = f.Rdx
+                        Rsi = f.Rsi
+                        Rdi = f.Rdi
+                        Rbp = f.Rbp
+                        Rsp = f.Rsp
+                        R8  = f.R8
+                        R9  = f.R9
+                        R10 = f.R10
+                        R11 = f.R11
+                        R12 = f.R12
+                        R13 = f.R13
+                        R14 = f.R14
+                        R15 = f.R15
+                        Rip = f.Rip
+                        Rflags = sanitizeRflags f.Rflags
+                        Cs = targetCs
+                        Ss = userSs
+                        FaultAddr = 0L
+                        ErrCode = 0L
+                        SigMask = sigMask
+                        Reserved = 0L
+                    }
+
+let private mapErrToErrno (e: UserProcessError) : int64 =
+    match e with
+    | Revoked -> errnoEperm
+    | Denied -> errnoEacces
+    | BudgetExceeded | ProcessLimitExceeded | BackendError -> errnoEnomem
+    | InvalidSegment | InvalidAddress | NotDirectChild | CycleDetected -> errnoEinval
+    | NotFound -> errnoEnoent
+    | AlreadyExists -> errnoEinval
+
+/// Syscall `0x64` (`SYS_FUTEX`):
+///   op=0 FUTEX_WAIT        (uaddr, expected, timeoutNs, _)
+///   op=1 FUTEX_WAKE        (uaddr, maxCount, _, _)
+///   op=2 FUTEX_WAIT_BITSET (uaddr, expected, timeoutNs, bitset)
+///   op=3 FUTEX_WAKE_BITSET (uaddr, maxCount, bitset, _)
+///   op=4 FUTEX_REQUEUE     (uaddr, wakeCount, requeueCount, uaddr2)
+let sysFutex (sb: UserProc) (thOpt: UserThread option) (op: int64) (uaddr: int64) (arg2: int64) (arg3: int64) (arg4: int64) : int64 =
+    if not sb.Alive || not (domainChainActive sb.Owner) then errnoEperm
+    else
+        match op with
+        | 0L -> // FUTEX_WAIT (uaddr, expected, timeoutNs)
+            match thOpt with
+            | None -> errnoEinval
+            | Some th ->
+                match futexWaitEx sb th uaddr (int32 arg2) arg3 0xFFFFFFFFu with
+                | Ok true -> 0L
+                | Ok false -> errnoEagain
+                | Error e -> mapErrToErrno e
+        | 1L -> // FUTEX_WAKE (uaddr, maxCount)
+            if arg2 < 0L || arg2 > int64 System.Int32.MaxValue then errnoEinval
+            else
+                match futexWakeEx sb uaddr (int arg2) 0xFFFFFFFFu with
+                | Ok n -> int64 n
+                | Error e -> mapErrToErrno e
+        | 2L -> // FUTEX_WAIT_BITSET (uaddr, expected, timeoutNs, bitset)
+            let bitset = uint32 (arg4 &&& 0xFFFFFFFFL)
+            match thOpt with
+            | None -> errnoEinval
+            | Some th ->
+                match futexWaitEx sb th uaddr (int32 arg2) arg3 bitset with
+                | Ok true -> 0L
+                | Ok false -> errnoEagain
+                | Error e -> mapErrToErrno e
+        | 3L -> // FUTEX_WAKE_BITSET (uaddr, maxCount, bitset)
+            let bitset = uint32 (arg3 &&& 0xFFFFFFFFL)
+            if arg2 < 0L || arg2 > int64 System.Int32.MaxValue then errnoEinval
+            else
+                match futexWakeEx sb uaddr (int arg2) bitset with
+                | Ok n -> int64 n
+                | Error e -> mapErrToErrno e
+        | 4L -> // FUTEX_REQUEUE (uaddr, wakeCount, requeueCount, uaddr2)
+            if arg2 < 0L || arg2 > int64 System.Int32.MaxValue ||
+               arg3 < 0L || arg3 > int64 System.Int32.MaxValue then errnoEinval
+            else
+                match futexRequeueEx sb uaddr (int arg2) (int arg3) arg4 with
+                | Ok n -> int64 n
+                | Error e -> mapErrToErrno e
+        | _ -> errnoEnosys
+
+/// Syscall `0x65` (`SYS_THREAD_CTL`):
+///   op=0 GET_TID       () -> tid (0 for main thread, >= 1 for UserThread)
+///   op=1 SET_FS_BASE   (fsBase) -> 0 or -EINVAL
+///   op=2 SET_GS_BASE   (gsBase) -> 0 or -EINVAL
+///   op=3 CREATE_THREAD (entryVa, stackVa, arg0, tlsFsBase, tlsGsBase) -> new tid or negative errno
+///   op=4 EXIT_THREAD   (exitCode) -> 0
+///   op=5 YIELD         () -> 0
+///   op=6 GET_FS_BASE   () -> fsBase
+///   op=7 GET_GS_BASE   () -> gsBase
+let sysThreadCtl (sb: UserProc) (thOpt: UserThread option) (op: int64) (arg1: int64) (arg2: int64) (arg3: int64) (arg4: int64) (arg5: int64) : int64 =
+    if not sb.Alive || not (domainChainActive sb.Owner) then errnoEperm
+    else
+        match op with
+        | 0L -> // GET_TID
+            match thOpt with Some th -> int64 th.Id | None -> 0L
+        | 1L -> // SET_FS_BASE
+            let res =
+                match thOpt with
+                | Some th -> setThreadFsBase th arg1
+                | None -> setProcessFsBase sb arg1
+            match res with Ok () -> 0L | Error e -> mapErrToErrno e
+        | 2L -> // SET_GS_BASE
+            let res =
+                match thOpt with
+                | Some th -> setThreadGsBase th arg1
+                | None -> setProcessGsBase sb arg1
+            match res with Ok () -> 0L | Error e -> mapErrToErrno e
+        | 3L -> // CREATE_THREAD (entryVa, stackVa, arg0, tlsFsBase, tlsGsBase)
+            if not (isValidTlsBase arg4) || not (isValidTlsBase arg5) then errnoEinval
+            else
+                match spawnThread sb arg1 arg2 arg3 with
+                | Error e -> mapErrToErrno e
+                | Ok newTh ->
+                    newTh.FsBase <- arg4
+                    newTh.GsBase <- arg5
+                    int64 newTh.Id
+        | 4L -> // EXIT_THREAD (exitCode)
+            match thOpt with
+            | Some th ->
+                exitThread th arg1
+                0L
+            | None ->
+                kill sb
+                0L
+        | 5L -> // YIELD
+#if !HOST_TEST
+            yield_ ()
+#endif
+            0L
+        | 6L -> // GET_FS_BASE
+            match thOpt with Some th -> th.FsBase | None -> sb.FsBase
+        | 7L -> // GET_GS_BASE
+            match thOpt with Some th -> th.GsBase | None -> sb.GsBase
+        | 8L -> // SET_COMPAT_CS (arg1: 0x23 for WoW64 32-bit compat, 0x33 for 64-bit)
+            if not (isValidUserCs arg1) then errnoEinval
+            else
+#if !HOST_TEST
+                let st = match thOpt with Some th -> th.HwState | None -> sb.State
+                if st = kptrNull then errnoEinval
+                elif arg1 = userCs32 && (not (isCompat32UserVa (kRd64 st 128<bytes>)) || not (isCompat32UserVa (kRd64 st 56<bytes>))) then
+                    errnoEinval
+                else
+                    kWr64 st 144<bytes> arg1
+                    0L
+#else
+                0L
+#endif
+        | 9L -> // GET_CS () -> active ring-3 code segment (0x23 or 0x33)
+#if !HOST_TEST
+            let st = match thOpt with Some th -> th.HwState | None -> sb.State
+            if st = kptrNull then userCs64
+            else
+                let c = kRd64 st 144<bytes>
+                if isValidUserCs c then c else userCs64
+#else
+            userCs64
+#endif
+        | _ -> errnoEnosys
 
 // ---- Syscall supervision: broker mailbox -----------------------------------
 //
@@ -3998,7 +5859,7 @@ let private readHwUContext (state: KPtr) (signo: int) (faultAddr: int64) (errCod
         R15 = kRd64 state 120<bytes>
         Rip = kRd64 state 128<bytes>
         Rflags = sanitizeRflags (kRd64 state 136<bytes>)
-        Cs = userCs
+        Cs = (let hwCs = kRd64 state 144<bytes> in if isValidUserCs hwCs then hwCs else userCs64)
         Ss = userSs
         FaultAddr = faultAddr
         ErrCode = errCode
@@ -4025,7 +5886,7 @@ let private writeHwUContext (state: KPtr) (uc: UContext) : unit =
     kWr64 state 120<bytes> uc.R15
     kWr64 state 128<bytes> uc.Rip
     kWr64 state 136<bytes> (sanitizeRflags uc.Rflags)
-    kWr64 state 144<bytes> userCs
+    kWr64 state 144<bytes> (if isValidUserCs uc.Cs then uc.Cs else userCs64)
     kWr64 state 152<bytes> userSs
 
 /// Kernel syscall backend for `RBT_SYS_SIGRETURN`: validates and restores a user-stack
@@ -4045,20 +5906,92 @@ let sigreturnThread (sb: UserProc) (th: UserThread) (uctxVa: int64) : Result<int
 let private isIretSafeVa (va: int64) : bool =
     va >= 0L && va < canonicalUserEnd
 
+/// 32-bit WoW64 Compatibility-Mode (`CS = 0x23`) IRET bounds check: RIP and RSP must lie `< 4 GiB`.
+let private isIretCompat32SafeVa (va: int64) : bool =
+    va >= 0L && va < compat32VaLimit
+
 /// Ring 3 can load any RSP and then SYSCALL (or be preempted), and a non-canonical RIP or
-/// RSP makes the kernel's own IRET fault. Must hold immediately before every `ring3Dispatch`.
+/// RSP (or `>= 4 GiB` in `CS = 0x23` compat mode) makes the kernel's IRET fault or truncate.
+/// Must hold immediately before every `ring3Dispatch`.
 let private iretStateSafe (state: KPtr) : bool =
-    isIretSafeVa (kRd64 state 128<bytes>) && isIretSafeVa (kRd64 state 56<bytes>)
+    let cs = kRd64 state 144<bytes>
+    let ss = kRd64 state 152<bytes>
+    let rip = kRd64 state 128<bytes>
+    let rsp = kRd64 state 56<bytes>
+    if not (isValidUserCs cs) || not (isValidUserSs ss) then false
+    elif cs = userCs32 then isIretCompat32SafeVa rip && isIretCompat32SafeVa rsp
+    else isIretSafeVa rip && isIretSafeVa rsp
 
 /// The #GP reported in place of an unsafe IRET; the location is the offending RIP or RSP.
 let private iretUnsafeStop (state: KPtr) : UserProcessStop =
+    let cs = kRd64 state 144<bytes>
     let rip = kRd64 state 128<bytes>
-    let bad = if isIretSafeVa rip then kRd64 state 56<bytes> else rip
+    let ripOk = if cs = userCs32 then isIretCompat32SafeVa rip else isIretSafeVa rip
+    let bad = if ripOk then kRd64 state 56<bytes> else rip
     Faulted (13, 0L, bad)
+#endif
 
+/// Syscall `0x66` (`SYS_EXCEPTION_CTL`):
+///   op=0 SET_HANDLER   (handlerRip) -> 0 or -EINVAL
+///   op=1 GET_HANDLER   () -> current handlerRip (0 if none)
+///   op=2 SET_ALT_STACK (altStackTop, altStackSize) -> 0 or -EINVAL
+///   op=3 RETURN        (frameVa: 0 = clear InExceptionHandler only, non-zero = restore frame) -> restored RAX or 0 or -EINVAL
+let sysExceptionCtl (sb: UserProc) (thOpt: UserThread option) (op: int64) (arg1: int64) (arg2: int64) : int64 =
+    if not sb.Alive || not (domainChainActive sb.Owner) then errnoEperm
+    else
+        match op with
+        | 0L -> // SET_HANDLER
+            match registerExceptionHandler sb arg1 with
+            | Ok () -> 0L
+            | Error e -> mapErrToErrno e
+        | 1L -> // GET_HANDLER
+            getExceptionHandler sb
+        | 2L -> // SET_ALT_STACK
+            let res =
+                match thOpt with
+                | Some th -> setThreadExceptionAltStack th arg1 arg2
+                | None -> setProcessExceptionAltStack sb arg1 arg2
+            match res with Ok () -> 0L | Error e -> mapErrToErrno e
+        | 3L -> // RETURN
+            if arg1 = 0L then
+                match thOpt with
+                | Some th -> th.InExceptionHandler <- false
+                | None -> sb.InExceptionHandler <- false
+                0L
+            else
+                match returnFromUserException sb thOpt arg1 with
+                | Error e -> mapErrToErrno e
+                | Ok safeUc ->
+#if !HOST_TEST
+                    match thOpt with
+                    | Some th when th.HwState <> kptrNull -> writeHwUContext th.HwState safeUc
+                    | None when sb.State <> kptrNull -> writeHwUContext sb.State safeUc
+                    | _ -> ()
+#endif
+                    safeUc.Rax
+        | _ -> errnoEnosys
+
+/// Dispatch SMP ring-3 kernel syscalls (`0x64` SYS_FUTEX, `0x65` SYS_THREAD_CTL, `0x66` SYS_EXCEPTION_CTL).
+/// Returns `Some rax` if handled, `None` for any other syscall number.
+let dispatchSmpSyscall
+    (sb: UserProc)
+    (thOpt: UserThread option)
+    (rax: int64)
+    (rdi: int64)
+    (rsi: int64)
+    (rdx: int64)
+    (r10: int64)
+    (r8: int64)
+    (r9: int64)
+    : int64 option =
+    if rax = sysFutexNr then Some (sysFutex sb thOpt rdi rsi rdx r10 r8)
+    elif rax = sysThreadCtlNr then Some (sysThreadCtl sb thOpt rdi rsi rdx r10 r8 r9)
+    elif rax = sysExceptionCtlNr then Some (sysExceptionCtl sb thOpt rdi rsi rdx)
+    else None
+
+#if !HOST_TEST
 /// Timer budget of an ordinary process entry, and the largest a metered slice may request.
 let private processSliceUs = 10000L<us>
-
 /// With `singleSlice`, ring 3 is entered at most once: a timer stop or a handled fault
 /// returns `Preempted` without yielding, where the ordinary mode loops back into ring 3.
 /// `sliceUs` arms the timer for each entry. `meter`, when present, accumulates in element 0
@@ -4080,12 +6013,22 @@ let private runProcess (singleSlice: bool) (sliceUs: int64<us>) (meter: int64[] 
                 resultStop <- Some Preempted
             elif not (iretStateSafe sb.State) then
                 resultStop <- Some (iretUnsafeStop sb.State)
+            elif not (isValidTlsBase sb.FsBase) || not (isValidTlsBase sb.GsBase) then
+                resultStop <- Some (Faulted (13, 0L, 0L))
             else
                 supvServiceStopped sb
                 syncSupervisorIfNeeded sb
                 let targetState = sb.State
+                let cpu = cpuIndex ()
+                let fs = sb.FsBase
+                let gs = sb.GsBase
                 let wasEnabled = irqSaveDisable ()
+                enterAddressSpaceCpu sb.Space cpu
                 kCopy gate.Ring3State targetState 688<bytes>
+                let savedFs = hwReadMsr 0xC0000100
+                hwWriteMsr 0xC0000100 fs
+                let savedKgs = hwReadMsr 0xC0000102
+                hwWriteMsr 0xC0000102 gs
                 procTimerArm (usToCycles sliceUs)
                 dispatched <- true
                 let reason =
@@ -4098,12 +6041,14 @@ let private runProcess (singleSlice: bool) (sliceUs: int64<us>) (meter: int64[] 
                         spent.[0] <- spent.[0] + int64 (left - entered)
                         stopped
                 procTimerStop ()
+                hwWriteMsr 0xC0000102 savedKgs
+                hwWriteMsr 0xC0000100 savedFs
                 kCopy targetState gate.Ring3State 688<bytes>
                 if reason = 3 then
                     kWr64 targetState faultVectorOff (kRd64 gate.Ring3State faultVectorOff)
-                    if kRd64 targetState faultVectorOff = 14L then
-                        kWr64 targetState faultAddrOff (kRd64 gate.Ring3State faultAddrOff)
-                        kWr64 targetState faultErrorOff (kRd64 gate.Ring3State faultErrorOff)
+                    kWr64 targetState faultAddrOff (kRd64 gate.Ring3State faultAddrOff)
+                    kWr64 targetState faultErrorOff (kRd64 gate.Ring3State faultErrorOff)
+                leaveAddressSpaceCpu sb.Space cpu
                 irqRestore wasEnabled
                 supvServiceStopped sb
                 if reason = 1 && sb.Supervision.IsSome then
@@ -4130,18 +6075,30 @@ let private runProcess (singleSlice: bool) (sliceUs: int64<us>) (meter: int64[] 
                     let vec = int (kRd64 targetState faultVectorOff)
                     let err = kRd64 targetState faultErrorOff
                     let faultVa = kRd64 targetState faultAddrOff
-                    if vec = 14 then
-                        if tryHandleDemandPageFault sb faultVa err then
-                            ()
-                        else
-                            match simulateFaultDelivery sb faultVa err with
-                            | DeliverToUpcall (handlerVa, fva, ferr) ->
-                                kWr64 targetState 40<bytes> fva
-                                kWr64 targetState 32<bytes> ferr
-                                kWr64 targetState 128<bytes> handlerVa
-                                kWr64 targetState 136<bytes> 0x202L
-                            | PropagateFault ->
-                                resultStop <- Some (Faulted (vec, err, faultVa))
+                    if vec = 14 && tryHandleDemandPageFault sb faultVa err then
+                        ()
+                    elif isTrampolineVector vec && getExceptionHandler sb <> 0L then
+                        let curCtx = readHwUContext targetState (vectorToSignal vec) faultVa err 0L
+                        match deliverUserException sb None vec err faultVa curCtx with
+                        | Ok (entryCtx, _) ->
+                            writeHwUContext targetState entryCtx
+                        | Error _ ->
+                            // Fail-closed: double-fault inside handler or unmapped/overflowed stack.
+                            kill sb
+                            resultStop <- Some (Faulted (vec, err, faultVa))
+                    elif vec = 14 && tryClearGuardPage sb faultVa then
+                        // PAGE_GUARD hit with no registered handler -> fail-closed terminate.
+                        kill sb
+                        resultStop <- Some (Faulted (vec, statusGuardPageViolation, faultVa))
+                    elif vec = 14 then
+                        match simulateFaultDelivery sb faultVa err with
+                        | DeliverToUpcall (handlerVa, fva, ferr) ->
+                            kWr64 targetState 40<bytes> fva
+                            kWr64 targetState 32<bytes> ferr
+                            kWr64 targetState 128<bytes> handlerVa
+                            kWr64 targetState 136<bytes> 0x202L
+                        | PropagateFault ->
+                            resultStop <- Some (Faulted (vec, err, faultVa))
                     else
                         resultStop <- Some (Faulted (vec, err, faultVa))
                 else
@@ -4196,21 +6153,26 @@ let resumeMeteredSliceWithGate (gate: Ring3Gate) (sb: UserProc) (onSyscall: Sysc
         let stop = runSlice (us * 1L<us>) (Some spent) gate sb onSyscall
         struct (stop, spent.[0])
 
-/// Resume a single `UserThread` using an explicitly supplied Ring3Gate.
-/// Saves/restores `MSR 0xC0000100` (`%fs` base) around `ring3Dispatch`, matching
-/// `umResumeWithTls` in `os/usermode.fs`, and handles syscall, yield, `#PF` upcall
-/// delivery, and faults identically to `resumeWithGate`.
+/// Resume a single `UserThread` using an explicitly supplied CPU-local `Ring3Gate`.
+/// Multiple `UserThread`s sharing one `AddressSpace` may run concurrently across BSP + APs:
+/// each thread claims only its own `RunningCpu` slot and updates `AddressSpace.ActiveCpuMask`.
+/// Saves/restores `IA32_FS_BASE` (`0xC0000100`) and user `IA32_KERNEL_GS_BASE` (`0xC0000102`,
+/// swapped via SWAPGS so kernel `IA32_GS_BASE` stays per-CPU on every core).
 let private runThread (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHandler) : UserProcessStop =
     let sb = th.UserProc
     if not sb.Alive || th.Generation <> sb.Generation || sb.Root = kptrNull || th.HwState = kptrNull then Killed
-    elif sb.Running then Faulted (-1, 0L, 0L)
     else
-        match th.State with
-        | ThreadState.Exited code -> Exited code
-        | ThreadState.Killed -> Killed
-        | ThreadState.BlockedOnFutex _ -> Faulted (-1, 0L, 0L)
-        | ThreadState.Ready ->
-            sb.Running <- true
+        futexPollTimeouts sb.Space (monotonicNowUs ()) |> ignore
+        let cpu = cpuIndex ()
+        spaceLock sb.Space
+        let claimed =
+            if th.RunningCpu >= 0 then false
+            else
+                th.RunningCpu <- cpu
+                true
+        spaceUnlock sb.Space
+        if not claimed then Faulted (-1, 0L, 0L)
+        else
             let mutable resultStop : UserProcessStop option = None
             while resultStop = None do
                 if not sb.Alive || th.Generation <> sb.Generation || th.HwState = kptrNull then
@@ -4226,6 +6188,10 @@ let private runThread (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHand
                         supvServiceStopped sb
                         syncSupervisorIfNeeded sb
                         let targetState = th.HwState
+                        // Deliver deferred -ETIMEDOUT safely while this thread owns RunningCpu.
+                        if th.FutexTimedOut then
+                            th.FutexTimedOut <- false
+                            kWr64 targetState 0<bytes> errnoEtimedout
                         let pendingOk =
                             if not th.InSignalFrame && (th.PendingSignals &&& ~~~th.SignalMask &&& supportedSignalMask) <> 0L then
                                 let curCtx = readHwUContext targetState 0 0L 0L th.SignalMask
@@ -4241,22 +6207,30 @@ let private runThread (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHand
                             resultStop <- Some Killed
                         elif not (iretStateSafe targetState) then
                             resultStop <- Some (iretUnsafeStop targetState)
+                        elif not (isValidTlsBase th.FsBase) || not (isValidTlsBase th.GsBase) then
+                            resultStop <- Some (Faulted (13, 0L, 0L))
                         else
                             let fs = th.FsBase
+                            let gs = th.GsBase
                             let wasEnabled = irqSaveDisable ()
+                            enterAddressSpaceCpu sb.Space cpu
+                            th.LastTlbGen <- addressSpaceTlbGen sb.Space
                             kCopy gate.Ring3State targetState 688<bytes>
-                            let savedFs = if fs <> 0L then hwReadMsr 0xC0000100 else 0L
-                            if fs <> 0L then hwWriteMsr 0xC0000100 fs
+                            let savedFs = hwReadMsr 0xC0000100
+                            hwWriteMsr 0xC0000100 fs
+                            let savedKgs = hwReadMsr 0xC0000102
+                            hwWriteMsr 0xC0000102 gs
                             procTimerArm (usToCycles 5000L<us>)
                             let reason = ring3Dispatch gate
                             procTimerStop ()
-                            if fs <> 0L then hwWriteMsr 0xC0000100 savedFs
+                            hwWriteMsr 0xC0000102 savedKgs
+                            hwWriteMsr 0xC0000100 savedFs
                             kCopy targetState gate.Ring3State 688<bytes>
                             if reason = 3 then
                                 kWr64 targetState faultVectorOff (kRd64 gate.Ring3State faultVectorOff)
-                                if kRd64 targetState faultVectorOff = 14L then
-                                    kWr64 targetState faultAddrOff (kRd64 gate.Ring3State faultAddrOff)
-                                    kWr64 targetState faultErrorOff (kRd64 gate.Ring3State faultErrorOff)
+                                kWr64 targetState faultAddrOff (kRd64 gate.Ring3State faultAddrOff)
+                                kWr64 targetState faultErrorOff (kRd64 gate.Ring3State faultErrorOff)
+                            leaveAddressSpaceCpu sb.Space cpu
                             irqRestore wasEnabled
                             supvServiceStopped sb
                             if reason = 1 && sb.Supervision.IsSome then
@@ -4276,7 +6250,12 @@ let private runThread (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHand
                                 let ret = onSyscall rax rdi rsi rdx r10 r8 r9
                                 sb.InSyscall <- false
                                 if sb.Alive && th.HwState <> kptrNull then
-                                    kWr64 targetState 0<bytes> ret
+                                    let finalRet =
+                                        if th.FutexTimedOut then
+                                            th.FutexTimedOut <- false
+                                            errnoEtimedout
+                                        else ret
+                                    kWr64 targetState 0<bytes> finalRet
                                 resultStop <- Some (SyscallReturn ret)
                             elif reason = 2 then
                                 yield_ ()
@@ -4289,6 +6268,19 @@ let private runThread (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHand
                                 let signo = vectorToSignal vec
                                 if vec = 14 && tryHandleDemandPageFault sb faultVa err then
                                     ()
+                                elif isTrampolineVector vec && (th.ExceptionRip <> 0L || getExceptionHandler sb <> 0L) then
+                                    let faultCtx = readHwUContext targetState signo faultVa err th.SignalMask
+                                    match deliverUserException sb (Some th) vec err faultVa faultCtx with
+                                    | Ok (entryCtx, _) ->
+                                        writeHwUContext targetState entryCtx
+                                    | Error _ ->
+                                        // Fail-closed: double-fault inside handler or stack write fault -> terminate process.
+                                        kill sb
+                                        resultStop <- Some (Faulted (vec, err, faultVa))
+                                elif vec = 14 && tryClearGuardPage sb faultVa then
+                                    // PAGE_GUARD hit with no registered exception handler -> fail-closed terminate.
+                                    kill sb
+                                    resultStop <- Some (Faulted (vec, statusGuardPageViolation, faultVa))
                                 elif signo <> 0 && hasSigHandler sb signo && not th.InSignalFrame then
                                     let fAddr = if vec = 14 then faultVa else 0L
                                     let fErr = if vec = 14 then err else 0L
@@ -4311,16 +6303,18 @@ let private runThread (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHand
                                     resultStop <- Some (Faulted (vec, err, faultVa))
                             else
                                 resultStop <- Some (Faulted (-2, int64 reason, 0L))
-            sb.Running <- false
+            spaceLock sb.Space
+            th.RunningCpu <- -1
+            spaceUnlock sb.Space
             match resultStop with
             | Some s -> s
             | None -> Killed
 
-/// Resume a single `UserThread`; supervised threads behave as described on
-/// `resumeWithGate`, each with its own continuation (`supervisionPendingThread`).
+/// Resume a single `UserThread` on the current CPU using an explicitly supplied CPU-local gate;
+/// supervised threads behave as described on `resumeWithGate`, each with its own continuation.
 let resumeThreadWithGate (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHandler) : UserProcessStop =
     let sb = th.UserProc
-    if not sb.Alive || th.Generation <> sb.Generation || th.HwState = kptrNull || sb.Running then
+    if not sb.Alive || th.Generation <> sb.Generation || th.HwState = kptrNull || th.RunningCpu >= 0 then
         runThread gate th onSyscall
     else
         match th.State with
@@ -4336,6 +6330,13 @@ let resumeThreadWithGate (gate: Ring3Gate) (th: UserThread) (onSyscall: SyscallH
                 kWr64 th.HwState 0<bytes> ret
                 SyscallReturn ret
             | SupvEntry.Dead -> supvDeadStop
+
+/// SMP-aware resume: resolves the calling CPU's own `Ring3Gate` (BSP gate on CPU 0 or
+/// admitted AP's private gate on CPU > 0) and runs `th` concurrently in its `AddressSpace`.
+let resumeThreadOnCpu (bspGate: Ring3Gate) (th: UserThread) (onSyscall: SyscallHandler) : UserProcessStop =
+    match ring3GateForCurrentCpu bspGate with
+    | Some localGate -> resumeThreadWithGate localGate th onSyscall
+    | None -> Faulted (-1, 0L, 0L)
 
 /// Resume a user process using the gate bound to its domain when spawned.
 let resume (sb: UserProc) (onSyscall: SyscallHandler) : UserProcessStop =

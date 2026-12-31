@@ -67,8 +67,26 @@ let gcStart m required =
             name r |> ignore
             take r 8 |> ignore
             i <- i + 1
-    skipRecords 10 m.Parts.[0].Length
+    let textRelocCount = word r
+    if textRelocCount < 0 || textRelocCount > m.Parts.[0].Length || (isPurePic m && textRelocCount <> 0) then r.Pos <- -1
+    let mutable ti = 0
+    while ti < textRelocCount && r.Pos >= 0 do
+        take r 10 |> ignore
+        name r |> ignore
+        take r 8 |> ignore
+        ti <- ti + 1
     skipRecords 4 (m.Parts.[2].Length / 8)
+    if isPurePic m && r.Pos >= 0 then
+        let gotCount = word r
+        if gotCount < 0 || gotCount > 4096 then r.Pos <- -1
+        let mutable gi = 0
+        while gi < gotCount && r.Pos >= 0 do
+            let kind = octet r
+            name r |> ignore
+            let add = addend r
+            if r.Pos < 0 || kind > gotKindCallerSlot || (kind <> gotKindSymbolAddr && add <> 0L) then
+                r.Pos <- -1
+            gi <- gi + 1
     let size = word r
     let start = r.Pos
     if start < 0 || size <> m.Limit - start then -1
@@ -183,6 +201,7 @@ let private prepareCore maxGuests (aliasOf: int -> string) exactSlices slotLimit
                 else
                     match parseRange bytes first length true (if guest then maxData else 0) with
                     | None -> valid <- false
+                    | Some m when isPurePic m -> valid <- false
                     | Some m ->
                         objects.[i] <- m
                         let code = m.Parts.[0]

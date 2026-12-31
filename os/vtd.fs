@@ -102,21 +102,28 @@ let private vtdInvalidateTry (state: KPtr) (desc: int64) : bool =
         else
             let queue = s.Queue
             let donePtr = kAdd queue pageBytes
+            // Monotonic non-zero sequence token at donePtr+8 prevents a late
+            // completion from a previously timed-out invalidation aliasing this wait.
+            let prevTok = kRd32 donePtr 8<bytes>
+            let token = if prevTok = 0 || prevTok = -1 then 1 else prevTok + 1
+            kWr32 donePtr 8<bytes> token
             kWr32 donePtr 0<bytes> 0
             kWr64 queue (tail * 1<bytes>) desc
             kWr64 queue ((tail + 8) * 1<bytes>) 0L
             let next = (tail + 16) &&& 4095
-            kWr64 queue (next * 1<bytes>) ((1L <<< 32) ||| 0x25L)
+            // inv_wait_dsc: type=5, SW=1 (bit 5), FN=1 (bit 6) => 0x65L so all
+            // prior queued invalidations complete before hardware writes status.
+            kWr64 queue (next * 1<bytes>) (((int64 (uint32 token)) <<< 32) ||| 0x65L)
             kWr64 queue ((next + 8) * 1<bytes>) (int64 (paddrOfKva donePtr))
             let finish = (next + 16) &&& 4095
             dmaWmb ()
             regWr64 s.Regs 0x88<regoff> (int64 finish)
             let dl = deadlineInMs 100L<ms>
             let mutable failed = false
-            while kRd32 donePtr 0<bytes> = 0 && not failed && not (deadlinePassed dl) do
+            while kRd32 donePtr 0<bytes> <> token && not failed && not (deadlinePassed dl) do
                 if not (vtdFstsQiOk (regRd32 s.Regs 0x34<regoff>)) then failed <- true
                 else cpuRelax ()
-            let ok = not failed && kRd32 donePtr 0<bytes> = 1 && vtdFstsQiOk (regRd32 s.Regs 0x34<regoff>)
+            let ok = not failed && kRd32 donePtr 0<bytes> = token && vtdFstsQiOk (regRd32 s.Regs 0x34<regoff>)
             if ok then
                 dmaRmb ()
                 s.Tail <- finish

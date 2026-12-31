@@ -460,9 +460,12 @@ let hvNptLeaf4K (vendor: int) (pa: PAddr) =
 let hvNptLeaf2M (vendor: int) (pa: PAddr) = hvNptLeaf4K vendor pa ||| (1L <<< 7)
 
 // Next level of an NPT walk, allocating a zeroed table.
+// Never walk a 2 MiB / 1 GiB leaf (PS bit 7 = 0x80L) as a page-table pointer!
 let hvNptNext (vendor: int) (entryAddr: KPtr) : KPtr =
     let e = kRd64 entryAddr 0<bytes>
-    if e &&& 7L <> 0L then kvaOfPaddr (paddrOf (e &&& 0x000FFFFFFFFFF000L))
+    if e &&& 7L <> 0L then
+        if (e &&& 0x80L) <> 0L then kptrNull
+        else kvaOfPaddr (paddrOf (e &&& 0x000FFFFFFFFFF000L))
     else
         let t = pageAllocK ()
         if kIsNull t then kptrNull
@@ -471,16 +474,40 @@ let hvNptNext (vendor: int) (entryAddr: KPtr) : KPtr =
             kWr64 entryAddr 0<bytes> (hvNptTable vendor (paddrOfKva t))
             t
 
-// Map one 2 MiB guest-physical page. Returns 0 on allocation failure.
-let hvNptMap2M (vendor: int) (root: KPtr) (gpa: int64) (hpa: PAddr) : int =
-    let pdpt = hvNptNext vendor (kAdd root (int ((gpa >>> 39) &&& 511L) * 8<bytes>))
-    if kIsNull pdpt then 0
+// Split an existing 2 MiB NPT/EPT leaf into a 4 KiB page table preserving its HPA/flags.
+let private hvNptSplit2M (vendor: int) (entryAddr: KPtr) : KPtr =
+    let e = kRd64 entryAddr 0<bytes>
+    if (e &&& 7L) = 0L || (e &&& 0x80L) = 0L then kptrNull
     else
-        let pd = hvNptNext vendor (kAdd pdpt (int ((gpa >>> 30) &&& 511L) * 8<bytes>))
-        if kIsNull pd then 0
+        let pt = pageAllocK ()
+        if kIsNull pt then kptrNull
         else
-            kWr64 pd (int ((gpa >>> 21) &&& 511L) * 8<bytes>) (hvNptLeaf2M vendor hpa)
-            1
+            let baseHpa = e &&& 0x000FFFFFFFE00000L
+            let leafFlags = e &&& ~~~(0x000FFFFFFFFFF000L ||| 0x80L)
+            for i in 0 .. 511 do
+                kWr64 pt (i * 8<bytes>) ((baseHpa + int64 i * 4096L) ||| leafFlags)
+            kWr64 entryAddr 0<bytes> (hvNptTable vendor (paddrOfKva pt))
+            pt
+
+// Map one 2 MiB guest-physical page. Returns 0 on invalid range, existing PT, or OOM.
+let hvNptMap2M (vendor: int) (root: KPtr) (gpa: int64) (hpa: PAddr) : int =
+    let hpaRaw = int64 hpa
+    if gpa < 0L || gpa >= (1L <<< 48) || (gpa &&& 0x1FFFFFL) <> 0L ||
+       hpaRaw < 0L || (hpaRaw &&& 0xFFF00000001FFFFFL) <> 0L then 0
+    else
+        let pdpt = hvNptNext vendor (kAdd root (int ((gpa >>> 39) &&& 511L) * 8<bytes>))
+        if kIsNull pdpt then 0
+        else
+            let pd = hvNptNext vendor (kAdd pdpt (int ((gpa >>> 30) &&& 511L) * 8<bytes>))
+            if kIsNull pd then 0
+            else
+                let slot = kAdd pd (int ((gpa >>> 21) &&& 511L) * 8<bytes>)
+                let old = kRd64 slot 0<bytes>
+                // Refuse to overwrite an existing 4 KiB PT (would leak PT page).
+                if (old &&& 7L) <> 0L && (old &&& 0x80L) = 0L then 0
+                else
+                    kWr64 slot 0<bytes> (hvNptLeaf2M vendor hpa)
+                    1
 
 // Resolve a span through the NPT/EPT only when one leaf contains it.
 // Adjacent guest leaves need not be adjacent in host memory.
@@ -510,27 +537,40 @@ let hvNptHostRange (root: KPtr) (gpa: int64) (len: int64<bytes>) : KPtr =
 let hvNptHost (root: KPtr) (gpa: int64) : KPtr =
     hvNptHostRange root gpa 1L<bytes>
 
-// Map one 4 KiB page (the 2 MiB slot must not be a large leaf).
+// Map one 4 KiB page; if the 2 MiB slot is a large leaf, split it safely first
+// instead of treating guest RAM as a page table.
 let private hvNptInstall4K (vendor: int) (root: KPtr) (gpa: int64) (leaf: int64) : int =
-    let pdpt = hvNptNext vendor (kAdd root (int ((gpa >>> 39) &&& 511L) * 8<bytes>))
-    if kIsNull pdpt then 0
+    if kIsNull root || gpa < 0L || gpa >= (1L <<< 48) || (gpa &&& 0xFFFL) <> 0L then 0
     else
-        let pd = hvNptNext vendor (kAdd pdpt (int ((gpa >>> 30) &&& 511L) * 8<bytes>))
-        if kIsNull pd then 0
+        let pdpt = hvNptNext vendor (kAdd root (int ((gpa >>> 39) &&& 511L) * 8<bytes>))
+        if kIsNull pdpt then 0
         else
-            let pt = hvNptNext vendor (kAdd pd (int ((gpa >>> 21) &&& 511L) * 8<bytes>))
-            if kIsNull pt then 0
+            let pd = hvNptNext vendor (kAdd pdpt (int ((gpa >>> 30) &&& 511L) * 8<bytes>))
+            if kIsNull pd then 0
             else
-                kWr64 pt (int ((gpa >>> 12) &&& 511L) * 8<bytes>) leaf
-                1
+                let pdEntry = kAdd pd (int ((gpa >>> 21) &&& 511L) * 8<bytes>)
+                let pde = kRd64 pdEntry 0<bytes>
+                let pt =
+                    if (pde &&& 7L) <> 0L && (pde &&& 0x80L) <> 0L then hvNptSplit2M vendor pdEntry
+                    else hvNptNext vendor pdEntry
+                if kIsNull pt then 0
+                else
+                    kWr64 pt (int ((gpa >>> 12) &&& 511L) * 8<bytes>) leaf
+                    1
 
 let hvNptMap4K (vendor: int) (root: KPtr) (gpa: int64) (hpa: PAddr) =
-    hvNptInstall4K vendor root gpa (hvNptLeaf4K vendor hpa)
+    let hpaRaw = int64 hpa
+    if hpaRaw < 0L || (hpaRaw &&& 0xFFF0000000000FFFL) <> 0L then 0
+    else hvNptInstall4K vendor root gpa (hvNptLeaf4K vendor hpa)
 
 // EPT UC (type 0), or NPT PCD|PWT (PAT index 3). No instruction fetch.
 let hvNptMapMmio (vendor: int) (root: KPtr) (gpa: int64) (hpa: PAddr) =
-    let flags = if vendor = HV_VMX then 3L else (1L <<< 63) ||| 0x1FL
-    hvNptInstall4K vendor root gpa (int64 hpa ||| flags)
+    let hpaRaw = int64 hpa
+    if gpa < 0L || gpa >= (1L <<< 48) || (gpa &&& 0xFFFL) <> 0L ||
+       hpaRaw < 0L || (hpaRaw &&& 0xFFF0000000000FFFL) <> 0L then 0
+    else
+        let flags = if vendor = HV_VMX then 3L else (1L <<< 63) ||| 0x1FL
+        hvNptInstall4K vendor root gpa ((hpaRaw &&& 0x000FFFFFFFFFF000L) ||| flags)
 
 // ============================================================================
 // vCPU allocation

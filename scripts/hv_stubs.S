@@ -320,12 +320,20 @@ hv_vmwrite:
         mov rcx, [rsi+8]
         vmwrite rax, rcx
         jmp 8f
-# vmread: [rsi] = field -> rax = value ([rsi+8] = status)
+# vmread: [rsi] = field -> rax = value ([rsi+8] = status: 0 ok, 1 VMfailInvalid CF, 2 VMfailValid ZF)
         .globl hv_vmread
 hv_vmread:
         mov rcx, [rsi]
         vmread rax, rcx
         mov qword ptr [rsi+8], 0
+        jc 1f
+        jz 2f
+        ret
+1:      mov qword ptr [rsi+8], 1
+        xor eax, eax
+        ret
+2:      mov qword ptr [rsi+8], 2
+        xor eax, eax
         ret
 # vmxon / vmptrld / vmclear: [rsi] = physical address
         .globl hv_vmxon

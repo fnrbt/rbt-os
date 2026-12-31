@@ -60,8 +60,8 @@ let internal umInitState (state: KPtr) (root: PAddr) (entry: UserVa) (sp: int64)
     kWr64 state 56<bytes> sp
     kWr64 state 128<bytes> (int64 entry)
     kWr64 state 136<bytes> 0x202L
-    kWr64 state 144<bytes> 0x23L
-    kWr64 state 152<bytes> 0x1BL
+    kWr64 state 144<bytes> 0x33L
+    kWr64 state 152<bytes> 0x2BL
     kWr16 state 176<bytes> 0x037F
     kWr32 state 200<bytes> 0x1F80
     ring3SetCr3 state root

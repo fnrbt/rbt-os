@@ -765,11 +765,17 @@ let private serveLoop (lease: RecvEndpoint option) (ready: (Event -> bool) optio
                     else Error unknown
                 elif count <> 0 || op <> id then Error badType
                 elif target < 0 || slot = tickets.Count then Error unknown
-                elif id = 1 && target > 0 then
-                    dropLocal exports.[slot]
-                    tickets.[slot] <- -1
-                    exports.[slot] <- Empty
-                    Empty
+                elif id = 1 then
+                    if target > 0 then
+                        dropLocal exports.[slot]
+                        tickets.[slot] <- -1
+                        exports.[slot] <- Empty
+                        Empty
+                    else
+                        // Prevent repeated bootstrap onDrop via (target = 0, id = 1):
+                        // terminate the session so teardown drops exports.[0] once.
+                        running <- false
+                        Empty
                 elif kind arg > bytesKind && kind arg < boolKind && not (introduced && kind arg = objectKind) then Error badType
                 else invoke exports.[slot] id arg
             // Release inputs before acknowledging completion. A buffer
@@ -788,6 +794,7 @@ let private serveLoop (lease: RecvEndpoint option) (ready: (Event -> bool) optio
                     | Capability _ | Word _ | Error _ -> result
                     | Handoff client -> close client; Error badType
                     | Bytes b -> bufFrozenRelease b; Error badType
+                    | Image image -> boxRelease image; Error badType
                     | TrustedCode rbo -> rboRelease rbo; Error badType
                     | _ -> Error badType
                 if count = maxPending then running <- false
@@ -814,9 +821,11 @@ let private serveLoop (lease: RecvEndpoint option) (ready: (Event -> bool) optio
                     running <- endpointTrySend4 channel.Send objectKind 0 next 0 = 1
                     next <- next + 1
             | _ ->
-                running <- send channel.Send 0 0 result
+                let sendOk = send channel.Send 0 0 result
+                if running then running <- sendOk
                 match result with
                 | Bytes b -> bufFrozenRelease b
+                | Image image -> boxRelease image
                 | TrustedCode rbo -> rboRelease rbo
                 | _ -> ()
             // Moving a borrowed route onward invalidates our tickets.
@@ -1100,19 +1109,22 @@ let serveChan (transport: ChanTransport) (bootstrap: Value) : unit =
     let tickets = ResizeArray<int64>(64)
     exports.Add bootstrap
     tickets.Add 0L
+    let maxExports = 4096
     let mutable nextTicket = 1L
     let exportCap (v: Value) : int64 =
         let mutable free = 1
         while free < tickets.Count && tickets.[free] >= 0L do free <- free + 1
-        let t = nextTicket
-        nextTicket <- nextTicket + 1L
-        if free = tickets.Count then
-            exports.Add v
-            tickets.Add t
+        if free = tickets.Count && tickets.Count >= maxExports then -1L
         else
-            exports.[free] <- v
-            tickets.[free] <- t
-        t
+            let t = nextTicket
+            nextTicket <- nextTicket + 1L
+            if free = tickets.Count then
+                exports.Add v
+                tickets.Add t
+            else
+                exports.[free] <- v
+                tickets.[free] <- t
+            t
     let findSlot (target: int64) : int =
         let mutable i = 0
         while i < tickets.Count && tickets.[i] <> target do i <- i + 1
@@ -1132,15 +1144,33 @@ let serveChan (transport: ChanTransport) (bootstrap: Value) : unit =
             if argSlice.Length > 0 then Array.blit frame 20 argSlice 0 argSlice.Length
             let slot = findSlot target
             let result =
-                if slot < 0 then Error unknown
-                elif methodId = 1 && target > 0L then
-                    dropLocal exports.[slot]
-                    tickets.[slot] <- -1L
-                    exports.[slot] <- Empty
-                    Empty
+                if slot < 0 then
+                    if hasCap then
+                        match transport.RecvCap 0 with
+                        | Some capVal -> releaseValueBuffers capVal
+                        | None -> ()
+                    Error unknown
+                elif methodId = 1 then
+                    if hasCap then
+                        match transport.RecvCap 0 with
+                        | Some capVal -> releaseValueBuffers capVal
+                        | None -> ()
+                    if target > 0L then
+                        dropLocal exports.[slot]
+                        tickets.[slot] <- -1L
+                        exports.[slot] <- Empty
+                        Empty
+                    else
+                        // Prevent repeated bootstrap onDrop via (target = 0, methodId = 1):
+                        // close session so exit cleanup drops exports.[0] exactly once.
+                        running <- false
+                        Empty
                 elif hasCap then
                     match transport.RecvCap 0 with
-                    | Some capVal -> invoke exports.[slot] methodId capVal
+                    | Some capVal ->
+                        let res = invoke exports.[slot] methodId capVal
+                        releaseValueBuffers capVal
+                        res
                     | None -> Error badType
                 else
                     match decodeRVal1 argSlice with
@@ -1173,7 +1203,8 @@ let serveChan (transport: ChanTransport) (bootstrap: Value) : unit =
                     | Result.Ok b -> b
                     | Result.Error _ -> [||]
             let replyFrame = packChanReply reqId outFlags encoded
-            running <- transport.SendFrame chanMsgReply replyFrame
+            let sendOk = transport.SendFrame chanMsgReply replyFrame
+            if running then running <- sendOk
             releaseValueBuffers result
         | Some _ -> ()
     for i = 0 to exports.Count - 1 do
@@ -1220,8 +1251,15 @@ let remoteChan (transport: ChanTransport) : Value =
                         match transport.RecvFrame () with
                         | None -> Error closed
                         | Some (tag, reply) when tag = chanMsgReply && reply.Length >= 8 ->
+                            let rReqId = rvalRdU32LE reply 0
                             let rFlags = rvalRdU32LE reply 4
-                            if (rFlags &&& uint32 chanFlagHasCap) <> 0u then
+                            if rReqId <> reqId then
+                                if (rFlags &&& uint32 chanFlagHasCap) <> 0u then
+                                    match transport.RecvCap 0 with
+                                    | Some capVal -> releaseValueBuffers capVal
+                                    | None -> ()
+                                Error closed
+                            elif (rFlags &&& uint32 chanFlagHasCap) <> 0u then
                                 match transport.RecvCap 0 with
                                 | Some capVal -> capVal
                                 | None -> Error badType

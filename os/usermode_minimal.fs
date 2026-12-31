@@ -142,8 +142,8 @@ let internal umInitState (state: KPtr) (root: PAddr) (entry: UserVa) (sp: int64)
     kWr64 state 56<bytes> sp
     kWr64 state 128<bytes> (int64 entry)
     kWr64 state 136<bytes> 0x202L
-    kWr64 state 144<bytes> 0x23L
-    kWr64 state 152<bytes> 0x1BL
+    kWr64 state 144<bytes> 0x33L
+    kWr64 state 152<bytes> 0x2BL
     kWr16 state 176<bytes> 0x037F
     kWr32 state 200<bytes> 0x1F80
     ring3SetCr3 state root
@@ -196,21 +196,20 @@ let umFreeUserTable table level = releaseUserPages table level |> ignore
 let private umResumeWithTls (gate: Ring3Gate) state (teb: UserVa) (fs: UserVa) remaining =
     let hasTeb = int64 teb <> 0L
     kCopy gate.Ring3State state 688<bytes>
-    let savedFs = if int64 fs <> 0L then hwReadMsr 0xC0000100 else 0L
-    if int64 fs <> 0L then hwWriteMsr 0xC0000100 (int64 fs)
-    let savedGs = if hasTeb then hwReadMsr 0xC0000101 else 0L
-    if hasTeb then hwWriteMsr 0xC0000101 (int64 teb)
+    let savedFs = hwReadMsr 0xC0000100
+    hwWriteMsr 0xC0000100 (int64 fs)
+    let savedKgs = hwReadMsr 0xC0000102
+    hwWriteMsr 0xC0000102 (if hasTeb then int64 teb else 0L)
     procTimerArm remaining
     let reason = ring3Dispatch gate
     procTimerStop ()
-    if hasTeb then hwWriteMsr 0xC0000101 savedGs
-    if int64 fs <> 0L then hwWriteMsr 0xC0000100 savedFs
+    hwWriteMsr 0xC0000102 savedKgs
+    hwWriteMsr 0xC0000100 savedFs
     kCopy state gate.Ring3State 688<bytes>
     if reason = 3 then
         kWr64 state umNativeFaultOff (kRd64 gate.Ring3State umNativeFaultOff)
-        if kRd64 state umNativeFaultOff = 14L then
-            kWr64 state faultAddress (kRd64 gate.Ring3State faultAddress)
-            kWr64 state faultError (kRd64 gate.Ring3State faultError)
+        kWr64 state faultAddress (kRd64 gate.Ring3State faultAddress)
+        kWr64 state faultError (kRd64 gate.Ring3State faultError)
     reason
 
 let rec umNativeHostLoop (h: UmHost) =

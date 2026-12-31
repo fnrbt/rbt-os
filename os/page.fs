@@ -70,8 +70,19 @@ let private poolPromised state = kRd32 state 56<bytes>
 let private poolSetPromised state n = kWr32 state 56<bytes> n
 let private poolBase state = kRd64 state 8<bytes>
 let private poolHeader (PagePool state) = state
-let private poolLock (state: KPtr) = spinLockK state
-let private poolUnlock (state: KPtr) = spinUnlockK state
+// IRQ-safe spinlock: disables local IRQs before taking the pool spinlock and
+// saves the prior IF bit at state+60 (unused 4-byte slot between poolPromised
+// at +56 and pageHeapState at +64) so #PF rtHeapFault or an ISR cannot deadlock.
+[<NoPreempt>]
+let private poolLock (state: KPtr) =
+    let irqWas = irqSaveDisable ()
+    spinLockK state
+    kWr32 state 60<bytes> (if irqWas then 1 else 0)
+[<NoPreempt>]
+let private poolUnlock (state: KPtr) =
+    let irqWas = kRd32 state 60<bytes> <> 0
+    spinUnlockK state
+    irqRestore irqWas
 
 // Initial kernel wiring retains this reference for privileged legacy callers.
 let mutable private kernelPool = PagePool kptrNull
@@ -439,11 +450,15 @@ let private pageGuardFlushLocal () =
     pageTlbFlushAll ()
     irqRestore enabled
 
+[<NoPreempt>]
 let private pageGuardLock (state: KPtr) =
+    spinDepthDelta 1L
     while kXchg64 state 0<bytes> 1L <> 0L do cpuRelax ()
 
+[<NoPreempt>]
 let private pageGuardUnlock (state: KPtr) =
     kXchg64 state 0<bytes> 0L |> ignore
+    spinDepthDelta -1L
 
 let private pageGuardApicId () =
     (regRd32 lapicMmio 0x20<regoff> >>> 24) &&& 255
@@ -582,6 +597,15 @@ let umUserWindowBase : UserVa = 0x8000000000L<userva>
 // between the two windows stays available to supervisor identity mappings.
 let pageSparseBase = 0x8100000000L
 let pageSparseLimit = 0x8300000000L
+// Optional PML4[0] low-VA user windows (compatible with crysis-pml4-0).
+let pageLowBase = 0x90000000L
+let pageLowLimit = 0xC0000000L
+let pageFixedExeBase = 0x140000000L
+let pageFixedExeLimit = 0x180000000L
+let mutable private pageLowEnabled = false
+let mutable private pageFixedExeEnabled = false
+let pageLowActive () : bool = pageLowEnabled
+let pageFixedExeActive () : bool = pageFixedExeEnabled
 // Off unless the boot profile calls pageEnableSparse. `Allowed` is set by
 // pageInit when firmware leaves the window alone, and cleared for good by the
 // first supervisor mapping in it or by a refused activation.
@@ -647,11 +671,21 @@ let pageHeapBase = 0x180000000000L
 let private pageHeapSlots = 256
 let private pageHeapSlotSpan = 0x100000000L
 let private pageHeapEnd = pageHeapBase + int64 pageHeapSlots * pageHeapSlotSpan
+// Kernel virtual region for Pure-PIC dynamic .rbo instances (PML4 entry 50):
+// 256 slots x 16 MiB = 4 GiB, sharing physical .text (R-X) and .rodata (R--)
+// across DynHeaps while mapping private .got (RW- -> R-- RELRO) at base+GotOff.
+let pageDynCodeBase = 0x190000000000L
+let private pageDynCodeSlots = 256
+let private pageDynCodeSlotSpan = 0x1000000L
+let private pageDynCodeEnd = pageDynCodeBase + int64 pageDynCodeSlots * pageDynCodeSlotSpan
 // Every supervisor mapping change (identity, WC, stack guard) asks here first.
 // One that is let into the inactive sparse window keeps it inactive for good,
 // even if the change then fails: the caller may use a firmware mapping instead.
 let private pageMappingRefused (start: int64) (finish: int64) =
-    let refused = pageMappingUserWindow start finish || (start < pageHeapEnd && finish > pageHeapBase)
+    let refused =
+        pageMappingUserWindow start finish
+        || (start < pageHeapEnd && finish > pageHeapBase)
+        || (start < pageDynCodeEnd && finish > pageDynCodeBase)
     if not refused && pageSparseOverlap start finish then pageSparseAllowed <- false
     refused
 
@@ -1311,7 +1345,8 @@ let pageWcSplit2M (entry: KPtr) =
         true
 
 // State layout: +0 lock, +8 ISR acknowledgements, +16 vector, +24 online
-// count, +32 kernel CR3, +256..511 one byte per xAPIC ID.
+// count, +32 kernel CR3, +256..511 one byte per xAPIC ID (online flag),
+// +512..767 one byte per xAPIC ID (cpuIndex + 1, 0 = unregistered).
 /// Install on the BSP after stubsInit and LAPIC setup, before any guard or AP heap copy.
 let pageGuardShootdownInit (vector: int<vector>) =
     if pageGuardState <> kptrNull then kernelPanic "[PAGE] guard shootdown already initialized"
@@ -1322,9 +1357,66 @@ let pageGuardShootdownInit (vector: int<vector>) =
     kWr32 state 16<bytes> (int vector)
     kWr32 state 24<bytes> 1
     kWr64 state 32<bytes> (Raw.readCr3 ())
-    kWr8 state ((256 + pageGuardApicId ()) * 1<bytes>) 1
+    let self = pageGuardApicId ()
+    kWr8 state ((256 + self) * 1<bytes>) 1
+    kWr8 state ((512 + self) * 1<bytes>) 1
     isrGuardTlbStub vector (kAdd state 8<bytes>)
     pageGuardState <- state
+
+/// Record the logical CPU index (0..63) for the calling CPU's xAPIC ID so
+/// targeted per-AddressSpace TLB shootdowns can address active CPUs by bitmask.
+let pageGuardRegisterCpu (cpu: int) =
+    let state = pageGuardState
+    if state <> kptrNull && cpu >= 0 && cpu < 64 then
+        let self = pageGuardApicId ()
+        kWr8 state ((512 + self) * 1<bytes>) (cpu + 1)
+
+/// Synchronous cross-core user TLB shootdown targeting remote CPUs in `targetCpuMask`
+/// (bit `c` = logical CPU index `c`; `-1L` targets all online remote CPUs).
+/// Always flushes the local TLB. When no remote CPU bit is set, returns 0 without
+/// taking the global shootdown lock or issuing any IPI. Returns remote ack count.
+let pageTlbShootdownMask (targetCpuMask: int64) : int =
+    pageTlbFlushAll ()
+    let state = pageGuardState
+    if state = kptrNull || targetCpuMask = 0L then 0
+    else
+        let self = pageGuardApicId ()
+        let selfCpu = kRd8 state ((512 + self) * 1<bytes>) - 1
+        let remoteMask =
+            if targetCpuMask = -1L then -1L
+            elif selfCpu >= 0 && selfCpu < 64 then targetCpuMask &&& ~~~(1L <<< selfCpu)
+            else targetCpuMask
+        if remoteMask = 0L then 0
+        else
+            let enabled = irqSaveDisable ()
+            irqRestore enabled
+            if not enabled then kernelPanic "[PAGE] TLB shootdown requires interrupts"
+            pageGuardLock state
+            let mutable acked = 0
+            let mutable id = 0
+            while id < 256 do
+                if id <> self && kRd8 state ((256 + id) * 1<bytes>) <> 0 then
+                    let cpuIdx = kRd8 state ((512 + id) * 1<bytes>) - 1
+                    let hit =
+                        remoteMask = -1L
+                        || (cpuIdx >= 0 && cpuIdx < 64 && (remoteMask &&& (1L <<< cpuIdx)) <> 0L)
+                    if hit then
+                        let target = kRd64 state 8<bytes> + 1L
+                        let irqWas = irqSaveDisable ()
+                        pageGuardIcrWait ()
+                        regWr32 lapicMmio 0x310<regoff> (id <<< 24)
+                        regWr32 lapicMmio 0x300<regoff> (kRd32 state 16<bytes>)
+                        irqRestore irqWas
+                        let mutable spins = 0
+                        while kRd64 state 8<bytes> < target && spins < 50000000 do
+                            cpuRelax ()
+                            spins <- spins + 1
+                        if kRd64 state 8<bytes> < target then
+                            kernelPanic "[PAGE] user TLB shootdown IPI timeout"
+                        acked <- acked + 1
+                id <- id + 1
+            pageGuardUnlock state
+            acked
 
 /// APs enroll only after loading the shared IDT, setting up xAPIC and enabling interrupts.
 let pageGuardCpuOnline () =
@@ -1341,6 +1433,20 @@ let pageGuardCpuOnline () =
     kWr8 state off 1
     kWr32 state 24<bytes> (kRd32 state 24<bytes> + 1)
     pageGuardUnlock state
+
+/// Remove the calling CPU from the active TLB shootdown set before parking with IF=0
+/// (e.g. S3 suspend boundary) so remote shootdowns never spin waiting for a halted CPU.
+/// Must be called with interrupts enabled so in-flight shootdowns can still complete.
+let pageGuardCpuOffline () =
+    let state = pageGuardState
+    if state <> kptrNull then
+        pageGuardLock state
+        let off = (256 + pageGuardApicId ()) * 1<bytes>
+        if kRd8 state off <> 0 then
+            kWr8 state off 0
+            let cnt = kRd32 state 24<bytes>
+            if cnt > 0 then kWr32 state 24<bytes> (cnt - 1)
+        pageGuardUnlock state
 
 let private pageGuardTable pool = pagePoolAllocK pool 1<pages> 1<pages>
 
@@ -1542,3 +1648,178 @@ let pageMapWcEarly (baseAddr: PAddr) (size: int64<bytes>) : KPtr =
         pageWpRestore wp
         pageMappingUnlock state
         if ok then kvaOfPaddr baseAddr else kptrNull
+
+// ---- Hardware PTE sealing & Pure-PIC shared .text/.rodata mapping (dyn_rbo) ----
+// Free-slot bitmap for pageDynCodeBase (256 slots = 4 x 64-bit words in raw memory).
+let mutable private pageDynSlotMap = kptrNull
+
+let private pageNxBit () : int64 =
+    if (Raw.rdmsr 0xC0000080 &&& 0x800L) <> 0L then 1L <<< 63 else 0L
+
+// Locate (and split huge pages if needed on identity addresses) the 4 KiB leaf PTE
+// for kernel virtual address `va`. Caller holds pageMappingLock + CR0.WP cleared.
+let private pageFindOrSplitLeafLocked (va: int64) : KPtr =
+    let root = pageMappingRoot ()
+    let e4 = kAdd root (int ((va >>> 39) &&& 511L) * 8<bytes>)
+    let v4 = kRd64 e4 0<bytes>
+    if (v4 &&& 1L) = 0L then kptrNull
+    else
+        let pdpt = kptrOf (v4 &&& 0x000FFFFFFFFFF000L)
+        let e3 = kAdd pdpt (int ((va >>> 30) &&& 511L) * 8<bytes>)
+        let v3 = kRd64 e3 0<bytes>
+        if (v3 &&& 1L) = 0L then kptrNull
+        elif (v3 &&& 0x80L) <> 0L && not (pageWcSplit1G e3) then kptrNull
+        else
+            let pd = kptrOf (kRd64 e3 0<bytes> &&& 0x000FFFFFFFFFF000L)
+            let e2 = kAdd pd (int ((va >>> 21) &&& 511L) * 8<bytes>)
+            let v2 = kRd64 e2 0<bytes>
+            if (v2 &&& 1L) = 0L then kptrNull
+            elif (v2 &&& 0x80L) <> 0L && not (pageWcSplit2M e2) then kptrNull
+            else
+                let pt = kptrOf (kRd64 e2 0<bytes> &&& 0x000FFFFFFFFFF000L)
+                kAdd pt (int ((va >>> 12) &&& 511L) * 8<bytes>)
+
+// Map a single 4 KiB kernel virtual page `va` -> `pa` with exact PTE `flags`
+// (supervisor-only, U=0). Caller holds pageMappingLock + CR0.WP cleared.
+let private pageMapKernel4kLocked (va: int64) (pa: int64) (flags: int64) : bool =
+    let root = pageMappingRoot ()
+    let pdpt = pageTableEnsureK (kAdd root (int ((va >>> 39) &&& 511L) * 8<bytes>))
+    if pdpt = kptrNull then false
+    else
+        let pd = pageTableEnsureK (kAdd pdpt (int ((va >>> 30) &&& 511L) * 8<bytes>))
+        if pd = kptrNull then false
+        else
+            let pt = pageTableEnsureK (kAdd pd (int ((va >>> 21) &&& 511L) * 8<bytes>))
+            if pt = kptrNull then false
+            else
+                kWr64 pt (int ((va >>> 12) &&& 511L) * 8<bytes>) ((pa &&& 0x000FFFFFFFFFF000L) ||| flags)
+                true
+
+/// Map a Pure-PIC v4 `.rbo` instance into a fresh kernel virtual slot in `pageDynCodeBase`:
+///   - `[va, va + roOff)`              -> shared `textRoPhys` (`R-X`: P=1, RW=0, NX=0)
+///   - `[va + roOff, va + gotOff)`     -> shared `textRoPhys + roOff` (`R--`: P=1, RW=0, NX=1)
+///   - `[va + gotOff, va + gotOff + gotBytes)` -> private `gotPhys` (`RW-`: P=1, RW=1, NX=1)
+/// Zero `.text`/`.rodata` copying across DynHeaps; issues cross-core TLB shootdown.
+let pageDynMapPicInstance (textRoPhys: PAddr) (roOff: int) (gotOff: int) (gotPhys: PAddr) (gotBytes: int) : KPtr =
+    let totalBytes = gotOff + gotBytes
+    if int64 textRoPhys <= 0L || (int64 textRoPhys &&& 4095L) <> 0L ||
+       roOff <= 0 || (roOff &&& 4095) <> 0 || gotOff < roOff || (gotOff &&& 4095) <> 0 ||
+       gotBytes < 0 || (gotBytes &&& 4095) <> 0 ||
+       (gotBytes > 0 && (int64 gotPhys <= 0L || (int64 gotPhys &&& 4095L) <> 0L)) ||
+       int64 totalBytes > pageDynCodeSlotSpan then kptrNull
+    else
+        let nx = pageNxBit ()
+        let state = pageMappingLock ()
+        let wp = pageWpOff ()
+        if pageDynSlotMap = kptrNull then
+            let m = pageAllocK ()
+            if m <> kptrNull then
+                kZero m 4096<bytes>
+                pageDynSlotMap <- m
+        let mutable slotIdx = -1
+        if pageDynSlotMap <> kptrNull then
+            let mutable i = 0
+            while i < pageDynCodeSlots && slotIdx < 0 do
+                if not (bitmapHas pageDynSlotMap i) then slotIdx <- i
+                i <- i + 1
+        let mutable ok = slotIdx >= 0
+        let baseVa = if ok then pageDynCodeBase + int64 slotIdx * pageDynCodeSlotSpan else 0L
+        let mutable mapped = 0
+        if ok then
+            bitmapWriteRange pageDynSlotMap slotIdx (slotIdx + 1) true
+            let rxFlags = 1L           // P=1, RW=0, U=0, NX=0 (R-X)
+            let roFlags = 1L ||| nx    // P=1, RW=0, U=0, NX=1 (R--)
+            let rwFlags = 3L ||| nx    // P=1, RW=1, U=0, NX=1 (RW-)
+            let mutable off = 0
+            while ok && off < roOff do
+                ok <- pageMapKernel4kLocked (baseVa + int64 off) (int64 textRoPhys + int64 off) rxFlags
+                if ok then mapped <- mapped + 4096
+                off <- off + 4096
+            while ok && off < gotOff do
+                ok <- pageMapKernel4kLocked (baseVa + int64 off) (int64 textRoPhys + int64 off) roFlags
+                if ok then mapped <- mapped + 4096
+                off <- off + 4096
+            let mutable gOff = 0
+            while ok && gOff < gotBytes do
+                ok <- pageMapKernel4kLocked (baseVa + int64 gotOff + int64 gOff) (int64 gotPhys + int64 gOff) rwFlags
+                if ok then mapped <- mapped + 4096
+                gOff <- gOff + 4096
+            if not ok then
+                let mutable u = 0
+                while u < mapped do
+                    let leaf = pageFindOrSplitLeafLocked (baseVa + int64 u)
+                    if leaf <> kptrNull then kWr64 leaf 0<bytes> 0L
+                    u <- u + 4096
+                bitmapWriteRange pageDynSlotMap slotIdx (slotIdx + 1) false
+            else
+                pageKernelMapEpoch <- pageKernelMapEpoch + 1L
+        pageWpRestore wp
+        pageMappingUnlock state
+        if ok then kptrOf baseVa else kptrNull
+
+/// Hardware PTE sealing for `.text` (`R-X`), `.rodata` (`R--`), or `.got` (`R--` RELRO):
+/// clears RW (bit 1), sets NX when `not executable` (clears NX when `executable`),
+/// and issues a synchronous cross-core TLB shootdown.
+let pageDynSealRange (va: KPtr) (bytes: int) (executable: bool) : bool =
+    let a = int64 va
+    if a <= 0L || (a &&& 4095L) <> 0L || bytes <= 0 || (bytes &&& 4095) <> 0 then false
+    else
+        let nx = pageNxBit ()
+        let state = pageMappingLock ()
+        let wp = pageWpOff ()
+        let mutable ok = true
+        let mutable off = 0
+        while ok && off < bytes do
+            let leaf = pageFindOrSplitLeafLocked (a + int64 off)
+            if leaf = kptrNull then ok <- false
+            else
+                let old = kRd64 leaf 0<bytes>
+                if (old &&& 1L) = 0L then ok <- false
+                else
+                    let ro = old &&& ~~~2L // clear RW -> strictly read-only
+                    let updated = if executable then ro &&& ~~~(1L <<< 63) else ro ||| nx
+                    kWr64 leaf 0<bytes> updated
+            off <- off + 4096
+        if ok then pageKernelMapEpoch <- pageKernelMapEpoch + 1L
+        pageWpRestore wp
+        pageMappingUnlock state
+        ok
+
+/// Restore identity-mapped pages to `RW-` (`P | RW | NX`) before returning them to
+/// the page allocator (so future `kZero` allocations never fault on a read-only frame).
+let pageRestoreIdentityRwRange (baseAddr: PAddr) (bytes: int) : unit =
+    let a = int64 baseAddr
+    if a > 0L && (a &&& 4095L) = 0L && bytes > 0 && (bytes &&& 4095) = 0 then
+        let nx = pageNxBit ()
+        let state = pageMappingLock ()
+        let wp = pageWpOff ()
+        let mutable off = 0
+        while off < bytes do
+            let leaf = pageFindOrSplitLeafLocked (a + int64 off)
+            if leaf <> kptrNull then
+                let old = kRd64 leaf 0<bytes>
+                if (old &&& 1L) <> 0L then
+                    kWr64 leaf 0<bytes> ((old ||| 2L) ||| nx)
+            off <- off + 4096
+        pageKernelMapEpoch <- pageKernelMapEpoch + 1L
+        pageWpRestore wp
+        pageMappingUnlock state
+
+/// Unmap a `pageDynCodeBase` Pure-PIC virtual slot and shoot down remote TLBs
+/// BEFORE the caller frees the instance's private `.got` physical frames.
+let pageDynUnmapSlot (va: KPtr) (totalBytes: int) : unit =
+    let a = int64 va
+    if a >= pageDynCodeBase && a < pageDynCodeEnd && ((a - pageDynCodeBase) % pageDynCodeSlotSpan) = 0L && totalBytes > 0 then
+        let slotIdx = int ((a - pageDynCodeBase) / pageDynCodeSlotSpan)
+        let state = pageMappingLock ()
+        let wp = pageWpOff ()
+        let mutable off = 0
+        while off < totalBytes do
+            let leaf = pageFindOrSplitLeafLocked (a + int64 off)
+            if leaf <> kptrNull then kWr64 leaf 0<bytes> 0L
+            off <- off + 4096
+        if pageDynSlotMap <> kptrNull && slotIdx >= 0 && slotIdx < pageDynCodeSlots then
+            bitmapWriteRange pageDynSlotMap slotIdx (slotIdx + 1) false
+        pageKernelMapEpoch <- pageKernelMapEpoch + 1L
+        pageWpRestore wp
+        pageMappingUnlock state

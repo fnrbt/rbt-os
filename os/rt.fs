@@ -419,6 +419,7 @@ let private intxWrite reg value =
 
 // Call while the function is masked. Keep edge inputs enabled; a level
 // input stays masked after delivery until every subscriber has acknowledged.
+// Never hold ioapicLock (IF=0, shared with ISRs) across poolLock or stubLock.
 let ioapicBindIntx (route: int) (w: IrqWait) =
     ioapicInit ()
     let idx = (route &&& 0xFFFFFF) - acpiIoapicGsiBase
@@ -426,32 +427,63 @@ let ioapicBindIntx (route: int) (w: IrqWait) =
     else
         let flags = (((route >>> 24) &&& 1) <<< 13) ||| (((route >>> 25) &&& 1) <<< 15)
         let reg = 0x10 + 2 * idx
-        let enabled = irqSaveDisable ()
         let lock = ioapicLock ()
-        spinLockK lock
+        // Allocate intxTable outside ioapicLock so poolLock is never nested under ioapicLock.
         if intxTable = kptrNull then
-            let table = pageAllocContiguousK 2
-            if table <> kptrNull then
-                kZero table 8192<bytes>
-                intxTable <- table
-        let mutable bound = false
-        if intxTable <> kptrNull then
+            let candidate = pageAllocContiguousK 2
+            if candidate <> kptrNull then
+                kZero candidate 8192<bytes>
+                let enabled0 = irqSaveDisable ()
+                spinLockK lock
+                let keep =
+                    if intxTable = kptrNull then
+                        intxTable <- candidate
+                        true
+                    else false
+                spinUnlockK lock
+                irqRestore enabled0
+                if not keep then pageFreeContiguousK candidate 2<pages>
+        if intxTable = kptrNull then false
+        else
             let head = kAdd intxTable (idx * 16<bytes>)
             let slot = intxMember w
-            let mutable redir = kRd32 head 8<bytes>
-            if redir = 0 then
-                let io = ioapicBaseM ()
-                regWr32 io 0<regoff> reg
-                // Do not replace an ISA/SCI owner of this input.
-                if regRd32 io 0x10<regoff> &&& 0x1FFFF = 0x10000 then
+            let io = ioapicBaseM ()
+            // Check whether this GSI still needs a new vector + INTx fanout stub.
+            let enabled1 = irqSaveDisable ()
+            spinLockK lock
+            let needInit =
+                if kRd32 head 8<bytes> <> 0 then false
+                else
+                    regWr32 io 0<regoff> reg
+                    // Do not replace an ISA/SCI owner of this input.
+                    (regRd32 io 0x10<regoff> &&& 0x1FFFF) = 0x10000
+            spinUnlockK lock
+            irqRestore enabled1
+            // Allocate vector and install stub OUTSIDE ioapicLock (touches rtLock + stubLock).
+            let preVec =
+                if needInit then
                     let v = vectorAlloc ()
-                    redir <- int v ||| flags
+                    let rVal = int v ||| flags
                     let mask = if flags &&& 0x8000 <> 0 then 0x10000 else 0
-                    isrIntxStub v head io reg (redir ||| mask)
+                    isrIntxStub v head io reg (rVal ||| mask)
+                    v
+                else 0<vector>
+            let enabled2 = irqSaveDisable ()
+            spinLockK lock
+            let mutable bound = false
+            let mutable redir = kRd32 head 8<bytes>
+            let mutable unusedVec = false
+            if redir = 0 && int preVec <> 0 then
+                regWr32 io 0<regoff> reg
+                if regRd32 io 0x10<regoff> &&& 0x1FFFF = 0x10000 then
+                    redir <- int preVec ||| flags
                     kWr32 head 8<bytes> redir
                     let target = rtLapicId ()
                     kWr32 head 12<bytes> target
                     intxWrite (reg + 1) (target <<< 24)
+                else unusedVec <- true
+            elif int preVec <> 0 then
+                unusedVec <- true
             if redir <> 0 && redir &&& 0xA000 = flags && kRdPtr slot 8<bytes> = kptrNull then
                 let first = kRdPtr head 0<bytes>
                 kWrPtr slot 0<bytes> first
@@ -462,9 +494,10 @@ let ioapicBindIntx (route: int) (w: IrqWait) =
                 let target = kRd32 head 12<bytes>
                 irqRouteSet (int w) ((int64 target <<< 40) ||| (3L <<< 32) ||| (int64 (redir &&& 255) <<< 24) ||| int64 (route &&& 0xFFFFFF))
                 bound <- true
-        spinUnlockK lock
-        irqRestore enabled
-        bound
+            spinUnlockK lock
+            irqRestore enabled2
+            if unusedVec then vectorFree preVec true |> ignore
+            bound
 
 let private intxAck (route: int) (w: IrqWait) remove =
     let idx = (route &&& 0xFFFFFF) - acpiIoapicGsiBase
@@ -864,22 +897,32 @@ let private rtFreeWindow pool r =
 let private rtRestoreGuard r =
     pageStackUnguard (paddrOfKva (kptrOf (Raw.rd64 (r + 40L) - pageSizeL)))
 
-// Direct dispatchers may defer reclamation to an explicit reaper. Called
-// under the table lock; scheduled exits never leave a dead window behind.
-let private rtProcReap pool (pid: int) =
-    let r = rtProcRec pid
-    if Raw.rd64 r <> rtProcDead then false
-    else
-        rtRestoreGuard r
-        rtFreeWindow pool r
-        true
-
+// Detach dead process windows under rtLock, then run guard unguard/shootdown
+// and page/heap frees outside rtLock so rtLock is never held across TLB shootdowns.
 let private rtReapDeadFrom area pool =
     let mutable reaped = false
-    rtLock area
-    for pid in 1 .. rtMaxPids - 1 do
-        if rtProcReap pool pid then reaped <- true
-    rtUnlock area
+    let mutable pid = 1
+    while pid < rtMaxPids do
+        rtLock area
+        let r = rtProcRec pid
+        if Raw.rd64 r = rtProcDead then
+            let guardBase = Raw.rd64 (r + 40L) - pageSizeL
+            let stackPages = int (Raw.rd64 (r + 48L)) * 1<pages>
+            let win = Raw.rd64 (r + 56L)
+            Raw.wr64 (r + 8L) 0L
+            Raw.wr64 (r + 56L) 0L
+            Raw.wr64 r rtProcReserved
+            rtUnlock area
+            pageStackUnguard (paddrOfKva (kptrOf guardBase))
+            rtFreePages pool guardBase stackPages
+            if win <> 0L then rtReleaseHeap pool win
+            rtLock area
+            kZero (kptrOf r) (int rtProcRecBytes * 1<bytes>)
+            rtUnlock area
+            reaped <- true
+        else
+            rtUnlock area
+        pid <- pid + 1
     reaped
 
 /// Reclaim all retired stacks without waiting for a new spawn to reuse each slot.
@@ -1074,6 +1117,8 @@ let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) 
     let struct (hs, hpages, spages) = rtSpawnSizes hs stackBytes
     let a = kptrOf (rtProcAreaGet ())
     let pool = rtPagePool a
+    // Reap dead slots outside rtLock before searching for a free PID.
+    rtReapDeadFrom a pool |> ignore
     rtLock a
     let mutable pid = 0
     let mutable i = 1
@@ -1081,13 +1126,14 @@ let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) 
     let online = rtOnlineCpus
     let target = rtAdmissionTarget a online placement
     while hpages > 0<pages> && spages > 0<pages> && target >= 0 && pid = 0 && i < rtMaxPids do
-        rtProcReap pool i |> ignore
         let r = rtProcRec i
         if Raw.rd64 r = rtProcFree then
             pid <- i
             // Reserve the affinity and capability identity together with the slot.
             serial <- kRd32 a 8<bytes> + 1
-            if serial <= 0 then failwith "rt: exhausted process serials"
+            if serial <= 0 then
+                rtUnlock a
+                failwith "rt: exhausted process serials"
             kWr32 a 8<bytes> serial
             let off = rtAdmissionOff target
             kWr32 a off (kRd32 a off + 1)
@@ -1998,9 +2044,13 @@ let onCpuException (vector: int) (err: int64) (frame: KPtr) (ctx: int64) : unit 
 /// The stub's entry receives the saved native register frame.
 [<NoAlloc>]
 let rtExcEntry (vector: int64) (sf: int64) : int64 =
+    let frame = sf + 144L
+    // Restore kernel IA32_GS_BASE if NMI/#DF/#MC interrupted CPL3 OR if a
+    // CPL0 fault/NMI/#MC hit the post-SWAPGS IRETQ window in ring3Template.
+    if (Raw.rd64 (frame + 8L) &&& 3L) = 3L || isRing3PostSwapgsRip (Raw.rd64 frame) then
+        cpuSwapgs ()
     // The first CPU owns the report stack; stop the other CPUs with NMI.
     rtPanicStopPeers ()
-    let frame = sf + 144L
     let ctx =
         if Raw.rd64 (frame + 8L) &&& 3L = 3L then 0L
         else rtCtxOfR14 (Raw.rd64 (sf + 24L))

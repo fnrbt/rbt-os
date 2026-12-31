@@ -55,7 +55,7 @@ let private section b p =
 
 let private alignment a = a >= 0 && a <= 4096 && a &&& (a - 1) = 0
 let align n a = if a < 2 then n else (n + a - 1) &&& -a
-let private limit = 2097152
+let private limit = 16777216
 
 type Section = { Start: int; Length: int; Align: int }
 
@@ -99,6 +99,12 @@ let symbolFlagExported = 1uy
 let symbolFlagNoAllocSysV = 2uy
 let symbolFlagNoAllocSysVHelper = 4uy
 
+let moduleFlagPurePic = 1
+let gotKindSymbolAddr = 0
+let gotKindDynFuncBase = 1
+let gotKindDynLitBase = 2
+let gotKindCallerSlot = 3
+
 let private symbols r version (parts: Section[]) (table: int[]) managed =
     let mutable entry = -1
     let mutable i = 0
@@ -125,7 +131,10 @@ let private symbols r version (parts: Section[]) (table: int[]) managed =
     entry
 
 type Object =
-    { Bytes: byte[]; Parts: Section[]; Symbols: int[]; Entry: int; Relocs: int; Limit: int }
+    { Bytes: byte[]; Parts: Section[]; Symbols: int[]; Entry: int; Relocs: int; Limit: int
+      Version: int; Flags: int; RoOffset: int; GotOffset: int }
+
+let isPurePic (m: Object) = (m.Flags &&& moduleFlagPurePic) <> 0
 
 // A bundle's objects share the input array. Keep all offsets absolute but
 // constrain every read (including a malformed tail) to this object's slice.
@@ -135,18 +144,53 @@ let parseRange (input: byte[]) start length managed maxData =
     let magic = word r
     let magic2 = word r
     let version = word r
-    if magic <> 0x41544252 || magic2 <> 0x314D544F || (version <> 1 && version <> 2 && version <> 3) ||
-       word r <> 0 || word r <> 3 then None
+    let arch = word r
+    let versionOk =
+        version = 1 || version = 2 || version = 3 || (version = 4 && managed)
+    if magic <> 0x41544252 || magic2 <> 0x314D544F || not versionOk || arch <> 0 then None
     else
-        let parts = sections r (if managed then length else limit) maxData
-        let count = word r
-        // Even a v1 symbol with a one-byte name takes at least 23 bytes.
-        if r.Pos < 0 || count <= 0 || count > (r.Limit - r.Pos) / 23 then None
+        let flags, roOff, gotOff =
+            if version = 4 then
+                let f = word r
+                let ro = word r
+                let got = word r
+                f, ro, got
+            else
+                0, 0, 0
+        let v4HeaderOk =
+            version < 4 ||
+            (flags = moduleFlagPurePic && roOff > 0 && roOff % 4096 = 0 &&
+             gotOff >= roOff && gotOff % 4096 = 0)
+        if not v4HeaderOk || word r <> 3 then None
         else
-            let table = Array.zeroCreate<int> (2 * count)
-            let entry = symbols r version parts table managed
-            if r.Pos < 0 then None
-            else Some { Bytes = input; Parts = parts; Symbols = table; Entry = entry; Relocs = r.Pos; Limit = r.Limit }
+            let parts = sections r (if managed then length else limit) maxData
+            let v4LayoutOk =
+                version < 4 ||
+                (r.Pos >= 0 && parts.[0].Length > 0 &&
+                 roOff = align (max 1 parts.[0].Length) 4096 &&
+                 gotOff = align (roOff + parts.[1].Length) 4096)
+            let count = word r
+            // Even a v1 symbol with a one-byte name takes at least 23 bytes.
+            if not v4LayoutOk || r.Pos < 0 || count <= 0 || count > (r.Limit - r.Pos) / 23 then None
+            else
+                let table = Array.zeroCreate<int> (2 * count)
+                let entry = symbols r version parts table managed
+                // Pure-PIC v4 modules MUST carry zero .text relocations.
+                let v4ZeroRelocs =
+                    version < 4 || (r.Pos >= 0 && r.Pos <= r.Limit - 4 && wordAt input r.Pos = 0)
+                if r.Pos < 0 || not v4ZeroRelocs then None
+                else
+                    Some
+                        { Bytes = input
+                          Parts = parts
+                          Symbols = table
+                          Entry = entry
+                          Relocs = r.Pos
+                          Limit = r.Limit
+                          Version = version
+                          Flags = flags
+                          RoOffset = roOff
+                          GotOffset = gotOff }
 
 let parse (input: byte[]) managed maxData = parseRange input 0 input.Length managed maxData
 
@@ -311,6 +355,7 @@ let linkForeign (input: byte[]) (baseVa: int64) : ForeignImage option =
     else
         match parse input true maxForeignData with
         | None -> None
+        | Some m when isPurePic m -> None
         | Some m ->
             let parts = m.Parts
             // Collect all .text symbols and all NoAllocSysV roots.

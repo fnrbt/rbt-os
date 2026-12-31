@@ -243,7 +243,8 @@ let usermodeInit requireNx storm qualify =
     let dataFlags = if enabled then 7L ||| umNx else 7L
     let gateState = umNewTable ()
     let gate = ring3Install gateState procTimerCounter
-    if fwcfgFind "opt/fsc/supervision-ap" <> 0 then supervisionApEnable gate
+    if fwcfgFind "opt/fsc/supervision-ap" <> 0 || fwcfgFind "opt/fsc/smp-ring3" <> 0 then
+        supervisionApEnable gate
     idtSetIst 8<vector> 1
     // Before any root exists, so every root is created with the same layout.
     if fwcfgFind "opt/fsc/engine-screen" <> 0 then NtSparse.enable ()
@@ -607,57 +608,62 @@ let private sectionView (h: UmHost) (view: NtSession.View) nr arg arg2 =
             kWr64 slot 0<bytes> 0L
             0L
 
-// Caller masks interrupts before computing the remaining slice. The BSP
+// Caller masks interrupts before computing the remaining slice. The CPU
 // transition scratch is CPU-local; durable registers belong to each host.
+// ring3Template executes SWAPGS on entry/exit, so user GS_BASE is staged in
+// IA32_KERNEL_GS_BASE (0xC0000102) while kernel IA32_GS_BASE (0xC0000101)
+// stays undisturbed on every core.
 let private umResumeWithTls (gate: Ring3Gate) state (teb: UserVa) (fs: UserVa) remaining =
     let hasTeb = int64 teb <> 0L
     kCopy gate.Ring3State state 688<bytes>
-    let savedFs = if int64 fs <> 0L then hwReadMsr 0xC0000100 else 0L
-    if int64 fs <> 0L then hwWriteMsr 0xC0000100 (int64 fs)
-    let savedGs = if hasTeb then hwReadMsr 0xC0000101 else 0L
-    if hasTeb then hwWriteMsr 0xC0000101 (int64 teb)
+    let savedFs = hwReadMsr 0xC0000100
+    hwWriteMsr 0xC0000100 (int64 fs)
+    let savedKgs = hwReadMsr 0xC0000102
+    hwWriteMsr 0xC0000102 (if hasTeb then int64 teb else 0L)
     procTimerArm remaining
     let reason = ring3Dispatch gate
     procTimerStop ()
-    if hasTeb then hwWriteMsr 0xC0000101 savedGs
-    if int64 fs <> 0L then hwWriteMsr 0xC0000100 savedFs
+    hwWriteMsr 0xC0000102 savedKgs
+    hwWriteMsr 0xC0000100 savedFs
     kCopy state gate.Ring3State 688<bytes>
     if reason = 3 then
         kWr64 state umNativeFaultOff (kRd64 gate.Ring3State umNativeFaultOff)
-        if kRd64 state umNativeFaultOff = 14L then
-            kWr64 state faultAddress (kRd64 gate.Ring3State faultAddress)
-            kWr64 state faultError (kRd64 gate.Ring3State faultError)
+        kWr64 state faultAddress (kRd64 gate.Ring3State faultAddress)
+        kWr64 state faultError (kRd64 gate.Ring3State faultError)
     reason
 
 let private umResumeRing3 gate state hasTeb remaining =
     umResumeWithTls gate state (if hasTeb then NtSession.teb else 0L<userva>) 0L<userva> remaining
 
 let private umCanonical va = va >= 0L && va < 0x800000000000L
+let private umCompat32Va va = va >= 0L && va < 0x100000000L
 
 /// Run one slice of a supervised component. The caller masks interrupts,
 /// owns the state page, and has synchronized root's supervisor mappings.
 /// Returns 1 (syscall), 2 (timer) or 3 (fault), with registers in state.
-/// No caller TLS, selector, CR3 or privileged flag reaches the component.
+/// Preserves CS = 0x23 (32-bit WoW64 compat, validating RIP/RSP < 4 GiB) or CS = 0x33 (64-bit).
 let umSupervisedSlice (gate: Ring3Gate) (state: KPtr) (root: KPtr) (gs: UserVa) (remaining: int64<tsc>) : int =
-    // IRET or WRMSR would take a kernel fault on a noncanonical value. The
-    // component can load any RSP before a syscall or timer exit, so check the
-    // saved state on every entry, not only when the executive supplies it.
-    if not (umCanonical (kRd64 state 128<bytes>) && umCanonical (kRd64 state 56<bytes>) && umCanonical (int64 gs)) then
+    let curCs = kRd64 state 144<bytes>
+    let targetCs = if curCs = 0x23L then 0x23L else 0x33L
+    let rip = kRd64 state 128<bytes>
+    let rsp = kRd64 state 56<bytes>
+    let addrOk =
+        if targetCs = 0x23L then umCompat32Va rip && umCompat32Va rsp && umCanonical (int64 gs)
+        else umCanonical rip && umCanonical rsp && umCanonical (int64 gs)
+    // IRET or WRMSR would take a kernel fault on a noncanonical or out-of-range compat value.
+    if not addrOk then
         kWr64 state umNativeFaultOff 13L
         3
     else
         // Only the arithmetic flags and DF are the component's to choose, as in
         // UserProcess. TF, AC and every system flag are stripped.
         kWr64 state 136<bytes> ((kRd64 state 136<bytes> &&& 0xCD5L) ||| 0x202L)
-        kWr64 state 144<bytes> 0x23L
-        kWr64 state 152<bytes> 0x1BL
+        kWr64 state 144<bytes> targetCs
+        kWr64 state 152<bytes> 0x2BL
         ring3SetCr3 state (paddrOfKva root)
         let savedFs = hwReadMsr 0xC0000100
-        let savedGs = hwReadMsr 0xC0000101
         hwWriteMsr 0xC0000100 0L
-        hwWriteMsr 0xC0000101 (int64 gs)
-        let reason = umResumeWithTls gate state 0L<userva> 0L<userva> remaining
-        hwWriteMsr 0xC0000101 savedGs
+        let reason = umResumeWithTls gate state gs 0L<userva> remaining
         hwWriteMsr 0xC0000100 savedFs
         reason
 

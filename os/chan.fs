@@ -623,7 +623,44 @@ type ChanEnd = {
     mutable Closed: bool
     Asm: FrameAssembler
     mutable ReadyFrames: ResizeArray<uint32 * byte[] * SidecarCap>
+#if HOST_TEST
+    SendLockObj: obj
+    RecvLockObj: obj
+#else
+    SendLockPage: KPtr
+    RecvLockPage: KPtr
+#endif
 }
+
+let private acquireEndSend (ch: ChanEnd) : unit =
+#if HOST_TEST
+    System.Threading.Monitor.Enter ch.SendLockObj
+#else
+    if not (kIsNull ch.SendLockPage) then
+        while kXchg64 ch.SendLockPage 0<bytes> 1L <> 0L do yield_ ()
+#endif
+
+let private releaseEndSend (ch: ChanEnd) : unit =
+#if HOST_TEST
+    System.Threading.Monitor.Exit ch.SendLockObj
+#else
+    if not (kIsNull ch.SendLockPage) then kXchg64 ch.SendLockPage 0<bytes> 0L |> ignore
+#endif
+
+let private acquireEndRecv (ch: ChanEnd) : unit =
+#if HOST_TEST
+    System.Threading.Monitor.Enter ch.RecvLockObj
+#else
+    if not (kIsNull ch.RecvLockPage) then
+        while kXchg64 ch.RecvLockPage 0<bytes> 1L <> 0L do yield_ ()
+#endif
+
+let private releaseEndRecv (ch: ChanEnd) : unit =
+#if HOST_TEST
+    System.Threading.Monitor.Exit ch.RecvLockObj
+#else
+    if not (kIsNull ch.RecvLockPage) then kXchg64 ch.RecvLockPage 0<bytes> 0L |> ignore
+#endif
 
 let mutable private nextChanId = 1L
 
@@ -649,11 +686,20 @@ let createPair (kindA: int) (kindB: int) (ringBytes: int) (capSlots: int) : Chan
 #if HOST_TEST
     let locks : ChanLocks = { Disposed = false }
 #else
+    let sendLockA = pageAllocK ()
+    let recvLockA = pageAllocK ()
+    let sendLockB = pageAllocK ()
+    let recvLockB = pageAllocK ()
+    if not (kIsNull sendLockA) then kZero sendLockA pageBytes
+    if not (kIsNull recvLockA) then kZero recvLockA pageBytes
+    if not (kIsNull sendLockB) then kZero sendLockB pageBytes
+    if not (kIsNull recvLockB) then kZero recvLockB pageBytes
     let locks : ChanLocks =
         { Disposed = false
           LockPages =
             [| aToB.LockPage; bToA.LockPage; capsAtoB.LockPage; capsBtoA.LockPage
-               sigForB.LockPage; sigForA.LockPage; sigSpaceForA.LockPage; sigSpaceForB.LockPage |] }
+               sigForB.LockPage; sigForA.LockPage; sigSpaceForA.LockPage; sigSpaceForB.LockPage
+               sendLockA; recvLockA; sendLockB; recvLockB |] }
 #endif
     let core =
         { Locks = locks
@@ -679,7 +725,15 @@ let createPair (kindA: int) (kindB: int) (ringBytes: int) (capSlots: int) : Chan
           EndId = cid * 2L
           Closed = false
           Asm = createAssembler DefaultMaxMessageBytes
-          ReadyFrames = ResizeArray<uint32 * byte[] * SidecarCap>() }
+          ReadyFrames = ResizeArray<uint32 * byte[] * SidecarCap>()
+#if HOST_TEST
+          SendLockObj = obj ()
+          RecvLockObj = obj ()
+#else
+          SendLockPage = sendLockA
+          RecvLockPage = recvLockA
+#endif
+        }
     let endB =
         { Core = core
           IsB = true
@@ -687,7 +741,15 @@ let createPair (kindA: int) (kindB: int) (ringBytes: int) (capSlots: int) : Chan
           EndId = cid * 2L + 1L
           Closed = false
           Asm = createAssembler DefaultMaxMessageBytes
-          ReadyFrames = ResizeArray<uint32 * byte[] * SidecarCap>() }
+          ReadyFrames = ResizeArray<uint32 * byte[] * SidecarCap>()
+#if HOST_TEST
+          SendLockObj = obj ()
+          RecvLockObj = obj ()
+#else
+          SendLockPage = sendLockB
+          RecvLockPage = recvLockB
+#endif
+        }
     (endA, endB)
 
 let private txRing (ch: ChanEnd) : ByteRing = if ch.IsB then ch.Core.BtoA else ch.Core.AtoB
@@ -782,49 +844,58 @@ let private writeOneFrame (ch: ChanEnd) (tag: uint32) (flags: uint32) (src: byte
 
 /// Send a message of arbitrary length (chunked into CHN1 frames automatically)
 /// with an optional capability pushed strictly into the kernel sidecar queue.
+/// Serialized per ChanEnd so concurrent senders can never interleave frames
+/// or misalign sidecar capabilities with their owning message.
 let sendFramedWithCap (ch: ChanEnd) (tag: uint32) (payload: byte[]) (cap: SidecarCap) : Result<int, string> =
     if ch.Closed || isPeerClosed ch then Error "channel closed"
     elif payload.Length > ch.Core.MaxMessageBytes then Error "message exceeds MaxMessageBytes"
     else
-        let hasCap = match cap with NoCap -> false | _ -> true
-        if hasCap && not (capQueueTryPush (txCaps ch) cap) then
-            Error "sidecar cap queue full"
-        else
-            let total = payload.Length
-            let maxChunk = ch.Core.FrameChunkBytes
-            let mutable off = 0
-            let mutable first = true
-            let mutable err = ""
-            let mutable stop = false
-            while not stop && err = "" do
-                let rem = total - off
-                let chunkLen = if rem < maxChunk then rem else maxChunk
-                let isLast = off + chunkLen >= total
-                let mutable flags = 0u
-                if first then flags <- flags ||| FlagFirst
-                if isLast then flags <- flags ||| FlagLast else flags <- flags ||| FlagMore
-                if first && hasCap then flags <- flags ||| FlagHasCap
-                let mutable pushed = false
-                let deadline = channelDeadline 30000000
-                while not pushed && err = "" do
-                    if ch.Closed || isPeerClosed ch then
-                        err <- "channel closed"
-                    else
-                        match writeOneFrame ch tag flags payload off chunkLen with
-                        | Error e -> err <- e
-                        | Ok true -> pushed <- true
-                        | Ok false ->
-                            if not (awaitSignal (mySpaceSig ch) deadline) then
-                                err <- "channel send backpressure timeout"
-                if err = "" then
-                    off <- off + chunkLen
-                    first <- false
-                    if isLast then stop <- true
-            if err <> "" then
-                if hasCap && off = 0 then capQueueTryRollback (txCaps ch) |> ignore
-                Error err
+        acquireEndSend ch
+        let res =
+            if ch.Closed || isPeerClosed ch then Error "channel closed"
             else
-                Ok total
+                let hasCap = match cap with NoCap -> false | _ -> true
+                if hasCap && not (capQueueTryPush (txCaps ch) cap) then
+                    Error "sidecar cap queue full"
+                else
+                    let total = payload.Length
+                    let maxChunk = ch.Core.FrameChunkBytes
+                    let mutable off = 0
+                    let mutable first = true
+                    let mutable err = ""
+                    let mutable stop = false
+                    while not stop && err = "" do
+                        let rem = total - off
+                        let chunkLen = if rem < maxChunk then rem else maxChunk
+                        let isLast = off + chunkLen >= total
+                        let mutable flags = 0u
+                        if first then flags <- flags ||| FlagFirst
+                        if isLast then flags <- flags ||| FlagLast else flags <- flags ||| FlagMore
+                        if first && hasCap then flags <- flags ||| FlagHasCap
+                        let mutable pushed = false
+                        let deadline = channelDeadline 30000000
+                        while not pushed && err = "" do
+                            if ch.Closed || isPeerClosed ch then
+                                err <- "channel closed"
+                            else
+                                match writeOneFrame ch tag flags payload off chunkLen with
+                                | Error e -> err <- e
+                                | Ok true -> pushed <- true
+                                | Ok false ->
+                                    if not (awaitSignal (mySpaceSig ch) deadline) then
+                                        err <- "channel send backpressure timeout"
+                        if err = "" then
+                            off <- off + chunkLen
+                            first <- false
+                            if isLast then stop <- true
+                    if err <> "" then
+                        if hasCap && off = 0 then
+                            capQueueTryRollback (txCaps ch) |> ignore
+                        Error err
+                    else
+                        Ok total
+        releaseEndSend ch
+        res
 
 let sendFramed (ch: ChanEnd) (tag: uint32) (payload: byte[]) : Result<int, string> =
     sendFramedWithCap ch tag payload NoCap
@@ -917,22 +988,26 @@ let private pumpRecvFrames (ch: ChanEnd) : Result<unit, string> =
 
 /// Non-blocking receive of a complete reassembled message + optional sidecar cap.
 let tryRecvFramedWithCap (ch: ChanEnd) : Result<(uint32 * byte[] * SidecarCap) option, string> =
-    if ch.ReadyFrames.Count > 0 then
-        let item = ch.ReadyFrames.[0]
-        ch.ReadyFrames.RemoveAt 0
-        Ok (Some item)
-    else
-        match pumpRecvFrames ch with
-        | Error e -> Error e
-        | Ok () ->
-            if ch.ReadyFrames.Count > 0 then
-                let item = ch.ReadyFrames.[0]
-                ch.ReadyFrames.RemoveAt 0
-                Ok (Some item)
-            elif ch.Closed || (isPeerClosed ch && ringUsed (rxRing ch) = 0) then
-                Error "channel closed"
-            else
-                Ok None
+    acquireEndRecv ch
+    let res =
+        if ch.ReadyFrames.Count > 0 then
+            let item = ch.ReadyFrames.[0]
+            ch.ReadyFrames.RemoveAt 0
+            Ok (Some item)
+        else
+            match pumpRecvFrames ch with
+            | Error e -> Error e
+            | Ok () ->
+                if ch.ReadyFrames.Count > 0 then
+                    let item = ch.ReadyFrames.[0]
+                    ch.ReadyFrames.RemoveAt 0
+                    Ok (Some item)
+                elif ch.Closed || (isPeerClosed ch && ringUsed (rxRing ch) = 0) then
+                    Error "channel closed"
+                else
+                    Ok None
+    releaseEndRecv ch
+    res
 
 let tryRecvFramed (ch: ChanEnd) : Result<(uint32 * byte[]) option, string> =
     match tryRecvFramedWithCap ch with
@@ -1069,29 +1144,53 @@ let closeAllForOwner (ownerId: int64) : unit =
 
 #if !HOST_TEST
 let capRpcTransport (ch: ChanEnd) : CapRpc.ChanTransport =
-    let mutable lastCap : SidecarCap = NoCap
+    let mutable outCap : SidecarCap = NoCap
+    let mutable inCap : SidecarCap = NoCap
+    let clearOut () =
+        match outCap with
+        | NoCap -> ()
+        | c ->
+            outCap <- NoCap
+            releaseSidecarCap c
+    let clearIn () =
+        match inCap with
+        | NoCap -> ()
+        | c ->
+            inCap <- NoCap
+            releaseSidecarCap c
     { SendFrame = fun tag payload ->
-          let cap = lastCap
-          lastCap <- NoCap
+          let cap = outCap
+          outCap <- NoCap
           match sendFramedWithCap ch (uint32 tag) payload cap with
           | Ok _ -> true
-          | Error _ -> false
+          | Error _ ->
+              releaseSidecarCap cap
+              false
       RecvFrame = fun () ->
+          // Drop any unconsumed inbound capability from the previous frame.
+          clearIn ()
           match recvFramedWithCap ch (-1) with
           | Ok (Some (tag, payload, cap)) ->
-              lastCap <- cap
+              inCap <- cap
               Some (int tag, payload)
           | _ -> None
       SendCap = fun _tag value ->
-          lastCap <- RpcValueCap value
+          clearOut ()
+          outCap <- RpcValueCap value
           true
       RecvCap = fun _tag ->
-          match lastCap with
-          | RpcValueCap v ->
-              lastCap <- NoCap
-              Some v
-          | _ -> None
-      Close = fun () -> closeEnd ch }
+          let c = inCap
+          inCap <- NoCap
+          match c with
+          | RpcValueCap v -> Some v
+          | other ->
+              // Unexpected sidecar cap (e.g. ShmCap/FrozenBufCap): release and never echo back.
+              releaseSidecarCap other
+              None
+      Close = fun () ->
+          clearOut ()
+          clearIn ()
+          closeEnd ch }
 
 let serveCapRpc (ch: ChanEnd) (bootstrap: CapRpc.Value) : unit =
     CapRpc.serveChan (capRpcTransport ch) bootstrap

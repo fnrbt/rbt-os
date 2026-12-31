@@ -136,6 +136,24 @@ let kRaw (k: KPtr) = Raw.word (int64 k)
 /// Atomic exchange of the 64-bit word at k+off; returns the old value.
 let kXchg64 (k: KPtr) (off: int<bytes>) (v: int64) : int64 = Raw.xchg64 (lyrKAt k off) v
 let internal kAtomicOr64 (k: KPtr) (off: int<bytes>) (mask: int64) = Raw.atomicOr64 (lyrKAt k off) mask
+let mutable private atomicAnd64Code = 0L
+let mutable private atomicXadd64Code = 0L
+let internal atomicStubsInit (andCode: int64) (xaddCode: int64) =
+    atomicAnd64Code <- andCode
+    atomicXadd64Code <- xaddCode
+[<NoPreempt>]
+let internal kAtomicAnd64 (k: KPtr) (off: int<bytes>) (mask: int64) =
+    let a = lyrKAt k off
+    if atomicAnd64Code <> 0L then Raw.callRaw2 atomicAnd64Code a mask |> ignore
+    else Raw.wr64 a (Raw.rd64 a &&& mask)
+[<NoPreempt>]
+let internal kAtomicXadd64 (k: KPtr) (off: int<bytes>) (delta: int64) : int64 =
+    let a = lyrKAt k off
+    if atomicXadd64Code <> 0L then Raw.callRaw2 atomicXadd64Code a delta
+    else
+        let old = Raw.rd64 a
+        Raw.wr64 a (old + delta)
+        old
 /// True for kptrNull. (RC.30)
 let kIsNull (k: KPtr) : bool = int64 k = 0L
 /// A spin lock is one zeroed 64-bit word in raw memory (kStaticBlock/kScratch/a page; never an object's
@@ -159,8 +177,12 @@ let spinDepthDelta (delta: int64) =
         let idx = Raw.rd8 (a + 256L + int64 lapicId) - 1
         if idx >= 0 then
             let p = a + 4096L + int64 idx * 256L + 160L
-            let v = Raw.rd64 p + delta
-            Raw.wr64 p (if v < 0L then 0L else v)
+            if atomicXadd64Code <> 0L then
+                let prev = Raw.callRaw2 atomicXadd64Code p delta
+                if prev + delta < 0L then Raw.wr64 p 0L
+            else
+                let v = Raw.rd64 p + delta
+                Raw.wr64 p (if v < 0L then 0L else v)
 [<NoPreempt>]
 let spinLockK (l: SpinLock) =
     spinDepthDelta 1L
