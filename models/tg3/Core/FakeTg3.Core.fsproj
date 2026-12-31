@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Emulated Broadcom BCM57766 (14e4:1686) Gigabit Ethernet PCIe device model for Linux tg3 & RBT-OS Tg3. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>FakeTg3.Core</AssemblyName>
+    <RootNamespace>FakeTg3</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarnOn>3390</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Tg3Device.fs" />
+  </ItemGroup>
+</Project>

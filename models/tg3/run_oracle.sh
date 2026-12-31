@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Linux oracle probe for the faketg3 Broadcom BCM57766 (14e4:1686) Gigabit Ethernet model.
+# Boots a busybox initrd guest with the host's tg3 + libphy modules attached to
+# `fsc-pci-model` loading models/tg3/Native/out/libfaketg3.so, executes oracle_guest.sh,
+# and judges serial.log + dmesg with oracle_verdict.py.
+set -uo pipefail
+H="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$H/../.." && pwd)"
+export TMPDIR="${TMPDIR:-$H/runs/.tmp}"
+mkdir -p "$TMPDIR"
+unset DISPLAY WAYLAND_DISPLAY
+
+source "$ROOT/scripts/hostfiles.sh"
+NAME="${NAME:-tg3-$$}"
+MACHINE="${MACHINE:-pc}"
+SMP="${SMP:-2}"
+ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
+TESTS="${TESTS:-pci probe reload}"
+TIMEOUT="${TIMEOUT:-600}"
+source "$ROOT/scripts/timescale.sh"
+ts_scale TIMEOUT
+MODEL_SO="${MODEL_SO:-$H/Native/out/libfaketg3.so}"
+QEMU="${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}"
+W="${WORKDIR:-$H/runs/$NAME}"
+mkdir -p "$W" && find "$W" -mindepth 1 -maxdepth 1 ! -name 'pins.*' -exec rm -rf {} +
+W="$(cd "$W" && pwd)"
+LOG="$W/serial.log"
+MON="$(sock_dir "$W")/monitor.sock"
+MAC="${MAC:-02:14:e4:57:76:66}"
+
+DEVPROPS="model=$W/model.so,netdev=n0,mac=$MAC,log=$W/model.log,addr=03.0,id=eth0"
+FW=()
+if [[ "$MACHINE" = q35 ]]; then
+    FW=(-bios "$OVMF_FD")
+    DEVPROPS="${DEVPROPS/addr=03.0/addr=05.0}"
+fi
+ARGS="${MODEL_ARGS:-}"
+if [[ -n "$ARGS" ]]; then
+    DEVPROPS="$DEVPROPS,args=$ARGS"
+fi
+ICARGS=(); [[ -n "$ICOUNT" ]] && ICARGS=(-icount "$ICOUNT")
+KC="${VMLINUZ:-/boot/vmlinuz-$KVER}"
+
+CMD=("$QEMU" -machine "$MACHINE" -accel tcg "${ICARGS[@]}" "${FW[@]}" -kernel "$KC" -initrd "$W/initrd.cpio.gz"
+     -append "console=ttyS0 loglevel=7 log_buf_len=8M panic=-1 rdinit=/init ${APPEND:-}"
+     -netdev user,id=n0
+     -device "fsc-pci-model,$DEVPROPS"
+     -smp "$SMP" -m 1024 -vga none -display none -serial stdio -no-reboot
+     -monitor "unix:$MON,server=on,wait=off")
+
+if [[ "${DRY_RUN:-0}" = 1 ]]; then
+    printf '%q ' "${CMD[@]}"; echo
+    exit 0
+fi
+
+[[ -r "$KC" ]] || { echo "unreadable Linux kernel: $KC" >&2; exit 3; }
+[[ -r "$MODEL_SO" ]] || { echo "model .so missing: $MODEL_SO (run dotnet publish models/tg3/Native)" >&2; exit 3; }
+cp "$MODEL_SO" "$W/model.so"
+
+I="$W/initrd"
+mkdir -p "$I"/{bin,dev,proc,sys,tmp,mods,run,var/run,etc}
+cp "${BUSYBOX:-/usr/bin/busybox}" "$I/bin/busybox"
+ln -s busybox "$I/bin/sh"
+MD="$MOD_DIR/kernel"
+for m in drivers/net/phy/libphy drivers/net/phy/broadcom drivers/net/ethernet/broadcom/tg3; do
+    f="$MD/$m.ko.zst"
+    if [[ -r "$f" ]]; then
+        zstd -q -d -c "$f" >"$I/mods/$(basename "$m").ko"
+    elif [[ -r "$MD/$m.ko" ]]; then
+        cp "$MD/$m.ko" "$I/mods/$(basename "$m").ko"
+    fi
+done
+cp "$H/oracle_guest.sh" "$I/bin/oracle_guest.sh"
+cat >"$I/init" <<EOF
+#!/bin/sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mount -t tmpfs tmpfs /tmp; mount -t tmpfs tmpfs /run
+echo "[tg3] start \$(uname -r)"
+TESTS="$TESTS" sh /bin/oracle_guest.sh
+echo "[probe] dmesg-begin"
+dmesg -r
+echo "[probe] dmesg-end"
+sleep 1
+echo b >/proc/sysrq-trigger
+sleep 30
+EOF
+chmod +x "$I/init"
+(cd "$I" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 >"$W/initrd.cpio.gz")
+rm -rf "$I"
+
+printf '%q ' "${CMD[@]}" >"$W/cmdline.txt"; echo >>"$W/cmdline.txt"
+start=$(date +%s.%N)
+: >"$LOG"
+"$ROOT/tools/build/b" vm --max "$TIMEOUT" --tag "faketg3 $NAME" -- "${CMD[@]}" </dev/null >"$LOG" 2>"$W/qemu.stderr"
+qrc=$?
+end=$(date +%s.%N)
+elapsed=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
+echo "workdir=$W machine=$MACHINE smp=$SMP icount=${ICOUNT:-off} append='${APPEND:-}' qemu_rc=$qrc elapsed=${elapsed}s"
+python3 -I "$H/oracle_verdict.py" "$W" --tests "$TESTS" --mac "$MAC" --json "$W/verdict.json" | tee "$W/verdict.txt"
+rc=${PIPESTATUS[0]}
+echo "RESULT: $([[ $rc -eq 0 ]] && echo PASS || echo FAIL) ($NAME, ${elapsed}s)"
+echo "rc=$rc elapsed=$elapsed" >"$W/result.txt"
+rm -f "$W/initrd.cpio.gz" "$W/model.so" "$MON"
+exit $rc
