@@ -325,17 +325,20 @@ let private ps2Publish (s: Ps2State) tx p =
     let dx = Ps2Wire.axis p 0
     let dy = Ps2Wire.axis p 10
     let wheel = Ps2Wire.axis p 20
-    let axis = if p &&& (1L <<< 30) <> 0L then 6 else 8
+    let axis = if p &&& (1L <<< 30) <> 0L then Input.ScrollAxis.Horizontal else Input.ScrollAxis.Vertical
     let buttons = int (p >>> 31) &&& 31
     let changed = buttons ^^^ s.MouseButtons
-    if dx <> 0 then inputSend tx INPUT_REL 2 0 dx
-    if dy <> 0 then inputSend tx INPUT_REL 2 1 dy
-    if wheel <> 0 then inputSend tx INPUT_REL 2 axis wheel
+    if dx <> 0 || dy <> 0 then inputSendEvent tx 2 (Input.Event.PointerRel (dx, dy))
+    if wheel <> 0 then inputSendEvent tx 2 (Input.Event.Scroll (axis, wheel))
     let mutable i = 0
     while (changed >>> i) <> 0 do
-        if (changed >>> i) &&& 1 <> 0 then inputSend tx INPUT_BTN 2 i ((buttons >>> i) &&& 1)
+        if (changed >>> i) &&& 1 <> 0 then
+            let action =
+                if ((buttons >>> i) &&& 1) <> 0 then Input.ButtonAction.Pressed
+                else Input.ButtonAction.Released
+            inputSendEvent tx 2 (Input.Event.Button (inputButtonOfIndex i, action))
         i <- i + 1
-    if dx <> 0 || dy <> 0 || wheel <> 0 || changed <> 0 then inputSend tx INPUT_SYN 2 0 0
+    if dx <> 0 || dy <> 0 || wheel <> 0 || changed <> 0 then inputSendEvent tx 2 (Input.Event.Sync 0L)
     s.MouseButtons <- buttons
 
 // Bound each drain to the producer snapshot. Later bytes carry a counted wake.
@@ -350,7 +353,10 @@ let ps2Service (s: Ps2State) (tx: SendEndpoint) =
         while s.RingTail <> head do
             let b = (kRd8 s.Ring ((16 + (s.RingTail &&& 255)) * 1<bytes>))
             match rtActorCall instance (Ps2Wire.keyByte b) with
-            | Some key when key >= 0x10000L && key < 0x20000L -> inputSendKey tx 1 (int key &&& 32767) (int (key >>> 15) &&& 1)
+            | Some key when key >= 0x10000L && key < 0x20000L ->
+                let action = if (int (key >>> 15) &&& 1) <> 0 then Input.KeyAction.Down else Input.KeyAction.Up
+                inputSendEvent tx 1 (Input.Event.Key (int key &&& 32767, action))
+                inputSendEvent tx 1 (Input.Event.Sync 0L)
             | _ -> ()
             s.RingTail <- sx32 (int64 s.RingTail + 1L)
         if s.MouseId >= 0 then

@@ -1,3 +1,5 @@
+#load "../lib/protocols/Wire.fs"
+#load "../lib/protocols/Power.protocol.fs"
 #load "../lib/protocols/EcWire.fs"
 #load "../drivers/platform/EcActor.fs"
 

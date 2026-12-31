@@ -2,6 +2,12 @@ module Actor
 
 open VnetWire
 
+// Project virtio-net link status onto hardware-agnostic Net contract enums.
+let linkStateOf (up: bool) : Net.LinkState =
+    if up then Net.LinkState.Up else Net.LinkState.Down
+
+let defaultDuplex : Net.Duplex = Net.Duplex.Full
+
 // A refused transition ends the conversation. A replacement worker must
 // negotiate from scratch, never reuse a failed worker's route or features.
 let create () =

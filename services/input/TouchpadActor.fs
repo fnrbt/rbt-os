@@ -3,6 +3,13 @@ module Actor
 open TouchpadWire
 open TouchpadGesture
 
+// Project touchpad contact fields onto the hardware-agnostic Input contract.
+let touchTool (confidence: bool) : Input.TouchTool =
+    if confidence then Input.TouchTool.Finger else Input.TouchTool.Palm
+
+let touchPhase (tip: bool) : Input.TouchPhase =
+    if tip then Input.TouchPhase.Move else Input.TouchPhase.Up
+
 type private State =
     { Gesture: PadGesture
       mutable MaxX: int

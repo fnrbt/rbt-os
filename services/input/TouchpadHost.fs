@@ -36,8 +36,8 @@ let close d =
         for i = 0 to 1 do
             if d.Held &&& (1 <<< i) <> 0 then
                 let dev = if i = 0 then d.LeftDevice else 7
-                inputSend tx INPUT_BTN dev i 0
-                inputSend tx INPUT_SYN dev 0 0
+                inputSendEvent tx dev (Input.Event.Button (inputButtonOfIndex i, Input.ButtonAction.Released))
+                inputSendEvent tx dev (Input.Event.Sync 0L)
         d.Held <- 0
         // The touchpad owner stops after a close, so nobody would retry a
         // detach. With no room for it, retire the lane, which also detaches.
@@ -81,16 +81,21 @@ let private button d dev i down =
     if (d.Held &&& mask <> 0) <> (down = 1) then
         d.Held <- d.Held ^^^ mask
         if i = 0 && down = 1 then d.LeftDevice <- dev
-        inputSend d.Outputs.Desktop INPUT_BTN dev i down
+        let action = if down = 1 then Input.ButtonAction.Pressed else Input.ButtonAction.Released
+        inputSendEvent d.Outputs.Desktop dev (Input.Event.Button (inputButtonOfIndex i, action))
 
 let private move tx dev scroll x y =
-    if x <> 0 then inputSend tx INPUT_REL dev (if scroll then 6 else 0) x
-    if y <> 0 then inputSend tx INPUT_REL dev (if scroll then 8 else 1) y
+    if scroll then
+        if x <> 0 then inputSendEvent tx dev (Input.Event.Scroll (Input.ScrollAxis.Horizontal, x))
+        if y <> 0 then inputSendEvent tx dev (Input.Event.Scroll (Input.ScrollAxis.Vertical, y))
+    elif x <> 0 || y <> 0 then
+        inputSendEvent tx dev (Input.Event.PointerRel (x, y))
 
 let private click tx dev i =
-    inputSend tx INPUT_BTN dev i 1
-    inputSend tx INPUT_SYN dev 0 0
-    inputSend tx INPUT_BTN dev i 0
+    let btn = inputButtonOfIndex i
+    inputSendEvent tx dev (Input.Event.Button (btn, Input.ButtonAction.Pressed))
+    inputSendEvent tx dev (Input.Event.Sync 0L)
+    inputSendEvent tx dev (Input.Event.Button (btn, Input.ButtonAction.Released))
 
 // Reserve a release + SYN even during long drags; never send half a tap.
 let private pointer d word =
@@ -108,11 +113,11 @@ let private pointer d word =
             move tx 5 (scrolling word) x y
             if change = 0 then button d 5 0 0
             if press >= 0 && d.Held = 0 then click tx 5 press
-            inputSend tx INPUT_SYN 5 0 0
+            inputSendEvent tx 5 (Input.Event.Sync 0L)
         elif room >= 0 then
             if change = 0 then
                 button d 5 0 0
-                inputSend tx INPUT_SYN 5 0 0
+                inputSendEvent tx 5 (Input.Event.Sync 0L)
             if moved || change = 1 || press >= 0 then d.Drops <- d.Drops + 1
 
 let private raw d kind code value =
@@ -194,9 +199,13 @@ let trackPoint d buffer =
         let diagnostic = d.Outputs.Monitor
         if diagnostic <> inputNoSend then
             for i = 0 to 2 do
-                if changed &&& (1 <<< i) <> 0 then inputSend diagnostic INPUT_BTN 7 i ((buttons >>> i) &&& 1)
+                if changed &&& (1 <<< i) <> 0 then
+                    let action =
+                        if ((buttons >>> i) &&& 1) <> 0 then Input.ButtonAction.Pressed
+                        else Input.ButtonAction.Released
+                    inputSendEvent diagnostic 7 (Input.Event.Button (inputButtonOfIndex i, action))
             move diagnostic 7 false (signed word 13 1024) (signed word 24 1024)
-            inputSend diagnostic INPUT_SYN 7 0 0
+            inputSendEvent diagnostic 7 (Input.Event.Sync 0L)
         if tx <> inputNoSend && (edges <> 0 || x <> 0 || y <> 0 || press) then
             let full = not (inputRelativeFlush d.Relative) || endpointSendRoom tx < 40
             if full then d.Drops <- d.Drops + 1
@@ -206,4 +215,4 @@ let trackPoint d buffer =
             if not full then
                 move tx 7 middle x y
                 if press then click tx 7 2
-            if not full || edges &&& (~~~buttons) <> 0 then inputSend tx INPUT_SYN 7 0 0
+            if not full || edges &&& (~~~buttons) <> 0 then inputSendEvent tx 7 (Input.Event.Sync 0L)

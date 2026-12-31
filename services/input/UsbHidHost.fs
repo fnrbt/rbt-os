@@ -2,11 +2,19 @@ module UsbHidHost
 
 // Each actor can contribute only its own slot's keys. Keep the publication
 // ledger outside the driver so unplug can release keys even after a fault.
+// All key/pointer edges are emitted as hardware-agnostic Input.Event values.
 type Keyboard =
-    private { Instance: ActorInstance; Held: int64[]; Publish: int -> int -> unit }
+    private { Instance: ActorInstance; Held: int64[]; Emit: Input.Event -> unit }
+
+let openKeyboardEvents instance emit =
+    { Instance = instance; Held = Array.zeroCreate 4; Emit = emit }
 
 let openKeyboard instance publish =
-    { Instance = instance; Held = Array.zeroCreate 4; Publish = publish }
+    openKeyboardEvents instance (fun ev ->
+        match ev with
+        | Input.Event.Key (code, Input.KeyAction.Down) -> publish code 1
+        | Input.Event.Key (code, Input.KeyAction.Up) -> publish code 0
+        | _ -> ())
 
 let private edge keyboard code pressed =
     let i = code >>> 6
@@ -14,7 +22,8 @@ let private edge keyboard code pressed =
     let old = keyboard.Held.[i]
     if (old &&& bit = 0L) = (pressed = 1) then
         keyboard.Held.[i] <- old ^^^ bit
-        keyboard.Publish code pressed
+        let action = if pressed = 1 then Input.KeyAction.Down else Input.KeyAction.Up
+        keyboard.Emit (Input.Event.Key (code, action))
 
 let private keys keyboard word pressed =
     for i = 2 to 7 do

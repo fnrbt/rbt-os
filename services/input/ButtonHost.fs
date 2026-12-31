@@ -164,12 +164,15 @@ let private btnRun instance client (ports: InputOutputs) lid =
             elif action = ButtonWire.logUnavailable then
                 putS "[KEYS] no ACPI service: lid/hotkeys off\n"
             elif action = ButtonWire.lidSwitch 0 || action = ButtonWire.lidSwitch 1 then
-                inputSend ports.Monitor INPUT_SW 6 SW_LID value
-                inputSend ports.Desktop INPUT_SYN 6 0 0
+                inputSendEvent ports.Monitor 6 (Input.Event.Switch (Input.SwitchKind.Lid, value = 1))
+                inputSendEvent ports.Desktop 6 (Input.Event.Sync 0L)
             elif (ButtonWire.tag action = ButtonWire.downTag || ButtonWire.tag action = ButtonWire.upTag) &&
                  (value = 0x0C30 || value = 0x0C6F || value = 0x0C70 || value = 0x0CE2 || value = 0x0CE9 || value = 0x0CEA) then
-                inputPublish ports INPUT_KEY 6 value (if ButtonWire.tag action = ButtonWire.downTag then 1 else 0) |> ignore
-                inputSend ports.Desktop INPUT_SYN 6 0 0
+                let edge =
+                    if ButtonWire.tag action = ButtonWire.downTag then Input.KeyAction.Down
+                    else Input.KeyAction.Up
+                inputPublishEvent ports 6 (Input.Event.Key (value, edge)) |> ignore
+                inputSendEvent ports.Desktop 6 (Input.Event.Sync 0L)
             else
                 if action <> ButtonWire.stop then putS "[KEYS] invalid driver action\n"
                 running <- false

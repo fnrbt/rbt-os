@@ -221,3 +221,106 @@ let inputRead rx (ev: InputEvent) (deadline: Deadline) =
             ev.Value <- value
             ev.Timestamp <- inputStamp lo hi
         status
+
+// Generic Input.protocol.fs event adapter: PS/2, USB HID, touchpad, ACPI
+// buttons, virtio-input, and BT HOGP all emit typed Input.Event values here.
+let inputButtonCode (b: Input.ButtonId) =
+    match b with
+    | Input.ButtonId.Left -> 0
+    | Input.ButtonId.Right -> 1
+    | Input.ButtonId.Middle -> 2
+    | Input.ButtonId.Side -> 3
+    | Input.ButtonId.Extra -> 4
+
+let inputButtonOfIndex (i: int) =
+    if i = 0 then Input.ButtonId.Left
+    elif i = 1 then Input.ButtonId.Right
+    elif i = 2 then Input.ButtonId.Middle
+    elif i = 3 then Input.ButtonId.Side
+    else Input.ButtonId.Extra
+
+let inputSendEvent (tx: SendEndpoint) (dev: int) (ev: Input.Event) =
+    if tx <> inputNoSend then
+        match ev with
+        | Input.Event.Key (code, action) ->
+            let v = match action with Input.KeyAction.Down -> 1 | Input.KeyAction.Up -> 0 | Input.KeyAction.Repeat -> 2
+            inputSend tx INPUT_KEY dev code v
+        | Input.Event.PointerRel (dx, dy) ->
+            if dx <> 0 then inputSend tx INPUT_REL dev 0 dx
+            if dy <> 0 then inputSend tx INPUT_REL dev 1 dy
+        | Input.Event.PointerAbs (x, y, _, _) ->
+            inputSend tx INPUT_ABS dev ABS_X x
+            inputSend tx INPUT_ABS dev ABS_Y y
+        | Input.Event.Scroll (axis, delta) ->
+            if delta <> 0 then
+                let code = match axis with Input.ScrollAxis.Horizontal -> 6 | Input.ScrollAxis.Vertical -> 8
+                inputSend tx INPUT_REL dev code delta
+        | Input.Event.Button (btn, action) ->
+            let v = match action with Input.ButtonAction.Pressed -> 1 | Input.ButtonAction.Released -> 0
+            inputSend tx INPUT_BTN dev (inputButtonCode btn) v
+        | Input.Event.Switch (kind, active) ->
+            let code =
+                match kind with
+                | Input.SwitchKind.Lid -> SW_LID
+                | Input.SwitchKind.TabletMode -> 1
+                | Input.SwitchKind.HeadphoneJack -> 2
+                | Input.SwitchKind.MicMute -> 3
+            inputSend tx INPUT_SW dev code (if active then 1 else 0)
+        | Input.Event.Touch (slot, trackingId, phase, tool, x, y) ->
+            let down =
+                match phase with
+                | Input.TouchPhase.Down | Input.TouchPhase.Move -> true
+                | Input.TouchPhase.Up | Input.TouchPhase.Cancel -> false
+            inputSend tx INPUT_ABS dev ABS_MT_SLOT slot
+            inputSend tx INPUT_ABS dev ABS_MT_TRACKING_ID (if down then trackingId else -1)
+            inputSend tx INPUT_ABS dev ABS_MT_POSITION_X x
+            inputSend tx INPUT_ABS dev ABS_MT_POSITION_Y y
+            let toolCode =
+                match tool with
+                | Input.TouchTool.Palm -> MT_TOOL_PALM
+                | Input.TouchTool.Finger | Input.TouchTool.Pen -> MT_TOOL_FINGER
+            inputSend tx INPUT_ABS dev ABS_MT_TOOL_TYPE toolCode
+        | Input.Event.Gesture (kind, fingers, dx, dy) ->
+            match kind with
+            | Input.GestureKind.TwoFingerScroll ->
+                if dx <> 0 then inputSend tx INPUT_REL dev 6 dx
+                if dy <> 0 then inputSend tx INPUT_REL dev 8 dy
+            | Input.GestureKind.Tap ->
+                let btn = if fingers >= 2 then 1 else 0
+                inputSend tx INPUT_BTN dev btn 1
+                inputSend tx INPUT_SYN dev 0 0
+                inputSend tx INPUT_BTN dev btn 0
+            | Input.GestureKind.Pinch | Input.GestureKind.Swipe | Input.GestureKind.Hold -> ()
+        | Input.Event.LedState _ -> ()
+        | Input.Event.Sync _ ->
+            inputSend tx INPUT_SYN dev 0 0
+
+let inputPublishEvent (ports: InputOutputs) (dev: int) (ev: Input.Event) =
+    match ev with
+    | Input.Event.Key (code, action) ->
+        let v = match action with Input.KeyAction.Down -> 1 | Input.KeyAction.Up -> 0 | Input.KeyAction.Repeat -> 2
+        inputPublish ports INPUT_KEY dev code v
+    | Input.Event.Switch (kind, active) ->
+        let code =
+            match kind with
+            | Input.SwitchKind.Lid -> SW_LID
+            | Input.SwitchKind.TabletMode -> 1
+            | Input.SwitchKind.HeadphoneJack -> 2
+            | Input.SwitchKind.MicMute -> 3
+        inputPublish ports INPUT_SW dev code (if active then 1 else 0)
+    | Input.Event.Button (btn, action) ->
+        let v = match action with Input.ButtonAction.Pressed -> 1 | Input.ButtonAction.Released -> 0
+        inputPublish ports INPUT_BTN dev (inputButtonCode btn) v
+    | Input.Event.PointerRel (dx, dy) ->
+        (if dx <> 0 then inputPublish ports INPUT_REL dev 0 dx else 0) +
+        (if dy <> 0 then inputPublish ports INPUT_REL dev 1 dy else 0)
+    | Input.Event.Scroll (axis, delta) ->
+        if delta <> 0 then
+            let code = match axis with Input.ScrollAxis.Horizontal -> 6 | Input.ScrollAxis.Vertical -> 8
+            inputPublish ports INPUT_REL dev code delta
+        else 0
+    | Input.Event.Sync count ->
+        inputPublish ports INPUT_SYN dev 0 (int count)
+    | _ ->
+        inputSendEvent ports.Monitor dev ev
+        0

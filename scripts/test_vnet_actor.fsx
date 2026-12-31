@@ -1,3 +1,5 @@
+#load "../lib/protocols/Wire.fs"
+#load "../lib/protocols/Net.protocol.fs"
 #load "../lib/protocols/VnetWire.fs"
 #load "../drivers/network/VnetActor.fs"
 

@@ -31,6 +31,10 @@ let private difference a b =
 
 let private signed report i = (usage report i ^^^ 128) - 128
 
+// Project USB boot HID transitions onto the hardware-agnostic Input contract.
+let toInputKeyEvent (code: int) (pressed: bool) : Input.Event =
+    Input.Event.Key (code, if pressed then Input.KeyAction.Down else Input.KeyAction.Up)
+
 let create () : (int64 -> int64) =
     let mutable previous = 0L
     let mutable pending = 0L

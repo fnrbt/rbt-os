@@ -2,6 +2,14 @@ module Actor
 
 open Ps2Wire
 
+// Project PS/2 actor key events onto the hardware-agnostic Input contract.
+let toInputKeyEvent (word: int64) : Input.Event option =
+    if word >= 0x10000L && word < 0x20000L then
+        let usage = int word &&& 32767
+        let action = if (int (word >>> 15) &&& 1) <> 0 then Input.KeyAction.Down else Input.KeyAction.Up
+        Some (Input.Event.Key (usage, action))
+    else None
+
 let create () : (int64 -> int64) =
     // scancode set 1 make code -> HID usage
     let ps2Set1Hid : int[] = [|

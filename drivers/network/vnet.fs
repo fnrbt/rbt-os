@@ -552,6 +552,62 @@ let private vnFind () =
             if common = mmioOf 0L || notify = mmioOf 0L || device = mmioOf 0L then None
             else Some (bdf, VnModern (common, device, notify, virtioNotifyMul bus dev fn))
 
+// Generic Net.protocol.fs control-plane and zero-copy data-plane adapters.
+let vnDeviceInfo (s: VnetState) (mtu: int) : Net.DeviceInfo =
+    let up = vnLinkNow s = 1
+    { MacLo = uint32 (vnMacLo s)
+      MacHi = uint16 (vnMacHi s)
+      Mtu = mtu
+      SpeedMbps = if up then 10000 else 0
+      Link = if up then Net.LinkState.Up else Net.LinkState.Down
+      Duplex = Net.Duplex.Full }
+
+let vnLinkChangedFrame (up: bool) : Wire.Frame =
+    let state = if up then Net.LinkState.Up else Net.LinkState.Down
+    Net.ControlResponseCodec.encode (Net.ControlResponse.LinkChanged (state, (if up then 10000 else 0), Net.Duplex.Full))
+
+let vnHandleNetControl (s: VnetState) (mtu: int) (frame: Wire.Frame) : Wire.Frame =
+    let reply =
+        match Net.ControlRequestCodec.tryDecode frame with
+        | Some Net.ControlRequest.QueryInfo ->
+            Net.ControlResponse.Info (vnDeviceInfo s mtu)
+        | Some (Net.ControlRequest.SetMtu requested) ->
+            if requested >= 68 && requested <= int vnFrameMax - 18 then
+                Net.ControlResponse.Ack Net.NetError.Ok
+            else Net.ControlResponse.Ack Net.NetError.InvalidMtu
+        | Some (Net.ControlRequest.SetLinkState _) ->
+            Net.ControlResponse.Ack Net.NetError.Unsupported
+        | Some Net.ControlRequest.OpenData ->
+            Net.ControlResponse.Ack Net.NetError.Ok
+        | None ->
+            Net.ControlResponse.Ack Net.NetError.Denied
+    Net.ControlResponseCodec.encode reply
+
+let vnHandleNetData (s: VnetState) (frame: Wire.Frame) : Wire.Frame option =
+    match Net.DataRequestCodec.tryDecode frame with
+    | Some (Net.DataRequest.SubmitTx (_, length, _, buf)) ->
+        let h = WireIpc.handle buf
+        let status =
+            if length < 14 || length > int vnFrameMax then
+                bufRelease h
+                Net.TxStatus.Oversize
+            elif vnLinkNow s = 0 then
+                bufRelease h
+                Net.TxStatus.LinkDown
+            else
+                ndSetLen h length
+                if vnTxOne s h = 1 then Net.TxStatus.Sent
+                else
+                    bufRelease h
+                    Net.TxStatus.Dropped
+        Some (Net.DataEventCodec.encode (Net.DataEvent.TxComplete (h, status)))
+    | Some (Net.DataRequest.SubmitRx (_, buf)) ->
+        bufRelease (WireIpc.handle buf)
+        None
+    | None ->
+        WireIpc.discard frame
+        None
+
 let vnetBoot port replacement acpi =
     match vnFind () with
     | None ->

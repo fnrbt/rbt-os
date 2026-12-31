@@ -1,3 +1,5 @@
+#load "../lib/protocols/Wire.fs"
+#load "../lib/protocols/Input.protocol.fs"
 #load "../lib/protocols/Ps2Wire.fs"
 #load "../drivers/input/ps2.fs"
 

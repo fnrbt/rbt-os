@@ -19,6 +19,18 @@ let private onNotify paths value =
     elif value = 0xC0 && paths &&& hidPath <> 0 then evalHdem
     else logIgnored
 
+// Project an ACPI button action onto the hardware-agnostic Input contract.
+let toInputEvent (action: int64) : Input.Event option =
+    let t = tag action
+    let v = arg action
+    if t = switchTag && (v = 0 || v = 1) then
+        Some (Input.Event.Switch (Input.SwitchKind.Lid, v = 1))
+    elif t = downTag then
+        Some (Input.Event.Key (v, Input.KeyAction.Down))
+    elif t = upTag then
+        Some (Input.Event.Key (v, Input.KeyAction.Up))
+    else None
+
 // One outstanding action per instance. The action itself is the continuation:
 // a key-down retains the code for key-up, even with other instances running.
 let create () : (int64 -> int64) =

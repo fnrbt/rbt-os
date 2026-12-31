@@ -1715,6 +1715,51 @@ let private hdaProc (ports, display, bar, bdf, acpi) =
     hdaReleaseInterrupt bdf irq route
     acpiCloseClient acpi
 
+// Generic Audio.protocol.fs control-plane and stream-plane adapters for HDA.
+let private hdaAudioCaps (d: HdaState) : Audio.Caps =
+    { SampleRateHz = 48000
+      Channels = 2uy
+      Format = Audio.SampleFormat.S16Le
+      PeriodFrames = audPeriodBytes / 4
+      MaxPeriods = byte audPeriods
+      HasPlayback = d.OutPresent <> 0 || d.HdmiPresent <> 0
+      HasCapture = d.InPresent <> 0 }
+
+let hdaJackEventFrame (sink: Audio.SinkKind) (plugged: bool) : Wire.Frame =
+    let state = if plugged then Audio.JackState.Plugged else Audio.JackState.Unplugged
+    Audio.ControlResponseCodec.encode (Audio.ControlResponse.JackChanged (sink, state))
+
+let hdaBufferDoneFrame (sequence: int) (frames: int) (xruns: int) : Wire.Frame =
+    Audio.StreamEventCodec.encode (Audio.StreamEvent.BufferDone (sequence, frames, xruns))
+
+let private hdaHandleAudioControl (d: HdaState) (frame: Wire.Frame) : Wire.Frame =
+    let reply =
+        match Audio.ControlRequestCodec.tryDecode frame with
+        | Some Audio.ControlRequest.QueryCaps ->
+            Audio.ControlResponse.Capabilities (hdaAudioCaps d)
+        | Some (Audio.ControlRequest.SelectSink sink) ->
+            match sink with
+            | Audio.SinkKind.Speaker | Audio.SinkKind.Headphone | Audio.SinkKind.LineOut ->
+                d.Sink <- 0
+                Audio.ControlResponse.Ack Audio.AudioError.Ok
+            | Audio.SinkKind.Display ->
+                if d.HdmiPresent <> 0 then
+                    d.Sink <- 1
+                    Audio.ControlResponse.Ack Audio.AudioError.Ok
+                else Audio.ControlResponse.Ack Audio.AudioError.Disconnected
+            | Audio.SinkKind.Bluetooth ->
+                Audio.ControlResponse.Ack Audio.AudioError.UnsupportedFormat
+        | Some (Audio.ControlRequest.SetVolume (_, percent, _)) ->
+            if percent <= 100uy then Audio.ControlResponse.Ack Audio.AudioError.Ok
+            else Audio.ControlResponse.Ack Audio.AudioError.Denied
+        | Some (Audio.ControlRequest.OpenStream spec) ->
+            if spec.SampleRateHz = 48000 && spec.Channels = 2uy && spec.Format = Audio.SampleFormat.S16Le then
+                Audio.ControlResponse.Ack Audio.AudioError.Ok
+            else Audio.ControlResponse.Ack Audio.AudioError.UnsupportedFormat
+        | None ->
+            Audio.ControlResponse.Ack Audio.AudioError.Denied
+    Audio.ControlResponseCodec.encode reply
+
 let hdaBoot ports display bdf device acpi =
     let bar = pciBarOf bdf 0
     if not (barIsMem bar) || barPrefetch bar || barBytes bar < 0x100L<bytes> then 0L<procidentity>

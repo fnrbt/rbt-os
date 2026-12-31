@@ -21,7 +21,8 @@ sed -e "\\|^$marker\$|,\$d" -e 's/^\[<Struct; RawOverlay>\]$/[<RawOverlay>]/' dr
 # FS0064: the driver's untyped helpers. FS3370, FS0025: as in the kernel build.
 dotnet "$fsharp/fsc.dll" --nologo --noframework --target:exe --out:"$work/test.dll" --nowarn:9,25,64,3370 \
     -r:"$fsharp/FSharp.Core.dll" "${refs[@]}" \
-    os/units.fs scripts/xhci_host.fs scripts/xhci_model.fs lib/protocols/UsbHidWire.fs drivers/input/usb_hid.fs \
+    os/units.fs scripts/xhci_host.fs scripts/xhci_model.fs lib/protocols/Wire.fs lib/protocols/Input.protocol.fs \
+    lib/protocols/UsbHidWire.fs drivers/input/usb_hid.fs \
     drivers/input/touchscreen.fs services/input/input.fs services/input/UsbHidHost.fs \
     drivers/network/usb_cdc_ncm.fs drivers/network/usb_r8152.fs drivers/usb/gamepad.fs \
     "$work/xhci.fs" scripts/test_xhci_composite.fs

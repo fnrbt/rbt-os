@@ -1,3 +1,5 @@
+#load "../lib/protocols/Wire.fs"
+#load "../lib/protocols/Input.protocol.fs"
 #load "../lib/protocols/ButtonWire.fs"
 #load "../drivers/input/acpi_buttons.fs"
 

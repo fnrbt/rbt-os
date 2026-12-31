@@ -1,3 +1,5 @@
+#load "../lib/protocols/Wire.fs"
+#load "../lib/protocols/Input.protocol.fs"
 #load "../lib/protocols/UsbHidWire.fs"
 #load "../drivers/input/usb_hid.fs"
 

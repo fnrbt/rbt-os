@@ -1,3 +1,5 @@
+#load "../lib/protocols/Wire.fs"
+#load "../lib/protocols/Input.protocol.fs"
 #load "../lib/protocols/TouchpadWire.fs"
 #load "../services/input/touchpad_gesture.fs"
 #load "../services/input/TouchpadActor.fs"
