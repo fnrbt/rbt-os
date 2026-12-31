@@ -2765,7 +2765,10 @@ type private HvImageView =
       mutable ImageId: int64 // the pinned window, or 0 before there is one
       mutable ImageBacklog: bool // Wayland input was left unread to serve the rest
       mutable ShmReported: bool
-      mutable ImagesOver: bool } // final
+      mutable ImagesOver: bool // final
+      mutable LastRenderEpoch: uint32
+      mutable LastRenderSeq: uint32
+      mutable StaleSkips: int }
 
 type private HvVsockService =
     { Store: LinuxCompartments.Store
@@ -2838,12 +2841,13 @@ let private hvVsockHoldsGrants (spec: HvVsockSpec) : bool =
     (gpuPortAvailable spec.ScopedWindow && spec.VirglImages.IsNone)
 
 // Request words: transaction, resource, width, height, fourcc, generation (0 asks for
-// the current one). Reply words: transaction, resource, generation, status.
-let private hvExportRequest = 24
-let private hvExportReply = 16
+// the current one), minEpoch, minRenderSeq. Reply words: transaction, resource, generation, status, epoch, renderSeq.
+let private hvExportRequest = 32
+let private hvExportReply = 24
 let private hvExportRefused = 0
 let private hvExportCurrent = 1
 let private hvExportImage = 2 // the only reply with a buffer attached
+let private hvExportStale = 3 // rendered earlier than minRenderSeq: skip without GPU present
 let private hvExportWait = 4000L<ms>
 // Well-formed refusals that a guest may cause before its route closes.
 let private hvExportRefusalLimit = 16
@@ -2881,13 +2885,17 @@ let private hvExportPaired (lane: HvExportLane) : bool =
 let private hvExportBroken (lane: HvExportLane) : Event =
     Choose (ReceiverClosed lane.ExportSend, EndpointReadable lane.ExportReceive)
 
-// One round trip, as struct (generation, image). With wanted = 0 it asks for the
-// resource's generation and returns no image. Otherwise the caller owns the image
-// of exactly that generation and size. Zeros mean refused, or failed for good.
+// One round trip, as struct (generation, image, epoch, renderSeq, isStale). With wanted = 0 it asks
+// for the resource's generation and returns no image. Otherwise the caller owns the image
+// of exactly that generation and size, or isStale=true if rendered earlier than (minEpoch, minRenderSeq).
 let private hvExportCall (lane: HvExportLane) (resource: uint32) (w: int) (h: int) (fourcc: uint32) (wanted: uint32)
-        : struct (uint32 * int) =
+                         (minEpoch: uint32) (minRenderSeq: uint32)
+        : struct (uint32 * int * uint32 * uint32 * bool) =
     let mutable generation = 0u
     let mutable image = 0
+    let mutable epoch = 0u
+    let mutable renderSeq = 0u
+    let mutable isStale = false
     if lane.ExportOpen then
         let mutable sound = false
         let message =
@@ -2906,12 +2914,16 @@ let private hvExportCall (lane: HvExportLane) (resource: uint32) (w: int) (h: in
             kWr32 p 12<bytes> h
             kWr32 p 16<bytes> (int fourcc)
             kWr32 p 20<bytes> (int wanted)
+            kWr32 p 24<bytes> (int minEpoch)
+            kWr32 p 28<bytes> (int minRenderSeq)
             if endpointTrySendRecordTo lane.ExportSend lane.ExportPeer p (hvExportRequest * 1<bytes>) = 1 then
                 let length = syncUntil (endpointRecvEvent lane.ExportReceive) (deadlineInMs hvExportWait)
                 if length = hvExportReply && hvExportPaired lane then
                     let struct (status, grant) = endpointReadRecordBuf lane.ExportReceive p (hvExportReply * 1<bytes>)
                     let current = uint32 (kRd32 p 8<bytes>)
                     let answer = kRd32 p 12<bytes>
+                    let repEpoch = uint32 (kRd32 p 16<bytes>)
+                    let repRenderSeq = uint32 (kRd32 p 20<bytes>)
                     if status = 1 && kRd32 p 0<bytes> = transaction && uint32 (kRd32 p 4<bytes>) = resource then
                         if answer = hvExportRefused && current = 0u && grant = 0 then
                             lane.ExportRefusals <- lane.ExportRefusals + 1
@@ -2919,15 +2931,23 @@ let private hvExportCall (lane: HvExportLane) (resource: uint32) (w: int) (h: in
                         elif answer = hvExportCurrent && wanted = 0u && current <> 0u && grant = 0 then
                             generation <- current
                             sound <- true
+                        elif answer = hvExportStale && wanted <> 0u && current = wanted && grant = 0 then
+                            generation <- current
+                            epoch <- repEpoch
+                            renderSeq <- repRenderSeq
+                            isStale <- true
+                            sound <- true
                         elif answer = hvExportImage && wanted <> 0u && current = wanted && grant > 0 &&
                              vgpuImageFits grant w h then
                             generation <- current
                             image <- grant
+                            epoch <- repEpoch
+                            renderSeq <- repRenderSeq
                             sound <- true
                     if grant <> 0 && image = 0 then bufRelease grant
             msgRelease message
         if not sound then hvExportFail lane
-    struct (generation, image)
+    struct (generation, image, epoch, renderSeq, isStale)
 
 // None if the spec has no image route, or one whose halves do not belong to one live
 // process. A refused route and its window port are closed here.
@@ -2944,7 +2964,8 @@ let private hvImageViewOpen (spec: HvVsockSpec) : HvImageView option =
             Some
                 { ImageLane = lane; ImageRoot = spec.WaylandBridge; ImageApp = spec.Presentation
                   ImagePort = spec.ScopedWindow; ImageSurface = None; ImageId = 0L
-                  ImageBacklog = false; ShmReported = false; ImagesOver = false }
+                  ImageBacklog = false; ShmReported = false; ImagesOver = false
+                  LastRenderEpoch = 0u; LastRenderSeq = 0u; StaleSkips = 0 }
         else
             hvExportFail lane
             gpuClosePort spec.ScopedWindow
@@ -3001,38 +3022,55 @@ let private hvImagePresent (view: HvImageView) (sid: int) (surface: uint32) (gen
         let w = buffer.Width
         let h = buffer.Height
         let mutable accepted = false
+        let mutable skipped = false
         // Generation 0 would turn the request into a query.
         if w > 0 && w <= wlBridgeMaxW && h > 0 && h <= wlBridgeMaxH && buffer.Generation <> 0u then
-            let struct (_, image) = hvExportCall view.ImageLane buffer.Resource w h buffer.Fourcc buffer.Generation
-            if image > 0 then
+            let struct (_, image, epoch, renderSeq, isStale) =
+                hvExportCall view.ImageLane buffer.Resource w h buffer.Fourcc buffer.Generation view.LastRenderEpoch view.LastRenderSeq
+            if isStale then
+                view.StaleSkips <- view.StaleSkips + 1
+                skipped <- hvExportPaired view.ImageLane
+            elif image > 0 then
                 let transaction = view.ImageLane.ExportLast
-                match hvImageSurface view (wlPinImage root sid surface generation w h) w h with
-                | None -> ()
-                | Some client ->
-                    // Opening the window takes time, and either side may have gone.
-                    let struct (current, _, _) = wlPinnedWindow root
-                    accepted <- current = view.ImageId && hvExportPaired view.ImageLane &&
-                                vgpuImageFits image w h && RawSurface.presentImage client image
+                if epoch <> 0u && renderSeq <> 0u && view.LastRenderEpoch = epoch && renderSeq < view.LastRenderSeq then
+                    // Stale swapchain buffer rendered earlier than the latest presented frame:
+                    // keep the newer frame on screen instead of jumping backwards in time.
+                    view.StaleSkips <- view.StaleSkips + 1
+                    skipped <- hvExportPaired view.ImageLane
+                else
+                    match hvImageSurface view (wlPinImage root sid surface generation w h) w h with
+                    | None -> ()
+                    | Some client ->
+                        // Opening the window takes time, and either side may have gone.
+                        let struct (current, _, _) = wlPinnedWindow root
+                        accepted <- current = view.ImageId && hvExportPaired view.ImageLane &&
+                                    vgpuImageFits image w h && RawSurface.presentImage client image
                 bufRelease image
                 if accepted then
+                    if epoch <> 0u && renderSeq <> 0u then
+                        view.LastRenderEpoch <- epoch
+                        view.LastRenderSeq <- renderSeq
                     putcLineAcquire ()
                     putS "[WAYLAND-WIN] image accepted seq="; putd transaction
                     putS " resource="; hvPutU32 buffer.Resource
                     putS " generation="; hvPutU32 buffer.Generation
+                    putS " rseq="; hvPutU32 renderSeq
                     putS " size="; putd w; putS "x"; putd h
                     nl ()
                     putcLineRelease ()
-        if not accepted then
-            putS "[WAYLAND-WIN] FAIL export\n"
-            hvExportClose view.ImageLane
-            spinLockK (wlGate ())
-            wlEnd root
-            spinUnlockK (wlGate ())
-        accepted
+        if skipped then true
+        else
+            if not accepted then
+                putS "[WAYLAND-WIN] FAIL export\n"
+                hvExportClose view.ImageLane
+                spinLockK (wlGate ())
+                wlEnd root
+                spinUnlockK (wlGate ())
+            accepted
 
 let private hvImageBackend (view: HvImageView) (sid: int) : Wayland.DmaBackend =
     let query resource w h fourcc =
-        let struct (generation, _) = hvExportCall view.ImageLane resource w h fourcc 0u
+        let struct (generation, _, _, _, _) = hvExportCall view.ImageLane resource w h fourcc 0u 0u 0u
         generation
     { Query = query; Present = hvImagePresent view sid }
 

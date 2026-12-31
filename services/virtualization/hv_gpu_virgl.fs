@@ -744,7 +744,10 @@ type VirglResource =
       mutable Gen: uint32
       mutable Dirty: bool
       mutable Rendered: bool
-      mutable Lease: uint32 }
+      mutable Lease: uint32
+      // Monotonic sequence stamped at SUBMIT_3D render time (NOT VGW_PRESENT time)
+      // so out-of-order commits of newly rendered swapchain slots never jump backwards.
+      mutable RenderSeq: uint32 }
 
 type VirglObject =
     { mutable InUse: bool
@@ -797,7 +800,8 @@ type VirglState =
       Resources: VirglResource[]
       mutable ActiveContexts: int
       mutable ActiveResources: int
-      mutable HostBytes: int64 }
+      mutable HostBytes: int64
+      mutable NextRenderSeq: uint32 }
 
 let private emptyResource () : VirglResource =
     { InUse = false
@@ -819,7 +823,8 @@ let private emptyResource () : VirglResource =
       Gen = 0u
       Dirty = false
       Rendered = false
-      Lease = 0u }
+      Lease = 0u
+      RenderSeq = 0u }
 
 let private emptyObject () : VirglObject =
     { InUse = false
@@ -888,7 +893,8 @@ let createStateWithLimits (limits: VirglLimits) : VirglState =
       Resources = res
       ActiveContexts = 0
       ActiveResources = 0
-      HostBytes = 0L }
+      HostBytes = 0L
+      NextRenderSeq = 0u }
 
 let createState () : VirglState = createStateWithLimits defaultLimits
 
@@ -1181,6 +1187,7 @@ let private clearResource (s: VirglState) (r: VirglResource) : unit =
     r.Dirty <- false
     r.Rendered <- false
     r.Lease <- 0u
+    r.RenderSeq <- 0u
 
 // ============================================================================
 // Delegated execution: the VGW1 exchange with one private worker
@@ -1270,6 +1277,7 @@ let retireDelegated (s: VirglState) : unit =
             s.ActiveContexts <- 0
             s.ActiveResources <- 0
             s.HostBytes <- 0L
+            s.NextRenderSeq <- 0u
             let mutable k = 0
             while k < closing.Length do
                 if closing.[k] <> 0u && d.Seq <> 0u then
@@ -1446,6 +1454,8 @@ let private workerSubmit (s: VirglState) (ctxId: uint32) (req: byte[]) : int =
                     r.Dirty <- true
                     r.Rendered <- true
                     r.Lease <- 0u
+                    s.NextRenderSeq <- s.NextRenderSeq + 1u
+                    r.RenderSeq <- s.NextRenderSeq
                     k <- k + 1
                 VIRTIO_GPU_RESP_OK_NODATA
 
@@ -2733,6 +2743,11 @@ let exportGeneration (s: VirglState) (id: uint32) (width: int) (height: int) (fo
                 if r.Gen <> 0u && r.Target = PIPE_TEXTURE_2D && (r.Bind &&& 2u) <> 0u
                    && r.Width = width && r.Height = height && r.Format = exportFormat fourcc then Some r.Gen
                 else None
+
+// Render sequence stamped at SUBMIT_3D render time for monotonic swapchain presentation.
+let exportRenderSeq (s: VirglState) (id: uint32) : uint32 =
+    let ri = findResIdx s id
+    if ri < 0 then 0u else s.Resources.[ri].RenderSeq
 
 // Lease the last render of exactly the generation which exportGeneration named,
 // through whichever context has it attached now.

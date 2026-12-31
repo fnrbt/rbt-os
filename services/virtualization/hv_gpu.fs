@@ -23,8 +23,8 @@ let private vgInvalidScanout = 0x1202
 let private vgInvalidResource = 0x1203
 let private vgInvalidParam = 0x1205
 
-let private vgExportRequest = 24<bytes>
-let private vgExportReply = 16<bytes>
+let private vgExportRequest = 32<bytes>
+let private vgExportReply = 24<bytes>
 let private vgRejectLimit = 8
 let private vgExportReportLimit = 16
 let private vgContextReportLimit = 16
@@ -103,6 +103,8 @@ type private VgState = {
     mutable DownloadReported: bool
     mutable ExportReports: int
     mutable ContextReports: int
+    mutable StaleRenderSkips: int
+    mutable PreDrainHits: int
 }
 
 let private vgEmpty = { X0 = 0; Y0 = 0; X1 = 0; Y1 = 0 }
@@ -1123,18 +1125,21 @@ let private vgCloseExports (s: VgState) =
 
 // Answer the request in s.Request. The lane holds its own reference to an image it
 // has accepted, so ours is dropped whatever happens. False = the reply was not sent.
-let private vgAnswerExport (s: VgState) (binding: WorkerPort) =
+let private vgAnswerExport (s: VgState) (binding: WorkerPort) (preDrained: int) =
     let q = s.Request
     let id = kRd32 q 4<bytes>
     let width = kRd32 q 8<bytes>
     let height = kRd32 q 12<bytes>
     let fourcc = uint32 (kRd32 q 16<bytes>)
     let wanted = uint32 (kRd32 q 20<bytes>)
+    let minEpoch = uint32 (kRd32 q 24<bytes>)
+    let minRenderSeq = uint32 (kRd32 q 28<bytes>)
     let mutable generation = 0u
     let mutable status = 0
     let mutable image = 0
     let mutable epoch = 0u
     let mutable leased = 0u
+    let mutable outRenderSeq = 0u
     match vgVirgl s with
     // A generation or a cached lease is found without asking the worker.
     | Some vs when vgCheckWorker s ->
@@ -1145,24 +1150,40 @@ let private vgAnswerExport (s: VgState) (binding: WorkerPort) =
                 status <- 1
             | _ -> ()
         else
-            match HvGpuVirgl.exportLease vs (uint32 id) width height fourcc wanted with
-            | Some lease when lease <> 0u && vgCheckWorker s ->
-                image <- VirglWorkerHost.image binding.Worker lease
-                // The wait for the image may have lost the worker.
-                if vgCheckWorker s && image > 0 && vgpuImageFits image width height then
-                    generation <- wanted
-                    status <- 2
-                    leased <- lease
-                    match vs.Delegate with
-                    | Some d -> epoch <- d.Epoch
-                    | None -> ()
-            | _ -> ()
+            let curEpoch =
+                match vs.Delegate with
+                | Some d -> d.Epoch
+                | None -> 0u
+            let curRenderSeq = HvGpuVirgl.exportRenderSeq vs (uint32 id)
+            if minEpoch <> 0u && curEpoch = minEpoch && curRenderSeq <> 0u && curRenderSeq < minRenderSeq then
+                // Out-of-order commit of a swapchain buffer rendered earlier than the latest
+                // already-presented frame: skip VGW_PRESENT completely (0 GPU cost, 0 backward jumps).
+                generation <- wanted
+                status <- 3
+                epoch <- curEpoch
+                outRenderSeq <- curRenderSeq
+                s.StaleRenderSkips <- s.StaleRenderSkips + 1
+            else
+                match HvGpuVirgl.exportLease vs (uint32 id) width height fourcc wanted with
+                | Some lease when lease <> 0u && vgCheckWorker s ->
+                    image <- VirglWorkerHost.image binding.Worker lease
+                    // The wait for the image may have lost the worker.
+                    if vgCheckWorker s && image > 0 && vgpuImageFits image width height then
+                        generation <- wanted
+                        status <- 2
+                        leased <- lease
+                        epoch <- curEpoch
+                        outRenderSeq <- curRenderSeq
+                        if preDrained > 0 then s.PreDrainHits <- s.PreDrainHits + 1
+                | _ -> ()
     | _ -> ()
     let r = s.Response
     kWr32 r 0<bytes> s.ExportTransaction
     kWr32 r 4<bytes> id
     kWr32 r 8<bytes> (int generation)
     kWr32 r 12<bytes> status
+    kWr32 r 16<bytes> (int epoch)
+    kWr32 r 20<bytes> (int outRenderSeq)
     let grant = if status = 2 then image else 0
     let sent = endpointTrySendRecordBufTo binding.Images s.ExportPeer r vgExportReply grant = 1
     if image > 0 then bufRelease image
@@ -1173,13 +1194,14 @@ let private vgAnswerExport (s: VgState) (binding: WorkerPort) =
         vgPutField " tx=" s.ExportTransaction
         vgPutWord " epoch=" epoch
         vgPutWord " lease=" leased
+        vgPutWord " rseq=" outRenderSeq
         nl ()
     sent
 
 // length comes from the lane's event, which has consumed the record's header.
 // Any violation closes both lanes and leaves the GPU running. Closing also drops
 // the body, and the grant, of a record that was not read.
-let private vgExportEvent (s: VgState) (length: int) =
+let private vgExportEvent (s: VgState) (length: int) (preDrained: int) =
     match s.Binding with
     | Some binding when s.ExportsOpen ->
         let peer = endpointSenderForRecv binding.Exports
@@ -1198,7 +1220,7 @@ let private vgExportEvent (s: VgState) (length: int) =
                     if transaction <= s.ExportTransaction then false
                     else
                         s.ExportTransaction <- transaction
-                        vgAnswerExport s binding
+                        vgAnswerExport s binding preDrained
         if not answered then vgCloseExports s
     | _ -> ()
 
@@ -1252,7 +1274,8 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
                              | Some binding -> int64 binding.Exports <> 0L
                              | None -> false)
               ExportPeer = 0; ExportTransaction = 0; Rejects = 0; CreateReported = false
-              SubmitReported = false; DownloadReported = false; ExportReports = 0; ContextReports = 0 }
+              SubmitReported = false; DownloadReported = false; ExportReports = 0; ContextReports = 0
+              StaleRenderSkips = 0; PreDrainHits = 0 }
         let connected =
             match worker with
             | Some binding -> VirglWorkerHost.ready binding.Worker
@@ -1297,7 +1320,22 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
                     let m = gpuClientReadEvent s.Compositor x
                     if m > 0 then vgEvent s up slot acpiPower m
                 elif x <> GPU_FRAME_RELEASED then vgDisconnect s
-            elif exported then vgExportEvent s x
+            elif exported then
+                let mutable preDrained = 0
+                if bqReady s.Ctrl = 1 && bqHasWork s.Ctrl = 1 then
+                    let mutable usedPre = 0
+                    let mutable rounds = 0
+                    while rounds < 16 && bqHasWork s.Ctrl = 1 do
+                        let n = vgDrain s s.Ctrl false
+                        if n > 0 then
+                            preDrained <- preDrained + n
+                            usedPre <- 1
+                        else
+                            rounds <- 16
+                        rounds <- rounds + 1
+                    ctrl <- bqHasWork s.Ctrl = 1
+                    if usedPre <> 0 then vioBackendQueuesUsed up slot usedPre
+                vgExportEvent s x preDrained
             else
                 let m = hvRingUnpack x
                 if m <> 0 then

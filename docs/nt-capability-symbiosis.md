@@ -157,3 +157,12 @@ Original Windows NT designed `IMAGE_SUBSYSTEM_*` so multiple personality servers
 - **Unit & Integration Tests:** [`scripts/test_nt_caps.fsx`](../scripts/test_nt_caps.fsx) (`dotnet fsi --define:HOST_TEST`) verifies all 4 invariants (namespace isolation + explicit attenuated sharing + revocation, nested Job Objects + `UserProcess.Domain` cascade teardown + 100% budget conservation, `\Device\RbtCap\*` deny-by-default + IOCTL allowlists + `Fonts/1`/`Packages/1`/`Clipboard/1` dispatch, and Powerbox single-file injection + sibling/`C:\`/UNC/ADS rejection + `FileGrant` & parent `VfsScope.Grant` revocation) plus `NtCapBridge.bootProbe ()`.
 - **Legacy NT Regression Check:** `dotnet fsi user/nt/test.fsx` runs unmodified with zero regressions.
 - **Architecture Check:** `python3 scripts/check_architecture.py --report /home/dave/Dev/rbt-os os/nt_cap_bridge.fs` reports `0 candidates`.
+
+---
+
+## 5. Evolution to Pure-F# Canonical `rbt_nt.dll` (Waves 1–3)
+
+The capability invariants established in this document — private per-domain namespaces, `UserProcess.Domain`-backed budgets, fail-closed virtual capability devices, and Powerbox single-file `VfsScope` injection — have since evolved beyond a ring-3 ReactOS executive bridge into a **100% pure-F# canonical shared-`.text` NT environment**:
+
+- **[pure-fsharp-nt-architecture.md](pure-fsharp-nt-architecture.md)** documents the single SHA-256-pinned `rbt_nt.dll` + 26 code-free PE export-forwarder facades covering Wave 1 (crypto/net/TLS 1.3/WIC/Powerbox/Shell/DWrite/D2D1/DWM/WASAPI/XInput/Win10Core/CoWReg/WinInet/D3D9/DXVA2), Wave 2 (zero-`win32k` `gdi32`/`msimg32`/`user32`), and Wave 3 (`ntdll`/`kernel32`/`kernelbase` pure-F# core: `NtHandleTable`, `NtVad`, `NtSync`, `NtSehPe`, `NtFileDirect`, `EnvBuf`), verified with **859/859** consumer checks + **9/9** capability-denial checks on canonical `rbt_nt.dll` and **76/76 FSI + 33/33 Wine 9** checks on Wave 3.
+- **[smp-and-shared-heap-environments.md](smp-and-shared-heap-environments.md)** documents the underlying RBT-OS SMP ring-3 syscall ABI (`0x63`–`0x66`, `SWAPGS`, `RbtUserExceptionFrame`, one-shot `PAGE_GUARD`) and generic `SharedRuntime.fs` multi-thread heap gate powering both `rbt_nt.dll` and `librbt_c.so.1`.
