@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Executable hardware model of AMD Radeon R9 M395X (1002:6938, gfx802 Tonga) & Polaris (gfx803). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>FakeAmdGcn3.Core</AssemblyName>
+    <RootNamespace>FakeAmdGcn3</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarnOn>3390</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../../../rbt-gpu/src/Core/RbtCompat.fs" Link="Gpu/RbtCompat.fs" />
+    <Compile Include="../../../../rbt-gpu/src/Core/Ir.fs" Link="Gpu/Ir.fs" />
+    <Compile Include="../../../../rbt-gpu/src/Backends/AmdGcn3.fs" Link="Gpu/AmdGcn3.fs" />
+    <Compile Include="../../../../rbt-gpu/src/Backends/AmdEmu.fs" Link="Gpu/AmdEmu.fs" />
+    <Compile Include="../../../../rbt-gpu/src/Backends/AmdBackend.fs" Link="Gpu/AmdBackend.fs" />
+    <Compile Include="TongaDevice.fs" />
+  </ItemGroup>
+</Project>

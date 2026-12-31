@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    NativeAOT shared library: AMD Radeon R9 M395X (1002:6938, gfx802 Tonga) GPU model
+    behind the fsc-pci-model C ABI (models/gpu/qemu/abi/fakegpu_model.h + fsc_pci_model.h).
+    Publish: dotnet publish models/amd_gcn3/Native/FakeAmdGcn3.Native.fsproj -c Release -r linux-x64 -o models/amd_gcn3/Native/out
+    Output: models/amd_gcn3/Native/out/libfakeamdgcn3.so
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>libfakeamdgcn3</AssemblyName>
+    <RootNamespace>FakeAmdGcn3.Native</RootNamespace>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <SelfContained>true</SelfContained>
+    <NoWarn>$(NoWarn);9;202;IL3053;IL2104</NoWarn>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <IlcGenerateStackTraceData>true</IlcGenerateStackTraceData>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Exports.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <DirectPInvoke Include="libc" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/FakeAmdGcn3.Core.fsproj" />
+  </ItemGroup>
+</Project>
