@@ -7,6 +7,8 @@
 #include <stdint.h>
 #include <windows.h>
 #include <dxgi.h>
+#include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include "../win_protocol.h"
 
 enum { PrivateSlots = 8, PrivateBytes = 256 };
@@ -34,9 +36,15 @@ _Static_assert(offsetof(struct Object, parent) == 8 && offsetof(struct Object, c
                offsetof(struct Object, interfaces) == 24 && offsetof(struct Object, privateData) == 32 &&
                offsetof(struct Object, name) == 40 && offsetof(struct Object, window) == 48 &&
                offsetof(struct Object, refs) == 56, "Dxgi.fs object layout");
-_Static_assert(offsetof(DXGI_ADAPTER_DESC1, AdapterLuid) == 296 &&
+_Static_assert(offsetof(DXGI_ADAPTER_DESC1, VendorId) == 256 &&
+               offsetof(DXGI_ADAPTER_DESC1, DedicatedVideoMemory) == 272 &&
+               offsetof(DXGI_ADAPTER_DESC1, SharedSystemMemory) == 288 &&
+               offsetof(DXGI_ADAPTER_DESC1, AdapterLuid) == 296 &&
                offsetof(DXGI_ADAPTER_DESC1, Flags) == 304 &&
-               sizeof(DXGI_ADAPTER_DESC) == 304 && sizeof(DXGI_ADAPTER_DESC1) == 312,
+               offsetof(DXGI_ADAPTER_DESC2, GraphicsPreemptionGranularity) == 308 &&
+               offsetof(DXGI_ADAPTER_DESC2, ComputePreemptionGranularity) == 312 &&
+               sizeof(DXGI_ADAPTER_DESC) == 304 && sizeof(DXGI_ADAPTER_DESC1) == 312 &&
+               sizeof(DXGI_ADAPTER_DESC2) == 320,
                "Dxgi.fs adapter description layout");
 _Static_assert(offsetof(DXGI_OUTPUT_DESC, DesktopCoordinates) == 64 &&
                offsetof(DXGI_OUTPUT_DESC, AttachedToDesktop) == 80 &&
@@ -61,15 +69,27 @@ HRESULT WINAPI DxgiGetPrivateData(void *, REFGUID, UINT *, void *);
 HRESULT WINAPI DxgiGetParent(void *, REFIID, void **);
 HRESULT WINAPI DxgiEnumChild(void *, UINT, void **);
 
-HRESULT WINAPI DxgiMakeWindowAssociation(IDXGIFactory1 *, HWND, UINT);
-HRESULT WINAPI DxgiGetWindowAssociation(IDXGIFactory1 *, HWND *);
-HRESULT WINAPI DxgiCreateSwapChain(IDXGIFactory1 *, IUnknown *, DXGI_SWAP_CHAIN_DESC *, IDXGISwapChain **);
-HRESULT WINAPI DxgiCreateSoftwareAdapter(IDXGIFactory1 *, HMODULE, IDXGIAdapter **);
-BOOL WINAPI DxgiIsCurrent(IDXGIFactory1 *);
+HRESULT WINAPI DxgiMakeWindowAssociation(IDXGIFactory2 *, HWND, UINT);
+HRESULT WINAPI DxgiGetWindowAssociation(IDXGIFactory2 *, HWND *);
+HRESULT WINAPI DxgiCreateSwapChain(IDXGIFactory2 *, IUnknown *, DXGI_SWAP_CHAIN_DESC *, IDXGISwapChain **);
+HRESULT WINAPI DxgiCreateSoftwareAdapter(IDXGIFactory2 *, HMODULE, IDXGIAdapter **);
+BOOL WINAPI DxgiIsCurrent(IDXGIFactory2 *);
+BOOL WINAPI DxgiIsWindowedStereoEnabled(IDXGIFactory2 *);
+HRESULT WINAPI DxgiCreateSwapChainForHwnd(IDXGIFactory2 *, IUnknown *, HWND, const DXGI_SWAP_CHAIN_DESC1 *,
+                                          const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *, IDXGIOutput *, IDXGISwapChain1 **);
+HRESULT WINAPI DxgiCreateSwapChainForCoreWindow(IDXGIFactory2 *, IUnknown *, IUnknown *,
+                                                const DXGI_SWAP_CHAIN_DESC1 *, IDXGIOutput *, IDXGISwapChain1 **);
+HRESULT WINAPI DxgiGetSharedResourceAdapterLuid(IDXGIFactory2 *, HANDLE, LUID *);
+HRESULT WINAPI DxgiRegisterStatusWindow(IDXGIFactory2 *, HWND, UINT, DWORD *);
+HRESULT WINAPI DxgiRegisterStatusEvent(IDXGIFactory2 *, HANDLE, DWORD *);
+void WINAPI DxgiUnregisterStatus(IDXGIFactory2 *, DWORD);
+HRESULT WINAPI DxgiCreateSwapChainForComposition(IDXGIFactory2 *, IUnknown *, const DXGI_SWAP_CHAIN_DESC1 *,
+                                                 IDXGIOutput *, IDXGISwapChain1 **);
 
-HRESULT WINAPI DxgiAdapterGetDesc(IDXGIAdapter1 *, DXGI_ADAPTER_DESC *);
-HRESULT WINAPI DxgiAdapterGetDesc1(IDXGIAdapter1 *, DXGI_ADAPTER_DESC1 *);
-HRESULT WINAPI DxgiCheckInterfaceSupport(IDXGIAdapter1 *, REFGUID, LARGE_INTEGER *);
+HRESULT WINAPI DxgiAdapterGetDesc(IDXGIAdapter2 *, DXGI_ADAPTER_DESC *);
+HRESULT WINAPI DxgiAdapterGetDesc1(IDXGIAdapter2 *, DXGI_ADAPTER_DESC1 *);
+HRESULT WINAPI DxgiAdapterGetDesc2(IDXGIAdapter2 *, DXGI_ADAPTER_DESC2 *);
+HRESULT WINAPI DxgiCheckInterfaceSupport(IDXGIAdapter2 *, REFGUID, LARGE_INTEGER *);
 
 HRESULT WINAPI DxgiOutputGetDesc(IDXGIOutput *, DXGI_OUTPUT_DESC *);
 HRESULT WINAPI DxgiGetDisplayModeList(IDXGIOutput *, DXGI_FORMAT, UINT, UINT *, DXGI_MODE_DESC *);
@@ -91,7 +111,7 @@ HRESULT WINAPI DxgiGetFrameStatistics(IDXGIOutput *, DXGI_FRAME_STATISTICS *);
     .SetPrivateDataInterface = (void *)DxgiSetPrivateDataInterface, \
     .GetPrivateData = (void *)DxgiGetPrivateData, .GetParent = (void *)DxgiGetParent
 
-static const IDXGIFactory1Vtbl factoryMethods = {
+static const IDXGIFactory2Vtbl factoryMethods = {
     OBJECT_METHODS,
     .EnumAdapters = (void *)DxgiEnumChild,
     .MakeWindowAssociation = DxgiMakeWindowAssociation,
@@ -100,14 +120,26 @@ static const IDXGIFactory1Vtbl factoryMethods = {
     .CreateSoftwareAdapter = DxgiCreateSoftwareAdapter,
     .EnumAdapters1 = (void *)DxgiEnumChild,
     .IsCurrent = DxgiIsCurrent,
+    .IsWindowedStereoEnabled = DxgiIsWindowedStereoEnabled,
+    .CreateSwapChainForHwnd = DxgiCreateSwapChainForHwnd,
+    .CreateSwapChainForCoreWindow = DxgiCreateSwapChainForCoreWindow,
+    .GetSharedResourceAdapterLuid = DxgiGetSharedResourceAdapterLuid,
+    .RegisterStereoStatusWindow = DxgiRegisterStatusWindow,
+    .RegisterStereoStatusEvent = DxgiRegisterStatusEvent,
+    .UnregisterStereoStatus = DxgiUnregisterStatus,
+    .RegisterOcclusionStatusWindow = DxgiRegisterStatusWindow,
+    .RegisterOcclusionStatusEvent = DxgiRegisterStatusEvent,
+    .UnregisterOcclusionStatus = DxgiUnregisterStatus,
+    .CreateSwapChainForComposition = DxgiCreateSwapChainForComposition,
 };
 
-static const IDXGIAdapter1Vtbl adapterMethods = {
+static const IDXGIAdapter2Vtbl adapterMethods = {
     OBJECT_METHODS,
     .EnumOutputs = (void *)DxgiEnumChild,
     .GetDesc = DxgiAdapterGetDesc,
     .CheckInterfaceSupport = DxgiCheckInterfaceSupport,
     .GetDesc1 = DxgiAdapterGetDesc1,
+    .GetDesc2 = DxgiAdapterGetDesc2,
 };
 
 static const IDXGIOutputVtbl outputMethods = {
@@ -127,10 +159,10 @@ static const IDXGIOutputVtbl outputMethods = {
 };
 
 static const GUID *const factoryInterfaces[] = {
-    &IID_IUnknown, &IID_IDXGIObject, &IID_IDXGIFactory, &IID_IDXGIFactory1, NULL
+    &IID_IUnknown, &IID_IDXGIObject, &IID_IDXGIFactory, &IID_IDXGIFactory1, &IID_IDXGIFactory2, NULL
 };
 static const GUID *const adapterInterfaces[] = {
-    &IID_IUnknown, &IID_IDXGIObject, &IID_IDXGIAdapter, &IID_IDXGIAdapter1, NULL
+    &IID_IUnknown, &IID_IDXGIObject, &IID_IDXGIAdapter, &IID_IDXGIAdapter1, &IID_IDXGIAdapter2, NULL
 };
 static const GUID *const outputInterfaces[] = {
     &IID_IUnknown, &IID_IDXGIObject, &IID_IDXGIOutput, NULL
@@ -150,6 +182,7 @@ static struct Object objects[Objects] = {
 
 // The exports only supply the static factory's address.
 HRESULT WINAPI DxgiCreateFactory(struct Object *, REFIID, void **);
+HRESULT WINAPI DxgiCreateFactory2(struct Object *, UINT, REFIID, void **);
 
 HRESULT WINAPI CreateDXGIFactory(REFIID iid, void **out)
 {
@@ -159,6 +192,11 @@ HRESULT WINAPI CreateDXGIFactory(REFIID iid, void **out)
 HRESULT WINAPI CreateDXGIFactory1(REFIID iid, void **out)
 {
     return DxgiCreateFactory(&objects[Factory], iid, out);
+}
+
+HRESULT WINAPI CreateDXGIFactory2(UINT flags, REFIID iid, void **out)
+{
+    return DxgiCreateFactory2(&objects[Factory], flags, iid, out);
 }
 
 // Virtual calls on caller-owned interfaces stored as private data.

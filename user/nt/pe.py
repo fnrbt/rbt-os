@@ -65,9 +65,11 @@ _RUNTIMES = {
     'd3d9.dll': _Runtime(_D3D, frozenset(('Direct3DCreate9',)), {'user32.dll': _D3D_PRESENT}),
     'd3d11.dll': _Runtime(_D3D, frozenset(('D3D11CreateDevice', 'D3D11CreateDeviceAndSwapChain')),
                           {'user32.dll': _D3D_PRESENT},
-                          private=frozenset(('RbtD3D11CreateSwapChain', 'RbtD3D11RegisterDxgi'))),
-    'dxgi.dll': _Runtime(_DXGI, frozenset(('CreateDXGIFactory', 'CreateDXGIFactory1')),
-                         {'d3d11.dll': frozenset(('RbtD3D11CreateSwapChain', 'RbtD3D11RegisterDxgi'))}),
+                          private=frozenset(('RbtD3D11CreateSwapChain', 'RbtD3D11CreateSwapChainHwnd',
+                                             'RbtD3D11RegisterDxgi'))),
+    'dxgi.dll': _Runtime(_DXGI, frozenset(('CreateDXGIFactory', 'CreateDXGIFactory1', 'CreateDXGIFactory2')),
+                         {'d3d11.dll': frozenset(('RbtD3D11CreateSwapChain', 'RbtD3D11CreateSwapChainHwnd',
+                                                  'RbtD3D11RegisterDxgi'))}),
     'kernel32.dll': _Runtime(_KERNEL32, frozenset(('GetModuleHandleW',)), {}, limit=LIMIT),
 }
 _NATIVE, _WINDOWS_GUI = 1, 2

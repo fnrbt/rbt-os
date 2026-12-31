@@ -1,4 +1,4 @@
-/// DXGI 1.1 for the compact window: one factory, one adapter and one 320x200 output.
+/// DXGI 1.2 for RBT-OS & ANGLE: one factory, one hardware adapter and one output.
 /// abi.c owns the static objects and vtables and asserts every offset used here.
 /// The PE has one thread, so reference counts are not interlocked.
 module Dxgi
@@ -32,6 +32,10 @@ let callRelease (unknown: int64) : int64 = failwith "intrinsic"
 /// d3d11.dll: HRESULT RbtD3D11CreateSwapChain(IUnknown *, const DXGI_SWAP_CHAIN_DESC *, IDXGISwapChain **)
 [<CompilerIntrinsic("win64:RbtD3D11CreateSwapChain")>]
 let createDeviceSwapChain (device: int64) (desc: int64) (out: int64) : int64 = failwith "intrinsic"
+/// d3d11.dll: HRESULT RbtD3D11CreateSwapChainHwnd(IUnknown *, HWND, const DXGI_SWAP_CHAIN_DESC1 *,
+///            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *, IDXGIOutput *, IDXGISwapChain1 **)
+[<CompilerIntrinsic("win64:RbtD3D11CreateSwapChainHwnd")>]
+let createDeviceSwapChainForHwnd (device: int64) (hwnd: int64) (desc: int64) (fsDesc: int64) (restrictOut: int64) (out: int64) : int64 = failwith "intrinsic"
 /// d3d11.dll: HRESULT RbtD3D11RegisterDxgi(IDXGIAdapter *, IDXGIFactory *); takes no references.
 [<CompilerIntrinsic("win64:RbtD3D11RegisterDxgi")>]
 let registerDxgi (adapter: int64) (factory: int64) : int64 = failwith "intrinsic"
@@ -313,6 +317,13 @@ let createFactory (factory: int64) (iid: int64) (out: int64) : int =
         registered
     else query factory iid out
 
+[<UnmanagedCallersOnly(EntryPoint = "DxgiCreateFactory2")>]
+let createFactory2 (factory: int64) (flags: uint32) (iid: int64) (out: int64) : int =
+    if flags > 1u then
+        if out <> 0L then write64 out 0L
+        InvalidCall
+    else createFactory factory iid out
+
 /// There is no fullscreen transition or Alt+Enter hook, so every DXGI_MWA_* restriction already holds.
 [<UnmanagedCallersOnly(EntryPoint = "DxgiMakeWindowAssociation")>]
 let makeWindowAssociation (self: int64) (window: int64) (flags: uint32) : int =
@@ -349,15 +360,80 @@ let createSoftwareAdapter (_self: int64) (_rasterizer: int64) (out: int64) : int
 [<UnmanagedCallersOnly(EntryPoint = "DxgiIsCurrent")>]
 let isCurrent (_self: int64) : int = 1
 
+/// Windowed stereoscopic 3D is not enabled on the RBT-OS display surface.
+[<UnmanagedCallersOnly(EntryPoint = "DxgiIsWindowedStereoEnabled")>]
+let isWindowedStereoEnabled (_self: int64) : int = 0
+
+/// DXGI 1.2 flip-model / HWND swap chain creation, delegated to d3d11.dll.
+[<UnmanagedCallersOnly(EntryPoint = "DxgiCreateSwapChainForHwnd")>]
+let createSwapChainForHwnd (_self: int64) (device: int64) (hwnd: int64) (desc: int64)
+                           (fsDesc: int64) (restrictOut: int64) (out: int64) : int =
+    if out = 0L then InvalidCall
+    else
+        write64 out 0L
+        if device = 0L || hwnd = 0L || desc = 0L then InvalidCall
+        else int (createDeviceSwapChainForHwnd device hwnd desc fsDesc restrictOut out)
+
+[<UnmanagedCallersOnly(EntryPoint = "DxgiCreateSwapChainForCoreWindow")>]
+let createSwapChainForCoreWindow (_self: int64) (_device: int64) (_window: int64) (_desc: int64)
+                                 (_restrictOut: int64) (out: int64) : int =
+    if out = 0L then InvalidCall
+    else
+        write64 out 0L
+        Unsupported
+
+[<UnmanagedCallersOnly(EntryPoint = "DxgiGetSharedResourceAdapterLuid")>]
+let getSharedResourceAdapterLuid (_self: int64) (resource: int64) (luid: int64) : int =
+    if resource = 0L || luid = 0L then InvalidCall
+    else
+        write32 luid 1L
+        write32 (luid + 4L) 0L
+        Ok
+
+[<UnmanagedCallersOnly(EntryPoint = "DxgiRegisterStatusWindow")>]
+let registerStatusWindow (_self: int64) (window: int64) (_msg: uint32) (cookie: int64) : int =
+    if window = 0L || cookie = 0L then InvalidCall
+    else
+        write32 cookie 1L
+        Ok
+
+[<UnmanagedCallersOnly(EntryPoint = "DxgiRegisterStatusEvent")>]
+let registerStatusEvent (_self: int64) (event: int64) (cookie: int64) : int =
+    if event = 0L || cookie = 0L then InvalidCall
+    else
+        write32 cookie 1L
+        Ok
+
+[<UnmanagedCallersOnly(EntryPoint = "DxgiUnregisterStatus")>]
+let unregisterStatus (_self: int64) (_cookie: uint32) : unit = ()
+
+[<UnmanagedCallersOnly(EntryPoint = "DxgiCreateSwapChainForComposition")>]
+let createSwapChainForComposition (_self: int64) (_device: int64) (_desc: int64)
+                                  (_restrictOut: int64) (out: int64) : int =
+    if out = 0L then InvalidCall
+    else
+        write64 out 0L
+        Unsupported
+
 // ---- Adapter ----
 
-/// PCI identity and memory sizes are not exposed to this process and stay zero.
+/// Hardware adapter metadata for RBT-OS GPU (D3D11.1 / ANGLE).
 let describeAdapter (self: int64) (out: int64) (bytes: int64) : int =
     if out = 0L then InvalidCall
     else
         zero out bytes
         copyText out (read64 (self + Name))
-        write32 (out + 296L) 1L // AdapterLuid: process-local, distinct from a null LUID.
+        write32 (out + 256L) 0x1AB7L     // VendorId: RBT-OS virtual/hardware GPU
+        write32 (out + 260L) 0x1100L     // DeviceId: RBT Render/1 D3D11.1
+        write32 (out + 264L) 0x00011AB7L // SubSysId
+        write32 (out + 268L) 1L          // Revision
+        write64 (out + 272L) 0x20000000L // DedicatedVideoMemory: 512 MiB
+        write64 (out + 280L) 0L          // DedicatedSystemMemory
+        write64 (out + 288L) 0x40000000L // SharedSystemMemory: 1024 MiB
+        write32 (out + 296L) 1L          // AdapterLuid.LowPart: process-local, non-null
+        if bytes >= 320L then
+            write32 (out + 308L) 1L      // DXGI_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY
+            write32 (out + 312L) 1L      // DXGI_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY
         Ok
 
 [<UnmanagedCallersOnly(EntryPoint = "DxgiAdapterGetDesc")>]
@@ -365,6 +441,9 @@ let adapterDesc (self: int64) (out: int64) : int = describeAdapter self out 304L
 
 [<UnmanagedCallersOnly(EntryPoint = "DxgiAdapterGetDesc1")>]
 let adapterDesc1 (self: int64) (out: int64) : int = describeAdapter self out 312L
+
+[<UnmanagedCallersOnly(EntryPoint = "DxgiAdapterGetDesc2")>]
+let adapterDesc2 (self: int64) (out: int64) : int = describeAdapter self out 320L
 
 /// This query covers Direct3D 10 only; Windows also answers Direct3D 11 interfaces this way.
 [<UnmanagedCallersOnly(EntryPoint = "DxgiCheckInterfaceSupport")>]

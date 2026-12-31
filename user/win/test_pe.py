@@ -150,16 +150,17 @@ class GuiPeTest(unittest.TestCase):
         d3d11, dxgi = self.runtimes['d3d11'], self.runtimes['dxgi']
         for private, unknown in (
             (b'RbtD3D11CreateSwapChain', b'RbtD3D11CreateSwapChair'),
+            (b'RbtD3D11CreateSwapChainHwnd', b'RbtD3D11CreateSwapChainHwnx'),
             (b'RbtD3D11RegisterDxgi', b'RbtD3D11RegisterDxgj'),
         ):
             with self.subTest(private=private):
                 self.rejects('import name', exe=renamed(self.exe, b'D3D11CreateDeviceAndSwapChain', private))
                 self.rejects('export name', d3d11=renamed(d3d11, private, unknown))
-                # DXGI imports exactly these two: not even a public D3D11 entry replaces one.
+                # DXGI imports exactly these private entries: not even a public D3D11 entry replaces one.
                 self.rejects('import name', dxgi=renamed(dxgi, private, b'D3D11CreateDevice'))
         self.rejects('import DLL', dxgi=renamed(dxgi, b'd3d11.dll', b'user3.dll'))
         self.rejects('export DLL', dxgi=renamed(dxgi, b'dxgi.dll', b'dxgj.dll'))
-        self.rejects('export name', dxgi=renamed(dxgi, b'CreateDXGIFactory1', b'CreateDXGIFactory2'))
+        self.rejects('export name', dxgi=renamed(dxgi, b'CreateDXGIFactory1', b'CreateDXGIFactory9'))
 
     def test_sdk_sample_imports_are_exact(self):
         if not self.sample:
