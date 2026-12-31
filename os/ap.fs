@@ -890,11 +890,11 @@ let panicNativeEntry (vector: int64) (saved: int64) : int64 =
     kWr64 panicArea 176<bytes> (kRd64 sf 176<bytes>)
     kWr64 panicArea 184<bytes> (kRd64 sf 8<bytes>)
     kWr64 panicArea 192<bytes> (kRd64 sf 0<bytes>)
+    let cpu = getLapicId ()
     let ctx =
         if kRd64 sf 152<bytes> &&& 3L = 3L then 0L
-        else rtCtxOfR14 (kRd64 sf 24<bytes>)
+        else rtCurrentCtxOrR14 cpu (kRd64 sf 24<bytes>)
     let pid = if ctx = 0L then panicCurrentPid () else int (procOfContext ctx)
-    let cpu = getLapicId ()
     panicCapture cpu pid
     panicReport false
     panicDrawAll cpu pid

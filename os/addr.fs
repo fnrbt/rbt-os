@@ -293,4 +293,5 @@ let rtStackPrepare (save: int64) (floor: int64) (bytes: int64) (ctx: int64) (clo
     let record = kptrOf save
     kWr64 record 0<bytes> (int64 top)
     kWr64 record 8<bytes> 0L
-    kWr64 record 16<bytes> (ctx + rtCtxBytes + closureRef)
+    let hb = Raw.rd64 (ctx + 48L)
+    kWr64 record 16<bytes> ((if hb <> 0L then hb else ctx + rtCtxBytes) + closureRef)

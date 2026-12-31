@@ -558,7 +558,10 @@ let rtHostPermStart = -96
 let rtHostPermEnd = -104
 let rtHostEmbedder = -112
 let rtHostBootInfo = -120
+let rtHostGcAcquireHook = -232
+let rtHostGcReleaseHook = -240
 let rtCtxAllocPtr = 0
+let rtCtxHeapBase = 48
 let rtCtxYoungFrom = 64
 let rtCtxYoungTo = 72
 let rtCtxYoungSize = 80
@@ -960,11 +963,27 @@ let private rtWindowNew area pool (hs: HeapSize) hpages spages =
 // Give back the idle semispace of a heap beyond its first `keep` bytes. The
 // collector left nothing there. Keep a little slack so that a process near its
 // budget does not interrupt every CPU after each collection.
+// On no-MMU staggered heaps YoungTo is 0 between collections (no-op).
 let private rtHeapTrim pool ctx (keep: int64) =
     let idle = Raw.rd64 (ctx + int64 rtCtxYoungTo)
-    let first = pageAlignUp (idle + keep)
-    let count = (pageAlignDown (idle + Raw.rd64 (ctx + int64 rtCtxYoungSize)) - first) / pageSizeL
-    if count > 0L then pageHeapDecommit pool (kptrOf first) (int count * 1<pages>) 32<pages> |> ignore
+    if idle <> 0L then
+        let first = pageAlignUp (idle + keep)
+        let count = (pageAlignDown (idle + Raw.rd64 (ctx + int64 rtCtxYoungSize)) - first) / pageSizeL
+        if count > 0L then pageHeapDecommit pool (kptrOf first) (int count * 1<pages>) 32<pages> |> ignore
+
+/// ArchHeap seam: read the effective heap base (R14) of context `ctx`.
+/// Preserves the exact MMU fast path (`ctx + rtCtxBytes`) when `Context.HeapBase`
+/// equals `ctx + rtCtxBytes` or is unset, while supporting decoupled `HeapBase`
+/// (shared low ArenaBase / XIP Flash) on no-MMU targets with zero virtual dispatch.
+let rtHeapBaseOf (ctx: int64) : int64 =
+    let hb = Raw.rd64 (ctx + int64 rtCtxHeapBase)
+    if hb <> 0L then hb else ctx + rtCtxBytes
+
+/// ArchHeap seam: install optional native-ABI collector hooks on `ctx`
+/// (0L = no-op on MMU hosts, zero overhead when unused).
+let rtSetGcHooks (ctx: int64) (acquireHook: int64) (releaseHook: int64) : unit =
+    Raw.wr64 (ctx + int64 rtHostGcAcquireHook) acquireHook
+    Raw.wr64 (ctx + int64 rtHostGcReleaseHook) releaseHook
 
 // Spawn copy; 0 when it does not fit or memory is short. The runtime clears a
 // forwarding table as large as half the destination's idle semispace. Bound it
@@ -1917,7 +1936,19 @@ let procOfContext (ctx: int64) : Pid =
         i <- i + 1
     found * 1<pid>
 /// The heap context the faulting code ran on, from its R14 (the frame's +0).
+/// Exact fast path on x86_64/ARM64 MMU where HeapBase = ctx + rtCtxBytes.
 let rtCtxOfR14 (r14: int64) : int64 = r14 - rtCtxBytes
+
+/// Resolve the active heap context on `cpu`, preferring per-CPU `rtPreemptCurCtxOff`
+/// (maintained on every process dispatch) so targets where R14 (HeapBase) is decoupled
+/// from `ctx` (e.g. shared ArenaBase / XIP Flash) resolve the exact process context
+/// without assuming `ctx = R14 - rtCtxBytes`. Falls back to `rtCtxOfR14` for kernel code.
+[<NoAlloc>]
+let rtCurrentCtxOrR14 (cpu: int) (r14: int64) : int64 =
+    if cpu >= 0 && cpu < rtMaxCpus then
+        let cur = kRd64 (perCpuBlock cpu) rtPreemptCurCtxOff
+        if cur <> 0L then cur else rtCtxOfR14 r14
+    else rtCtxOfR14 r14
 let rtProcNameAt (pid: int) (i: int) : int = Raw.rd8 (rtProcRec pid + 80L + int64 i)
 
 // The panic writer: hw.fs panicPutByte/panicPutHex (the console UART, polled, no lock, no hook).
@@ -2051,7 +2082,7 @@ let rtExcEntry (vector: int64) (sf: int64) : int64 =
         else 0
     let ctx =
         if isRing3 then 0L
-        else rtCtxOfR14 (Raw.rd64 (sf + 24L))
+        else rtCurrentCtxOrR14 cpu (Raw.rd64 (sf + 24L))
     let pid =
         if isRing3 && cpu >= 0 then int (Raw.rd64 (rtCurPidAddr cpu))
         else int (procOfContext ctx)
