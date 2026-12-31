@@ -107,11 +107,34 @@ let private scatter target b stride x y ix0 iy0 ix1 iy1 =
         row <- row + 1
     mark target ix0 iy0 ix1 iy1
 
-/// Copy checked pixels which start `source` bytes into a frozen buffer. Only for
-/// rare repairs: a frame being queued falls back to its CPU pass instead.
+/// Copy checked pixels which start `source` bytes into a frozen buffer.
+/// Used for both rare repairs and off-heap showcase wallpapers (zero managed heap).
 let copyFrozen target backing source stride x y ix0 iy0 ix1 iy1 =
     match target with
-    | Screen d when not (kIsNull d.Commands) -> gtcFrameInvalid d.Commands
+    | Screen state when not (kIsNull state.Commands) ->
+        let w = ix1 - ix0
+        let h = iy1 - iy0
+        if w > 0 && h > 0 && gtcFrameFits state.Commands 1 then
+            if state.Atlas = 0 then
+                let atlas = bufAllocFrameTry (min 4194304 (max 1048576 (gpuFbWidth * gpuFbHeight)))
+                if atlas <> 0 then
+                    if bufIsContig atlas = 1 then state.Atlas <- atlas else bufRelease atlas
+            let offset = state.AtlasUsed
+            let size = w * h * 4
+            if state.Atlas = 0 || size > bufCap state.Atlas - offset then gtcFrameInvalid state.Commands
+            else
+                let dst = kAdd (bufAddrPtr state.Atlas) (offset * 1<bytes>)
+                let mutable ok = true
+                let mutable row = 0
+                while ok && row < h do
+                    let srcOff = source + (iy0 + row - y) * stride + (ix0 - x) * 4
+                    ok <- bufFrozenCopyOut backing (srcOff * 1<bytes>) (kAdd dst (row * w * 4<bytes>)) (w * 4<bytes>)
+                    row <- row + 1
+                if ok then
+                    state.AtlasUsed <- (offset + size + 63) &&& ~~~63
+                    gtcFrameBlend state.Commands state.Atlas (4 * w) offset ix0 iy0 w h
+                else gtcFrameInvalid state.Commands
+        elif w > 0 && h > 0 then gtcFrameInvalid state.Commands
     | _ ->
         let struct (fb, pitch) = destination target
         for row = iy0 to iy1 - 1 do

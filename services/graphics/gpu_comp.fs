@@ -90,15 +90,20 @@ let gpuApplyTheme (spec: string) : Theme.Appearance =
     Composit.WindowDecorations.syncFromTheme ()
     look
 
-// A showcase wallpaper is an output-sized raster in the managed heap, where a
-// pixel may take 8 bytes. Each semispace needs room for it, for a replacement
-// painted before the old one is collected, and for the blurred atlas. The
-// window is virtual: an output which never paints one commits nothing.
-let private gpuWallpaperBytes width height =
-    let pixels = int64 width * int64 height
-    2L * (2L * 8L * pixels + pixels)
+// Showcase wallpapers and their 1/8 blurred atlases live 100% off-heap in
+// FrozenBuf / bufAllocPrivate (services/graphics/prism_surface.fs), keeping
+// the compositor's Cheney copying heap compact (< 16 MiB live even at 5K 5120x2880).
+let private gpuWallpaperBytes (_width: int) (_height: int) = 0L
 
 let private gpuStandardHeap = 33554432L
+
+/// HiDPI integer display scale factor (2x at 4K/5K: 5120x2880 -> 2560x1440 logical).
+let gpuDisplayScale (panelWidth: int) (panelHeight: int) : int =
+    TongaNative.displayScaleFor panelWidth panelHeight
+
+/// Logical desktop dimensions for a physical scanout resolution.
+let gpuLogicalSize (panelWidth: int) (panelHeight: int) : struct (int * int * int) =
+    TongaNative.logicalDesktopSize panelWidth panelHeight
 
 /// Heap of an output whose wallpaper is fixed by its initial appearance.
 let gpuDesktopHeap (spec: string) width height =
@@ -872,13 +877,13 @@ let private gpuMakeChrome state =
     | Some fonts -> DesktopHost.chromeWithFonts gpuSurfMax fonts
     | None -> DesktopHost.chrome gpuSurfMax
 
-// The showcase wallpaper, cached per size. Asking for it also selects it for
-// the glass of panels and frames, so ask before rasterizing either. A physical
-// output does without until it frames a window: an unframed Desktop Home
-// covers all of it and has a wallpaper of its own.
-let private gpuWallpaper (state: GpuSurfaceState) : Rbt.Renderer.Types.Framebuffer option =
+// The showcase wallpaper, cached off-heap per size in FrozenBuf. Asking for it
+// also selects it for the glass of panels and frames, so ask before rasterizing
+// either. A physical output does without until it frames a window: an unframed
+// Desktop Home covers all of it and has a wallpaper of its own.
+let private gpuWallpaper (state: GpuSurfaceState) : PrismSurface.OffHeapBackdrop option =
     if Theme.isShowcase state.Look.Wallpaper && (state.Parent.IsSome || state.Chrome.IsSome) then
-        Some (PrismSurface.wallpaper state.Width state.Height)
+        Some (PrismSurface.wallpaperOffHeap state.Width state.Height)
     else None
 
 let private gpuNode state s =
@@ -1037,11 +1042,15 @@ let private gpuExecuteBox (state: GpuSurfaceState) boxes collect preserve bx by 
                 else int (Rbt.Renderer.Types.Pixel.fromColor state.Look.Wallpaper.DesktopColor) &&& 0xffffff
             let wallpaper = if op = DrawWire.ThemeClear && alpha then gpuWallpaper state else None
             // On a physical output the fill also records the damage.
-            if wallpaper.IsNone || state.Parent.IsNone then
-                Drawing.fill state.Drawing bx by (br - bx) (bb - by) color
             match wallpaper with
-            | Some pixels -> Drawing.blend state.Drawing bx by br bb 0 0 pixels
-            | None -> ()
+            | Some bg when bg.Buf <> noFrozenBuf ->
+                if state.Parent.IsNone then
+                    Drawing.fill state.Drawing bx by (br - bx) (bb - by) color
+                Drawing.copyFrozen state.Drawing bg.Buf 0 bg.Stride 0 0 bx by br bb
+            | Some bg ->
+                Drawing.fill state.Drawing bx by (br - bx) (bb - by) (int bg.FillColor &&& 0xffffff)
+            | None ->
+                Drawing.fill state.Drawing bx by (br - bx) (bb - by) color
         | DrawWire.ShellBlit when not reserve && state.Layer.IsSome && state.Parent.IsSome ->
             let layer = Option.get state.Layer
             if collect then
@@ -4819,6 +4828,7 @@ let private gpuLoopCheckpoint state started =
 
 // The same compositor loop serves a physical output or a parent's surface.
 let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop width height shell uiFonts themeName (overlay: HostedOverlay option) desktop =
+    PrismSurface.setOffHeapArtProvider DesktopArt.wallpaperOffHeap
     PrismSurface.setArtProvider DesktopArt.wallpaper
     putS "[GPU-P] started\n"
     bufCapStrict ()
@@ -4859,6 +4869,15 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
         state.PointerX <- pointerX
         state.PointerY <- pointerY
         gpuWallpaper state |> ignore
+        let struct (logW, logH, dispScale) = gpuLogicalSize width height
+        let struct (wallOffBytes, auxOffBytes) = PrismSurface.offHeapStats ()
+        putS (if parent.IsSome then "[NEST]" else "[GPU-P]")
+        putS " mode="; putd width; putc 120; putd height
+        putS " logical="; putd logW; putc 120; putd logH; putS "@"; putd dispScale; putS "x"
+        putS " heap-used="; putd (int (int64 (gcUsedBytes ()) / 1024L)); putS "KiB"
+        putS " heap-semi="; putd (int (int64 (gcSemispaceBytes ()) / 1024L)); putS "KiB"
+        putS " offheap-wall="; putd (int (wallOffBytes / 1024L)); putS "KiB"
+        putS " offheap-blur="; putd (int (auxOffBytes / 1024L)); putS "KiB\n"
         match shell, parent, overlay with
         | Some desktop, Some output, _ -> gpuStartShell state desktop output
         | None, _, Some ov ->

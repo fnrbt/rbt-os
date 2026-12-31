@@ -1229,8 +1229,9 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
                 let env = Option.map (fun worker -> CapRpc.wireClient worker owner true) renderEnv
                 Some (root, captured, moved, keys, keyOut, audio, fw, a, b, presentation, outer, probeLane, sceneLane, proof, probeScene, deep, trace, env, uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont, themeName)
         | _ -> None
-    // The process itself detects the display, so allow for a 4K output.
-    let pid = spawnWithEndpointWiring "gpu" 0 (gpuDesktopHeap themeName 3840 2160) 524288L<bytes> wire gpuMain
+    // The process itself detects the display (up to 5K 5120x2880); wallpaper &
+    // blurred atlases live off-heap in FrozenBuf so the copying heap stays 32 MiB.
+    let pid = spawnWithEndpointWiring "gpu" 0 (gpuDesktopHeap themeName 5120 2880) 524288L<bytes> wire gpuMain
     putS "[GPU] pid="
     putd (int (procIdentityPid pid))
     nl ()

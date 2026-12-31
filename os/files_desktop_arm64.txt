@@ -111,6 +111,7 @@ harness/probes/gkp_samples.fs
 harness/probes/gkp_gen9.fs
 drivers/graphics/intel/gt_compute.fs
 harness/probes/gt_test.fs
+drivers/graphics/amd/tonga_native.fs
 drivers/graphics/amd/gpu_amd.fs
 lib/protocols/comp_proto.fs
 lib/protocols/InputSession.fs
@@ -188,7 +189,7 @@ user/browser/WebFont.fs
 ../rbt-composit/src/Shell/Services.fs
 ../rbt-composit/src/Motion.fs
 ../rbt-composit/src/PrismLayout.fs
-../rbt-composit/src/Shell/PrismSurface.fs
+services/graphics/prism_surface.fs
 services/graphics/desktop_art.fs
 ../rbt-composit/src/Shell/Theme.fs
 ../rbt-composit/src/Shell/PanelCore.fs

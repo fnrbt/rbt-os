@@ -1466,7 +1466,7 @@ let bufMax = 4096
 [<Literal>]
 let bufEntry = 64
 [<Literal>]
-let bufOrders = 13          // 1 .. 4096 pages (16 MiB: a 2560x1600 XRGB frame)
+let bufOrders = 15          // 1 .. 16384 pages (64 MiB: up to a 5120x2880 5K XRGB frame)
 
 // One buf table entry (bufEntry = 64 bytes).
 [<Struct; RawOverlay>]
@@ -1939,6 +1939,7 @@ let bufRunGet (o: int) : KPtr =
 // (at most ~8 MiB cached per order above 128 KiB).
 let bufKeepFor (o: int) =
     if o <= 5 then bufPoolKeep
+    elif o >= 13 then 0
     else
         let k = 2048 >>> o
         if k < 1 then 1 else k
