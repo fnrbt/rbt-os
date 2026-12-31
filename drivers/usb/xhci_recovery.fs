@@ -143,7 +143,7 @@ let private testSwap msc generation input buf =
     ringFree reply
 
 let private recoveryClient (firmware, pci, trampoline, msc: UsbMscPort, control: UsbControlPort, input) =
-    let session = Power.openS3Session firmware pci trampoline
+    let session = PowerS3.openS3Session firmware pci trampoline
     let generation = syncUntil (endpointRecvEvent msc.Changes) (deadlineInMs 9000L<ms>)
     require (generation > 0) "USB recovery needs a boot mass-storage device"
     let ownedBuf =
@@ -175,13 +175,13 @@ let private recoveryClient (firmware, pci, trampoline, msc: UsbMscPort, control:
     putS "[USB RECOVERY] reset input\n"
     expectGesture input 0x40 29
     require (usbMscSyncCache msc generation = 0) "USB recovery pre-S3 flush"
-    Power.prepareS3Session session
+    PowerS3.prepareS3Session session
     require (usbControllerCall control USB_CONTROLLER_SUSPEND) "USB controller halt before S3"
     bufWr32 buf (int testOff) 0x53555350
     require (usbMscRead10 msc generation 64L<blk> buf testOff testBytes <> 0 &&
              bufRd32 buf (int testOff) = 0x53555350) "USB recovery suspended request changed the buffer"
     putS "[USB RECOVERY] enter S3\n"
-    Power.suspendS3Session session None
+    PowerS3.suspendS3Session session None
     require (usbControllerCall control USB_CONTROLLER_RESUME) "USB controller resume after S3"
     expectRelease input 0x40
     checkDisk msc generation buf 2
@@ -190,7 +190,7 @@ let private recoveryClient (firmware, pci, trampoline, msc: UsbMscPort, control:
     expectGesture input 0x41 39
     testSwap msc generation input buf
     OwnedBuf.markBoundary ()
-    Power.closeS3Session session
+    PowerS3.closeS3Session session
     putS "[USB RECOVERY] pass\n"
 
 let startXhciRecovery firmware devices trampoline bdf bar =

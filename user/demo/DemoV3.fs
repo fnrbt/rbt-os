@@ -30,21 +30,21 @@ let private sleepMs (ms: int) : unit =
 let private moveAbs (tx: SendEndpoint) (x: int) (y: int) : unit =
     let ax = max 0 (min 32767 ((x * 32767) / (DEMO_W - 1)))
     let ay = max 0 (min 32767 ((y * 32767) / (DEMO_H - 1)))
-    inputSend tx Input.INPUT_ABS 0 Input.ABS_X ax
-    inputSend tx Input.INPUT_ABS 0 Input.ABS_Y ay
-    inputSend tx Input.INPUT_SYN 0 0 0
+    inputSend tx INPUT_ABS 0 ABS_X ax
+    inputSend tx INPUT_ABS 0 ABS_Y ay
+    inputSend tx INPUT_SYN 0 0 0
 
 let private setBtn (tx: SendEndpoint) (pressed: bool) : unit =
-    inputSend tx Input.INPUT_BTN 0 0 (if pressed then 1 else 0)
-    inputSend tx Input.INPUT_SYN 0 0 0
+    inputSend tx INPUT_BTN 0 0 (if pressed then 1 else 0)
+    inputSend tx INPUT_SYN 0 0 0
 
 let private keyDown (tx: SendEndpoint) (usage: int) : unit =
-    inputSend tx Input.INPUT_KEY 0 usage 1
-    inputSend tx Input.INPUT_SYN 0 0 0
+    inputSend tx INPUT_KEY 0 usage 1
+    inputSend tx INPUT_SYN 0 0 0
 
 let private keyUp (tx: SendEndpoint) (usage: int) : unit =
-    inputSend tx Input.INPUT_KEY 0 usage 0
-    inputSend tx Input.INPUT_SYN 0 0 0
+    inputSend tx INPUT_KEY 0 usage 0
+    inputSend tx INPUT_SYN 0 0 0
 
 let private sendHidKey (tx: SendEndpoint) (usage: int) : unit =
     keyDown tx usage

@@ -1,5 +1,5 @@
 [<AutoOpen>]
-module Input
+module InputBus
 
 // ============================================================================
 // Input events (track T, format agreed with L): producers (touchpad, PS/2,

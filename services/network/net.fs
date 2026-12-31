@@ -1,5 +1,5 @@
 [<AutoOpen>]
-module Net
+module NetStack
 
 // ============================================================================
 // The network stack (track N2): ONE native proc (netsvc.fs: netProc) owns

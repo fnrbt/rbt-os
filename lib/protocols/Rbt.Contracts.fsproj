@@ -46,6 +46,12 @@
     <Protocol Include="VideoCodec.protocol.fs" />
     <Protocol Include="MemBudget.protocol.fs" />
     <Protocol Include="VirtioPci.protocol.fs" />
+    <Protocol Include="Input.protocol.fs" />
+    <Protocol Include="Net.protocol.fs" />
+    <Protocol Include="Audio.protocol.fs" />
+    <Protocol Include="Display.protocol.fs" />
+    <Protocol Include="Power.protocol.fs" />
+    <Protocol Include="Memory.protocol.fs" />
     <ProjectReference Include="$(Generator)" ReferenceOutputAssembly="false" Private="false" />
   </ItemGroup>
   <Target Name="GenerateContracts" BeforeTargets="CoreCompile" DependsOnTargets="ResolveProjectReferences">

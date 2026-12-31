@@ -1,4 +1,4 @@
-module Power
+module PowerS3
 
 // Fixed RTC wake on the early BSP, before the ACPI service owns the SCI.
 let private rtcSeconds = 0<regoff>

@@ -252,7 +252,7 @@ pageGuardShootdownInit 0xF1<vector>
 if fwcfgFind "opt/fsc/idle-test" <> 0 then
     idleProbe ()
     procSchedule 0
-let private powerSuspendBoot () : Power.S3Boot =
+let private powerSuspendBoot () : PowerS3.S3Boot =
     { Firmware =
         { Fadt = acpiFadt; Dsdt = acpiDsdt; Rsdp = acpiRsdp; Pm1a = acpiPm1aCnt; Pm1b = acpiPm1bCnt
           SmiCommand = acpiSmiCmd; EnableValue = acpiEnableVal; BootArch = acpiBootArch
@@ -287,12 +287,12 @@ if fwcfgFind "opt/fsc/rtc-s3-live" <> 0 then
     let sata = bdfOf 0 31 2
     if pciRd32 sata 8<regoff> >>> 8 <> 0x010601 then kernelPanic "S3 missing Q35 SATA controller"
     let scratch = { Device = sata; Port = 1; GrantedSectors = 12 }
-    Power.startLiveSuspendTest boot ids scratch (ps2BootWiring false)
+    PowerS3.startLiveSuspendTest boot ids scratch (ps2BootWiring false)
     putS "[RBT] Ready.\n[RBT] dispatch\n"
     procSchedule 0
 if fwcfgFind "opt/fsc/rtc-s3" <> 0 then
     if acpiCpuCount <> 1 then kernelPanic "S3 boot test requires one CPU"
-    Power.bootSuspendTest (powerSuspendBoot ())
+    PowerS3.bootSuspendTest (powerSuspendBoot ())
 VegaNative.boot ()
 do
     let navi22Port = hvFwcfgFile "opt/fsc/navi22-native"
@@ -305,7 +305,7 @@ do
             let fn = fwcfgByte ()
             if slot >= 32 || fn >= 8 then putS "[NAVI22-NATIVE] FAIL invalid boot port BDF\n"
             else Navi22Native.probeBootFunction (bdfOf bus slot fn)
-if not ArchHw.isArm64 then Power.bootWakeTest (ioPortOf 0x70)
+if not ArchHw.isArm64 then PowerS3.bootWakeTest (ioPortOf 0x70)
 #else
 let private bootTests = true
 #endif

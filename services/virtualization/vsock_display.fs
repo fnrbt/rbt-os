@@ -379,13 +379,13 @@ let private evInputSyn = 5
 let private evAbsX = 0
 let private evAbsY = 1
 #else
-let private evInputKey = Input.INPUT_KEY
-let private evInputRel = Input.INPUT_REL
-let private evInputBtn = Input.INPUT_BTN
-let private evInputAbs = Input.INPUT_ABS
-let private evInputSyn = Input.INPUT_SYN
-let private evAbsX = Input.ABS_X
-let private evAbsY = Input.ABS_Y
+let private evInputKey = INPUT_KEY
+let private evInputRel = INPUT_REL
+let private evInputBtn = INPUT_BTN
+let private evInputAbs = INPUT_ABS
+let private evInputSyn = INPUT_SYN
+let private evAbsX = ABS_X
+let private evAbsY = ABS_Y
 #endif
 
 let private evRelHwheel = 6
