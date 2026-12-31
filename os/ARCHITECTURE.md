@@ -2,6 +2,16 @@
 
 **No ambient authority.** A process can use only resources explicitly wired into it at construction or subsequently delegated to it in a message. This is a design requirement, not a claim that all existing kernel-mode code is isolated. Separate GC heaps and typed handles alone cannot confine code with unrestricted memory or hardware access.
 
+## Core Process, Heap & Off-Heap Memory Model
+
+RBT-OS is architected as a **dynamic graph/pipeline of Ring-0 F# processes** designed so kernel services and drivers are written in **idiomatic F# (with DUs, records, and pattern matching) with ZERO manual memory-freeing paths and ZERO error/bail paths tracking allocations to free**:
+
+- **Tiny private Cheney two-space copying heaps per process**: Every driver and service runs in its own small managed F# heap. On MMU systems, `rtHeapTrim` unmaps/decommits the idle semispace after GC so the empty half consumes **no physical RAM** (`~1×` active heap, not `2×`). On no-MMU systems, **all heaps share one single global empty free half** (`(K + 1) × H`, `~1×` live heap memory instead of `2×`, via `Context.HeapBase` + `GcAcquireToSpaceHook`/`GcReleaseFromSpaceHook` + `os/staggered_heap.fs`), keeping kernel/driver code virtually identical across MMU and no-MMU targets.
+- **Align process boundaries with data lifetimes**: Structure pipelines so each process collects at work-unit boundaries where the live set is minimal (mostly garbage), making simple `O(live)` Cheney copying fast without generational GC or write barriers — and let ephemeral/per-device processes simply exit on disconnect/completion (`O(1)` teardown).
+- **Keep ALL bulk data (`> a few KiB`) strictly off-heap**: Never store framebuffers, wallpapers, packet payloads, firmware blobs, disk blocks, or DMA buffers as managed heap arrays. All off-heap buffers are **automatically reference-counted** and wrapped in managed handles whose **heap cleaner** automatically releases the underlying off-heap reference when the handle dies or the process exits.
+- **Idiomatic F# drivers — NO manual free/bail paths**: Because managed objects are collected by the per-process Cheney GC and off-heap buffers are released by heap cleaners, drivers and kernel services must NOT hand-manage manual `free`/`release` cleanup chains on error/bail paths.
+- **Scope of `[<NoAlloc>]`**: Reserve `[<NoAlloc>]` strictly for **ISRs, hardware trap/entry stubs, and the low-level scheduler/GC runtime internals** — do **NOT** force hardware driver processes (`xhci`, `bt_usb`, NIC/storage/audio/display drivers) to be `[<NoAlloc>]`.
+
 ## Source boundaries
 
 `os/` owns kernel mechanisms, runtime and boot composition. The `os/files*.txt` lists describe whole images: they also select hardware implementations from `drivers/`, providers from `services/`, shared code from `lib/`, applications and policy from `user/`, and diagnostics from `harness/probes/`. Many of these still run as trusted code in the same image. A directory is not an isolation boundary.
