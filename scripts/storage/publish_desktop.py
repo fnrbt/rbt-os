@@ -419,6 +419,12 @@ EXECUTABLES = {
                           MAX_GPU_RBO, MAX_GPU_RBO_OBJECT),
     'rbt-init': Executable('--userspace', 'init.rbu', 'RBU1 image', check_userspace, MAX_OBJECT, MAX_OBJECT),
 }
+# Historical executables read only when validating archived Gen 1/2 releases (never published for new generations).
+LEGACY_EXECUTABLES = {
+    'rbt-gpu-worker': Executable(None, 'worker.elf', 'legacy ELF worker',
+                                 lambda data, name: check(data[:4] == b'\x7fELF', f'{name}: not an ELF'),
+                                 MAX_GPU_RBO, MAX_GPU_RBO_OBJECT),
+}
 # The packages of --desktop-art and their single assets, never executable.
 DESKTOP_ART = {
     'rbt-art-prism': 'prism.rbta',
@@ -570,7 +576,7 @@ def parse_package(blob, name, version, digest, role=None):
             else:
                 check(RBO.fullmatch(filename), f'{name}: package asset is not an .rbo file')
     else:
-        kind = EXECUTABLES.get(name, APP_KIND if role == 'app' else None)
+        kind = EXECUTABLES.get(name, LEGACY_EXECUTABLES.get(name, APP_KIND if role == 'app' else None))
         check(kind and entrypoint == filename == kind.entrypoint,
               f'{name}: package may not declare entrypoint {entrypoint!r}')
         check(len(data) <= kind.max_file, f'{name}: {filename} exceeds {kind.max_file} bytes')
