@@ -267,13 +267,19 @@ let mtWfsysReset (state0: MtState) =
 
 // ---------------------------------------------------------------- WFDMA
 let mtDescSet (d: KPtr) (buf: DmaAddr) (ctrl: int) =
+    let hi = dmaHi32 buf
+    // WFDMA SDP0 high-address field is 4 bits (36-bit DMA address space).
+    if hi < 0 || hi > 0xF then failwith "mt7922: DMA address exceeds 36-bit WFDMA range"
     kWr32 d 0<bytes> (dmaLo32 buf)
     kWr32 d 4<bytes> ctrl
     kWr32 d 8<bytes> 0
-    kWr32 d 12<bytes> (dmaHi32 buf &&& 0xF)
+    kWr32 d 12<bytes> (hi &&& 0xF)
 
 let mtRingProg (state0: MtState) (reg: int) (rb: KPtr) (n: int) (cidx: int) =
-    mtW state0 reg (dmaLo32 (dmaOfKva rb))
+    let dma = dmaOfKva rb
+    if dmaHi32 dma <> 0 then mtFail state0 "ring base above 32-bit DMA range"
+    dmaWmb ()
+    mtW state0 reg (dmaLo32 dma)
     mtW state0 (reg + 4) n
     mtW state0 (reg + 8) cidx
 
@@ -340,6 +346,7 @@ let mtDmaInit (state0: MtState) =
 // Queue one packet (single segment) on a TX ring; returns the slot used
 let mtTxPut (state0: MtState) (ring: int) (rb: KPtr) (n: int) (idx: int) (buf: DmaAddr) (len: int) =
     mtDescSet (kAdd rb ((idx * 16) * 1<bytes>)) buf ((len <<< 16) ||| (1 <<< 30))
+    dmaWmb ()
     let nx = (idx + 1) % n
     mtW state0 (mtTxRing ring + 8) nx
     nx
@@ -349,12 +356,18 @@ let mtNextSeq (state0: MtState) =
     state0.Seq <- (state0.Seq % 15) + 1
     state0.Seq
 
-// Send a command whose payload (len bytes) is in mtScratch.  Returns the seq.
+// Send a command whose payload (len bytes) is in mtScratch.  Returns the seq (0 on ring-full/bounds error).
 let mtMcuSend (state0: MtState) (cls: int) (cid: int) (setq: int) (len: int) =
-    let slot = state0.McuIdx
-    let b = kAdd state0.McuBuf ((slot * 4096) * 1<bytes>)
     let hl = if cls = mtUni then 48 else 64
     let total = hl + len
+    let nextSlot = (state0.McuIdx + 1) % mtMcuN
+    let didx = mtR state0 (mtTxRing 17 + 12) % mtMcuN
+    if len < 0 || total > 4096 || nextSlot = didx then
+        mtFail state0 "MCU ring full or oversized payload"
+        0
+    else
+    let slot = state0.McuIdx
+    let b = kAdd state0.McuBuf ((slot * 4096) * 1<bytes>)
     kZero b ((hl) * 1<bytes>)
     let seq = mtNextSeq state0
     kWr32 b 0<bytes> (total ||| (2 <<< 23) ||| (0x20 <<< 25))
@@ -379,6 +392,7 @@ let mtMcuSend (state0: MtState) (cls: int) (cid: int) (setq: int) (len: int) =
             kWr8 b 36<bytes> cid
             kWr8 b 38<bytes> 3
     kCopy (kAdd b ((hl) * 1<bytes>)) state0.Scratch ((len) * 1<bytes>)
+    dmaWmb ()
     state0.EvtSeq <- -1
     state0.McuIdx <- mtTxPut state0 17 state0.Mcu mtMcuN slot (dmaOfKva b) total
     seq
@@ -445,7 +459,9 @@ let mtOnTxFree (state0: MtState) (b: KPtr) (len: int) =
 
 // 802.11 management frame up to wlan (or the bring-up print)
 let mtRxMgmt (state0: MtState) (f: KPtr) (flen: int) (band: int) (chan: int) (rssi: int) (dec: int) =
-    if state0.StationAttached then
+    let prot = flen >= 24 && (kRd8 f 1<bytes> &&& 0x40) <> 0
+    let group = flen >= 24 && (kRd8 f 4<bytes> &&& 1) <> 0
+    if state0.StationAttached && (not prot || group || dec = 1) then
         let h = wfMsgAlloc wfkRxMgmt flen
         if h > 0 then
             kCopy (wfTailAddr h) f (flen * 1<bytes>)
@@ -542,12 +558,14 @@ let mtRxReap (state0: MtState) (ring: int) (d: KPtr) (bufs: KPtr) (n: int) (idx:
         let ctrl = kRd32 dd 4<bytes>
         if ctrl &&& (1 <<< 31) = 0 then go <- 0
         else
+            dmaRmb ()
             let len = (ctrl >>> 16) &&& 0x3FFF
             let b = kAdd bufs ((i * mtRxBuf) * 1<bytes>)
             if len > mtRxBuf || len < (if ring = 2 then 4 else 36) then state0.RxDrop <- state0.RxDrop + 1
             elif ring = 2 then mtOnRx2 state0 b len
             else mtOnEvent state0 b len
             mtDescSet dd (dmaOfKva b) (mtRxBuf <<< 16)
+            dmaWmb ()
             mtW state0 (mtRxRing ring + 8) i
             i <- (i + 1) % n
             k <- k + 1
@@ -655,6 +673,11 @@ let mtDlRegion (state0: MtState) (cid: int) (addr: int) (len: int) (mode: int) (
 
 let mtLoadPatch (state0: MtState) (h: int) =
     let p = bufAddrK (bufH h)
+    let size = bufLen h
+    if size < 0x60 then
+        mtFail state0 "patch firmware image too small"
+        0
+    else
     mtBegin state0
     mtP32 state0 0 1
     if mtCmd state0 mtRom 0x10 3 4 = 0 then 0
@@ -669,7 +692,10 @@ let mtLoadPatch (state0: MtState) (h: int) =
             0
         else
             let n = mtRd32be (kAdd p 0x2c<bytes>)
-            let mutable ok = 1
+            let maxSections = (size - 0x60) / 64
+            let mutable ok = if n >= 0 && n <= maxSections then 1 else 0
+            if ok = 0 then mtFail state0 "patch section count out of bounds"
+            let hdrEnd = 0x60 + 64 * (if ok = 1 then n else 0)
             let mutable i = 0
             while i < n && ok = 1 do
                 let s = kAdd p ((0x60 + 64 * i) * 1<bytes>)
@@ -678,9 +704,13 @@ let mtLoadPatch (state0: MtState) (h: int) =
                     let addr = mtRd32be (kAdd s 12<bytes>)
                     let len = mtRd32be (kAdd s 16<bytes>)
                     let key = mtRd32be (kAdd s 20<bytes>)
-                    let enc = (key >>> 24) &&& 0xFF
-                    let mode = (1 <<< 31) ||| (if enc = 1 then 1 ||| ((key &&& 3) <<< 1) ||| 8 elif enc = 2 then 0x40 ||| 9 else 0)
-                    ok <- mtDlRegion state0 0x05 addr len mode (kAdd p ((offs) * 1<bytes>))
+                    if offs < hdrEnd || offs > size || len < 0 || len > size - offs then
+                        mtFail state0 "patch section bounds invalid"
+                        ok <- 0
+                    else
+                        let enc = (key >>> 24) &&& 0xFF
+                        let mode = (1 <<< 31) ||| (if enc = 1 then 1 ||| ((key &&& 3) <<< 1) ||| 8 elif enc = 2 then 0x40 ||| 9 else 0)
+                        ok <- mtDlRegion state0 0x05 addr len mode (kAdd p ((offs) * 1<bytes>))
                 i <- i + 1
             mtBegin state0
             if ok = 1 && mtCmd state0 mtRom 0x07 3 4 = 1 && mtEvtStatus state0 <> 0 then
@@ -698,8 +728,18 @@ let mtLoadPatch (state0: MtState) (h: int) =
 let mtLoadRam (state0: MtState) (h: int) =
     let p = bufAddrK (bufH h)
     let size = bufLen h
+    if size < 36 then
+        mtFail state0 "ram firmware image too small"
+        0
+    else
     let tr = kAdd p ((size - 36) * 1<bytes>)
     let n = kRd8 tr 2<bytes>
+    let maxRegions = (size - 36) / 40
+    if n < 0 || n > maxRegions then
+        mtFail state0 "ram firmware trailer region count out of bounds"
+        0
+    else
+    let payloadEnd = size - 36 - n * 40
     let mutable ok = 1
     let mutable off = 0
     let mutable opt = 0
@@ -711,15 +751,19 @@ let mtLoadRam (state0: MtState) (h: int) =
         let addr = kRd32 r 16<bytes>
         let len = kRd32 r 20<bytes>
         let fs = kRd8 r 24<bytes>
-        if fs &&& 0x40 = 0 then
-            let mode = (1 <<< 31) ||| (if fs &&& 1 <> 0 then 9 else 0) ||| (if fs &&& 0x10 <> 0 then 0x40 else 0) ||| (((fs >>> 1) &&& 3) <<< 1)
-            ok <- mtDlRegion state0 0x01 addr len mode (kAdd p ((off) * 1<bytes>))
-            dl <- dl + 1
-            if fs &&& 0x20 <> 0 then
-                opt <- 1
-                startAddr <- addr
-        off <- off + len
-        i <- i + 1
+        if len < 0 || off < 0 || off > payloadEnd || len > payloadEnd - off then
+            mtFail state0 "ram firmware region bounds invalid"
+            ok <- 0
+        else
+            if fs &&& 0x40 = 0 then
+                let mode = (1 <<< 31) ||| (if fs &&& 1 <> 0 then 9 else 0) ||| (if fs &&& 0x10 <> 0 then 0x40 else 0) ||| (((fs >>> 1) &&& 3) <<< 1)
+                ok <- mtDlRegion state0 0x01 addr len mode (kAdd p ((off) * 1<bytes>))
+                dl <- dl + 1
+                if fs &&& 0x20 <> 0 then
+                    opt <- 1
+                    startAddr <- addr
+            off <- off + len
+            i <- i + 1
     if ok = 1 then
         mtBegin state0
         mtP32 state0 0 opt
@@ -1083,13 +1127,18 @@ let private mtTxRetire (state0: MtState) =
     state0.TxFree <- 0
 
 let private mtPowerDown (state0: MtState) =
+    let mutable dmaIdle = true
     if state0.Activated then
         mtW state0 mtIntEna 0
         mtW state0 mtPcieIntEna 0
         mtW state0 mtGloCfg (mtR state0 mtGloCfg &&& ~~~5)
+        // Poll TX_DMA_BUSY (bit 1) and RX_DMA_BUSY (bit 3) before retiring DMA buffers.
+        if mtSettle state0 mtGloCfg 0xA 0 100 = 0 then
+            dmaIdle <- mtWfsysReset state0 = 1
         mtW state0 mtIntSta -1
         state0.Activated <- false
-    mtTxRetire state0
+    if dmaIdle then mtTxRetire state0
+    else mtFail state0 "DMA remained busy during powerdown; retaining TX buffers"
     state0.Running <- 0
     state0.LinkUp <- 0
     state0.Assoc <- false
@@ -1232,6 +1281,9 @@ let mtSetAssoc (state0: MtState) (assoc: int) (aid: int) =
 
 // KEY_V2 on wcid; CCMP 5 / GCMP 7
 let mtKey (state0: MtState) (wcid: int) (cipher: int) (idx: int) (key: KPtr) (klen: int) (del: int) =
+    if klen < 0 || klen > 32 then 0
+    elif cipher <> wfCipherCcmp && cipher <> wfCipherGcmp then 0
+    else
     mtBegin state0
     mtP8 state0 1 wcid
     mtP16 state0 2 1
@@ -1248,7 +1300,7 @@ let mtKey (state0: MtState) (wcid: int) (cipher: int) (idx: int) (key: KPtr) (kl
     let slot = state0.McuIdx
     let ok = mtCmd state0 mtUni 0x03 1 52
     kZero state0.Scratch 52<bytes>
-    kZero (kAdd state0.McuBuf ((slot * 4096 + 48) * 1<bytes>)) 52<bytes>
+    if ok = 1 then kZero (kAdd state0.McuBuf ((slot * 4096 + 48) * 1<bytes>)) 52<bytes>
     ok
 
 let mtSecKey (state0: MtState) (cipher: int) (idx: int) (flags: int) (key: KPtr) (klen: int) =
@@ -1263,7 +1315,12 @@ let mtSecKey (state0: MtState) (cipher: int) (idx: int) (flags: int) (key: KPtr)
 
 // ---------------------------------------------------------------- TX (ring 0, TXD + TXP)
 let mtTxFrame (state0: MtState) (fmt: int) (f: KPtr) (len: int) (h: int) (cookie: int) (mgmt: int) (protect: int) =
-    if not state0.Activated || state0.McuQuarantined then
+    let fDma = dmaOfKva f
+    let fHi = dmaHi32 fDma
+    let nextTx = (state0.Tx0Idx + 1) % mtTxDataN
+    let txDidx = if state0.Activated then mtR state0 (mtTxRing 0 + 12) % mtTxDataN else nextTx
+    if not state0.Activated || state0.McuQuarantined || len <= 0 || len > 0x7FFF ||
+       fHi < 0 || fHi > 0xF || nextTx = txDidx then
         if h > 0 then bufRelease h
         0
     else
@@ -1289,8 +1346,11 @@ let mtTxFrame (state0: MtState) (fmt: int) (f: KPtr) (len: int) (h: int) (cookie
                 kWr32 t 24<bytes> ((if state0.Band = wfBand2 then 0 else 0x4b) <<< 16)
             kWr32 t 12<bytes> ((if protect = 1 then 2 else 0) ||| (15 <<< 11))
             kWr16 t 32<bytes> (tok ||| 0x8000)
-            kWr32 t 40<bytes> (dmaLo32 (dmaOfKva f))
+            kWr32 t 40<bytes> (dmaLo32 fDma)
+            // TXP buf_len[11:0] + high address bits [15:12] in len word (36-bit DMA addr)
             kWr16 t 44<bytes> (len ||| 0x8000)
+            kWr16 t 46<bytes> (fHi &&& 0xF)
+            dmaWmb ()
             kWr64 state0.TxTok ((tok * 8) * 1<bytes>) (int64 (if h > 0 then h else -1))
             kWr64 state0.TxTok ((2048 + tok * 8) * 1<bytes>) (int64 cookie)
             state0.TxFree <- state0.TxFree + 1

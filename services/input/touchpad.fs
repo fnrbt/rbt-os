@@ -64,8 +64,10 @@ let private tpdRunPad d (policy: TouchpadHost.Device) readReport status =
     tpdRun d policy.Outputs (fun () -> TouchpadHost.running policy) readReport status
     putS "[TPD] input actor stopped; touchpad disabled\n"
 
-let private tpdProc outputs =
-    match tpdInit () with
+let private tpdProc (outputs, acpi) =
+    let init = tpdInitWithAcpi acpi
+    acpiCloseClient acpi
+    match init with
     | Some d when d.Config.DiscoveryKind = 3 ->
         match elanInit d outputs with
         | Some s ->
@@ -92,9 +94,14 @@ let private tpdMonitor () =
         kernelPanic "touchpad input monitor spawn"
     monitor
 
-let tpdStart desktop =
+let tpdStartWithAcpi desktop (acpi: AcpiClient option) =
     let monitor = if desktop = inputNoSend then tpdMonitor () else inputNoSend
-    let wire owner = Some (inputMoveOutputs { Monitor = monitor; Desktop = desktop } owner)
+    let wire owner =
+        match acpiBindClient acpi owner with
+        | Some client -> Some (inputMoveOutputs { Monitor = monitor; Desktop = desktop } owner, client)
+        | None -> None
     let owner = spawnWithEndpointWiring "touchpad" 0 (heapSize 1048576L<bytes>) 0L<bytes> wire tpdProc
     if owner = 0L<procidentity> then kernelPanic "touchpad input owner spawn"
     putS "[TPD] driver pid="; putd (int (procIdentityPid owner)); nl ()
+
+let tpdStart desktop = tpdStartWithAcpi desktop None

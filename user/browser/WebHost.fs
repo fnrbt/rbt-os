@@ -132,7 +132,9 @@ let private makeTab gate (ports: Ports) anchors nowSec chrome machine id url can
             else
                 let host = text machine a b
                 let ip = if host = "" then 0 else WebNet.resolve host
-                let sock = if ip = 0 then -1 else WebNet.connect ip (int c)
+                let sock =
+                    if ip = 0 || WebNet.isBlockedEgressIp ip then -1
+                    else WebNet.connect ip (int c)
                 if sock <= 0 then -1L
                 elif nr = 513L then
                     match WebTls.openClient anchors nowSec sock host with
@@ -165,7 +167,10 @@ let private makeTab gate (ports: Ports) anchors nowSec chrome machine id url can
             let n = int (min c 1024L)
             if not (bytes machine b false request n) then -1L
             else
-                for i = 0 to n-1 do putcSerial (int request.[i])
+                for i = 0 to n-1 do
+                    let ch = int request.[i]
+                    // Filter ANSI escape/control sequences from untrusted guest stderr.
+                    if (ch >= 32 && ch < 127) || ch = 10 || ch = 13 || ch = 9 then putcSerial ch
                 int64 n
         | 228L when machine.Clock a b -> 0L
         | 318L when b >= 0L && b <= 65536L && c = 0L ->

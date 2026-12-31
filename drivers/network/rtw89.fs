@@ -727,6 +727,20 @@ let readAndClearHisr01 (state: Rtw89State) : uint32 =
 // AXIDMA BD ring initialization & control
 // ============================================================================
 
+let private rtwDmaWmb () : unit =
+#if HOST_TEST
+    System.Threading.Thread.MemoryBarrier()
+#else
+    dmaWmb ()
+#endif
+
+let private rtwDmaRmb () : unit =
+#if HOST_TEST
+    System.Threading.Thread.MemoryBarrier()
+#else
+    dmaRmb ()
+#endif
+
 let private writeTxBd (dma: Rtw89DmaOps) (ring: Rtw89Ring) (idx: int) (bufAddr: uint64) (length: int) (opt: uint16) : bool =
     let bd = Array.zeroCreate<byte> RTW89_PCI_TXBD_SIZE
     wrU16 bd 0 (uint16 length)
@@ -755,7 +769,7 @@ let private initTxRingCommon
     (slotSize: int)
     (num: int) : Rtw89Result<unit> =
     if num < 2 || num > 4096 then Rtw89Err (ErrInvalidRingSize num)
-    elif slotSize <= 0 then Rtw89Err (ErrInvalidLength slotSize)
+    elif slotSize <= 0 || slotSize > 0xFFFF then Rtw89Err (ErrInvalidLength slotSize)
     else
         state.Bus.Write32 R_AX_TXBD_RWPTR_CLR1 clrBit
         state.Bus.Write32 desaL (uint32 (desa &&& 0xFFFFFFFFUL))
@@ -784,7 +798,7 @@ let private initRxRingCommon
     (slotSize: int)
     (num: int) : Rtw89Result<unit> =
     if num < 2 || num > 4096 then Rtw89Err (ErrInvalidRingSize num)
-    elif slotSize < RTW89_RX_HDR_TOTAL then Rtw89Err (ErrInvalidLength slotSize)
+    elif slotSize < RTW89_RX_HDR_TOTAL || slotSize > 0x3FFF then Rtw89Err (ErrInvalidLength slotSize)
     else
         state.Bus.Write32 R_AX_RXBD_RWPTR_CLR clrBit
         state.Bus.Write32 desaL (uint32 (desa &&& 0xFFFFFFFFUL))
@@ -816,6 +830,7 @@ let private initRxRingCommon
             let postIdx = num - 1
             ring.HostIdx <- postIdx
             ring.Initialized <- true
+            rtwDmaWmb ()
             state.Bus.Write32 idxReg (uint32 postIdx)
             Rtw89Ok ()
 
@@ -880,6 +895,12 @@ let private clearPendingH2c (state: Rtw89State) : unit =
 let teardownRings (state: Rtw89State) : unit =
     disableInterrupts state
     stopDma state
+    // Poll DMA busy/init state briefly before clearing DESAs so hardware quiesces.
+    let mutable poll = 0
+    while poll < 64 && (state.Bus.Read32 R_AX_PCIE_INIT_CFG1 &&& (B_AX_TXHCI_EN ||| B_AX_RXHCI_EN)) <> 0u do
+        if poll = 0 then state.Bus.Write32 R_AX_PCIE_INIT_CFG1 0u
+        poll <- poll + 1
+    rtwDmaRmb ()
     state.Bus.Write32 R_AX_TXBD_RWPTR_CLR1 (B_AX_CLR_ACH0_IDX ||| B_AX_CLR_CH12_IDX)
     state.Bus.Write32 R_AX_RXBD_RWPTR_CLR (B_AX_CLR_RXQ_IDX ||| B_AX_CLR_RPQ_IDX)
     state.Bus.Write32 R_AX_ACH0_TXBD_DESA_L 0u
@@ -971,7 +992,9 @@ let private submitTxRingPacket
     else
         let nextHost = (ring.HostIdx + 1) % ring.Num
         let (_, hwIdx) = readRingPointers state idxReg
-        if nextHost = hwIdx then
+        if hwIdx < 0 || hwIdx >= ring.Num then
+            Rtw89Err ErrDmaFailed
+        elif nextHost = hwIdx then
             Rtw89Err ErrRingFull
         else
             let slot = ring.HostIdx
@@ -987,6 +1010,7 @@ let private submitTxRingPacket
                 elif not (writeTxBd state.Dma ring slot bufAddr len RTW89_PCI_TXBD_OPT_LS) then
                     Rtw89Err ErrDmaFailed
                 else
+                    rtwDmaWmb ()
                     ring.HostIdx <- nextHost
                     state.Bus.Write32 idxReg (uint32 nextHost)
                     Rtw89Ok slot
@@ -1004,12 +1028,19 @@ let private reapTxRingCompletions (state: Rtw89State) (ring: Rtw89Ring) (idxReg:
         Rtw89Err ErrRingNotInit
     else
         let reg = state.Bus.Read32 idxReg
-        let hwIdx = int ((reg >>> 16) &&& 0xFFFFu)
-        let mutable count = 0
-        while ring.CleanIdx <> hwIdx && count < ring.Num do
-            ring.CleanIdx <- (ring.CleanIdx + 1) % ring.Num
-            count <- count + 1
-        Rtw89Ok count
+        if reg = 0xFFFFFFFFu then
+            Rtw89Err ErrDmaFailed
+        else
+            let hwIdx = int ((reg >>> 16) &&& 0xFFFFu)
+            if hwIdx < 0 || hwIdx >= ring.Num then
+                Rtw89Err ErrDmaFailed
+            else
+                rtwDmaRmb ()
+                let mutable count = 0
+                while ring.CleanIdx <> hwIdx && count < ring.Num do
+                    ring.CleanIdx <- (ring.CleanIdx + 1) % ring.Num
+                    count <- count + 1
+                Rtw89Ok count
 
 /// Reaps completed FWCMD/H2C descriptors on CH12.
 let reapCh12Completions (state: Rtw89State) : Rtw89Result<int> =
@@ -1251,10 +1282,16 @@ let private reapRxRingPacket
         Rtw89Err ErrRingNotInit
     else
         let reg = state.Bus.Read32 idxReg
+        if reg = 0xFFFFFFFFu then
+            Rtw89Err ErrDmaFailed
+        else
         let hwIdx = int ((reg >>> 16) &&& 0xFFFFu)
-        if ring.RxNext = hwIdx then
+        if hwIdx < 0 || hwIdx >= ring.Num then
+            Rtw89Err ErrDmaFailed
+        elif ring.RxNext = hwIdx then
             Rtw89Ok None
         else
+            rtwDmaRmb ()
             let slot = ring.RxNext
             let bufAddr = ring.BufBase + uint64 (slot * ring.SlotSize)
             let hdrBuf = Array.zeroCreate<byte> RTW89_RX_HDR_TOTAL
@@ -1277,6 +1314,7 @@ let private reapRxRingPacket
                     let newHost = (ring.HostIdx + 1) % ring.Num
                     let repostAddr = ring.BufBase + uint64 (ring.HostIdx * ring.SlotSize)
                     if writeRxBd state.Dma ring ring.HostIdx repostAddr ring.SlotSize then
+                        rtwDmaWmb ()
                         ring.RxNext <- (slot + 1) % ring.Num
                         ring.HostIdx <- newHost
                         state.Bus.Write32 idxReg (uint32 newHost)
@@ -1295,6 +1333,7 @@ let private reapRxRingPacket
                         if not (writeRxBd state.Dma ring ring.HostIdx repostAddr ring.SlotSize) then
                             Rtw89Err ErrDmaFailed
                         else
+                            rtwDmaWmb ()
                             ring.RxNext <- (slot + 1) % ring.Num
                             ring.HostIdx <- newHost
                             state.Bus.Write32 idxReg (uint32 newHost)

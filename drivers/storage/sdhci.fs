@@ -32,18 +32,29 @@ let private sdBoot = { Wait = 0<irqwait>; Route = -1 }
 let private sdRearm (irq: SdIrq) =
     if irq.Route >= 0 then ioapicRearmIntx irq.Route irq.Wait
 
+// Short-interval polling step for SDHCI inhibit/reset/CMD13 loops (100 us -> 1 ms).
+let sdPollStepUs (attempt: int) : int64 =
+    if attempt < 10 then 100L else 1000L
+
 // Inhibit and software reset have no interrupt of their own. At runtime
-// take one final sample at the hardware deadline, never a periodic wake.
+// poll in short bounded intervals (100 us -> 1 ms) up to the 100 ms deadline
+// instead of sleeping the entire 100 ms on the first busy read.
 let private sdClear irq host off mask =
     let limit = deadlineInMs 100L<ms>
     if irq.Wait = 0<irqwait> then waitMatched (regWait32 host off mask 0 limit)
     else
-        let value = regRd32 host off
-        if isOnes32 value then false
-        elif value &&& mask = 0 then true
-        else
-            syncUntil Never limit |> ignore
-            regRd32 host off &&& mask = 0
+        let mutable ok = false
+        let mutable gone = false
+        let mutable attempt = 0
+        while not ok && not gone do
+            let value = regRd32 host off
+            if isOnes32 value then gone <- true
+            elif value &&& mask = 0 then ok <- true
+            elif deadlinePassed limit then gone <- true
+            else
+                syncUntil Never (deadlineEarliest limit (deadlineInUs (sdPollStepUs attempt * 1L<us>))) |> ignore
+                attempt <- attempt + 1
+        ok
 
 let private sdPresent host =
     let state = regRd32 host sdState
@@ -154,7 +165,7 @@ let private sdResetLines irq host =
         regWr8 host 0x2F<regoff> 6
         if not (sdClear irq host sdClock 0x06000000) then false
         else
-            regWr32 host sdStatus 0x007F0033
+            regWr32 host sdStatus 0x01FF0033
             sdCardLive host && regRd32 host sdStatus &&& sdError = 0
 
 // SD/MMC OCR ready check: rejects disconnect (-1), busy (bit 31=0), or mismatched voltage window.
@@ -308,15 +319,20 @@ let private sdIdentify host version baseKhz window embedded =
 // with SEND_STATUS, including late programming errors, not just host TC.
 let private sdReady irq host rca =
     let limit = deadlineInMs 500L<ms>
-    if not (sdCardCommand irq host 13 rca sdR1) then false
-    elif regRd32 host sdResponse &&& 0x1F00 = 0x0900 then sdCardLive host
-    else
-        // TRAN + READY_FOR_DATA can lag TC. CMD13 has no change interrupt;
-        // give the card its programming interval, then make one final query.
-        if irq.Wait = 0<irqwait> then spinUs 500000L<us>
-        else syncUntil Never limit |> ignore
-        sdCardCommand irq host 13 rca sdR1 &&
-        regRd32 host sdResponse &&& 0x1F00 = 0x0900 && sdCardLive host
+    let mutable ready = false
+    let mutable failed = false
+    let mutable attempt = 0
+    while not ready && not failed do
+        if not (sdCardCommand irq host 13 rca sdR1) then failed <- true
+        elif regRd32 host sdResponse &&& 0x1F00 = 0x0900 then ready <- sdCardLive host; failed <- not ready
+        elif deadlinePassed limit then failed <- true
+        elif irq.Wait = 0<irqwait> then
+            spinUs (sdPollStepUs attempt * 1L<us>)
+            attempt <- attempt + 1
+        else
+            syncUntil Never (deadlineEarliest limit (deadlineInUs (sdPollStepUs attempt * 1L<us>))) |> ignore
+            attempt <- attempt + 1
+    ready
 
 let private sdTransfer irq host (card: SdCard) write lba data =
     let arg = if card.SectorAddressed then int lba else int (lba * 512L)
@@ -382,13 +398,13 @@ let private sdRequest irq host (card: SdCard) m =
                 i <- i + 1
         result
 
-let private sdBind b =
+let private sdBindWithAcpi (acpi: AcpiClient option) b =
     pciIntxDisable b
     let irq = irqWaitAlloc ()
     if msiProgram b (irqWaitVector irq) (rtLapicId ()) then
         { Wait = irq; Route = -1 }
     else
-        let route = pciIntxRoute None b
+        let route = pciIntxRoute acpi b
         let cmd = pciRd16 b 4<regoff>
         if cmd <> 0xFFFF && route >= 0 && ioapicBindIntx route irq then
             pciWr16 b 4<regoff> (cmd &&& ~~~0x400)
@@ -396,6 +412,8 @@ let private sdBind b =
         else
             irqWaitFree irq true |> ignore
             sdBoot
+
+let private sdBind b = sdBindWithAcpi None b
 
 let private sdRelease b irq =
     let stopped =
@@ -413,7 +431,25 @@ let private sdRelease b irq =
                 pciRd16 b off &&& 1 = 0
     irqWaitFree irq.Wait stopped |> ignore
 
-let private sdServe (host, card, req, b, irq) =
+let private sdServe (host, card, req, b, irq0, acpi) =
+    let irq =
+        if Option.isSome acpi && irq0.Route >= 0 then
+            let newRoute = pciIntxRoute acpi b
+            if newRoute >= 0 && newRoute <> irq0.Route then
+                pciIntxDisable b
+                ioapicUnbindIntx irq0.Route irq0.Wait
+                if ioapicBindIntx newRoute irq0.Wait then
+                    let cmd = pciRd16 b 4<regoff>
+                    if cmd <> 0xFFFF then pciWr16 b 4<regoff> (cmd &&& ~~~0x400)
+                    { Wait = irq0.Wait; Route = newRoute }
+                else
+                    ioapicBindIntx irq0.Route irq0.Wait |> ignore
+                    let cmd = pciRd16 b 4<regoff>
+                    if cmd <> 0xFFFF then pciWr16 b 4<regoff> (cmd &&& ~~~0x400)
+                    irq0
+            else irq0
+        else irq0
+    acpiCloseClient acpi
     let mutable online = true
     let request = Recv req
     let active = Choose(Wrap(WaitIrq irq.Wait, fun _ -> -2), request)
@@ -435,17 +471,21 @@ let private sdServe (host, card, req, b, irq) =
         sdRelease b irq
     ringFree req
 
-let private sdPublish host (card: SdCard) ctrl =
+let private sdPublishWithAcpi (acpi: AcpiClient option) host (card: SdCard) ctrl =
     let req = ringCreate 64
     if req = 0 then false
     else
         let b = pciEntBdf ctrl
-        let irq = sdBind b
+        let irq = sdBindWithAcpi acpi b
+        let wire child =
+            match acpiBindClient acpi child with
+            | Some client -> Some (host, card, req, b, irq, client)
+            | None -> None
         let identity =
             if irq.Wait = 0<irqwait> then
                 putS "[SDHCI] no usable interrupt route\n"
                 0L<procidentity>
-            else Rt.spawnWithIdentity "sdhci" 0 (Rt.heapSize 1048576L<bytes>) 0L<bytes> (host, card, req, b, irq) sdServe
+            else spawnWithEndpointWiring "sdhci" 0 (Rt.heapSize 1048576L<bytes>) 0L<bytes> wire sdServe
         if identity = 0L<procidentity> then
             if irq.Wait <> 0<irqwait> then sdRelease b irq
             ringFree req
@@ -466,7 +506,7 @@ let private sdPublish host (card: SdCard) ctrl =
                 nl ()
                 true
 
-let private sdAuthorize host (card: SdCard) ctrl =
+let private sdAuthorizeWithAcpi (acpi: AcpiClient option) host (card: SdCard) ctrl =
     let key =
         if card.Writable && fwcfgFind "opt/fsc/sdhci-test" <> 0 then fwcfgFind "opt/fsc/sdhci-write-test"
         else 0
@@ -474,9 +514,9 @@ let private sdAuthorize host (card: SdCard) ctrl =
     let publish writable =
         if not (sdCardLive host) then false
         else
-            sdPublish host { Blocks = card.Blocks; SectorAddressed = card.SectorAddressed
-                             Rca = card.Rca; Mmc = card.Mmc; Writable = writable
-                             Mid = card.Mid; Oid = card.Oid; Psn = card.Psn } ctrl
+            sdPublishWithAcpi acpi host { Blocks = card.Blocks; SectorAddressed = card.SectorAddressed
+                                          Rca = card.Rca; Mmc = card.Mmc; Writable = writable
+                                          Mid = card.Mid; Oid = card.Oid; Psn = card.Psn } ctrl
     if kIsNull page then publish false
     else
         let read = card.Blocks > 1L && sdTransfer sdBoot host card false 1L page
@@ -484,7 +524,7 @@ let private sdAuthorize host (card: SdCard) ctrl =
         pageFreeK page
         read && publish authorized
 
-let private sdProbe b host ctrl =
+let private sdProbeWithAcpi (acpi: AcpiClient option) b host ctrl =
     let version = regRd8 host 0xFE<regoff>
     let caps = regRd32 host 0x40<regoff>
     let baseKhz = ((caps >>> 8) &&& (if version < 2 then 63 else 255)) * 1000
@@ -509,11 +549,11 @@ let private sdProbe b host ctrl =
             if sdSetClock host version baseKhz 400 then
                 spinUs 1000L<us> // at least 74 card clocks before CMD0
                 match sdIdentify host version baseKhz window (slotType = 1) with
-                | Some card when sdCardLive host -> published <- sdAuthorize host card ctrl
+                | Some card when sdCardLive host -> published <- sdAuthorizeWithAcpi acpi host card ctrl
                 | _ -> ()
             if not published then sdStop host
 
-let sdhciInit () =
+let sdhciInitWithAcpi (acpi: AcpiClient option) =
     let mutable i = pciFindClass 8 5 -1 0
     while i >= 0 do
         let b = pciEntBdf i
@@ -522,9 +562,13 @@ let sdhciInit () =
         if pciHdrOf i = 0 && (pciClassOf i &&& 255) <= 1 && slots &&& 0x70 = 0 && (slots &&& 7) < 6 then
             let bar = pciBarOf b (slots &&& 7)
             if barIsMem bar && not (barPrefetch bar) && barPhys bar <> paddrOf 0L && barBytes bar >= 256L<bytes> then
-                pciEnable b true false false
-                sdProbe b (barMap bar) i
+                let mapped = barMap bar
+                if mapped <> mmioOf 0L then
+                    pciEnable b true false false
+                    sdProbeWithAcpi acpi b mapped i
         i <- pciFindClass 8 5 -1 (i + 1)
+
+let sdhciInit () = sdhciInitWithAcpi None
 
 // Optional storage-manager client, not a private controller test path. The
 // Linux oracle computes the same CRCs via mmcblk on sparse fixtures.

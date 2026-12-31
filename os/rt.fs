@@ -2041,34 +2041,99 @@ let onCpuException (vector: int) (err: int64) (frame: KPtr) (ctx: int64) : unit 
         rtPanicPutW 0x5DL   // "]"
     rtPanicPutW 0xA0DL   // "\r\n"
 
+/// Mark a PID as protected (e.g. Home, CapInspector, compositor) so OOM reaping
+/// never silently terminates critical shell/recovery processes.
+let rtMarkProtectedProc (pid: int) (protect: bool) : unit =
+    let a = rtAreaGet ()
+    if not (kIsNull a) && pid > 0 && pid < rtMaxPids then
+        kWr8 a ((576 + pid) * 1<bytes>) (if protect then 1 else 0)
+
+let rtOomKillCount () : int64 =
+    let a = rtAreaGet ()
+    if kIsNull a then 0L else kRd64 a 560<bytes>
+
+[<NoAlloc>]
+let private rtCpuIndexNoAlloc () : int =
+    let a = rtAreaGet ()
+    if kIsNull a then -1
+    else
+        let id = rtLapicId ()
+        if id < 0 || id > 255 then -1
+        else
+            let v = kRd8 a ((256 + id) * 1<bytes>)
+            if v > 0 && v <= rtMaxCpus then v - 1 else -1
+
 /// The stub's entry receives the saved native register frame.
 [<NoAlloc>]
 let rtExcEntry (vector: int64) (sf: int64) : int64 =
     let frame = sf + 144L
+    let isRing3 = (Raw.rd64 (frame + 8L) &&& 3L) = 3L
     // Restore kernel IA32_GS_BASE if NMI/#DF/#MC interrupted CPL3 OR if a
     // CPL0 fault/NMI/#MC hit the post-SWAPGS IRETQ window in ring3Template.
-    if (Raw.rd64 (frame + 8L) &&& 3L) = 3L || isRing3PostSwapgsRip (Raw.rd64 frame) then
+    if isRing3 || isRing3PostSwapgsRip (Raw.rd64 frame) then
         cpuSwapgs ()
-    // The first CPU owns the report stack; stop the other CPUs with NMI.
-    rtPanicStopPeers ()
+    let a = rtAreaGet ()
+    let cpu = rtCpuIndexNoAlloc ()
+    let oomFlag =
+        if not (kIsNull a) && cpu >= 0 && cpu < rtMaxCpus then
+            let f = kRd8 a ((544 + cpu) * 1<bytes>)
+            kWr8 a ((544 + cpu) * 1<bytes>) 0
+            f
+        else 0
     let ctx =
-        if Raw.rd64 (frame + 8L) &&& 3L = 3L then 0L
+        if isRing3 then 0L
         else rtCtxOfR14 (Raw.rd64 (sf + 24L))
-    onCpuException (int vector) (Raw.rd64 (sf + 136L)) (kptrOf frame) ctx
-    if int64 rtPanicReportEntry <> 0L then
-        callCode2 rtPanicReportEntry vector sf |> ignore
-    Raw.cli ()
-    while true do Raw.hlt ()
-    0L
+    let pid =
+        if isRing3 && cpu >= 0 then int (Raw.rd64 (rtCurPidAddr cpu))
+        else int (procOfContext ctx)
+    let protectedProc =
+        pid <= 0 || pid >= rtMaxPids || kIsNull a || kRd8 a ((576 + pid) * 1<bytes>) <> 0
+    // Reap only the offending userland/non-protected process on Ring-3 fault or
+    // heap OOM instead of halting peer CPUs and killing Home / CapInspector.
+    if (isRing3 || (oomFlag <> 0 && (vector = 14L || vector = 6L))) && not protectedProc && cpu >= 0 then
+        let r = rtProcRec pid
+        if Raw.rd64 r <> rtProcFree then
+            rtPanicPutW 0x5D4D4F4F5B0A0DL   // "\r\n[OOM]"
+            rtPanicPutW 0x70207061657220L   // " reap p"
+            rtPanicPutW 0x3D6469L           // "id="
+            rtPanicPutDec pid
+            rtPanicPutW 0xA0DL              // "\r\n"
+            kWr64 a 560<bytes> (kRd64 a 560<bytes> + 1L)
+            Raw.wr64 r rtProcExiting
+            excReleasePanic ()
+            let blk = int64 (perCpuBlock cpu)
+            Raw.processSwitch (r + 16L) (blk + 8L) (Raw.rd64 blk)
+            0L
+        else
+            rtPanicStopPeers ()
+            onCpuException (int vector) (Raw.rd64 (sf + 136L)) (kptrOf frame) ctx
+            if int64 rtPanicReportEntry <> 0L then
+                callCode2 rtPanicReportEntry vector sf |> ignore
+            Raw.cli ()
+            while true do Raw.hlt ()
+            0L
+    else
+        // The first CPU owns the report stack; stop the other CPUs with NMI.
+        rtPanicStopPeers ()
+        onCpuException (int vector) (Raw.rd64 (sf + 136L)) (kptrOf frame) ctx
+        if int64 rtPanicReportEntry <> 0L then
+            callCode2 rtPanicReportEntry vector sf |> ignore
+        Raw.cli ()
+        while true do Raw.hlt ()
+        0L
 
 /// Back a process heap page (stubs.fs heapFaultStubInstall): nonzero retries the
-/// access, zero continues to the panic above.
+/// access, zero continues to the exception handler (which reaps userland OOM).
 [<NoAlloc>]
 let rtHeapFault (va: int64) (error: int64) : int64 =
     if error &&& 1L <> 0L then 0L // a protection violation, not a missing page
     else
         let result = pageHeapFault (kptrOf (rtProcAreaGet () + 16L)) va
         if result < 0 then
+            let a = rtAreaGet ()
+            let cpu = rtCpuIndexNoAlloc ()
+            if not (kIsNull a) && cpu >= 0 && cpu < rtMaxCpus then
+                kWr8 a ((544 + cpu) * 1<bytes>) 1
             rtPanicPutW 0x5D54525B0A0DL   // "\r\n[RT]"
             rtPanicPutW 0x666F2074756F20L   // " out of"
             rtPanicPutW 0x79726F6D656D20L   // " memory"

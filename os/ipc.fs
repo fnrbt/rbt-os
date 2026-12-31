@@ -198,12 +198,12 @@ let ringCreate (cap: int) : int =
 
 let private ringFreeLocked (idx: int) (m: KPtr) extra =
     let e = ringEnt idx
-    let gen = kRd32 e ringEntGen + 1
+    let gen0 = kRd32 e ringEntGen + 1
+    let gen = if gen0 > 0x7FFF then 1 else gen0
     kWrPtr e 0<bytes> kptrNull
     kWr32 e ringEntGen gen
-    if gen <= 0x7FFF then
-        kWr32 e ringEntNext ringTabFree
-        ringTabFree <- idx + 1
+    kWr32 e ringEntNext ringTabFree
+    ringTabFree <- idx + 1
     ringReleasePages m (ringPages (ringCapOf m) extra)
 
 // The raw owner must first stop all users and drain any owned contents.
@@ -1025,11 +1025,11 @@ let private msgTabPut (idx: int) =
         else kWr32 (msgEnt (prev - 1)) msgEntNextScoped next
         if next <> 0 then kWr32 (msgEnt (next - 1)) msgEntPrevScoped prev
     kWrPtr e 0<bytes> kptrNull
-    let g = kRd32 e msgEntGen + 1
+    let g0 = kRd32 e msgEntGen + 1
+    let g = if g0 > 0x7FFF then 1 else g0
     kWr32 e msgEntGen g
-    if g <= 0x7FFF then
-        kWr32 e msgEntNext msgTabFree
-        msgTabFree <- idx + 1
+    kWr32 e msgEntNext msgTabFree
+    msgTabFree <- idx + 1
     msgTabLive <- msgTabLive - 1
     rtWatchChanged rtMaxPids
 
@@ -1544,7 +1544,8 @@ let mutable bufHFree = 0       // free record list (index + 1)
 let mutable bufHNext = 1       // never-used records start here
 let mutable bufHLive = 0
 let mutable bufHFails = 0      // holder pool exhausted
-let mutable bufCapMode = 1
+let mutable bufCapMode = 2
+let bufCapSetMode (mode: int) = if mode = 1 || mode = 2 then bufCapMode <- mode
 let mutable bufCapImplicit = 0
 let mutable bufCapDenied = 0
 let mutable bufCapStrictEv = 0
@@ -2037,8 +2038,9 @@ let bufEntrySet (idx: int) (mem: KPtr) (o: int) (sgN: int) (pages: int) (bytes: 
     let mutable b = bufEnt e
     let gen =
         if isPrivate then
-            b.PrivateGen <- b.PrivateGen + 1
-            bufPrivateGenBit ||| b.PrivateGen
+            let nextPriv = if b.PrivateGen >= bufScopedGenMask then 1 else b.PrivateGen + 1
+            b.PrivateGen <- nextPriv
+            bufPrivateGenBit ||| nextPriv
         else bufGenNext b.Gen
     let owner = bufHSerial (bufHR (b.Holders - 1))
     b.NextFree <- owner
@@ -2064,10 +2066,9 @@ let bufEntrySet (idx: int) (mem: KPtr) (o: int) (sgN: int) (pages: int) (bytes: 
 
 let bufEntryPut (idx: int) =
     let mutable b = bufEnt (bufE idx)
-    // Never recycle a private handle's generation.
-    if b.PrivateGen < bufScopedGenMask then
-        b.NextFree <- bufFreeIdx
-        bufFreeIdx <- idx + 1
+    // Safe generation wrap in bufEntrySet prevents permanent slot retirement.
+    b.NextFree <- bufFreeIdx
+    bufFreeIdx <- idx + 1
 
 let bufAllocSg (idx: int) (pages: int) (bytes: int) (isPrivate: bool) : int =
     let lst = bufSgBuild pages
@@ -2694,9 +2695,8 @@ let private bufRegionDrop i =
     let mutable r = bufRegionRecord i
     let backing = r.Backing
     r.State <- 0
-    if r.Generation < bufScopedGenMask then
-        r.Next <- bufRegionFree
-        bufRegionFree <- i
+    r.Next <- bufRegionFree
+    bufRegionFree <- i
     bufRcDec (bufE backing)
 
 let mutable bufCapSwept = 0
@@ -3484,7 +3484,7 @@ let bufRegionSend (tx: SendEndpoint) (h: int) (off: int<bytes>) (n: int<bytes>)
                     r.Offset <- off
                     r.Length <- n
                     r.Access <- access
-                    r.Generation <- r.Generation + 1
+                    r.Generation <- if r.Generation >= bufScopedGenMask then 1 else r.Generation + 1
                     r.State <- 1
                     bufRcAdd e 1
                     let wire = ((bufRegionGenBit ||| r.Generation) <<< 12) ||| i

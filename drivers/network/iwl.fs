@@ -576,6 +576,7 @@ let iwlRxPost (state0: IwlState) (rbid: int) =
     state0.RxWrite <- state0.RxWrite + 1
 
 let iwlRxKick (state0: IwlState) =
+    dmaWmb ()
     iwlW state0 (if iwlFhBoot state0 then 0x1BC8 else csrRfhQ0Widx) ((state0.RxWrite &&& (iwlRxN - 1)) &&& ~~~7)
 
 let private iwlRxRestock (state0: IwlState) =
@@ -628,13 +629,16 @@ let private iwlFhTb (tfd: KPtr) (i: int) (buf: KPtr) (len: int) =
     kWr32 tfd o (dmaLo32 dma)
     kWr16 tfd (o + 4<bytes>) ((len <<< 4) ||| dmaHi32 dma)
 
-// Enqueue a host command (wide header) from iwlCmdScratch; returns its seq
+// Enqueue a host command (wide header) from iwlCmdScratch; returns its seq (-1 on invalid length)
 let iwlCmdSend (state0: IwlState) (grp: int) (cmd: int) (len: int) =
+    let fh = iwlFhBoot state0
+    let maxTotal = if fh then 4095 else 4096
+    if len < 0 || 8 + len > maxTotal then -1
+    else
     let slot = state0.CmdPtr &&& (iwlCmdN - 1)
     let b = kAdd state0.CmdBufs ((slot * 4096) * 1<bytes>)
     kWr8 b 0<bytes> cmd
     kWr8 b 1<bytes> grp
-    let fh = iwlFhBoot state0
     let seq = if fh then state0.CmdPtr else slot
     kWr16 b 2<bytes> seq
     kWr16 b 4<bytes> len
@@ -654,6 +658,7 @@ let iwlCmdSend (state0: IwlState) (grp: int) (cmd: int) (len: int) =
     else
         iwlTfdSet tfd 1
         iwlTfdTb tfd 0 b total
+    dmaWmb ()
     // Hardware cursor wraps at max_tfd_queue_size, not at the command window.
     state0.CmdPtr <- (state0.CmdPtr + 1) &&& (if fh || iwlCc state0 then 255 else 0xFFFF)
     state0.RespSeq <- -1
@@ -781,7 +786,12 @@ let iwlOnRxMpdu (state0: IwlState) (pl: KPtr) (plen: int) =
         if fh && endPos + 4 <= plen then kRd32 pl (endPos * 1<bytes>)
         elif not fh && plen >= desc then kRd32 pl 12<bytes>
         else 0
-    let micOk = not fh || status &&& 0x800 = 0 || status &&& 0x740 = 0x240
+    // Verify decryption status on both FH and AX2xx (non-FH) descriptors:
+    // bit 11 (0x800) = DECRYPTED, bits 10:8 (0x700) = DECRYPT_STATUS (2 = OK), bit 6 (0x40) = ICV/MIC OK.
+    let micOk =
+        if status &&& 0x800 = 0 then true
+        elif fh then status &&& 0x740 = 0x240
+        else (status &&& 0x700 = 0x200) && (status &&& 0x80 = 0)
     if mlen >= 24 && endPos <= plen && status &&& 1 <> 0 && micOk && (not fh || (status &&& 2 <> 0 && state0.FhPhyChan > 0)) then
         let chan = if fh then state0.FhPhyChan else kRd8 pl (if cc then 34<bytes> else 42<bytes>)
         let band = if fh || cc then (if chan <= 14 then wfBand2 else wfBand5) else iwlBandOf ((kRd8 pl 7<bytes> >>> 6) &&& 3)
@@ -937,6 +947,7 @@ let iwlRxService (state0: IwlState) =
     let fh = iwlFhBoot state0
     let mask = if fh then iwlRxN - 1 else 0xFFF
     let closed = kRd16 state0.RxStts 0<bytes> &&& mask
+    if state0.RxRead <> closed then dmaRmb ()
     let mutable n = 0
     while state0.RxRead <> closed && n < iwlRxN do
         let slot = state0.RxRead &&& (iwlRxN - 1)
@@ -1586,12 +1597,14 @@ let private iwlFhTx (s: IwlState) (a: KPtr) (hdr: KPtr) (iv: int) =
 let iwlTxQueue (state0: IwlState) (hdr: KPtr) (snapEt: int) (bodyAddr: KPtr) (bodyLen: int) (h: int) (cookie: int) (rate: int) =
     let fh = iwlFhBoot state0
     let iv = if fh && kRd8 hdr 1<bytes> &&& 0x40 <> 0 then 8 else 0
-    if state0.TxQid = 0 || state0.TxQuarantined || state0.TxInFlight >= iwlTxN - 8 ||
+    let slot = state0.TxPtr &&& (iwlTxN - 1)
+    let slotBusy = not (kIsNull state0.TxSlotBuf) && kRd64 state0.TxSlotBuf ((slot * 8) * 1<bytes>) <> 0L
+    if state0.TxQid = 0 || state0.TxQuarantined || state0.TxInFlight >= iwlTxN - 8 || slotBusy ||
+       bodyLen < 0 || bodyLen > 4096 ||
        (fh && (bodyLen > 4095 || dmaHi32 (dmaOfKva bodyAddr) >= 16 || (iv > 0 && state0.FhPn >= 0xFFFFFFFFFFFFL))) then
         if h > 0 then bufRelease h
         0
     else
-        let slot = state0.TxPtr &&& (iwlTxN - 1)
         let a = kAdd state0.TxHdr ((slot * 128) * 1<bytes>)
         kZero a 128<bytes>
         let snapLen = if snapEt <> 0 then 8 else 0
@@ -1648,6 +1661,7 @@ let iwlTxQueue (state0: IwlState) (hdr: KPtr) (snapEt: int) (bodyAddr: KPtr) (bo
             kWr16 state0.TxBc ((slot * 2) * 1<bytes>) (if cc then (flen + 3) / 4 else flen)
         kWr64 state0.TxSlotBuf ((slot * 8) * 1<bytes>) (int64 h)
         kWr64 state0.TxSlotBuf ((2048 + slot * 8) * 1<bytes>) (int64 cookie)
+        dmaWmb ()
         state0.TxInFlight <- state0.TxInFlight + 1
         state0.TxPtr <- (state0.TxPtr + 1) &&& (if fh || cc then 255 else 0xFFFF)
         iwlW state0 csrWrptr (state0.TxPtr ||| (state0.TxQid <<< (if fh then 8 else 16)))

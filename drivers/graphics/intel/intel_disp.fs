@@ -57,21 +57,41 @@ let regPcuMbox = 0x138124
 let regPcuData0 = 0x138128
 let regPcuData1 = 0x13812C
 
-let mdPcode (cmd: int) (data: int) =
-    let ok0 = mdWait regPcuMbox (mdBit 31) 0 10000
-    if ok0 = 0 then -1
+// Pure PCODE_MAILBOX[7:0] status check (rejects 0xFFFFFFFF dead MMIO and non-zero PCU error codes).
+let mdPcodeStatusOk (mbox: int) : bool =
+    not (isOnes32 mbox) && (mbox &&& 0xFF) = 0
+
+// Returns struct (ok, data0) so valid bit-31 DATA0 values never collide with -1 timeout/error.
+let mdPcodeResult (cmd: int) (data: int) : struct (bool * int) =
+    let ok0 = mdWait regPcuMbox (mdBit 31) 0 50000
+    if ok0 = 0 then struct (false, 0)
     else
     intelWr (regPcuData0 * 1<regoff>) data
     intelWr (regPcuData1 * 1<regoff>) 0
     intelWr (regPcuMbox * 1<regoff>) ((mdBit 31) ||| cmd)
-    let ok = mdWait regPcuMbox (mdBit 31) 0 10000
-    if ok = 1 then intelRd (regPcuData0 * 1<regoff>) else -1
+    let ok = mdWait regPcuMbox (mdBit 31) 0 50000
+    if ok = 0 then struct (false, 0)
+    else
+    let mbox = intelRd (regPcuMbox * 1<regoff>)
+    if not (mdPcodeStatusOk mbox) then struct (false, mbox &&& 0xFF)
+    else struct (true, intelRd (regPcuData0 * 1<regoff>))
+
+let mdPcode (cmd: int) (data: int) =
+    let struct (ok, v) = mdPcodeResult cmd data
+    if ok then v else -1
 
 // SKL_PCODE_CDCLK_CONTROL (7): request SKL_CDCLK_PREPARE_FOR_CHANGE (3)
 // until the reply has READY_FOR_CHANGE (bit 0), up to 3 ms (as
 // intel_pcode_request).
 let mdPcodeCdclkPrepare () =
-    if IntelScanout.sklCdclkPrepare mdPcode delayUs then 1 else 0
+    let mutable ok = 0
+    let mutable tries = 0
+    while ok = 0 && tries < 30 do
+        let struct (st, r) = mdPcodeResult 7 3
+        if st && (r &&& 1) = 1 then ok <- 1
+        else delayUs 100
+        tries <- tries + 1
+    ok
 
 // ----------------------------------------------------------------------------
 // Power wells.  HSW_PWR_WELL_CTL2 (driver copy): request = bit 2i+1,
@@ -296,8 +316,9 @@ let mdSquashProgram (w: int) =
 
 let mdCdclkPllOff () =
     mdRmw regCdclkPll (mdBit 31) 0
-    let _ = mdWait regCdclkPll (mdBit 30) 0 1000
-    mdCdclkVco <- 0
+    let ok = mdWait regCdclkPll (mdBit 30) 0 1000
+    if ok = 1 then mdCdclkVco <- 0
+    ok
 
 let mdCdclkPllOn (ratio: int) =
     if ratio <= 0 || mdRefKHz <= 0 then 0
@@ -318,7 +339,7 @@ let mdCdclkCrawl (ratio: int) =
     intelWr (regCdclkPll * 1<regoff>) (ratio ||| (mdBit 31) ||| (mdBit 28))
     let ok = mdWait regCdclkPll ((mdBit 30) ||| (mdBit 27)) ((mdBit 30) ||| (mdBit 27)) 1000
     intelWr (regCdclkPll * 1<regoff>) (ratio ||| (mdBit 31))
-    mdCdclkVco <- if ok = 1 then ratio * mdRefKHz else 0
+    if ok = 1 then mdCdclkVco <- ratio * mdRefKHz
     ok
 
 let mdLogCdclk (what: string) =
@@ -358,7 +379,9 @@ let mdSetCdclk (cdclk: int) (minVolt: int) =
     else
     let volt = gpuMax minVolt (mdVoltageOf cdclk)
     let ready = if mdHas featNoPcodeCdclk = 1 then 1 else mdPcodeCdclkPrepare ()
-    if ready = 0 then putS "[MODESET] PCU did not acknowledge the CDCLK change\n"
+    if ready = 0 then
+        putS "[MODESET] PCU did not acknowledge the CDCLK change; aborting\n"
+    else
     let vco = ratio * mdRefKHz
     let mutable pllOk = 1
     if mdCdclkVco <> vco then
@@ -368,15 +391,19 @@ let mdSetCdclk (cdclk: int) (minVolt: int) =
         else
             // wa_15010685871 (dg2): no squash while the PLL is re-enabled.
             if mdHas featCdclkSquash = 1 && mdCdclkVco > 0 then mdSquashProgram 0
-            if mdCdclkVco > 0 then mdCdclkPllOff ()
-            pllOk <- mdCdclkPllOn ratio
-            if pllOk = 0 then putS "[MODESET] CDCLK PLL lock TIMEOUT\n"
+            let offOk = if mdCdclkVco > 0 then mdCdclkPllOff () else 1
+            if offOk = 0 then
+                pllOk <- 0
+                putS "[MODESET] CDCLK PLL unlock TIMEOUT\n"
+            else
+                pllOk <- mdCdclkPllOn ratio
+                if pllOk = 0 then putS "[MODESET] CDCLK PLL lock TIMEOUT\n"
     if pllOk = 1 then
         if mdHas featCdclkSquash = 1 then mdSquashProgram (mdSquashWaveform cdclk)
         intelWr (mdRegCdclkCtl * 1<regoff>) (mdCdclkCtl vco cdclk)
         if mdHas featNoPcodeCdclk = 0 then
-            let _ = mdPcode 7 volt
-            ()
+            let struct (vok, _) = mdPcodeResult 7 volt
+            if not vok then putS "[MODESET] PCU CDCLK voltage ack failed\n"
         mdCdclk <- cdclk
         mdVoltLevel <- volt
         mdLogCdclk " set"

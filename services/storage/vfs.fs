@@ -101,8 +101,7 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
         msgWriteI32 req 8 nameLen
         let rp = kAdd (msgPayloadK req) 12<bytes>
         kCopy rp nameAddr (nameLen * 1<bytes>)
-        let _ = ringTryWriteWake fsReqRing req
-        let resp = sync (Recv fsRespRing) 0
+        let resp = fsCall req
         if resp <= 0 then -1
         else
         let status = msgReadI32 resp 0
@@ -129,7 +128,7 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
             let n = if status = 1 then msgReadI32 resp 4 else 0
             let h = if status = 1 then msgReadI32 resp 8 else 0
             msgRelease resp
-            if status = 1 && h <> 0 && bufTake h = 1 then
+            if status = 1 && h <> 0 && bufTakeFrom h (ringReaderSerial fsReqRing) = 1 then
                 fsReadLen <- n
                 h
             else 0
@@ -209,8 +208,7 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
         msgWriteI32 req 12 typ
         let rp = kAdd (msgPayloadK req) 16<bytes>
         kCopy rp nameAddr (nameLen * 1<bytes>)
-        let _ = ringTryWriteWake fsReqRing req
-        let resp = sync (Recv fsRespRing) 0
+        let resp = fsCall req
         if resp <= 0 then -1
         else
         let status = msgReadI32 resp 0
@@ -227,8 +225,7 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
         msgWriteI32 req 8 nameLen
         let rp = kAdd (msgPayloadK req) 12<bytes>
         kCopy rp nameAddr (nameLen * 1<bytes>)
-        let _ = ringTryWriteWake fsReqRing req
-        let resp = sync (Recv fsRespRing) 0
+        let resp = fsCall req
         if resp <= 0 then 0
         else
         let status = msgReadI32 resp 0
@@ -238,8 +235,9 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
     // Trusted root operations have the same payload as JFS, with an extra
     // mount id. Strip it before forwarding; never relay a non-root request.
     let rootMutation replyRing msg op size mountId =
+        let sender = ringReaderSerial replyRing
         let h = if op = FS_PUT_AT && size >= 20 then msgReadI32 msg 16 else 0
-        let held = h <> 0 && bufTakeGrant h = 1
+        let held = h <> 0 && sender > 0 && bufTakeFrom h sender = 1
         let valid =
             if op = FS_PUT_AT then held && size > 20 && size <= 275 && msgReadI32 msg 12 = size - 20
             elif op = FS_TRUNCATE then size = 20
@@ -379,10 +377,11 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
         else
         msgWriteI32 req 0 9  // FS_STAT
         msgWriteI32 req 4 ino
-        let _ = ringTryWriteWake fsReqRing req
-        sync (Recv fsRespRing) 0
+        fsCall req
 
-    let fsGetxattr (ino: int) (keyAddr: KPtr) (keyLen: int) (valBuf: KPtr) =
+    let fsGetxattr (ino: int) (keyAddr: KPtr) (keyLen: int) (valBuf: KPtr) (valCap: int) =
+        if keyLen < 0 || keyLen > 256 || valCap < 0 then -1
+        else
         let req = msgAlloc (12 + keyLen)
         if req = 0 then -1
         else
@@ -391,22 +390,28 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
         msgWriteI32 req 8 keyLen
         let rp = kAdd (msgPayloadK req) 12<bytes>
         kCopy rp keyAddr (keyLen * 1<bytes>)
-        let _ = ringTryWriteWake fsReqRing req
-        let resp = sync (Recv fsRespRing) 0
+        let resp = fsCall req
         if resp <= 0 then -1
         else
-        let status = msgReadI32 resp 0
+        let respSize = msgSize resp
+        let status = if respSize >= 8 then msgReadI32 resp 0 else 0
         if status <> 1 then
             msgRelease resp
             -1
         else
         let valLen = msgReadI32 resp 4
+        if valLen < 0 || valLen > valCap || valLen > respSize - 8 then
+            msgRelease resp
+            -1
+        else
         let rp2 = kAdd (msgPayloadK resp) 8<bytes>
         kCopy valBuf rp2 (valLen * 1<bytes>)
         msgRelease resp
         valLen
 
     let fsSetxattr (ino: int) (keyAddr: KPtr) (keyLen: int) (valAddr: KPtr) (valLen: int) =
+        if keyLen < 0 || valLen < 0 || keyLen + valLen > 512 then 0
+        else
         let req = msgAlloc (16 + keyLen + valLen)
         if req = 0 then 0
         else
@@ -420,8 +425,7 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
         while j < valLen do
             kWr8 rp ((keyLen + j) * 1<bytes>) (kRd8 valAddr (j * 1<bytes>))
             j <- j + 1
-        let _ = ringTryWriteWake fsReqRing req
-        let resp = sync (Recv fsRespRing) 0
+        let resp = fsCall req
         if resp <= 0 then 0
         else
         let status = msgReadI32 resp 0
@@ -435,36 +439,44 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
         else
         msgWriteI32 req 0 13  // FS_LISTXATTR
         msgWriteI32 req 4 ino
-        let _ = ringTryWriteWake fsReqRing req
-        sync (Recv fsRespRing) 0
+        fsCall req
 
     // --- Permission checking ---
 
     // checkPerm: check if capIdx grants requiredBits on targetIno
     // Returns 1 if permitted, 0 if denied
     let checkPerm (capIdx: int) (targetIno: int) (requiredBits: int) =
+        if capIdx < 0 || capIdx >= capCount then 0
+        else
         let lc = kRd32 capLabelCounts ((capIdx * 4) * 1<bytes>)
         if lc = 0 then 1  // root cap, no restrictions
         else
         let mutable effective = PERM_ALL
         let mutable li = 0
         let mutable off = kRd32 capLabelOffsets ((capIdx * 4) * 1<bytes>)
-        while li < lc do
-            let labelLen = kRd8 capLabelBuf (off * 1<bytes>)
-            // Build key "p:" + label in vfsScratch
-            kWr8 vfsScratch 0<bytes> 112  // 'p'
-            kWr8 vfsScratch 1<bytes> 58  // ':'
-            let mutable ci = 0
-            while ci < labelLen do
-                kWr8 vfsScratch ((2 + ci) * 1<bytes>) (kRd8 capLabelBuf ((off + 1 + ci) * 1<bytes>))
-                ci <- ci + 1
-            let valLen = fsGetxattr targetIno vfsScratch (2 + labelLen) (kAdd vfsScratch 128<bytes>)
-            if valLen > 0 then
-                let p = kRd8 vfsScratch 128<bytes>
-                effective <- effective &&& p
-            off <- off + 1 + labelLen
-            li <- li + 1
-        if (effective &&& requiredBits) = requiredBits then 1 else 0
+        let mutable valid = true
+        while valid && li < lc do
+            if off < 0 || off >= 8192 then
+                valid <- false
+            else
+                let labelLen = kRd8 capLabelBuf (off * 1<bytes>)
+                if labelLen <= 0 || labelLen > 126 || off + 1 + labelLen > 8192 then
+                    valid <- false
+                else
+                    // Build key "p:" + label in vfsScratch (0..127)
+                    kWr8 vfsScratch 0<bytes> 112  // 'p'
+                    kWr8 vfsScratch 1<bytes> 58  // ':'
+                    let mutable ci = 0
+                    while ci < labelLen do
+                        kWr8 vfsScratch ((2 + ci) * 1<bytes>) (kRd8 capLabelBuf ((off + 1 + ci) * 1<bytes>))
+                        ci <- ci + 1
+                    let valLen = fsGetxattr targetIno vfsScratch (2 + labelLen) (kAdd vfsScratch 128<bytes>) 128
+                    if valLen > 0 then
+                        let p = kRd8 vfsScratch 128<bytes>
+                        effective <- effective &&& p
+                    off <- off + 1 + labelLen
+                    li <- li + 1
+        if valid && (effective &&& requiredBits) = requiredBits then 1 else 0
 
     // --- Path resolution ---
     // Resolve path starting from rootIno, component by component
@@ -495,23 +507,28 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
     let inheritPerms (parentIno: int) (childIno: int) =
         let resp = fsListxattr parentIno
         if resp > 0 then
-            let status = msgReadI32 resp 0
+            let respSize = msgSize resp
+            let status = if respSize >= 8 then msgReadI32 resp 0 else 0
             if status = 1 then
+                let payloadBytes = respSize - 8
                 let count = msgReadI32 resp 4
                 let rp = kAdd (msgPayloadK resp) 8<bytes>
                 let mutable pos = 0
                 let mutable ci = 0
-                while ci < count do
+                while ci < count && pos + 2 <= payloadBytes do
                     let kl = kRd8 rp (pos * 1<bytes>)
                     let vl = kRd8 rp ((pos + 1) * 1<bytes>)
-                    // Check if key starts with "p:" (112, 58)
-                    if kl >= 2 && kRd8 rp ((pos + 2) * 1<bytes>) = 112 && kRd8 rp ((pos + 3) * 1<bytes>) = 58 then
-                        // Copy this p:* xattr to child
-                        // Key is at rp+pos+2, val at rp+pos+2+kl
-                        let _ = fsSetxattr childIno (kAdd rp ((pos + 2) * 1<bytes>)) kl (kAdd rp ((pos + 2 + kl) * 1<bytes>)) vl
-                        ()
-                    pos <- pos + 2 + kl + vl
-                    ci <- ci + 1
+                    if pos + 2 + kl + vl > payloadBytes then
+                        ci <- count
+                    else
+                        // Check if key starts with "p:" (112, 58)
+                        if kl >= 2 && kRd8 rp ((pos + 2) * 1<bytes>) = 112 && kRd8 rp ((pos + 3) * 1<bytes>) = 58 then
+                            // Copy this p:* xattr to child
+                            // Key is at rp+pos+2, val at rp+pos+2+kl
+                            let _ = fsSetxattr childIno (kAdd rp ((pos + 2) * 1<bytes>)) kl (kAdd rp ((pos + 2 + kl) * 1<bytes>)) vl
+                            ()
+                        pos <- pos + 2 + kl + vl
+                        ci <- ci + 1
             msgRelease resp
 
     // --- Propagate permissions down subtree ---
@@ -540,7 +557,7 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
                     if isDot = 0 && isDotDot = 0 then
                         // Read child's current perm
                         let mutable childBits = PERM_ALL
-                        let vl = fsGetxattr childIno labelKeyAddr labelKeyLen (kAdd vfsScratch 256<bytes>)
+                        let vl = fsGetxattr childIno labelKeyAddr labelKeyLen (kAdd vfsScratch 256<bytes>) 256
                         if vl > 0 then
                             childBits <- kRd8 vfsScratch 256<bytes>
                         let newBits = childBits &&& bits
@@ -583,10 +600,14 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
         let reqMsg = sync requests 0
         if reqMsg > 0 then
             let vfsRespRing = clientResp.[slot]
+            let senderSerial = ringReaderSerial vfsRespRing
             let size = msgSize reqMsg
             let op = if size >= 4 then msgReadI32 reqMsg 0 else 0
             let mountId = if size >= 8 then msgReadI32 reqMsg 4 else -1
-            let mountValid = mountId >= 0 && mountId < mountCount
+            let mountOwner = if mountId >= 0 && mountId < mountCount then kRd32 mountPids ((mountId * 4) * 1<bytes>) else -1
+            let mountValid =
+                mountId >= 0 && mountId < mountCount &&
+                (mountOwner = 0 || (senderSerial > 0 && mountOwner = senderSerial))
             let lane = clientLane.[slot]
             // First: a document-only connection reaches no other operation.
             if lane >= fsOrdinaryLanes && op <> FS_DOCUMENTS then refuseDelegated vfsRespRing reqMsg op size
@@ -614,7 +635,7 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
                 // Forward the name and grant in one request, serializing
                 // lookup/create with the replacement across connected clients.
                 let h = if size >= 16 then msgReadI32 reqMsg 12 else 0
-                let held = h <> 0 && bufTakeGrant h = 1
+                let held = h <> 0 && senderSerial > 0 && bufTakeFrom h senderSerial = 1
                 if held && mountId = 0 && fsTrySendBufMsg fsReqRing reqMsg h = 1 then
                     let result = sync (Recv fsRespRing) 0
                     if result > 0 then fsSendReply vfsRespRing result
@@ -640,7 +661,7 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
                         let h =
                             if handleMode && size >= 28 then
                                 let wh = msgReadI32 reqMsg 24
-                                if wh <> 0 && bufTake wh = 1 then wh else 0
+                                if wh <> 0 && senderSerial > 0 && bufTakeFrom wh senderSerial = 1 then wh else 0
                             else 0
                         let validData = if handleMode then h <> 0 && len <= bufLen h else len <= size - 24
                         let permitted =
@@ -758,19 +779,20 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
                     let resp = fsStat ino
                     if resp > 0 then
                         fsSendReply vfsRespRing resp
+                    else
+                        vfsStatus vfsRespRing 0
                 else
-                    let resp = msgAlloc 4
-                    if resp > 0 then
-                        msgWriteI32 resp 0 0
-                        fsSendReply vfsRespRing resp
+                    vfsStatus vfsRespRing 0
                 msgRelease reqMsg
 
-            else if op = 10 then
+            else if op = 10 && size >= 16 then
                 // VFS_DEFINE_SHARE: [op][mountId][dirIno][nameLen][name...]
                 let dirIno = msgReadI32 reqMsg 8
                 let nameLen = msgReadI32 reqMsg 12
                 let nameAddr = kAdd (msgPayloadK reqMsg) 16<bytes>
-                let ok = checkPerm capIdx dirIno PERM_WRITE
+                let ok =
+                    if nameLen <= 0 || nameLen > 126 || nameLen > size - 16 then 0
+                    else checkPerm capIdx dirIno PERM_WRITE
                 if ok = 1 then
                     // Build key "s:" + name
                     kWr8 vfsScratch 512<bytes> 115  // 's'
@@ -781,24 +803,20 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
                         si <- si + 1
                     // Set xattr with empty value (valLen=0)
                     let _ = fsSetxattr dirIno (kAdd vfsScratch 512<bytes>) (2 + nameLen) (kAdd vfsScratch 512<bytes>) 0
-                    let resp = msgAlloc 4
-                    if resp > 0 then
-                        msgWriteI32 resp 0 1
-                        fsSendReply vfsRespRing resp
+                    vfsStatus vfsRespRing 1
                 else
-                    let resp = msgAlloc 4
-                    if resp > 0 then
-                        msgWriteI32 resp 0 0
-                        fsSendReply vfsRespRing resp
+                    vfsStatus vfsRespRing 0
                 msgRelease reqMsg
 
-            else if op = 11 then
+            else if op = 11 && size >= 20 then
                 // VFS_SET_PERM: [op][mountId][ino][nameLen][bits][name...]
                 let ino = msgReadI32 reqMsg 8
                 let nameLen = msgReadI32 reqMsg 12
                 let bits = msgReadI32 reqMsg 16
                 let nameAddr = kAdd (msgPayloadK reqMsg) 20<bytes>
-                let ok = checkPerm capIdx ino PERM_WRITE
+                let ok =
+                    if nameLen <= 0 || nameLen > 126 || nameLen > size - 20 then 0
+                    else checkPerm capIdx ino PERM_WRITE
                 if ok = 1 then
                     // Build key "p:" + name
                     kWr8 vfsScratch 512<bytes> 112  // 'p'
@@ -821,23 +839,19 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
                             if typ = VFS_TYPE_DIR then
                                 propagatePerm ino labelKeyAddr labelKeyLen bits
                         msgRelease statResp
-                    let resp = msgAlloc 4
-                    if resp > 0 then
-                        msgWriteI32 resp 0 1
-                        fsSendReply vfsRespRing resp
+                    vfsStatus vfsRespRing 1
                 else
-                    let resp = msgAlloc 4
-                    if resp > 0 then
-                        msgWriteI32 resp 0 0
-                        fsSendReply vfsRespRing resp
+                    vfsStatus vfsRespRing 0
                 msgRelease reqMsg
 
-            else if op = 12 then
+            else if op = 12 && size >= 16 then
                 // VFS_MAKE_CAP: [op][mountId][dirIno][nameLen][name...]
                 let dirIno = msgReadI32 reqMsg 8
                 let nameLen = msgReadI32 reqMsg 12
                 let nameAddr = kAdd (msgPayloadK reqMsg) 16<bytes>
-                let ok = checkPerm capIdx dirIno PERM_READ
+                let ok =
+                    if nameLen <= 0 || nameLen > 126 || nameLen > size - 16 || capLabelBufOff + 1 + nameLen > 8192 then 0
+                    else checkPerm capIdx dirIno PERM_READ
                 if ok = 1 then
                     // Walk up ".." to find s:NAME definition
                     kWr8 vfsScratch 512<bytes> 115  // 's'
@@ -853,7 +867,7 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
                     let mutable found = 0
                     let mutable depth = 0
                     while found = 0 && depth < 64 do
-                        let vl = fsGetxattr searchIno sKeyAddr sKeyLen (kAdd vfsScratch 640<bytes>)
+                        let vl = fsGetxattr searchIno sKeyAddr sKeyLen (kAdd vfsScratch 640<bytes>) 60
                         if vl >= 0 then
                             found <- 1
                         else
@@ -866,7 +880,7 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
                             else
                                 searchIno <- parentIno
                         depth <- depth + 1
-                    if found = 1 && capCount < 64 then
+                    if found = 1 && capCount < 64 && capLabelBufOff + 1 + nameLen <= 8192 then
                         let ci = capCount
                         kWr32 capRootInos ((ci * 4) * 1<bytes>) dirIno
                         kWr32 capLabelCounts ((ci * 4) * 1<bytes>) 1
@@ -885,23 +899,18 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
                             msgWriteI32 resp 4 ci
                             fsSendReply vfsRespRing resp
                     else
-                        let resp = msgAlloc 4
-                        if resp > 0 then
-                            msgWriteI32 resp 0 0
-                            fsSendReply vfsRespRing resp
+                        vfsStatus vfsRespRing 0
                 else
-                    let resp = msgAlloc 4
-                    if resp > 0 then
-                        msgWriteI32 resp 0 0
-                        fsSendReply vfsRespRing resp
+                    vfsStatus vfsRespRing 0
                 msgRelease reqMsg
 
-            else if op = 13 then
+            else if op = 13 && size >= 12 then
                 // VFS_MOUNT: [op][mountId][capId]
                 let capId = msgReadI32 reqMsg 8
                 if capId >= 0 && capId < capCount && mountCount < 32 then
                     let mi = mountCount
-                    kWr32 mountPids ((mi * 4) * 1<bytes>) 0
+                    let owner = if senderSerial > 0 then senderSerial else 0
+                    kWr32 mountPids ((mi * 4) * 1<bytes>) owner
                     kWr32 mountCapIdxs ((mi * 4) * 1<bytes>) capId
                     mountCount <- mountCount + 1
                     let resp = msgAlloc 8
@@ -910,10 +919,7 @@ let vfsRun (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: i
                         msgWriteI32 resp 4 mi
                         fsSendReply vfsRespRing resp
                 else
-                    let resp = msgAlloc 4
-                    if resp > 0 then
-                        msgWriteI32 resp 0 0
-                        fsSendReply vfsRespRing resp
+                    vfsStatus vfsRespRing 0
                 msgRelease reqMsg
 
             else

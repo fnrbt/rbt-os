@@ -204,14 +204,22 @@ let gtHex (label: string) (v: int) =
 let gtNow () = nowUs ()
 let gtUs (us: int) = int64 us * 1L<us>
 
-// Poll a register until (v & mask) = want; 1 = ok, 0 = timeout.
+// Pure wait-register classification: -1 = dead/unplugged (0xFFFFFFFF), 1 = matched, 0 = pending.
+let gtWaitRegState (v: int) (mask: int) (want: int) : int =
+    if isOnes32 v then -1
+    elif (v &&& mask) = want then 1
+    else 0
+
+// Poll a register until (v & mask) = want; 1 = ok, 0 = timeout or dead device (0xFFFFFFFF).
 let gtWaitReg (off: int) (mask: int) (want: int) (us: int) =
     let t0 = gtNow ()
     let lim = gtUs us
     let mutable ok = 0
     let mutable go = 1
     while go = 1 do
-        if ((gtRd off) &&& mask) = want then
+        let st = gtWaitRegState (gtRd off) mask want
+        if st < 0 then go <- 0
+        elif st = 1 then
             ok <- 1
             go <- 0
         else
@@ -220,6 +228,11 @@ let gtWaitReg (off: int) (mask: int) (want: int) (us: int) =
             elif elapsed < 50L<us> then cpuPause ()
             else delayUs (int (min 250L<us> (lim - elapsed)))
     ok
+
+// Module-level PCI device ID & revision populated by gtInitWithRev (avoids reading
+// [<PerProc>] gpuPciDid/gpuPciRevision which are zero inside the separate gtProc).
+let mutable gtPciDid = 0
+let mutable gtPciRev = 0
 
 // ============================================================================
 // Forcewake (intel_uncore.c fw_domains_get_with_fallback): masked write of
@@ -238,7 +251,10 @@ let private gtFwDomain req ack on =
     elif gtWaitReg ack 1 0 50000 = 0 then gtFwTimeouts <- gtFwTimeouts + 1
     else
         gtWr req (gtMasked 1)
-        if gtWaitReg ack 1 1 50000 = 0 then gtFwTimeouts <- gtFwTimeouts + 1
+        if gtWaitReg ack 1 1 50000 = 0 then
+            // Clear FORCEWAKE_KERNEL immediately on the timed-out domain so it cannot leak.
+            gtWr req (gtMaskedOff 1)
+            gtFwTimeouts <- gtFwTimeouts + 1
 
 let gtForcewake (on: int) =
     if on <> gtFwHeld then
@@ -247,17 +263,26 @@ let gtForcewake (on: int) =
         let ack = if gen9 then gtFw9Ack else gtFwAck
         let before = gtFwTimeouts
         let mutable i = 0
+        let mutable lastAsserted = -1
         while i < req.Length && gtFwTimeouts = before do
-            if gen9 || (gtMediaDisable &&& gtFwDisable.[i]) = 0 then gtFwDomain req.[i] ack.[i] on
+            if gen9 || (gtMediaDisable &&& gtFwDisable.[i]) = 0 then
+                gtFwDomain req.[i] ack.[i] on
+                if on = 1 then lastAsserted <- i
             // Gen11+ only. The fuse register itself requires GT forcewake.
             if not gen9 && i = 0 && gtMediaDisable = -1 && gtFwTimeouts = before then
                 gtMediaDisable <- gtRd regMediaDisable
+                if isOnes32 gtMediaDisable then gtFwTimeouts <- gtFwTimeouts + 1
+                elif on = 1 then
+                    // Clear stale UEFI FORCEWAKE_KERNEL on enabled media domains before first wake.
+                    for m = 2 to req.Length - 1 do
+                        if (gtMediaDisable &&& gtFwDisable.[m]) = 0 then gtWr req.[m] (gtMaskedOff 1)
             i <- i + 1
         if gtFwTimeouts = before then gtFwHeld <- on
         else
-            while i > 0 do
-                i <- i - 1
-                if gen9 || (gtMediaDisable &&& gtFwDisable.[i]) = 0 then gtWr req.[i] (gtMaskedOff 1)
+            let mutable u = lastAsserted
+            while u >= 0 do
+                if gen9 || (gtMediaDisable &&& gtFwDisable.[u]) = 0 then gtWr req.[u] (gtMaskedOff 1)
+                u <- u - 1
             gtUp <- 0
             putS "[GT] forcewake failed; submission disabled\n"
 
@@ -305,9 +330,11 @@ let gtGgttMark (gfx: int) (pages: int) (v: int) =
         i <- i + 1
 
 // Map `pages` physically contiguous pages; returns the GGTT address or 0.
-let private gtDmaValid (phys: DmaAddr) pages =
+// Fail closed on phys 0x0 (e.g., scatter-gather bufAlloc returning kptrNull) on ALL generations.
+let gtDmaValid (phys: DmaAddr) pages =
     let a = dmaRaw phys
-    not (gtIsGen9 ()) || (a >= 0L && (a &&& 4095L) = 0L && a <= (1L <<< 39) - int64 pages * 4096L)
+    pages > 0 && a > 0L && (a &&& 4095L) = 0L &&
+    (not (gtIsGen9 ()) || a <= (1L <<< 39) - int64 pages * 4096L)
 
 let gtGgttMapPhys (phys: DmaAddr) (pages: int) =
     let gfx = if gtDmaValid phys pages then gtGgttFind pages else 0
@@ -328,12 +355,24 @@ let gtGgttUnmap (gfx: int) (pages: int) =
     gtGgttUsed <- gtGgttUsed - pages
 
 // A GT-private buffer: buf + GGTT mapping (rings, status pages, contexts).
+// Fail closed when scatter-gather bufAlloc returns non-contiguous or kptrNull.
 let gtAllocGgtt (bytes: int) (hOut: int[]) =
+    if bytes <= 0 then 0
+    else
     let h = bufAlloc bytes
     if h = 0 then 0
+    elif bufIsContig h <> 1 || kIsNull (bufAddrPtr h) then
+        bufRelease h
+        0
+    else
+    let p = bufAddrPtr h
+    let dma = gpuDmaMap gtDev p
+    if dmaRaw dma <= 0L then
+        bufRelease h
+        0
     else
     bufFill h 0 (bufCap h) 0
-    let g = gtGgttMapPhys (gpuDmaMap gtDev (bufAddrPtr h)) (bufCap h / 4096)
+    let g = gtGgttMapPhys dma (bufCap h / 4096)
     if g = 0 then
         bufRelease h
         0
@@ -554,14 +593,14 @@ let private gtGen9Setup () =
         gtGen9Rpcs <- (1 <<< 31) ||| (eus <<< 4) ||| eus
         gtWr 0xFDC ((gtRd 0xFDC &&& ~~~0x0F000000) ||| (first <<< 24))
         // WaDisableHDCInvalidation, WaDisableKillLogic, WaDisableGafsUnitClkGating.
-        let cfl = gtInfoHas gtInfoCfl gpuPciDid = 1
+        let cfl = gtInfoHas gtInfoCfl gtPciDid = 1
         gtWr 0x4090 (gtRd 0x4090 ||| (1 <<< 25) ||| (if cfl then 0 else 0x100))
         gtWr 0x4DDC (gtRd 0x4DDC ||| (1 <<< 31) ||| (1 <<< 27))
         if not cfl then
             gtWr 0x940C (gtRd 0x940C ||| (1 <<< 14))
-            if gtInfo.CmdVer = 950 || gpuPciRevision < 7 then
+            if gtInfo.CmdVer = 950 || gtPciRev < 7 then
                 gtWr 0x4AB0 (gtRd 0x4AB0 ||| (1 <<< 18))
-            if gtInfo.CmdVer = 950 && gpuPciRevision < 2 then
+            if gtInfo.CmdVer = 950 && gtPciRev < 2 then
                 gtWr 0x4AB8 (gtRd 0x4AB8 ||| (1 <<< 28))
         gtWr 0x4DD4 0x67F1427F // WaIncreaseDefaultTLBEntries
         gtWr 0x40E0 0x00030907
@@ -898,7 +937,7 @@ let private gtGen9InitIndirect c regs =
         kWr32 page 128<bytes> 0x11000011
         kWr32 page 204<bytes> 0
         kWr32 page 208<bytes> 0
-    elif gtInfoHas gtInfoCfl gpuPciDid = 1 || gpuPciRevision >= 2 then
+    elif gtInfoHas gtInfoCfl gtPciDid = 1 || gtPciRev >= 2 then
         kWr32 page 136<bytes> 0x21002100
     kWr32 regs (27 * 4<bytes>) (wa ||| 4)
     kWr32 regs (29 * 4<bytes>) (0x26 <<< 6)
@@ -1110,11 +1149,13 @@ let mutable gtKvm = 0
 
 let gtKmap (phys: DmaAddr) (bytes: int) (cache: int) =
     let raw = dmaRaw phys
+    if raw <= 0L || bytes <= 0 then gpuVaOf 0L
+    else
     let va = raw &&& (gpuAddrLm - 1L)
     let baseVa = va &&& ~~~4095L
     let pages = int ((va + int64 bytes + 4095L) / 4096L - baseVa / 4096L)
     let baseDma = dmaOfDevice (raw &&& ~~~4095L)
-    if gtVmMapPhys gtKvm (gpuVaOf baseVa) baseDma pages cache = 0 then gpuVaOf 0L
+    if pages <= 0 || gtVmMapPhys gtKvm (gpuVaOf baseVa) baseDma pages cache = 0 then gpuVaOf 0L
     else gpuVaOf va
 
 // ============================================================================
@@ -1487,7 +1528,7 @@ let gtSubmitBatch (c: int) (va: GpuVa) (bos: int[]) (nbos: int) =
     if gtIsGen9 () && gtCtxEng.[c] = GT_RCS then
         // gen8_emit_flush_rcs: NULL before VF invalidation. Post-sync to
         // a private scratch qword, never to the sequence number itself.
-        let early = gtInfoHas gtInfoKbl gpuPciDid = 1 && gpuPciRevision < 2
+        let early = gtInfoHas gtInfoKbl gtPciDid = 1 && gtPciRev < 2
         gtPipeControl c 0 0 0
         if early then gtPipeControl c 0x20 0 0
         gtPipeControl c 0x01144C1C (gtCtxBcGgtt c + 16) 0
@@ -1562,7 +1603,7 @@ let gtBlitFill (dst: DmaAddr) (bytes: int) (pitch: int) (x: int) (y: int) (w: in
     let c = gtKbcs
     gtUnpark ()
     if gtUp = 0 || c < 0 || gtEngQuarantined.[GT_BCS] = 1 || gtCtxBanned.[c] = 1 || gtRingSpace c < 256 then -1
-    elif gtIsGen9 () && not (gtLinearRect bytes pitch x y w h) then -1
+    elif dmaRaw dst <= 0L || bytes <= 0 || not (gtLinearRect bytes pitch x y w h) then -1
     else
     let va = gtKmap dst bytes cache
     let j = if va = gpuVaOf 0L then -1 else gtJobNew c
@@ -1579,7 +1620,8 @@ let gtBlitCopy (src: DmaAddr) (sbytes: int) (spitch: int) (sx: int) (sy: int)
     let c = gtKbcs
     gtUnpark ()
     if gtUp = 0 || c < 0 || gtEngQuarantined.[GT_BCS] = 1 || gtCtxBanned.[c] = 1 || gtRingSpace c < 256 then -1
-    elif gtIsGen9 () && not (gtLinearRect sbytes spitch sx sy w h && gtLinearRect dbytes dpitch dx dy w h) then -1
+    elif dmaRaw src <= 0L || dmaRaw dst <= 0L || sbytes <= 0 || dbytes <= 0 ||
+         not (gtLinearRect sbytes spitch sx sy w h && gtLinearRect dbytes dpitch dx dy w h) then -1
     else
     let srcVa = gtKmap src sbytes BO_CACHE_WB
     let dstVa = gtKmap dst dbytes BO_CACHE_WB
@@ -1685,10 +1727,13 @@ let gtApplyWa () =
         k <- k + 3
 
 let gtInitHw () =
-    // Firmware can leave the kernel request asserted. Drop our bit before
-    // the first wait-for-clear; don't disturb other forcewake requesters.
+    // Firmware can leave the kernel request asserted on both Gen9 and Gen12+.
+    // Drop our bit before the first wait-for-clear; don't disturb other requesters.
     if gtIsGen9 () then
         for i = 0 to gtFw9Req.Length - 1 do gtWr gtFw9Req.[i] (gtMaskedOff 1)
+    else
+        gtWr gtFwReq.[0] (gtMaskedOff 1)
+        gtWr gtFwReq.[1] (gtMaskedOff 1)
     gtForcewake 1
     if gtFwHeld = 0 then putS "[GT] init FAILED: forcewake\n"
     else
@@ -1727,8 +1772,10 @@ let gtInitHw () =
         gtLogInit ()
     gtPark ()
 
-let gtInit (did: int) =
+let gtInitWithRev (did: int) (rev: int) =
     if gtUp = 0 then
+        gtPciDid <- did
+        gtPciRev <- rev
         if gtInfoSelect did = 0 then
             putS "[GT] init FAILED: no GT record for device "
             putx did
@@ -1742,3 +1789,5 @@ let gtInit (did: int) =
         else
             gtGuc <- 0
             gtInitHw ()
+
+let gtInit (did: int) = gtInitWithRev did gpuPciRevision

@@ -384,13 +384,26 @@ let netArpResolve (nd: int) (ip: int) =
 
 let netOnArp (nd: int) (f: KPtr) =
     let a = kAdd f 14<bytes>
-    let op = netRd16 (kAdd a 6<bytes>)
-    let sip = netIpAt (kAdd a 14<bytes>)
-    let tip = netIpAt (kAdd a 24<bytes>)
-    let hi = netRd16 (kAdd a 8<bytes>)
-    let lo = readBE32 (kAdd a 10<bytes>)
-    if sip <> 0 then ndArpLearn nd sip hi lo
-    if op = 1 && tip = netIp nd && netIp nd <> 0 then netArpSend nd 2 (kAdd a 8<bytes>) sip
+    let htype = netRd16 a
+    let ptype = netRd16 (kAdd a 2<bytes>)
+    let hlen = kRd8 a 4<bytes>
+    let plen = kRd8 a 5<bytes>
+    if htype = 1 && ptype = 0x0800 && hlen = 6 && plen = 4 then
+        let op = netRd16 (kAdd a 6<bytes>)
+        let sip = netIpAt (kAdd a 14<bytes>)
+        let tip = netIpAt (kAdd a 24<bytes>)
+        let hi = netRd16 (kAdd a 8<bytes>)
+        let lo = readBE32 (kAdd a 10<bytes>)
+        // Verify ARP sender hardware address matches Ethernet source MAC.
+        let ethHi = netRd16 (kAdd f 6<bytes>)
+        let ethLo = readBE32 (kAdd f 8<bytes>)
+        let firstOctet = (sip >>> 24) &&& 0xFF
+        let badSrc =
+            sip = 0 || sip = -1 || firstOctet = 0 || firstOctet = 127 || firstOctet >= 224 ||
+            (netIp nd <> 0 && sip = netIp nd)
+        if hi = ethHi && lo = ethLo && not badSrc && (op = 1 || op = 2) then
+            ndArpLearn nd sip hi lo
+            if op = 1 && tip = netIp nd && netIp nd <> 0 then netArpSend nd 2 (kAdd a 8<bytes>) sip
 
 // Next hop for dst: (nd <<< 32) | ip, or -1
 let netRoute (dst: int) = ndRoute64 dst

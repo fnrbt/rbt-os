@@ -144,9 +144,14 @@ let gtCliMap (cid: int) (bo: int) =
     let vm = gtCliVm.[cid]
     let bytes = boSize bo
     let pages = bytes / 4096
+    // Fail closed on scatter-gather SYS BOs (bufIsContig <> 1) or null DMA base (phys 0x0).
+    let contig = boIsVram bo = 1 || bufIsContig (boBuf bo) = 1
+    let phys = if contig then boDmaAddr bo 0<bytes> else dmaOfDevice 0L
+    if bytes <= 0 || pages <= 0 || not contig || dmaRaw phys <= 0L then gpuVaOf 0L
+    else
     let va = gtVmAllocVa vm bytes
     let before = gtVmMapped.[vm]
-    let ok = gtVmMapPhys vm va (boDmaAddr bo 0<bytes>) pages (boCache bo)
+    let ok = gtVmMapPhys vm va phys pages (boCache bo)
     if ok = 0 then
         gtVmClearRange vm va (gtVmMapped.[vm] - before)
         gpuVaOf 0L
@@ -344,21 +349,32 @@ let gtDoExec (m: int) =
         if c < 0 then -1
         else gtSubmitBatch c va bos (n + 1)
 
+let private gtBoDmaReady (bo: int) (off: int) =
+    if boValid bo = 0 || off < 0 || off >= boSize bo then false
+    elif boIsVram bo = 0 && bufIsContig (boBuf bo) <> 1 then false
+    else
+        let owner = boOwner bo
+        if owner <= 0 || gtCliOk owner = 0 || boCheckOwned bo owner gtCliVm.[owner] = 0 then false
+        else dmaRaw (boDmaAddr bo (off * 1<bytes>)) > 0L
+
 let gtDoFill (m: int) =
     let bo = gtA m 0
-    if boValid bo = 0 then -1
+    let off = gtA m 1
+    if not (gtBoDmaReady bo off) then -1
     else
-    let bas = boDmaAddr bo (gtA m 1 * 1<bytes>)
-    gtBlitFill bas (boSize bo - gtA m 1) (gtA m 2) (gtA m 3) (gtA m 4) (gtA m 5) (gtA m 6) (gtA m 7) (boCache bo) bo
+    let bas = boDmaAddr bo (off * 1<bytes>)
+    gtBlitFill bas (boSize bo - off) (gtA m 2) (gtA m 3) (gtA m 4) (gtA m 5) (gtA m 6) (gtA m 7) (boCache bo) bo
 
 let gtDoCopy (m: int) =
     let sbo = gtA m 0
+    let soff = gtA m 1
     let dbo = gtA m 5
-    if boValid sbo = 0 || boValid dbo = 0 then -1
+    let doff = gtA m 6
+    if not (gtBoDmaReady sbo soff) || not (gtBoDmaReady dbo doff) || boOwner sbo <> boOwner dbo then -1
     else
-    let s = boDmaAddr sbo (gtA m 1 * 1<bytes>)
-    let d = boDmaAddr dbo (gtA m 6 * 1<bytes>)
-    gtBlitCopy s (boSize sbo - gtA m 1) (gtA m 2) (gtA m 3) (gtA m 4) d (boSize dbo - gtA m 6) (gtA m 7) (gtA m 8) (gtA m 9) (gtA m 10) (gtA m 11) sbo dbo
+    let s = boDmaAddr sbo (soff * 1<bytes>)
+    let d = boDmaAddr dbo (doff * 1<bytes>)
+    gtBlitCopy s (boSize sbo - soff) (gtA m 2) (gtA m 3) (gtA m 4) d (boSize dbo - doff) (gtA m 7) (gtA m 8) (gtA m 9) (gtA m 10) (gtA m 11) sbo dbo
 
 let gtHandle irq (m: int) =
     let op = msgReadI32 m 0
@@ -369,9 +385,11 @@ let gtHandle irq (m: int) =
     if gtUp = 0 then r <- -1
     elif op = GT_OPEN then r <- gtCliOpen ()
     elif op = GT_BO_NEW then
-        let dev = if gtA m 3 > 0 then gtA m 3 else gtDev
+        let reqDev = gtA m 3
+        let dev = if reqDev > 0 then reqDev else gtDev
+        let size = gtA m 1
         let cid = gtA m 0
-        r <- if gtCliOk cid = 1 && (gdCopyKind (dev)) = 1 then boCreate (gtDevOps irq) dev (gtA m 1) (gtA m 2) else 0
+        r <- if gtCliOk cid = 1 && size > 0 && gpuDevOk dev = 1 && (gdCopyKind (dev)) = 1 then boCreate (gtDevOps irq) dev size (gtA m 2) else 0
         if r > 0 then boSetOwner r cid gtCliVm.[cid]
     elif op = GT_BO_MAP then
         let va = gtCliMap (gtA m 0) (gtA m 1)
@@ -794,7 +812,7 @@ let private gtServiceDeadline () =
 
 let private gtProcMain (w: GtProcWiring) =
     gpuDevSetOwner gtDev (int (selfPid ()))
-    gtInit w.DeviceId
+    gtInitWithRev w.DeviceId w.Revision
     if gtUp = 1 && gtInfo.Guc = 1 then gtGucBringUp w.UseIrq w.DeviceId w.Revision (fwClientOpen w.Firmware) "i915/adlp_guc_70.bin" "i915/tgl_huc.bin"
     if w.UseIrq && gtUp = 1 then gtIrqArm ()
     putS "[GT-P] started irq="

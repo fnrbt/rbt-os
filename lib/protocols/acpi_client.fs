@@ -195,7 +195,9 @@ let pciIntxRoute (acpi: AcpiClient option) (b: Bdf) =
     let pin = (config >>> 8) &&& 255
     if pin < 1 || pin > 4 then -1
     else
-        let route = pciIrqRoute acpi (bdfBus b) (bdfDev b) pin
+        // Only issue ACPI RPC when running in a scheduled process; early BSP
+        // probe (pid 0) falls back to Q35/Interrupt Line until driver proc binds.
+        let route = if getMyPid () <> 0 then pciIrqRoute acpi (bdfBus b) (bdfDev b) pin else -1
         let line = config &&& 255
         if route >= 0 then route
         // QEMU Q35 root add-in slots use PIRQ E-H (ich9_cc_init).

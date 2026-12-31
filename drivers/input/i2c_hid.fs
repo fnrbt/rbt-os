@@ -912,7 +912,7 @@ let tpdSetPtpMode (s: HidState) =
         putd r
         nl ()
 
-let tpdInit () =
+let tpdInitWithAcpi (acpi: AcpiClient option) =
     let config = tpdDiscover ()
     if config.IrqKind = 0 || (config.IrqKind = 1 && not (gpioRoutable config.Gsi)) then
         putS "[TPD] No usable interrupt resource; touchpad disabled\n"
@@ -922,7 +922,7 @@ let tpdInit () =
         let ctl =
             match amdI2cStart config.ControllerSourceEnd with
             | Some c -> Some c
-            | None -> lpssI2cStart config.ControllerDevfn
+            | None -> lpssI2cStartWithAcpi acpi config.ControllerDevfn
         match ctl with
         | Some c ->
             let d = { Controller = c; Config = config; Irq = 0<irqwait>; AwaitIrq = Never
@@ -935,6 +935,8 @@ let tpdInit () =
                 tpdClose d
                 None
         | None -> None
+
+let tpdInit () = tpdInitWithAcpi None
 
 let private tpdConfigure (s: HidState) =
     let policy = s.Policy

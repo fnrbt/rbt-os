@@ -34,7 +34,8 @@ let private gtcMapped (rr: int) (cid: int) (bo: int) =
     else gpuVaOf ((int64 lo &&& 4294967295L) ||| ((int64 hi.[0] &&& 4294967295L) <<< 32))
 
 let gtcLoadKernel (rr: int) (cid: int) (p: int64[]) : GtKernel option =
-    if not (gtSupportsSurfaceCommands gpuPciDid) || gkpCheck (gtIsGen9Device gpuPciDid) p = 0 then None
+    let did = if gtPciDid <> 0 then gtPciDid else gpuPciDid
+    if not (gtSupportsSurfaceCommands did) || gkpCheck (gtIsGen9Device did) p = 0 then None
     else
     let isa = gttBoNew rr cid (((gkpDw p gkpHIsaBytes) + 4095) &&& ~~~4095)
     let st = gttBoNew rr cid 65536

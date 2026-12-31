@@ -100,12 +100,18 @@ let ahciPortLog (ps: KPtr) (s: string) =
     putS "] "
     putS s
 
+// Short bounded poll slice (1 ms) for runtime handshakes without a completion interrupt.
+let ahciPollSliceUs (remainingUs: int64) : int64 =
+    if remainingUs <= 0L then 0L
+    elif remainingUs < 1000L then remainingUs
+    else 1000L
+
 // Engine stop, ownership and HBA reset have no completion interrupt. In
-// process context take a final sample at the hardware deadline. Only the
-// pre-scheduler probe can use a synchronous hardware handshake.
+// process context poll in short 1 ms slices up to the hardware deadline
+// rather than sleeping the entire timeout on the first busy read.
 let private ahciHandshake limit delay =
     if getMyPid () = 0 then spinUs delay
-    else syncUntil Never limit |> ignore
+    else syncUntil Never (deadlineEarliest limit (deadlineInUs 1000L<us>)) |> ignore
 
 // Wait until (portR off &&& mask) = want, up to us. 1 = ok
 let ahciPortWait (ps: KPtr) (off: int<regoff>) (mask: int) (want: int) (timeout: int64<us>) =
@@ -209,6 +215,11 @@ let ahciCmdHeaderOk (cmd: int) (write: int) (bytes: int) : bool =
     cmd >= 0 && cmd <= 0xFF && (write = 0 || write = 1) &&
     bytes >= 0 && (bytes = 0 || ((bytes &&& 1) = 0 && bytes <= 0x400000))
 
+// AHCI 1.3.1 §4.2.2 Command Header DW0: CFL=5, W in bit 6, PRDTL in 31:16.
+// Never set C (bit 10, Clear Busy upon R_OK) — real HBAs drop PxCI on FIS R_OK before DMA finishes.
+let ahciCmdHeaderDw0 (write: int) (prdtl: int) : int =
+    5 ||| ((write &&& 1) <<< 6) ||| (prdtl <<< 16)
+
 // Command header slot 0 + FIS + one PRD. write: 1 = host->device
 let ahciBuild (ps: KPtr) (cmd: int) (lba: int64) (cnt: int) (buf: DmaAddr) (bytes: int<bytes>) (write: int) =
     if not (ahciLba48Valid lba cnt) then kernelPanic "AHCI: invalid LBA48 command geometry"
@@ -218,7 +229,7 @@ let ahciBuild (ps: KPtr) (cmd: int) (lba: int64) (cnt: int) (buf: DmaAddr) (byte
     let ct = ahGetPtr ps AP_CTBA
     kZero ct 256<bytes>
     let prdtl = if bytes > 0<bytes> then 1 else 0
-    kWr32 clb 0<bytes> (5 ||| (write <<< 6) ||| (1 <<< 10) ||| (prdtl <<< 16))
+    kWr32 clb 0<bytes> (ahciCmdHeaderDw0 write prdtl)
     kWr32 clb 4<bytes> 0
     kWrDma clb 8<bytes> (ahDma ps AP_CTBA_DMA)
     kWr8 ct 0<bytes> 0x27
@@ -257,7 +268,9 @@ let ahciPoll (ps: KPtr) =
         elif (ci &&& 1) <> 0 then -2
         else
             let tfd = portR ps 0x20<regoff>
-            if isOnes32 tfd || (tfd &&& 0x21) <> 0 then 0x20000 ||| (tfd &&& 0xFFFF) else 0
+            if isOnes32 tfd || (tfd &&& 0x21) <> 0 then 0x20000 ||| (tfd &&& 0xFFFF)
+            elif (tfd &&& 0x88) <> 0 then -2
+            else 0
 
 // Clear port + HBA interrupt status for this port
 let ahciAck (ps: KPtr) =
@@ -605,13 +618,14 @@ let ahciReset (h: KPtr) =
             hbaW h 0x04<regoff> (cur ||| bit31)
             1
 
-let ahciSetupIrq (h: KPtr) =
+let ahciSetupIrqWithAcpi (acpi: AcpiClient option) (h: KPtr) =
     let b = ahciBdf h
     ahSet h AH_INTX -1
     if pciCapFind b 0x05 <> 0<regoff> then
         if isOnes32 (hbaR h 0x04<regoff>) then
             ahciLog h "controller disconnected during IRQ setup\n"
         else
+            pciIntxDisable b
             let w = irqWaitAlloc ()
             if msiProgram b (irqWaitVector w) (rtLapicId ()) then
                 let ghc = hbaR h 0x04<regoff>
@@ -619,7 +633,6 @@ let ahciSetupIrq (h: KPtr) =
                     irqWaitFree w false |> ignore
                     ahciLog h "controller disconnected during IRQ setup\n"
                 else
-                    pciIntxDisable b
                     ahSet h AH_VEC (int w)
                     if not (isOnes32 (hbaR h 0x08<regoff>)) then hbaW h 0x08<regoff> (-1)
                     hbaW h 0x04<regoff> (ghc ||| 2)
@@ -628,7 +641,7 @@ let ahciSetupIrq (h: KPtr) =
     // The scoped S3 owner requires MSI; only ordinary HBAs have a ring.
     if ahGet h AH_VEC = 0 && ahGet h AH_RING <> 0 then
         let ghc = hbaR h 0x04<regoff>
-        let route = pciIntxRoute None b
+        let route = pciIntxRoute acpi b
         if not (isOnes32 ghc) && route >= 0 then
             pciIntxDisable b
             let w = irqWaitAlloc ()
@@ -640,6 +653,8 @@ let ahciSetupIrq (h: KPtr) =
                 hbaW h 0x04<regoff> (ghc ||| 2)
                 pciWr16 b 4<regoff> (cmd &&& ~~~0x400)
             else irqWaitFree w true |> ignore
+
+let ahciSetupIrq (h: KPtr) = ahciSetupIrqWithAcpi None h
 
 let private ahciReleaseIrq h =
     let b = ahciBdf h
@@ -753,9 +768,11 @@ let ahciProbe (idx: int) (b: Bdf) (d: IoDomain) (test: bool) (fault: bool) =
         ahSet h AH_DEV (bdfDev b)
         ahSet h AH_FUNC (bdfFn b)
         ioBindDomain h (AH_IOMMU * 1<bytes>) b d
-        pciEnable b true false (not (ioDomainPresent d))
         let bar = pciBarOf b 5
-        let abar = if barIsMem bar then barMap bar else mmioOf 0L
+        let abar =
+            if barIsMem bar && not (barPrefetch bar) && barBytes bar >= 0x100L<bytes> then barMap bar
+            else mmioOf 0L
+        if abar <> mmioOf 0L then pciEnable b true false (not (ioDomainPresent d))
         ahSetMmio h AH_ABAR abar
         let req = ringCreate 64
         ahSet h AH_RING req
@@ -1190,16 +1207,41 @@ let ahciPowerStart (grant: AhciPowerPort, request: RecvEndpoint, reply: SendEndp
 
 let ahciLost (mem: DmaBuf) = ahGet (dmaBufK mem) AH_LOST
 
-let ahciStartDriver (mem: DmaBuf) =
+let private ahciRebindIntxAcpi (h: KPtr) (acpi: AcpiClient option) =
+    if Option.isSome acpi && ahGet h AH_INTX >= 0 then
+        let b = ahciBdf h
+        let newRoute = pciIntxRoute acpi b
+        let oldRoute = ahGet h AH_INTX
+        if newRoute >= 0 && newRoute <> oldRoute then
+            let irq = ahGet h AH_VEC * 1<irqwait>
+            pciIntxDisable b
+            ioapicUnbindIntx oldRoute irq
+            if ioapicBindIntx newRoute irq then
+                ahSet h AH_INTX newRoute
+                let cmd = pciRd16 b 4<regoff>
+                if cmd <> 0xFFFF then pciWr16 b 4<regoff> (cmd &&& ~~~0x400)
+            else
+                ioapicBindIntx oldRoute irq |> ignore
+                let cmd = pciRd16 b 4<regoff>
+                if cmd <> 0xFFFF then pciWr16 b 4<regoff> (cmd &&& ~~~0x400)
+
+let ahciStartDriverWithAcpi (mem: DmaBuf) (acpi: AcpiClient option) =
     let h = dmaBufK mem
     let start = ringCreate 2
     if start = 0 then kernelPanic "AHCI: cannot schedule controller owner"
+    let wire child =
+        match acpiBindClient acpi child with
+        | Some client -> Some (mem, start, client)
+        | None -> None
     let identity =
-        Rt.spawnWithIdentity "ahci" 0 (heapSize 1048576L<bytes>) 0L<bytes> (mem, start)
-            (fun (state, ready) ->
+        spawnWithEndpointWiring "ahci" 0 (heapSize 1048576L<bytes>) 0L<bytes> wire
+            (fun (state, ready, client) ->
                 sync (Recv ready) 0 |> ignore
                 ringFree ready
-                ahciServe (dmaBufK state))
+                let h = dmaBufK state
+                ahciRebindIntxAcpi h client
+                acpiCloseClient client
+                ahciServe h)
     if identity = 0L<procidentity> then kernelPanic "AHCI: cannot start controller owner"
     let pid = procIdentityPid identity
     ioMoveDomain (ahciDmaDomain h) identity
@@ -1208,3 +1250,5 @@ let ahciStartDriver (mem: DmaBuf) =
     ahciLog h "driver pid="
     putd (int pid)
     nl ()
+
+let ahciStartDriver (mem: DmaBuf) = ahciStartDriverWithAcpi mem None

@@ -62,9 +62,12 @@ let private event h =
         | None -> ()
         | Some s ->
             if op = nmTcpData then
-                s.Inbox.[(s.Head + s.Count) % netWebWindow] <- h
-                s.Count <- s.Count + 1
-                held <- true
+                if s.Count < netWebWindow then
+                    s.Inbox.[(s.Head + s.Count) % netWebWindow] <- h
+                    s.Count <- s.Count + 1
+                    held <- true
+                else
+                    s.Error <- -2
             elif op = nmTcpSent then s.Outstanding <- s.Outstanding - int m.arg
             elif op = nmTcpEof then s.Eof <- true
             elif op = nmTcpClosed then
@@ -188,10 +191,25 @@ let resolve (host: string) =
                     bufRelease answer
                     result
 
+// Egress policy guard for browser tabs: block loopback, RFC1918 private LANs,
+// link-local / cloud metadata (169.254.0.0/16), CGNAT (100.64.0.0/10), unspecified,
+// multicast, and broadcast/reserved ranges.
+let isBlockedEgressIp (ip: int) =
+    let a = (ip >>> 24) &&& 0xFF
+    let b = (ip >>> 16) &&& 0xFF
+    a = 0 ||                                      // 0.0.0.0/8 unspecified
+    a = 10 ||                                     // 10.0.0.0/8 RFC1918 / vmnet guest
+    a = 127 ||                                    // 127.0.0.0/8 loopback
+    (a = 100 && (b &&& 0xC0) = 64) ||             // 100.64.0.0/10 CGNAT
+    (a = 169 && b = 254) ||                       // 169.254.0.0/16 link-local / metadata
+    (a = 172 && b >= 16 && b <= 31) ||            // 172.16.0.0/12 RFC1918
+    (a = 192 && b = 168) ||                       // 192.168.0.0/16 RFC1918
+    a >= 224                                      // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+
 let connect (ip: int) (port: int) =
     let slot = index 0
     if slot < 0 then -2
-    elif ip = 0 || port <= 0 || port > 65535 then -5
+    elif ip = 0 || port <= 0 || port > 65535 || isBlockedEgressIp ip then -5
     else
         // netsvc holds the request while DHCP is pending.
         let deadline = deadlineInMs 6000L<ms>
@@ -262,8 +280,9 @@ let private read wait deadline sock (buf: byte[]) off len =
             let mutable consumed = 0
             while copied < len && s.Count > 0 do
                 let h = s.Inbox.[s.Head]
-                let size = int (netMsgOf h).len
-                let n = min (size - s.Offset) (len - copied)
+                let rawSize = int (netMsgOf h).len
+                let size = max 0 (min netMaxData rawSize)
+                let n = min (max 0 (size - s.Offset)) (len - copied)
                 let src = netData h
                 for i = 0 to n - 1 do buf.[off + copied + i] <- byte (kRd8 src ((s.Offset + i) * 1<bytes>))
                 copied <- copied + n

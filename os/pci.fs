@@ -54,6 +54,12 @@ let mutable acpiResetSup = 0      // Flags bit 10
 let mutable acpiResetSpace = 0    // RESET_REG GAS space (0 mem, 1 I/O, 2 PCI cfg)
 let mutable acpiResetAddr = acpiNone
 let mutable acpiResetVal = 0
+let mutable acpiHwReduced = 0     // Flags bit 20 (HW_REDUCED_ACPI)
+let mutable acpiSleepCtrlSpace = 0
+let mutable acpiSleepCtrlAddr = acpiNone
+// Pre-mapped MMIO windows populated by acpiPreparePowerMmio () in dev.fs (safe from [<NoAlloc>] panic paths).
+let mutable acpiResetMmio : MmioBase = mmioOf 0L
+let mutable acpiSleepCtrlMmio : MmioBase = mmioOf 0L
 let mutable acpiPm1aCnt = 0       // PM1a/b control I/O ports
 let mutable acpiPm1bCnt = 0
 let mutable acpiSmiCmd = 0
@@ -332,7 +338,8 @@ let acpiParseMcfg (table: PAddr) =
 
 // FADT: PM timer port (PM_TMR_BLK, else X_PM_TMR_BLK if it is in I/O space)
 // \_S5_ in the DSDT: NameOp "_S5_" PackageOp PkgLength NumElements, then
-// SLP_TYPa, SLP_TYPb as integer constants (BytePrefix 0x0A n, ZeroOp, OneOp)
+// SLP_TYPa, SLP_TYPb as integer constants (ZeroOp, OneOp, BytePrefix 0x0A,
+// WordPrefix 0x0B, DWordPrefix 0x0C, QWordPrefix 0x0E).
 let mutable acpiAmlLen = 1<bytes>
 let acpiAmlConst (q: KPtr) =
     let b = kRd8 q 0<bytes>
@@ -342,26 +349,36 @@ let acpiAmlConst (q: KPtr) =
     elif b = 0x0B then
         acpiAmlLen <- 3<bytes>
         kRd16 q 1<bytes>
+    elif b = 0x0C then
+        acpiAmlLen <- 5<bytes>
+        kRd32 q 1<bytes>
+    elif b = 0x0E then
+        acpiAmlLen <- 9<bytes>
+        int (kRd64 q 1<bytes>)
     else
         acpiAmlLen <- 1<bytes>
         if b = 0xFF then 0 else b
 
-let acpiS5At (p: KPtr) =
+let acpiS5At (p: KPtr) (avail: int<bytes>) =
     // p -> "_S5_"; p+4 = PackageOp
-    if kRd8 p 4<bytes> = 0x12 then
+    if avail >= 8<bytes> && kRd8 p 4<bytes> = 0x12 then
         let extra = (kRd8 p 5<bytes> >>> 6) * 1<bytes>
-        let q = kAdd p (6<bytes> + extra + 1<bytes>)      // skip PkgLength and NumElements
-        acpiSlpTypA <- acpiAmlConst q
-        acpiSlpTypB <- acpiAmlConst (kAdd q acpiAmlLen)
+        let hdr = 6<bytes> + extra + 1<bytes> // skip PkgLength and NumElements
+        if hdr + 2<bytes> <= avail then
+            let q = kAdd p hdr
+            acpiSlpTypA <- acpiAmlConst q
+            if hdr + acpiAmlLen + 1<bytes> <= avail then
+                acpiSlpTypB <- acpiAmlConst (kAdd q acpiAmlLen)
 
 let acpiFindS5 (dsdtP: PAddr) =
     let dsdt = kvaOfPaddr dsdtP
     if dsdtP <> acpiNone && kRd32 dsdt 0<bytes> = 0x54445344 then   // "DSDT"
-        let finish = kRd32 dsdt 4<bytes> * 1<bytes> - 8<bytes>
+        let total = kRd32 dsdt 4<bytes> * 1<bytes>
+        let finish = total - 8<bytes>
         let mutable off = 36<bytes>
         while off < finish && acpiSlpTypA < 0 do
             let p = kAdd dsdt off
-            if kRd32 p 0<bytes> = 0x5F35535F then acpiS5At p    // "_S5_"
+            if kRd32 p 0<bytes> = 0x5F35535F then acpiS5At p (total - off)    // "_S5_"
             off <- off + 1<bytes>
 
 let acpiParseFadtPower (f: KPtr) (len: int) =
@@ -371,20 +388,27 @@ let acpiParseFadtPower (f: KPtr) (len: int) =
     acpiDsdt <- paddrOf d
     acpiSmiCmd <- kRd32 f 48<bytes>
     acpiEnableVal <- kRd8 f 52<bytes>
-    acpiPm1aCnt <- kRd32 f 64<bytes>
-    acpiPm1bCnt <- kRd32 f 68<bytes>
-    if len >= 184 && acpiPm1aCnt = 0 && kRd8 f 172<bytes> = 1 then
+    // ACPI 6.x: prefer X_PM1a/b_CNT_BLK when valid I/O space, else legacy PM1a/b_CNT_BLK.
+    acpiPm1aCnt <- 0
+    acpiPm1bCnt <- 0
+    if len >= 184 && kRd8 f 172<bytes> = 1 then
         let port = kRd64 f 176<bytes>
         if port > 0L && port < 0x10000L then acpiPm1aCnt <- int port
-    if len >= 196 && acpiPm1bCnt = 0 && kRd8 f 184<bytes> = 1 then
+    if acpiPm1aCnt = 0 then acpiPm1aCnt <- kRd32 f 64<bytes>
+    if len >= 196 && kRd8 f 184<bytes> = 1 then
         let port = kRd64 f 188<bytes>
         if port > 0L && port < 0x10000L then acpiPm1bCnt <- int port
+    if acpiPm1bCnt = 0 then acpiPm1bCnt <- kRd32 f 68<bytes>
     if len >= 111 && kRd8 f 8<bytes> >= 2 then acpiBootArch <- kRd16 f 109<bytes>
+    if len >= 116 then acpiHwReduced <- (kRd32 f 112<bytes> >>> 20) &&& 1
     if len >= 129 then
         acpiResetSup <- (kRd32 f 112<bytes> >>> 10) &&& 1
         acpiResetSpace <- kRd8 f 116<bytes>
         acpiResetAddr <- paddrOf (kRd64 f 120<bytes>)
         acpiResetVal <- kRd8 f 128<bytes>
+    if len >= 256 then
+        acpiSleepCtrlSpace <- kRd8 f 244<bytes>
+        acpiSleepCtrlAddr <- paddrOf (kRd64 f 248<bytes>)
     acpiFindS5 (paddrOf d)
 
 let acpiParseFadt (fadt: PAddr) =
@@ -616,13 +640,16 @@ let acpiPowerHardware () =
       ResetSupported = acpiResetSup = 1; ResetSpace = acpiResetSpace
       ResetAddress = acpiResetAddr; ResetValue = acpiResetVal }
 
-// FADT RESET_REG (I/O, memory or PCI config 0:dev.fn), else 0
+// FADT RESET_REG (I/O, safely mapped memory, or PCI config 0:dev.fn), else fall through.
 let private acpiResetViaReg supported space (address: PAddr) value =
     let addr = int64 address
     if supported then
         if space = 1 && addr > 0L && addr < 0x10000L then
             ioWr8 (ioPortOf (int addr)) 0<regoff> value
-        if space = 0 && address <> acpiNone then mmioWr8 (mmioOf addr) 0 value
+        if space = 0 && address <> acpiNone then
+            // Guard against page-faulting on unmapped physical RESET_REG MMIO;
+            // only write if acpiPreparePowerMmio () successfully identity-mapped the page.
+            if acpiResetMmio <> mmioOf 0L then mmioWr8 acpiResetMmio 0 value
         if space = 2 then
             let dev = int ((addr >>> 32) &&& 0x1FL)
             let fn = int ((addr >>> 16) &&& 7L)
@@ -679,22 +706,43 @@ let private acpiSleepWrite (port: IoPort) (typ: int) =
         let v = ioRd16 port 0<regoff> &&& ~~~0x3C00
         ioWr16 port 0<regoff> (v ||| ((typ &&& 7) <<< 10) ||| 0x2000)
 
-// S5 soft-off. Returns only on failure.
+// ACPI 6.x HW_REDUCED_ACPI SLEEP_CONTROL_REG byte encoding: SLP_TYPx in bits [4:2], SLP_EN in bit 5.
+let acpiHwReducedSleepVal (typ: int) : int =
+    ((typ &&& 7) <<< 2) ||| 0x20
+
+// S5 soft-off. Returns only on failure. ([<NoAlloc>] safe for panic paths.)
 let private acpiPoweroffRegisters pm1a pm1b smi enable ta tb =
     putS "[PWR] poweroff s5="
     putd ta
     nl ()
-    if ta >= 0 && pm1a <> ioPortOf 0 then
-        acpiEnterModeRegisters pm1a smi enable
-        cpuCli ()
-        serialFlushTerminal ()
-        acpiSleepWrite pm1a ta
-        acpiSleepWrite pm1b tb
-        pwrSpin 1000000
-    putS "[PWR] poweroff failed (no \\_S5 / PM1 control)\n"
+    if ta >= 0 then
+        if acpiHwReduced = 1 && acpiSleepCtrlAddr <> acpiNone then
+            let v = acpiHwReducedSleepVal ta
+            cpuCli ()
+            serialFlushTerminal ()
+            let addr = int64 acpiSleepCtrlAddr
+            if acpiSleepCtrlSpace = 1 && addr > 0L && addr < 0x10000L then
+                ioWr8 (ioPortOf (int addr)) 0<regoff> v
+                pwrSpin 1000000
+            elif acpiSleepCtrlSpace = 0 && acpiSleepCtrlMmio <> mmioOf 0L then
+                mmioWr8 acpiSleepCtrlMmio 0 v
+                pwrSpin 1000000
+        if pm1a <> ioPortOf 0 then
+            acpiEnterModeRegisters pm1a smi enable
+            cpuCli ()
+            serialFlushTerminal ()
+            acpiSleepWrite pm1a ta
+            acpiSleepWrite pm1b tb
+            pwrSpin 1000000
+    putS "[PWR] poweroff failed (no \\_S5 / PM1 or SLEEP_CONTROL)\n"
 
 let acpiPoweroffWith (hw: AcpiPowerHardware) ta tb =
     acpiPoweroffRegisters hw.Mode.Pm1a hw.Pm1b hw.Mode.Smi hw.Mode.Enable ta tb
+
+/// Non-panic S5 soft-off helper that invokes \_PTS(5) before committing poweroff registers.
+let acpiPoweroffPrepared (pts: int -> unit) (hw: AcpiPowerHardware) ta tb =
+    if ta >= 0 then pts 5
+    acpiPoweroffWith hw ta tb
 
 let acpiPoweroff () =
     acpiPoweroffRegisters (ioPortOf acpiPm1aCnt) (ioPortOf acpiPm1bCnt) (ioPortOf acpiSmiCmd) acpiEnableVal acpiSlpTypA acpiSlpTypB

@@ -198,19 +198,12 @@ let gpioMapWindows () =
 
 let gpioWinM (c: int) : MmioBase = mmioOf (int64 gpioWin.[c])
 
-// mask and clear every group of every community (like pinctrl-intel's init)
+// Preserve unrelated PCH GPIO communities/groups: only mask and ack the
+// target pad owned by this driver (never wipe GPI_IE across all communities).
 let gpioMaskAll () =
-    let commArr = gpioActiveComm ()
-    let regArr = gpioActiveReg ()
-    let mutable c = 0
-    let mutable g = 0
-    while g < Array.length commArr do
-        c <- commArr.[g]
-        if c < gpioWins then
-            let w = gpioWinM c
-            regWr32 w ((0x120 + regArr.[g] * 4) * 1<regoff>) 0
-            regWr32 w ((0x100 + regArr.[g] * 4) * 1<regoff>) (-1)
-        g <- g + 1
+    if gpWin <> mmioOf 0L then
+        regWr32 gpWin gpIeOff (regRd32 gpWin gpIeOff &&& ~~~(1 <<< gpBit))
+        regWr32 gpWin gpIsOff (1 <<< gpBit)
 
 // Pad as a level/edge, active-low/high GPIO input interrupt in driver mode.
 let gpioConfigPad (level: int) (low: int) =
@@ -299,6 +292,6 @@ let gpioSetup (pin: int) (level: int) (low: int) =
             let host = gpioConfigPad level low
             if host = 0 then putS "[GPIO] pad is in ACPI mode (HOSTSW_OWN=0): no GPI_IS\n"
             else
-                gpioMaskAll ()
+                gpioMaskPad ()
                 gpioUnmaskPad ()
             host

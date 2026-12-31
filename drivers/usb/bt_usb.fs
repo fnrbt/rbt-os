@@ -17,6 +17,13 @@ let private maxCommand = 258<bytes>
 let private voiceBytes = 48<bytes>
 let private voiceFrame = voiceBytes + 3<bytes>
 
+// Round an IN transfer TRB length up to a clean multiple of wMaxPacketSize so xHCI
+// never hits BABBLE DETECTED (CC=3) when a device returns a full packet on Bulk/Intr IN.
+let btAlignTrbLen (minBytes: int) (mps: int) : int =
+    let step = if mps > 0 then mps else 64
+    if minBytes <= 0 then step
+    else ((minBytes + step - 1) / step) * step
+
 // Pure HCI event, command, ACL, L2CAP, and SCO framing helpers.
 let btHciEventLen (paramLen: int) : int =
     if paramLen < 0 || paramLen > 255 then -1 else 2 + paramLen
@@ -158,7 +165,7 @@ type private Controller =
     { Slot: int; Request: RingH; Completion: RingH; Serial: int
       Io: BufH; Reply: BufH; Intr: Pipe; OutDci: int
       mutable BootIn: Pipe option
-      BulkIn: int; Hid: Hid option; Peer: BoundPeer option; Voice: Voice option
+      BulkIn: int; BulkInPacket: int<bytes>; Hid: Hid option; Peer: BoundPeer option; Voice: Voice option
       mutable Address: int64
       mutable UsbId: int; mutable Error: int; mutable Cancelled: int; mutable LastOp: int
       mutable Expected: int; mutable ReplyPipe: int
@@ -304,7 +311,7 @@ let private sendRecord tx tag first second (b: BufH) =
 let private audioSend tx kind generation b = sendRecord tx kind generation 0 b
 
 let private makePipe dci op packet =
-    { Dci = dci; Op = op; Packet = packet; Frame = alloc maxEvent
+    { Dci = dci; Op = op; Packet = packet; Frame = alloc (max maxEvent packet)
       Data = Array.init depth (fun _ -> alloc packet); Pending = Array.zeroCreate<MsgH> depth
       Armed = false; Used = 0<bytes> }
 
@@ -831,7 +838,8 @@ let private intelImage s d bulkIn (b: BufH) =
     let payload = 964<bytes>
     if not (btIntelImageHeaderValid (int size) (kRd32 a 8<bytes>) (kRd8 a 644<bytes>) (kRd32 a 652<bytes>)) then USB_EPROTO
     else
-        let pipe = makePipe bulkIn bulkInOp maxEvent
+        let bulkTrb = btAlignTrbLen (int maxEvent) (int d.BulkInPacket) * 1<bytes>
+        let pipe = makePipe bulkIn bulkInOp bulkTrb
         d.BootIn <- Some pipe
         let mutable rc = if pipeReady pipe then startPipe d pipe else -12
         if rc = 0 then rc <- intelFragment s d 0 a 128<bytes>
@@ -1430,7 +1438,8 @@ let private startPeer s (d: Controller) (h: Hid) =
         kWr8 io 3<bytes> 1
         rc <- checkedCommand s d 0x0C56 1<bytes> 1<bytes>
     if rc = 0 then
-        let pipe = makePipe d.BulkIn bulkInOp maxEvent
+        let bulkTrb = btAlignTrbLen (int maxEvent) (int d.BulkInPacket) * 1<bytes>
+        let pipe = makePipe d.BulkIn bulkInOp bulkTrb
         d.BootIn <- Some pipe
         d.Booted <- true
         rc <- if pipeReady pipe then startPipe d pipe else -12
@@ -1442,6 +1451,7 @@ let private endpoints (p: KPtr) (n: int<bytes>) iface =
     let mutable irq = 0
     let mutable packet = 0<bytes>
     let mutable bulkIn = 0
+    let mutable bulkInPacket = 64<bytes>
     let mutable bulkOut = 0
     let mutable valid = true
     while pos + 2<bytes> <= n && valid do
@@ -1457,14 +1467,18 @@ let private endpoints (p: KPtr) (n: int<bytes>) iface =
             if num > 0 then
                 let dir = ep >>> 7
                 let xfer = kRd8 a 3<bytes> &&& 3
+                let mps = kRd16 a 4<bytes> &&& 0x7FF
                 if xfer = 3 && dir = 1 then
                     irq <- num * 2 + 1
-                    packet <- min maxEvent ((kRd16 a 4<bytes> &&& 0x7FF) * 1<bytes>)
+                    packet <- (if mps > 0 then mps else 16) * 1<bytes>
                 elif xfer = 2 then
-                    if dir = 1 then bulkIn <- num * 2 + 1 else bulkOut <- num * 2
+                    if dir = 1 then
+                        bulkIn <- num * 2 + 1
+                        bulkInPacket <- (if mps > 0 then mps else 64) * 1<bytes>
+                    else bulkOut <- num * 2
         pos <- pos + len
-    if valid && pos = n then struct (irq, packet, bulkIn, bulkOut)
-    else struct (0, 0<bytes>, 0, 0)
+    if valid && pos = n then struct (irq, packet, bulkIn, bulkInPacket, bulkOut)
+    else struct (0, 0<bytes>, 0, 0<bytes>, 0)
 
 let private voiceEndpoints (p: KPtr) n iface =
     let mutable pos = 0<bytes>
@@ -1519,8 +1533,8 @@ let private attach s (notice: UsbClassNotice) =
     if owner = 0L<procidentity> || slot = 0 || Option.isSome s.Slots.[slot] then release b
     else
         let p = bufAtK b 0 (int n)
-        let struct (irq, packet, bulkIn, bulkOut) =
-            if kIsNull p then struct (0, 0<bytes>, 0, 0) else endpoints p n iface
+        let struct (irq, packet, bulkIn, bulkInPacket, bulkOut) =
+            if kIsNull p then struct (0, 0<bytes>, 0, 0<bytes>, 0) else endpoints p n iface
         if irq <> 0 && packet > 0<bytes> && bulkIn <> 0 && bulkOut <> 0 then
             let peer = Array.tryFind (fun (w: BoundPeer) -> w.Ports.RootPort = port && w.Slot = 0) s.Peers
             let hid = Option.map (fun (w: BoundPeer) -> keyboard w.Ports w.Relative) peer
@@ -1540,7 +1554,7 @@ let private attach s (notice: UsbClassNotice) =
             let d =
                 { Slot = slot; Request = rq; Completion = completion; Serial = serial; Io = alloc maxCommand; Reply = alloc maxEvent
                   Intr = makePipe irq intrInOp packet; BootIn = None
-                  BulkIn = bulkIn; Hid = hid; Peer = peer; Voice = voice
+                  BulkIn = bulkIn; BulkInPacket = bulkInPacket; Hid = hid; Peer = peer; Voice = voice
                   Address = 0L
                   OutDci = bulkOut; UsbId = 0; Error = 0; Cancelled = 0; LastOp = 0; Expected = 0
                   ReplyPipe = intrInOp; Received = 0<bytes>; Status = 0; Credits = 1

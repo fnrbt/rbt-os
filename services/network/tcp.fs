@@ -4,7 +4,11 @@ module Tcp
 // Maximum app message payload; a connection segments it to the peer's MSS.
 let tcMss = netMaxData
 
-let private tcMax = 16
+let private tcMax = 64
+let private tcIdMask = 0x7FFFFFC0
+let private tcSessionQuota = 16
+let private tcSynBacklogMax = 8
+let private tcMinMss = 536
 // A sender may enqueue this many grants before waiting for nmTcpSent.
 let tcQMax = 64
 let private tcRxMax = 16
@@ -84,9 +88,15 @@ type TcpStack = {
     mutable Blocked: Event
 }
 
+let private tcNextIss (s: TcpStack) =
+    let seed = (s.NextIss * 6364136223846793005L + 1442695040888963407L) ^^^ int64 (cycles ()) ^^^ int64 (s.Now ())
+    s.NextIss <- (seed >>> 16) &&& tcSeqMask
+    s.NextIss
+
 let tcCreate resolve alive route4 tx tso tsoQueued reply now =
+    let initIss = (int64 (now ()) ^^^ (int64 (cycles ()) * 0x9E3779B97F4A7C15L)) &&& tcSeqMask
     { Connections = Array.zeroCreate tcMax; Resolve = resolve; RouteAlive = alive; Route4 = route4; Tx = tx; Tso = tso
-      TsoQueued = tsoQueued; Reply = reply; Now = now; NextId = 0; NextPort = 49152; NextIss = int64 (now ())
+      TsoQueued = tsoQueued; Reply = reply; Now = now; NextId = 0; NextPort = 49152; NextIss = initIss
       Blocked = Never }
 
 let private tcDiff left right =
@@ -232,15 +242,18 @@ let tcOpen (s: TcpStack) session op req port (route: StackRoute option) =
         let mutable slot = 0
         while slot < tcMax && Option.isSome s.Connections.[slot] do slot <- slot + 1
         let mutable active = 0
-        if op = nmWebConnect then
-            let mutable i = 0
-            while i < tcMax do
-                match s.Connections.[i] with
-                | Some c when c.Session = session && c.State <> 3 && not c.Closing -> active <- active + 1
-                | _ -> ()
-                i <- i + 1
+        let mutable sessTotal = 0
+        let mutable i = 0
+        while i < tcMax do
+            match s.Connections.[i] with
+            | Some c when c.Session = session ->
+                sessTotal <- sessTotal + 1
+                if op = nmWebConnect && not c.Closing then active <- active + 1
+            | _ -> ()
+            i <- i + 1
         if port <= 0L || port > 65535L then tcReject s session -1L op req -5
-        elif slot = tcMax || active >= netWebStreams then tcReject s session -1L op req -2
+        elif slot = tcMax || sessTotal >= tcSessionQuota || (op = nmWebConnect && active >= netWebStreams) then
+            tcReject s session -1L op req -2
         else
             let mutable local = s.NextPort
             let mutable taken = true
@@ -252,11 +265,11 @@ let tcOpen (s: TcpStack) session op req port (route: StackRoute option) =
                     | _ -> ()
                 s.NextPort <- if local = 65535 then 49152 else local + 1
                 if taken then local <- s.NextPort
-            s.NextId <- (s.NextId + tcMax) &&& 0x7FFFFFF0
-            s.NextIss <- (s.NextIss + 0x01000001L) &&& tcSeqMask
+            s.NextId <- (s.NextId + tcMax) &&& tcIdMask
+            let iss = tcNextIss s
             let c =
                 { Route = r; Session = session; Socket = s.NextId + slot; ParentSock = -1; ConnectOp = op; ConnectReq = req
-                  LocalPort = local; RemotePort = int port; Iss = s.NextIss
+                  LocalPort = local; RemotePort = int port; Iss = iss
                   LocalMss = min netMaxData (r.Mtu - (if r.Source.V6 then 60 else 40))
                   Queue = Array.zeroCreate tcQMax
                   Pending = Array.init tcRxMax (fun _ -> { Buf = 0; At = 0L; Len = 0; Start = 0<bytes> }); PendingCount = 0
@@ -275,15 +288,18 @@ let tcListen (s: TcpStack) session op req port =
     else
         let mutable slot = -1
         let mutable dup = false
+        let mutable sessTotal = 0
         for i = 0 to tcMax - 1 do
             match s.Connections.[i] with
             | None when slot < 0 -> slot <- i
-            | Some existing when existing.State = 4 && existing.LocalPort = int port -> dup <- true
+            | Some existing ->
+                if existing.Session = session then sessTotal <- sessTotal + 1
+                if existing.State = 4 && existing.LocalPort = int port then dup <- true
             | _ -> ()
         if dup then tcReject s session -1L op req -3
-        elif slot < 0 then tcReject s session -1L op req -2
+        elif slot < 0 || sessTotal >= tcSessionQuota then tcReject s session -1L op req -2
         else
-            s.NextId <- (s.NextId + tcMax) &&& 0x7FFFFFF0
+            s.NextId <- (s.NextId + tcMax) &&& tcIdMask
             let dummyAddr = { V6 = false; Hi = 0L; Lo = 0L }
             let dummyRoute = { Link = -1; Source = dummyAddr; Destination = dummyAddr; Hop = dummyAddr; Mtu = 1500 }
             let c =
@@ -539,7 +555,7 @@ let private tcPeerMss t hl fallback =
             else
                 if kind = 2 && n = 4 then
                     let requested = netRd16 (kAdd t ((i + 2) * 1<bytes>))
-                    if requested > 0 then mss <- requested
+                    if requested > 0 then mss <- max tcMinMss requested
                 i <- i + n
     mss
 
@@ -569,7 +585,10 @@ let private tcOnSegment (s: TcpStack) slot (c: TcpConn) h start hl len =
                 tcAckNow s c
                 if len > 0 || fin then tcReceive s c h (start + hl) 0L len fin
     elif c.State = 5 then
-        if rst then tcRelease s slot c
+        let expect = (c.Irs + 1L) &&& tcSeqMask
+        if rst then
+            // RFC 5961 / 793: require exact sequence match in SYN-RCVD before dropping half-open slot.
+            if seq = expect then tcRelease s slot c
         elif syn && not hasAck then tcSeg s c 0x12 0L kptrNull 0 |> ignore
         elif hasAck && ack = ((c.Iss + 1L) &&& tcSeqMask) then
             c.State <- 2
@@ -631,21 +650,28 @@ let tcOnIp (s: TcpStack) nd h src dst start bytes =
                     match listener with
                     | Some lst ->
                         let mutable freeSlot = -1
+                        let mutable halfOpen = 0
+                        let mutable sessTotal = 0
                         for i = 0 to tcMax - 1 do
-                            if Option.isNone s.Connections.[i] && freeSlot < 0 then freeSlot <- i
-                        if freeSlot >= 0 then
+                            match s.Connections.[i] with
+                            | None when freeSlot < 0 -> freeSlot <- i
+                            | Some existing ->
+                                if existing.Session = lst.Session then sessTotal <- sessTotal + 1
+                                if existing.State = 5 && existing.ParentSock = lst.Socket then halfOpen <- halfOpen + 1
+                            | _ -> ()
+                        if freeSlot >= 0 && halfOpen < tcSynBacklogMax && sessTotal < tcSessionQuota then
                             match s.Route4 (int src.Lo) with
                             | Some r ->
                                 let childRoute = { r with Link = nd; Source = dst; Destination = src }
                                 let peerMss = min (min netMaxData (childRoute.Mtu - 40)) (tcPeerMss t hl 536)
-                                s.NextId <- (s.NextId + tcMax) &&& 0x7FFFFFF0
-                                s.NextIss <- (s.NextIss + 0x01000001L) &&& tcSeqMask
+                                s.NextId <- (s.NextId + tcMax) &&& tcIdMask
+                                let iss = tcNextIss s
                                 let seq = u32ToI64 (readBE32 (kAdd t 4<bytes>))
                                 let win = netRd16 (kAdd t 14<bytes>)
                                 let child =
                                     { Route = childRoute; Session = lst.Session; Socket = s.NextId + freeSlot
                                       ParentSock = lst.Socket; ConnectOp = nmTcpAccept; ConnectReq = 0L
-                                      LocalPort = lp; RemotePort = rp; Iss = s.NextIss
+                                      LocalPort = lp; RemotePort = rp; Iss = iss
                                       LocalMss = min netMaxData (childRoute.Mtu - 40)
                                       Queue = Array.zeroCreate tcQMax
                                       Pending = Array.init tcRxMax (fun _ -> { Buf = 0; At = 0L; Len = 0; Start = 0<bytes> }); PendingCount = 0

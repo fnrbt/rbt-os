@@ -12,6 +12,16 @@ module Dev
 
 open Raw
 
+/// Pre-map FADT MMIO power registers (RESET_REG and HW_REDUCED_ACPI SLEEP_CONTROL_REG)
+/// after page tables are active so [<NoAlloc>] panic reboot/poweroff paths never fault.
+let acpiPreparePowerMmio () =
+    if acpiResetSup = 1 && acpiResetSpace = 0 && int64 acpiResetAddr > 0L then
+        if pageMapIdentity4kP acpiResetAddr = 1 then
+            acpiResetMmio <- mmioOf (int64 (kvaOfPaddr acpiResetAddr))
+    if acpiHwReduced = 1 && acpiSleepCtrlSpace = 0 && int64 acpiSleepCtrlAddr > 0L then
+        if pageMapIdentity4kP acpiSleepCtrlAddr = 1 then
+            acpiSleepCtrlMmio <- mmioOf (int64 (kvaOfPaddr acpiSleepCtrlAddr))
+
 // ---- BARs --------------------------------------------------------------------
 // Bar is opaque: (bdf << 3) | index behind pciBarOf and the bar* accessors.
 [<Measure>] type bar
@@ -21,15 +31,31 @@ let lyrBarBdf (r: Bar) : Bdf = (int r >>> 3) * 1<bdf>
 let lyrBarIndex (r: Bar) : int = int r &&& 7
 let lyrBarRegOff (r: Bar) : int<regoff> = (0x10 + 4 * lyrBarIndex r) * 1<regoff>
 let lyrBarLo (r: Bar) : int = pciRd32 (lyrBarBdf r) (lyrBarRegOff r)
-let barIsIo (r: Bar) : bool = lyrBarLo r &&& 1 = 1
-let barIsMem (r: Bar) : bool =
+let barIsIo (r: Bar) : bool =
     let lo = lyrBarLo r
-    lo &&& 1 = 0 && lo <> 0
-let barIs64 (r: Bar) : bool = lyrBarLo r &&& 7 = 4
-let barPrefetch (r: Bar) : bool = lyrBarLo r &&& 9 = 8
+    not (isOnes32 lo) && (lo &&& 1) = 1
+let barIs64 (r: Bar) : bool =
+    let lo = lyrBarLo r
+    not (isOnes32 lo) && (lo &&& 7) = 4
+let barPrefetch (r: Bar) : bool =
+    let lo = lyrBarLo r
+    not (isOnes32 lo) && (lo &&& 9) = 8
 let private lyrBarPhys (r: Bar) (raw: int) : PAddr =
     let hi = if raw &&& 7 = 4 then u32ToI64 (pciRd32 (lyrBarBdf r) (lyrBarRegOff r + 4<regoff>)) else 0L
     paddrOf ((u32ToI64 raw &&& ~~~15L) ||| (hi <<< 32))
+/// Pure helper: true iff a decoded memory BAR low/high pair is valid and assigned (rejects unassigned 64-bit lo=0x4, hi=0 and all-ones).
+let barMemValid (lo: int) (hi: int) : bool =
+    if isOnes32 lo || (lo &&& 1) <> 0 then false
+    else
+        let is64 = (lo &&& 7) = 4
+        if is64 && isOnes32 hi then false
+        else
+            let phys = (u32ToI64 lo &&& ~~~15L) ||| (if is64 then u32ToI64 hi <<< 32 else 0L)
+            phys > 0L
+let barIsMem (r: Bar) : bool =
+    let lo = lyrBarLo r
+    let hi = if not (isOnes32 lo) && (lo &&& 7) = 4 then pciRd32 (lyrBarBdf r) (lyrBarRegOff r + 4<regoff>) else 0
+    barMemValid lo hi
 /// Physical base of a memory BAR (64-bit pairs handled).
 let barPhys (r: Bar) : PAddr = lyrBarPhys r (lyrBarLo r)
 /// Base port of an I/O BAR.
@@ -55,17 +81,37 @@ let barBytes (r: Bar) : int64<bytes> =
     let mask = loMask ||| (hi1 <<< 32)
     if mask = 0L then 0L<bytes>
     else (-(if is64 then mask else mask ||| -4294967296L)) * 1L<bytes>
-/// Map a memory BAR as registers (uncached) and return its register block.
+let private lyrMapRange (p: PAddr) (size64: int64) (wb: bool) : bool =
+    let start = int64 p
+    if start <= 0L || size64 <= 0L then false
+    else
+        let chunkMax = 0x40000000L // 1 GiB chunks avoid signed int32 truncation
+        let mutable off = 0L
+        let mutable ok = true
+        while ok && off < size64 do
+            let rem = size64 - off
+            let step = if rem > chunkMax then int chunkMax else int rem
+            let cur = paddrOf (start + off)
+            let mapped = if wb then pageMapIdentityRangeWbP cur step else pageMapIdentityRangeP cur step
+            if mapped <> 1 then ok <- false
+            off <- off + int64 step
+        ok
+/// Map a memory BAR as registers (uncached) and return its register block (mmioOf 0L on failure).
 let barMap (r: Bar) : MmioBase =
-    let p = barPhys r
-    pageMapIdentityRangeP p (int (int64 (barBytes r))) |> ignore
-    mmioOf (physToKva (int64 p))
+    if not (barIsMem r) then mmioOf 0L
+    else
+        let p = barPhys r
+        let size64 = int64 (barBytes r)
+        if not (lyrMapRange p size64 false) then mmioOf 0L
+        else mmioOf (physToKva (int64 p))
 /// Map a memory BAR as plain memory (shared RAM such as ivshmem or a VRAM aperture).
 let barMapMem (r: Bar) : KPtr =
-    let p = barPhys r
-    let n = int (int64 (barBytes r))
-    if int64 p = 0L || n <= 0 || pageMapIdentityRangeWbP p n <> 1 then kptrNull
-    else kvaOfPaddr p
+    if not (barIsMem r) then kptrNull
+    else
+        let p = barPhys r
+        let size64 = int64 (barBytes r)
+        if not (lyrMapRange p size64 true) then kptrNull
+        else kvaOfPaddr p
 
 // ---- MSI-X -------------------------------------------------------------------
 let private lyrMsixCap (b: Bdf) : int<regoff> =

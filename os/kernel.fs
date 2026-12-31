@@ -1238,13 +1238,16 @@ type private BootAcpiPorts =
     { Rtl: AcpiClient option; Igc: AcpiClient option; Buttons: AcpiClient option
       E1000: AcpiClient option; Vnet: AcpiClient option; Hda: AcpiClient option
       Iwl: AcpiClient option; Mt: AcpiClient option
+      Nvme: AcpiClient option; Ahci: AcpiClient option; Sdhci: AcpiClient option; Touchpad: AcpiClient option
       Ec: AcpiClient option; Console: AcpiClient option; ConsoleReady: AcpiReady option
       HvReady: AcpiReady option }
+acpiPreparePowerMmio ()
 let acpiPowerHw = acpiPowerHardware ()
 let private bootAcpi =
     let absent =
         { Rtl = None; Igc = None; Buttons = None; Ec = None; Console = None; ConsoleReady = None; HvReady = None
-          E1000 = None; Vnet = None; Hda = None; Iwl = None; Mt = None }
+          E1000 = None; Vnet = None; Hda = None; Iwl = None; Mt = None
+          Nvme = None; Ahci = None; Sdhci = None; Touchpad = None }
     if acpiRsdp = acpiNone then absent
     else
         let rtl, rtlProvider = acpiPort AcpiRoute
@@ -1254,6 +1257,10 @@ let private bootAcpi =
         let hda, hdaProvider = acpiPort AcpiRoute
         let iwl, iwlProvider = acpiPort AcpiRoute
         let mt, mtProvider = acpiPort AcpiRoute
+        let nvme, nvmeProvider = acpiPort AcpiRoute
+        let ahci, ahciProvider = acpiPort AcpiRoute
+        let sdhci, sdhciProvider = acpiPort AcpiRoute
+        let touchpad, touchpadProvider = acpiPort AcpiRoute
         let buttons, buttonsProvider = acpiPort AcpiButtons
         let ec, ecProvider = acpiPort AcpiEmbeddedControl
         let console, consoleProvider = acpiPort AcpiPower
@@ -1271,11 +1278,12 @@ let private bootAcpi =
             { Ioapic = ioapicBaseM (); GsiBase = acpiIoapicGsiBase
               RedirMax = ioapicMaxRedir; IsaFlags = acpiIsoFlags }
         let ports = [| rtlProvider; igcProvider; buttonsProvider; ecProvider; consoleProvider
-                       e1000Provider; vnetProvider; hdaProvider; iwlProvider; mtProvider |]
+                       e1000Provider; vnetProvider; hdaProvider; iwlProvider; mtProvider
+                       nvmeProvider; ahciProvider; sdhciProvider; touchpadProvider |]
         let observers = [| consoleObserver; hvObserver |]
         let id = acpiStart acpiPowerHw routes sci (acpiRsdp, acpiDsdt, acpiFadt) ports observers
         if id = 0L<procidentity> then
-            for port in [| rtl; igc; buttons; ec; console; e1000; vnet; hda; iwl; mt |] do acpiCloseClient port
+            for port in [| rtl; igc; buttons; ec; console; e1000; vnet; hda; iwl; mt; nvme; ahci; sdhci; touchpad |] do acpiCloseClient port
             acpiCloseReady consoleReady
             acpiCloseReady hvReady
             absent
@@ -1289,6 +1297,7 @@ let private bootAcpi =
                     None, None
             { Rtl = rtl; Igc = igc; Buttons = buttons; Ec = ec; Console = consolePort
               E1000 = e1000; Vnet = vnet; Hda = hda; Iwl = iwl; Mt = mt
+              Nvme = nvme; Ahci = ahci; Sdhci = sdhci; Touchpad = touchpad
               ConsoleReady = ready; HvReady = hvReady }
 let hvAcpiReady = bootAcpi.HvReady
 #endif
@@ -1652,7 +1661,7 @@ let private storageBoot =
             if ctl = 0L<endpointctl> then kernelPanic "guest storage scan endpoint"
             struct (ctl, tx, rx)
         else struct (0L<endpointctl>, 0L<sendendpoint>, 0L<recvendpoint>)
-    let started = storageInitOutWired eduReserved (BtUsb.storageHandoff recVfsRing btVfsRing) tx firmware.Storage
+    let started = storageInitOutWiredAcpi eduReserved (BtUsb.storageHandoff recVfsRing btVfsRing) tx firmware.Storage bootAcpi.Nvme bootAcpi.Ahci bootAcpi.Sdhci
     if ntDisksRequested then
         if started = 0 then
             endpointRevoke ctl |> ignore
@@ -1720,7 +1729,7 @@ if fwcfgFind "opt/fsc/mbench" <> 0 then
     if int benchPid = 0 then kernelPanic "native heap benchmark spawn"
 
 // --- HID-over-I2C touchpad and ACPI embedded controller / buttons ---
-tpdStart touchpadInput.Tx
+tpdStartWithAcpi touchpadInput.Tx bootAcpi.Touchpad
 ecStart bootAcpi.Ec
 btnStart buttonInput.Tx bootAcpi.Buttons
 

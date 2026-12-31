@@ -1346,7 +1346,8 @@ let private storageProbe (devices: Bdf[]) (domains: IoDomain[]) (offset: int)
 
 // The boot composer installs requester domains before starting either driver.
 // `out` is the optional VFS ring handoff; it carries no DMA authority.
-let storageInitOutWired (reserved: bool) (out: int) (scan: SendEndpoint) (firmware: SendEndpoint) =
+let storageInitOutWiredAcpi (reserved: bool) (out: int) (scan: SendEndpoint) (firmware: SendEndpoint)
+                            (nvmeAcpi: AcpiClient option) (ahciAcpi: AcpiClient option) (sdhciAcpi: AcpiClient option) =
     let ahciProfile = fwcfgFind "opt/fsc/iommu-ahci" <> 0
     let nvmeProfile = fwcfgFind "opt/fsc/iommu" <> 0
     let triple = fwcfgFind "opt/fsc/iommu-triple" <> 0
@@ -1379,7 +1380,8 @@ let storageInitOutWired (reserved: bool) (out: int) (scan: SendEndpoint) (firmwa
     if (nvmeProfile && nn <> nvmes.Length) || (ahciProfile && na <> ahcis.Length) then
         kernelPanic "storage: IOMMU requester failed to start"
     if isolation then storageDmaIsolation nc ac.[0]
-    if not (reserved || nvmeProfile || ahciProfile) then sdhciInit ()
+    if not (reserved || nvmeProfile || ahciProfile) then sdhciInitWithAcpi sdhciAcpi
+    else acpiCloseClient sdhciAcpi
     putS "[STOR] nvme="
     putd nn
     putS " ahci="
@@ -1388,8 +1390,16 @@ let storageInitOutWired (reserved: bool) (out: int) (scan: SendEndpoint) (firmwa
     putd bdevCount
     nl ()
     if bdevCount > 0 then
-        for c in nc do nvmeStartDriver c isolation
-        for h in ac do ahciStartDriver h
+        let mutable nvmeClient = nvmeAcpi
+        for c in nc do
+            nvmeStartDriverWithAcpi c isolation nvmeClient
+            nvmeClient <- None
+        acpiCloseClient nvmeClient
+        let mutable ahciClient = ahciAcpi
+        for h in ac do
+            ahciStartDriverWithAcpi h ahciClient
+            ahciClient <- None
+        acpiCloseClient ahciClient
         if isolation then putS "[IOMMU] stale and missing domain grants rejected\n"
         let noPort = 0L<sendendpoint>
         let identity =
@@ -1407,6 +1417,11 @@ let storageInitOutWired (reserved: bool) (out: int) (scan: SendEndpoint) (firmwa
             0
         else 1
     else
+        acpiCloseClient nvmeAcpi
+        acpiCloseClient ahciAcpi
         endpointCloseSend firmware |> ignore
         storageVfsOut out 0 0
         0
+
+let storageInitOutWired (reserved: bool) (out: int) (scan: SendEndpoint) (firmware: SendEndpoint) =
+    storageInitOutWiredAcpi reserved out scan firmware None None None

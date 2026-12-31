@@ -764,11 +764,11 @@ let private xhciAckEvent (hc: Controller) () =
     hc.xhciEvtIdx <- nextIdx
     hc.xhciEvtCycle <- nextCycle
     let erdp = ringSlotDma hc.xhciEvtRing 16<bytes> hc.xhciEvtIdx
-    // Clear USBSTS.EINT before releasing EHB. MSI/MSI-X automatically
-    // clear IMAN.IP; only the owner advances ERDP, never the wake stub.
+    // xHCI 1.2 §4.17.2 / §5.5.2.3.3: advance ERDP|EHB atomically (64-bit write so
+    // >4 GiB addresses never tear) BEFORE clearing USBSTS.EINT and IMAN.IP.
+    regWr64 hc.xhciRtBase 0x38<regoff> (dmaRaw erdp ||| 8L)
     regWr32 hc.xhciOpBase 4<regoff> 8
     if hc.intxWait <> 0<irqwait> then regWr32 hc.xhciRtBase 0x20<regoff> 3
-    regWrDmaFlagsHalves hc.xhciRtBase 0x38<regoff> erdp 0x8
 
 // The owner never waits on its input consumer: it may itself be waiting on
 // this controller's disk. On pressure, finish staging just this report and
@@ -1167,8 +1167,12 @@ let xhciHidFieldIndex (page: int) (inputFlags: int) (low: int) (high: int) (widt
 let xhciHidReportIdValid (bits: int) (value: int) : bool =
     bits = 0 && value > 0 && value <= 255
 
+// xHCI 1.2 §5.4.2: USBSTS.HSE (bit 2) or HCE (bit 12) or 0xFFFFFFFF indicates a faulted/dead host.
+let xhciUsbstsFault (sts: int) : bool =
+    isOnes32 sts || (sts &&& ((1 <<< 2) ||| (1 <<< 12))) <> 0
+
 let private xhciDisconnected (hc: Controller) =
-    isOnes32 (regRd32 hc.xhciOpBase 4<regoff>)
+    xhciUsbstsFault (regRd32 hc.xhciOpBase 4<regoff>)
 
 let private xhciStatusOrGone (hc: Controller) (slot: int) =
     if xhciDisconnected hc then
@@ -1261,11 +1265,23 @@ let private xhciSettleUntil (hc: Controller) deadline =
         xhciRetryInput hc
         if xhciDrainEvents hc () = 0 then xhciWaitHardware hc deadline
 
-let private xhciWaitEvent (hc: Controller) evtType slot dci (command: DmaAddr) =
+// Pure xHCI command-abort event check: CC=24 (Command Ring Stopped) or CC=25 (Command Aborted).
+let xhciCmdAbortCc (cc: int) : bool = cc = 24 || cc = 25
+
+// Pure xHCI transfer-event match helper: verifies slot, dci, non-status CC, and TRB pointer on CC_SUCCESS.
+let xhciTransferEventMatches (evtSlot: int) (evtDci: int) (evtCc: int) (evtLo: int) (evtHi: int)
+                             (wantSlot: int) (wantDci: int) (wantLo: int) (wantHi: int) (checkPtr: bool) : bool =
+    (evtCc < 26 || evtCc > 28) && evtSlot = wantSlot && evtDci = wantDci &&
+    (not checkPtr || evtCc <> CC_SUCCESS || (evtLo = wantLo && evtHi = wantHi))
+
+let private xhciWaitEvent (hc: Controller) evtType slot dci (expected: DmaAddr) =
     let mutable found = 0
     let mutable gone = false
     let mutable loops = 0
     let mutable acks = 0
+    let checkPtr = dmaRaw expected <> 0L
+    let expLo = dmaLo32 expected
+    let expHi = dmaHi32 expected
     let deadline = deadlineInMs 2000L<ms>
     while found = 0 && not gone && not (deadlinePassed deadline) do
         if hc.hidTail <> 0 then xhciRetryInput hc
@@ -1274,10 +1290,11 @@ let private xhciWaitEvent (hc: Controller) evtType slot dci (command: DmaAddr) =
             let matched =
                 if ty <> evtType then false
                 elif ty = TRB_CMD_COMPLETION then
-                    hc.xEvtParamLo = dmaLo32 command && hc.xEvtParamHi = dmaHi32 command
+                    hc.xEvtParamLo = expLo && hc.xEvtParamHi = expHi
                 else
                     let cc = trbCompCode hc.xEvtStatus
-                    (cc < 26 || cc > 28) && trbSlotId hc.xEvtControl = slot && ((hc.xEvtControl >>> 16) &&& 0x1F) = dci
+                    xhciTransferEventMatches (trbSlotId hc.xEvtControl) ((hc.xEvtControl >>> 16) &&& 0x1F) cc
+                        hc.xEvtParamLo hc.xEvtParamHi slot dci expLo expHi checkPtr
             if matched then
                 found <- 1
             else
@@ -1305,9 +1322,38 @@ let private xhciWaitEvent (hc: Controller) evtType slot dci (command: DmaAddr) =
         putS "]\n"
         xhciWaitResult false 0 finalGone
 
+// xHCI 1.2 §4.6.1.2: abort a timed-out command via CRCR.CA (bit 2), falling back to CRCR.CS (bit 1),
+// draining command-completion events (CC=24/25) until CRCR.CRR (bit 3) clears.
+let private xhciAbortCommand (hc: Controller) =
+    if not (xhciDisconnected hc) then
+        let op = hc.xhciOpBase
+        regWr32 op 0x18<regoff> 4 // CRCR.CA
+        let dl = deadlineInMs 500L<ms>
+        let mutable stopped = false
+        while not stopped && not (xhciDisconnected hc) && not (deadlinePassed dl) do
+            if xhciPollEvent hc () = 1 then
+                let ty = trbType hc.xEvtControl
+                let cc = trbCompCode hc.xEvtStatus
+                if ty = TRB_CMD_COMPLETION && xhciCmdAbortCc cc then
+                    xhciAckEvent hc ()
+                    if (regRd32 op 0x18<regoff> &&& 8) = 0 then stopped <- true
+                else
+                    xhciDispatchEvent hc ()
+                    xhciAckEvent hc ()
+            elif (regRd32 op 0x18<regoff> &&& 8) = 0 then stopped <- true
+            else xhciWaitHardware hc dl
+        if not stopped && not (xhciDisconnected hc) then
+            regWr32 op 0x18<regoff> 2 // CRCR.CS fallback
+            let dl2 = deadlineInMs 200L<ms>
+            while not (xhciDisconnected hc) && (regRd32 op 0x18<regoff> &&& 8) <> 0 && not (deadlinePassed dl2) do
+                if xhciDrainEvents hc () = 0 then cpuPause ()
+
 let private xhciCommand (hc: Controller) (plo: int) (phi: int) (st: int) (ty: int) (flags: int) =
     let command = xhciCmdPut hc plo phi st ty flags
-    xhciWaitEvent hc TRB_CMD_COMPLETION 0 0 command
+    let cc = xhciWaitEvent hc TRB_CMD_COMPLETION 0 0 command
+    if cc = XHCI_CC_TIMEOUT && not (xhciDisconnected hc) then
+        xhciAbortCommand hc
+    cc
 
 // --- Context helpers using struct types ---
 let xhciInputCtrlCtx (inCtx: KPtr) (addFlags: int) (dropFlags: int) =
@@ -1672,31 +1718,37 @@ let private xhciControlXfer (hc: Controller) (slot: int) (bmReqType: int) (bRequ
 
     let statusDir = if dataDir = 1 && wLength > 0 then 0 else (1 <<< 16)
     let statusCtrl = (TRB_STATUS <<< 10) ||| (1 <<< 5) ||| statusDir
+    let statusTrb = ringSlotDma ring0 16<bytes> (xhciTrGet hc (slot * 32 + dci) 1)
     xhciTrPut hc slot dci 0 0 0 statusCtrl
     xhciRingDoorbell hc slot dci
-    let cc = xhciWaitEvent hc TRB_TRANSFER_EVENT slot dci (dmaOfDevice 0L)
+    let cc = xhciWaitEvent hc TRB_TRANSFER_EVENT slot dci statusTrb
     if cc = XHCI_CC_GONE then
         xhciFailSlot hc slot
         putS "[XHCI] controller disconnected during control timeout cleanup\n"
         XHCI_CC_GONE
     elif cc = XHCI_CC_TIMEOUT then
         // A timeout does not return ownership of the data buffer. Stop EP0
-        // and advance its dequeue past the abandoned TD before callers may
-        // release or reuse that buffer. If the controller vanished (all-ones
-        // USBSTS), commands cannot complete; mark the device failed instead.
+        // (or reset if halted) and advance its dequeue past the abandoned TD.
+        // Never kernelPanic on a flaky/stalled device: fail the slot cleanly.
         if xhciDisconnected hc then
             xhciFailSlot hc slot
             putS "[XHCI] controller disconnected during control timeout cleanup\n"
             XHCI_CC_GONE
         else
-            let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
+            let flags = (slot <<< 24) ||| (dci <<< 16)
+            let mutable stopped = xhciCommand hc 0 0 0 TRB_STOP_EP flags
+            if stopped <> CC_SUCCESS && stopped <> XHCI_CC_GONE && not (xhciDisconnected hc) then
+                let epOff = xhciEpCtxOffset dci hc.xhciCtxSize
+                let outBuf = xhciOutputBuf hc slot
+                if epOff >= 0 && dmaBufValid outBuf && (kStruct<XhciEpCtx> (kAdd (dmaBufK outBuf) (epOff * 1<bytes>))).epState = 2 then
+                    stopped <- xhciCommand hc 0 0 0 TRB_RESET_EP flags
             if stopped <> CC_SUCCESS then
+                xhciFailSlot hc slot
                 if stopped = XHCI_CC_GONE || xhciDisconnected hc then
-                    xhciFailSlot hc slot
                     putS "[XHCI] controller disconnected during control stop\n"
                     XHCI_CC_GONE
                 else
-                    kernelPanic "xhci: timed-out control endpoint did not stop"
+                    putS "[XHCI] timed-out control endpoint recovery failed; slot marked failed\n"
                     cc
             else
                 let idx = slot * 32 + dci
@@ -1709,14 +1761,14 @@ let private xhciControlXfer (hc: Controller) (slot: int) (bmReqType: int) (bRequ
                     else cc
                 else
                     let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc idx 1)
-                    let reset = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc idx 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE ((slot <<< 24) ||| (dci <<< 16))
+                    let reset = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc idx 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE flags
                     if reset <> CC_SUCCESS then
+                        xhciFailSlot hc slot
                         if reset = XHCI_CC_GONE || xhciDisconnected hc then
-                            xhciFailSlot hc slot
                             putS "[XHCI] controller disconnected during control dequeue update\n"
                             XHCI_CC_GONE
                         else
-                            kernelPanic "xhci: control dequeue update failed"
+                            putS "[XHCI] control dequeue update failed; slot marked failed\n"
                             cc
                     elif xhciDisconnected hc then
                         xhciFailSlot hc slot
@@ -1741,11 +1793,12 @@ let private usbSetIdle (hc: Controller) (slot: int) (ifNum: int) =
     xhciControlXfer hc slot 0x21 0x0A 0 ifNum 0 kptrNull 0
 
 // --- Device enumeration ---
+// USB 3.0 SuperSpeed (4) and USB 3.1/3.2 SuperSpeedPlus (>= 5) use 512-byte EP0 MPS.
 let xhciEp0MaxPacket (spd: int) =
     if spd = XSPEED_LOW then 8
     elif spd = XSPEED_FULL then 8
     elif spd = XSPEED_HIGH then 64
-    elif spd = XSPEED_SUPER then 512
+    elif spd >= XSPEED_SUPER then 512
     else 64
 
 let private xhciInputCommand (hc: Controller) slot ty =
@@ -2362,7 +2415,9 @@ let usbClsCfgAlloc (len: int) =
         while i < pages + extra do
             if i < skip || i >= skip + pages then pageFreeK (kAdd raw ((i * 4096) * 1<bytes>))
             i <- i + 1
-        kAdd raw ((skip * 4096) * 1<bytes>)
+        let out = kAdd raw ((skip * 4096) * 1<bytes>)
+        kZero out ((pages * 4096) * 1<bytes>)
+        out
 
 let usbClsCfgFree (cfg: KPtr) (len: int) =
     if not (kIsNull cfg) && len > 0 then
@@ -2552,8 +2607,12 @@ let private xhciClearHalt (hc: Controller) slot dci =
             if cc = CC_SUCCESS then cc <- usbClearFeatureHalt hc slot dci
             cc
 
-// Whether recovery worked. A command or request that never finished still costs
-// the whole slot, as does a lost controller.
+// Pure control-transfer actual byte count: never leak stale bounce bytes on error or residue > len.
+let xhciCtrlActualLen (cc: int) (len: int) (residue: int) : int =
+    if len <= 0 then 0
+    elif cc = CC_SUCCESS then len
+    elif cc = CC_SHORT_PACKET && residue >= 0 && residue <= len then len - residue
+    else 0
 let private xhciRecovered (hc: Controller) slot cc =
     if cc = XHCI_CC_GONE || cc = XHCI_CC_TIMEOUT || xhciDisconnected hc then xhciFailSlot hc slot
     cc = CC_SUCCESS && (xhciDevice hc slot).failed = 0
@@ -2584,9 +2643,9 @@ let private usbClsCtrl (hc: Controller) (m: int) (slot: int) =
             if crosses && dir = 0 then kCopy bounce data (len * 1<bytes>)
             let cc = usbEp0CtrlResult hc slot (xhciControlXfer hc slot bm rq value index len dmaData dir)
             let residue = hc.xEvtStatus &&& 0xFFFFFF
-            let actual = if cc = CC_SHORT_PACKET && residue <= len then len - residue else len
+            let actual = xhciCtrlActualLen cc len residue
             if crosses then
-                if dir = 1 && (cc = CC_SUCCESS || cc = CC_SHORT_PACKET) then
+                if dir = 1 && (cc = CC_SUCCESS || cc = CC_SHORT_PACKET) && actual > 0 then
                     kCopy data bounce (actual * 1<bytes>)
                 usbClsCfgFree bounce len
             kWr64 p 24<bytes> (int64 actual)
@@ -3855,7 +3914,10 @@ let private usbMscBulk (hc: Controller) (slot: int) (dci: int) (buf: KPtr) (len:
                 xhciFailSlot hc slot
                 XHCI_CC_GONE
             else
-                if len <= usbClsBoundary addr * 1<bytes> then usbClsNormal hc slot dci addr (int len) 0 32 true
+                let mutable lastTrb = dmaOfDevice 0L
+                if len <= usbClsBoundary addr * 1<bytes> then
+                    lastTrb <- ringSlotDma ring 16<bytes> (xhciTrGet hc key 1)
+                    usbClsNormal hc slot dci addr (int len) 0 32 true
                 else
                     let start = ringSlotK ring 16<bytes> (xhciTrGet hc key 1)
                     let phase = xhciTrGet hc key 2
@@ -3867,6 +3929,7 @@ let private usbMscBulk (hc: Controller) (slot: int) (dci: int) (buf: KPtr) (len:
                         let owned = offset <> 0<bytes>
                         offset <- offset + size
                         let last = offset = len
+                        if last then lastTrb <- ringSlotDma ring 16<bytes> (xhciTrGet hc key 1)
                         let tdSize = xhciTdSize (int len) (int offset) ep.maxPacketSize last
                         usbClsNormal hc slot dci next (int size) tdSize (if last then 32 else 16) owned
                     // Publish the complete chain before the controller can fetch its head.
@@ -3874,7 +3937,7 @@ let private usbMscBulk (hc: Controller) (slot: int) (dci: int) (buf: KPtr) (len:
                     dmaWmb ()
                     kWr32 start 12<bytes> ((ctrl &&& ~~~1) ||| phase)
                 xhciRingDoorbell hc slot dci
-                xhciWaitEvent hc TRB_TRANSFER_EVENT slot dci (dmaOfDevice 0L)
+                xhciWaitEvent hc TRB_TRANSFER_EVENT slot dci lastTrb
     if cc = XHCI_CC_GONE then
         xhciFailSlot hc slot
         putS "[XHCI] controller disconnected during storage timeout cleanup\n"
@@ -3898,24 +3961,45 @@ let private usbMscBulk (hc: Controller) (slot: int) (dci: int) (buf: KPtr) (len:
                 else cc
             else
                 let ep = kStruct<XhciEpCtx> epCtx
+                let flags = (slot <<< 24) ||| (dci <<< 16)
                 if ep.epState = 1 then
-                    let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
+                    let mutable stopped = xhciCommand hc 0 0 0 TRB_STOP_EP flags
+                    if stopped <> CC_SUCCESS && stopped <> XHCI_CC_GONE && not (xhciDisconnected hc) && ep.epState = 2 then
+                        stopped <- xhciCommand hc 0 0 0 TRB_RESET_EP flags
                     if stopped = XHCI_CC_GONE then
                         xhciFailSlot hc slot
                         putS "[XHCI] controller disconnected during storage stop\n"
                         XHCI_CC_GONE
                     elif stopped <> CC_SUCCESS && ep.epState = 1 then
+                        xhciFailSlot hc slot
                         if xhciDisconnected hc then
-                            xhciFailSlot hc slot
                             putS "[XHCI] controller disconnected during storage stop\n"
                             XHCI_CC_GONE
                         else
-                            kernelPanic "xhci: timed-out storage endpoint did not stop"
+                            putS "[XHCI] timed-out storage endpoint stop failed; slot marked failed\n"
                             cc
                     elif xhciDisconnected hc then
                         xhciFailSlot hc slot
                         putS "[XHCI] controller disconnected during storage stop\n"
                         XHCI_CC_GONE
+                    else
+                        let key = slot * 32 + dci
+                        let ring = xhciTrGet hc key 0 * 1<dmabuf>
+                        if dmaBufValid ring then
+                            let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc key 1)
+                            let reset = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc key 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE flags
+                            if reset <> CC_SUCCESS then
+                                xhciFailSlot hc slot
+                                if reset = XHCI_CC_GONE || xhciDisconnected hc then XHCI_CC_GONE else cc
+                            else cc
+                        else
+                            xhciFailSlot hc slot
+                            cc
+                elif ep.epState = 2 then
+                    let reset = xhciCommand hc 0 0 0 TRB_RESET_EP flags
+                    if reset <> CC_SUCCESS then
+                        xhciFailSlot hc slot
+                        if reset = XHCI_CC_GONE || xhciDisconnected hc then XHCI_CC_GONE else cc
                     else cc
                 elif xhciDisconnected hc then
                     xhciFailSlot hc slot

@@ -590,6 +590,7 @@ let excSetEmergencyStack (lock: KPtr) (stackTop: KPtr) =
     excStackTop <- stackTop
 
 let excClaimPanic () = kXchg64 excLock 0<bytes> 1L = 0L
+let excReleasePanic () = kWr64 excLock 0<bytes> 0L
 let excEmergencyStackTop () = excStackTop
 
 // Saved frame, low to high: cr3, cr2, r15..r8, rdi, rsi, rbp, rbx,

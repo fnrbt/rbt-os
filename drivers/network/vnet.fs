@@ -96,19 +96,24 @@ let vnRxFill (s: VnetState) =
     n
 
 let vnRxOne (s: VnetState) (di: int) =
-    let h = vnMapGet s.rxMap di
-    vnMapSet s.rxMap di 0
-    vqFreeDescQ vnQRx di
-    if h > 0 then
-        let n = vqUsedLenQ vnQRx - int s.hdr
-        if n < 14 || n > int vnFrameMax then
+    if di < 0 || di >= s.rxQ || not (vqDescInFlight vnQRx di) then
+        s.rxDrops <- s.rxDrops + 1
+    else
+        let h = vnMapGet s.rxMap di
+        if h <= 0 then
             s.rxDrops <- s.rxDrops + 1
-            bufRelease h
         else
-            ndSetLen h n
-            ndSetFlags h 0
-            if ndDrvDeliver s.rxRing h = 1 then s.rxCount <- s.rxCount + 1
-            else s.rxDrops <- s.rxDrops + 1
+            vnMapSet s.rxMap di 0
+            vqFreeDescQ vnQRx di
+            let n = vqUsedLenQ vnQRx - int s.hdr
+            if n < 14 || n > int vnFrameMax then
+                s.rxDrops <- s.rxDrops + 1
+                bufRelease h
+            else
+                ndSetLen h n
+                ndSetFlags h 0
+                if ndDrvDeliver s.rxRing h = 1 then s.rxCount <- s.rxCount + 1
+                else s.rxDrops <- s.rxDrops + 1
 
 let vnRxPoll (s: VnetState) =
     let mutable n = 0
@@ -127,25 +132,36 @@ let vnTxReclaim (s: VnetState) =
     while n < 128 && more do
         let di = vqPollUsed vnQTx
         if di < 0 then more <- false
+        elif di >= s.txQ || not (vqDescInFlight vnQTx di) then
+            s.txDrops <- s.txDrops + 1
         else
             let h = vnMapGet s.txMap di
-            vnMapSet s.txMap di 0
-            vqFreeDescQ vnQTx di
-            if h > 0 then bufRelease h
+            if h > 0 then
+                vnMapSet s.txMap di 0
+                vqFreeDescQ vnQTx di
+                bufRelease h
+            else
+                s.txDrops <- s.txDrops + 1
             n <- n + 1
 
 let vnTxOne (s: VnetState) (h: int) =
-    let di = vqAllocDescQ vnQTx
-    if di < 0 then 0
-    else
-        ndSwCsum h
-        let hdr = kAdd (ndFrameK h) (-s.hdr)
-        kZero hdr s.hdr
-        vnMapSet s.txMap di h
-        vqSetDescD vnQTx di (dmaOfKva hdr) (ndLen h * 1<bytes> + s.hdr) 0
-        vqPushAvail vnQTx di
-        s.txCount <- s.txCount + 1
+    let frameLen = ndLen h
+    if frameLen < 14 || frameLen > int vnFrameMax then
+        s.txDrops <- s.txDrops + 1
+        bufRelease h
         1
+    else
+        let di = vqAllocDescQ vnQTx
+        if di < 0 then 0
+        else
+            ndSwCsum h
+            let hdr = kAdd (ndFrameK h) (-s.hdr)
+            kZero hdr s.hdr
+            vnMapSet s.txMap di h
+            vqSetDescD vnQTx di (dmaOfKva hdr) (frameLen * 1<bytes> + s.hdr) 0
+            vqPushAvail vnQTx di
+            s.txCount <- s.txCount + 1
+            1
 
 let vnTxPump (s: VnetState) =
     vnTxReclaim s

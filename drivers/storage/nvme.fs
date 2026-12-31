@@ -109,9 +109,11 @@ let nvmeNextCq (head: int) (phase: int) (depth: int) : struct (int * int) =
     elif head + 1 >= depth then struct (0, (phase &&& 1) ^^^ 1)
     else struct (head + 1, phase &&& 1)
 
-// CSTS register classification: -1 = disconnected (all-ones), 1 = RDY matches want, 0 = pending
+// CSTS register classification: -1 = disconnected (all-ones) or fatal (CSTS.CFS when waiting for RDY=1),
+// 1 = RDY matches want, 0 = pending.
 let nvmeCstsState (st: int) (want: int) : int =
     if isOnes32 st then -1
+    elif (want &&& 1) = 1 && (st &&& 2) <> 0 then -1
     elif (st &&& 1) = (want &&& 1) then 1
     else 0
 
@@ -168,20 +170,30 @@ let private nvmeRearm c =
 let private nvmeWaitIrq c dl =
     syncUntil (WaitIrq (ncGet c NC_WAIT * 1<irqwait>)) dl >= 0
 
+// Bounded short-interval backoff for runtime CSTS.RDY polling (100 us -> 1 ms -> 5 ms).
+let nvmePollStepUs (attempt: int) : int64 =
+    if attempt < 10 then 100L
+    elif attempt < 50 then 1000L
+    else 5000L
+
 // Wait for CSTS.RDY = want within CAP.TO. 1 = ok.
 let nvmeWaitRdy (c: KPtr) (want: int) =
     let dl = deadlineInUs (int64 (ncGet c NC_TOUS) * 1L<us>)
     let mutable ok = 0
     let mutable gone = 0
+    let mutable attempt = 0
     while ok = 0 && gone = 0 do
         let s = nvmeCstsState (nvmeR32 c 0x1C) want
-        if s < 0 then gone <- 1              // device fell off the bus
+        if s < 0 then gone <- 1              // device fell off the bus or CSTS.CFS fatal
         elif s = 1 then ok <- 1
         elif deadlinePassed dl then gone <- 1
         elif ncGet c NC_RUNTIME = 0 then spinUs 100L<us>
-        // RDY has no dedicated interrupt. Sleep to CAP.TO unless the
-        // shared line needs servicing first. Our INTx source is masked.
-        elif nvmeWaitIrq c dl then nvmeRearm c
+        else
+            // RDY has no dedicated interrupt. Poll in short bounded intervals
+            // (100 us -> 1 ms -> 5 ms) up to CAP.TO instead of sleeping the full deadline.
+            let slice = deadlineEarliest dl (deadlineInUs (nvmePollStepUs attempt * 1L<us>))
+            if nvmeWaitIrq c slice then nvmeRearm c
+            attempt <- attempt + 1
     ok
 
 let nvmeLog (c: KPtr) (s: string) =
@@ -657,7 +669,7 @@ let nvmeDmaDomain (c: KPtr) = ioLoadDomain c (NC_IOMMU * 1<bytes>)
 let private nvmeTranslated (c: KPtr) = ioDomainPresent (nvmeDmaDomain c)
 let nvmeBdf (c: KPtr) = bdfOf (ncGet c NC_BUS) (ncGet c NC_DEV) (ncGet c NC_FUNC)
 
-let nvmeSetupIrq (c: KPtr) (test: bool) =
+let nvmeSetupIrqWithAcpi (acpi: AcpiClient option) (c: KPtr) (test: bool) =
     let bus = ncGet c NC_BUS
     let dev = ncGet c NC_DEV
     let fn = ncGet c NC_FUNC
@@ -676,7 +688,7 @@ let nvmeSetupIrq (c: KPtr) (test: bool) =
     elif ir then kernelPanic "IOMMU: NVMe interrupt remapping requires MSI-X"
     elif msiProgram bdf (irqWaitVector w) bspLapicId then ncSet c NC_ROUTE (-2)
     else
-        let route = pciIntxRoute None bdf
+        let route = pciIntxRoute acpi bdf
         if ioapicBindIntx route w then ncSet c NC_ROUTE route
         else
             irqWaitFree w true |> ignore
@@ -686,14 +698,15 @@ let nvmeSetupIrq (c: KPtr) (test: bool) =
         ncSet c NC_WAIT (int w)
         ncSet c NC_VEC (int (irqWaitVector w))
 
+let nvmeSetupIrq (c: KPtr) (test: bool) = nvmeSetupIrqWithAcpi None c test
+
 let private nvmeUnmask c =
     let route = ncGet c NC_ROUTE
-    if route <> -1 then
-        nvmeW32 c 0x10 1 // INTMC: clear vector 0 mask, not valid for MSI-X
-        if route >= 0 then
-            let b = nvmeBdf c
-            let cmd = pciRd16 b 4<regoff>
-            if cmd <> 0xFFFF then pciWr16 b 4<regoff> (cmd &&& ~~~0x400)
+    if route >= 0 then
+        nvmeW32 c 0x10 1 // INTMC: NVMe §3.1.4 restricts INTMC/INTMS to pin-based INTx
+        let b = nvmeBdf c
+        let cmd = pciRd16 b 4<regoff>
+        if cmd <> 0xFFFF then pciWr16 b 4<regoff> (cmd &&& ~~~0x400)
 
 let private nvmeMaskIntx c =
     if ncGet c NC_ROUTE >= 0 then
@@ -948,9 +961,11 @@ let nvmeProbe (idx: int) (bdf: Bdf) (d: IoDomain) (test: bool) (fault: bool) =
         ioBindDomain c (NC_IOMMU * 1<bytes>) bdf d
         let translated = ioDomainPresent d
         pciIntxDisable bdf
-        pciEnable bdf true false (not translated)
         let resource = pciBarOf bdf 0
-        let bar = if barIsMem resource then barMap resource else mmioOf 0L
+        let bar =
+            if barIsMem resource && not (barPrefetch resource) && barBytes resource >= 0x2000L<bytes> then barMap resource
+            else mmioOf 0L
+        if bar <> mmioOf 0L then pciEnable bdf true false (not translated)
         kWr64 c (NC_BAR * 1<bytes>) (int64 bar)
         let req = ringCreate 64
         ncSet c NC_RING req
@@ -1330,17 +1345,35 @@ let nvmeServe (c: KPtr) (irqWait: IrqWait) =
 
 let nvmeLost (mem: DmaBuf) = ncGet (dmaBufK mem) NC_LOST
 
-let nvmeStartDriver (mem: DmaBuf) (verifyMove: bool) =
+let private nvmeRebindIntxAcpi (c: KPtr) (acpi: AcpiClient option) =
+    if Option.isSome acpi && ncGet c NC_ROUTE >= 0 then
+        let bdf = nvmeBdf c
+        let newRoute = pciIntxRoute acpi bdf
+        let oldRoute = ncGet c NC_ROUTE
+        if newRoute >= 0 && newRoute <> oldRoute then
+            let w = ncGet c NC_WAIT * 1<irqwait>
+            pciIntxDisable bdf
+            ioapicUnbindIntx oldRoute w
+            if ioapicBindIntx newRoute w then ncSet c NC_ROUTE newRoute
+            else ioapicBindIntx oldRoute w |> ignore
+
+let nvmeStartDriverWithAcpi (mem: DmaBuf) (verifyMove: bool) (acpi: AcpiClient option) =
     let c = dmaBufK mem
     let d = nvmeDmaDomain c
     let start = ringCreate 2
     if start = 0 then kernelPanic "NVMe: cannot schedule controller owner"
+    let wire child =
+        match acpiBindClient acpi child with
+        | Some client -> Some (mem, start, client)
+        | None -> None
     let identity =
-        Rt.spawnWithIdentity "nvme" 0 (heapSize 1048576L<bytes>) 0L<bytes> (mem, start)
-            (fun (state, ready) ->
+        spawnWithEndpointWiring "nvme" 0 (heapSize 1048576L<bytes>) 0L<bytes> wire
+            (fun (state, ready, client) ->
                 sync (Recv ready) 0 |> ignore
                 ringFree ready
                 let c = dmaBufK state
+                nvmeRebindIntxAcpi c client
+                acpiCloseClient client
                 nvmeServe c (ncGet c NC_WAIT * 1<irqwait>))
     if identity = 0L<procidentity> then kernelPanic "NVMe: cannot start controller owner"
     let pid = procIdentityPid identity
@@ -1352,3 +1385,5 @@ let nvmeStartDriver (mem: DmaBuf) (verifyMove: bool) =
     nvmeLog c "driver pid="
     putd (int pid)
     nl ()
+
+let nvmeStartDriver (mem: DmaBuf) (verifyMove: bool) = nvmeStartDriverWithAcpi mem verifyMove None

@@ -113,15 +113,20 @@ let private lpssPowerD0 (b: Bdf) =
 
 let private lpssBringUp (b: Bdf) =
     lpssPowerD0 b
-    let phys = barPhys (pciBarOf b 0)
-    pciEnable b true false true
-    let m = i2cMapMmio phys 0x1000<bytes>
-    if m <> mmioOf 0L then
-        // intel-lpss: assert then release the function and iDMA resets, remap.
-        regWr32 m LPSS_RESETS 0
-        regWr32 m LPSS_RESETS 7
-        regWr64Halves m LPSS_REMAP_LO (int64 phys)
-    m
+    let bar = pciBarOf b 0
+    if not (barIsMem bar) || barPrefetch bar || barBytes bar < 0x1000L<bytes> then mmioOf 0L
+    else
+        let phys = barPhys bar
+        if int64 phys <= 0L then mmioOf 0L
+        else
+            pciEnable b true false true
+            let m = i2cMapMmio phys 0x1000<bytes>
+            if m <> mmioOf 0L then
+                // intel-lpss: assert then release the function and iDMA resets, remap.
+                regWr32 m LPSS_RESETS 0
+                regWr32 m LPSS_RESETS 7
+                regWr64Halves m LPSS_REMAP_LO (int64 phys)
+            m
 
 let private i2cDisable (m: MmioBase) deadline =
     regWr32 m DW_ENABLE 0
@@ -142,7 +147,8 @@ let i2cInit (m: MmioBase) (hcnt: int) (lcnt: int) (hold: int) route =
     if kIsNull buf then None
     else
         i2cDisable m deadlineNever |> ignore
-        let fifo = ((regRd32 m DW_COMP_PARAM_1 >>> 16) &&& 0xFF) + 1
+        let rawFifo = ((regRd32 m DW_COMP_PARAM_1 >>> 16) &&& 0xFF) + 1
+        let fifo = if rawFifo < 2 then 2 else rawFifo
         regWr32 m DW_CON 0x65
         regWr32 m DW_FS_HCNT hcnt
         regWr32 m DW_FS_LCNT lcnt
@@ -171,7 +177,8 @@ let private i2cAbortStatus (m: MmioBase) =
 // 0x40000000 | TX_ABRT_SOURCE = aborted (bit 0 = address NACK).
 let private i2cTransfer (ctl: I2cController) (addr: int) (wlen: int<bytes>) (rlen: int<bytes>) deadline =
     let m = ctl.Registers
-    if wlen > i2cWriteBytes * 1<bytes> || rlen > i2cReadPages * pageBytes then -2
+    if wlen < 0<bytes> || rlen < 0<bytes> || (wlen = 0<bytes> && rlen = 0<bytes>) ||
+       wlen > i2cWriteBytes * 1<bytes> || rlen > i2cReadPages * pageBytes then -2
     elif not (i2cDisable m deadline) then
         // TAR must not be programmed while a previous STOP is still pending.
         ctl.Timeouts <- ctl.Timeouts + 1
@@ -285,7 +292,7 @@ let private lpssReport (b: Bdf) (did: int) (ctl: I2cController) =
     putx32 (regRd32 m LPSS_CAPS)
     nl ()
 
-let lpssI2cStart (wantDevfn: int) =
+let lpssI2cStartWithAcpi (acpi: AcpiClient option) (wantDevfn: int) =
     let i = lpssFind wantDevfn
     if i < 0 then
         putS "[I2C] no LPSS I2C controller\n"
@@ -299,10 +306,12 @@ let lpssI2cStart (wantDevfn: int) =
         else
             let did = pciDeviceOf i
             let struct (hcnt, lcnt, hold) = lpssTimingFor did
-            let ctl = i2cInit m hcnt lcnt hold (pciIntxRoute None b)
+            let ctl = i2cInit m hcnt lcnt hold (pciIntxRoute acpi b)
             match ctl with
             | Some c ->
                 pciWr16 b 4<regoff> (pciRd16 b 4<regoff> &&& ~~~0x400)
                 lpssReport b did c
             | None -> putS "[I2C] controller IRQ or read buffer unavailable\n"
             ctl
+
+let lpssI2cStart (wantDevfn: int) = lpssI2cStartWithAcpi None wantDevfn

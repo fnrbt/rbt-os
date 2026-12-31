@@ -32,8 +32,7 @@ let private romHeader port =
     let next = regRd32 rom data
     let result =
         if start = -1 && next = -1 then 0
-        elif start &&& 0xFFFF <> 0xAA55 || start &&& 0xFF0000 = 0 || rd 0x30<bytes> <> 0x31363720 ||
-             rd 0x34<bytes> <> 0x35353932 || rd 0x38<bytes> &&& 0xFFFF <> 0x3032 then -1
+        elif start &&& 0xFFFF <> 0xAA55 || start &&& 0xFF0000 = 0 then -1
         else
             let ptr = (rd 0x48<bytes> &&& 0xFFFF) * 1<bytes>
             let length = ((start >>> 16) &&& 255) * 512<bytes>

@@ -158,7 +158,8 @@ let private smuWait (regs: MmioBase) =
     response
 
 let private sdmaPower (regs: MmioBase) (on: bool) =
-    if smuWait regs = 0 then false
+    let pre = smuWait regs
+    if pre <= 0 || isOnes32 pre then false
     else
         regWr32 regs smuResponse 0
         regWr32 regs smuArgument 0
@@ -763,18 +764,27 @@ let private runQueues (regs: MmioBase) (doorbells: MmioBase) (scratch: KPtr)
     let retired = runGfxQueue regs doorbells scratch sdmaMc gfxMc did display
 
     // Stop SDMA even when CP initialization or either submission fails.
+    // Wait for SDMA0_STATUS_REG.IDLE (bit 0) to drain in-flight writes before SMU power down.
     regWr32 regs rbControl 0
     regWr32 regs rbIbControl ibControl
     regWr32 regs f32Control (f32 ||| 1)
+    let idleDl = deadlineInMs 100L<ms>
+    let mutable idle = false
+    while not idle && not (deadlinePassed idleDl) do
+        let st = regRd32 regs sdmaStatus
+        if isOnes32 st then idle <- false
+        elif (st &&& 1) <> 0 then idle <- true
+        else cpuRelax ()
     regWr32 regs sdmaControl control
     regWr32 regs rbDoorbell bellControl
     regWr32 regs rbDoorbellOffset bellOffset
     regWr32 regs sdmaDoorbellRange bellRange
     regWr32 regs doorbellAperture bellAperture
-    let halted = regRd32 regs f32Control &&& 1 <> 0 // flush MMIO before power down
-    let poweredDown = sdmaPower regs false
-    if not halted then fail "SDMA halt did not latch"
-    if not poweredDown then fail "SMU refused SDMA power down"
+    let f32Now = regRd32 regs f32Control
+    let halted = not (isOnes32 f32Now) && (f32Now &&& 1) <> 0 && idle // flush MMIO & confirm IDLE before power down
+    let poweredDown = if halted then sdmaPower regs false else false
+    if not halted then fail "SDMA halt/idle did not latch"
+    if halted && not poweredDown then fail "SMU refused SDMA power down"
     if retired && halted && poweredDown then
         putS "[VEGA-NATIVE] PASS 1002:"
         putx16 did

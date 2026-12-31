@@ -257,7 +257,8 @@ let ip6Resolve (s: Ip6Stack) (route: StackRoute) =
 let ip6ResolveRetry (s: Ip6Stack) (route: StackRoute) =
     let link = s.Links.[route.Link]
     let i = ip6FindNeighbor link route.Hop
-    deadlineAtUs link.Neighbors.[i].Retry
+    if i < link.Neighbors.Length then deadlineAtUs link.Neighbors.[i].Retry
+    else deadlineAtUs (s.Now ())
 
 let private ip6Learn (s: Ip6Stack) nd addr mac =
     let link = s.Links.[nd]
@@ -288,7 +289,9 @@ let private ip6OptionMac p len kind =
 let private ip6OnRa (s: Ip6Stack) nd src mac p len =
     let link = s.Links.[nd]
     let now = s.Now ()
-    let lifetime = int64 (netRd16 (kAdd p 6<bytes>)) * 1000000L<us>
+    let maxLifetimeSec = 86400L
+    let lifetimeSec = min maxLifetimeSec (int64 (netRd16 (kAdd p 6<bytes>)))
+    let lifetime = lifetimeSec * 1000000L<us>
     let mutable router = -1
     let mutable empty = -1
     for i = 0 to link.Routers.Length - 1 do
@@ -307,9 +310,9 @@ let private ip6OnRa (s: Ip6Stack) nd src mac p len =
             let bits = kRd8 opt 2<bytes>
             let flags = kRd8 opt 3<bytes>
             let network = ip6Read (kAdd opt 16<bytes>)
-            let valid = u32ToI64 (readBE32 (kAdd opt 4<bytes>))
-            let pref = u32ToI64 (readBE32 (kAdd opt 8<bytes>))
-            if bits <= 128 && not (ip6IsLocal network) && not (ip6IsMulticast network) && pref <= valid then
+            let valid = min maxLifetimeSec (u32ToI64 (readBE32 (kAdd opt 4<bytes>)))
+            let pref = min maxLifetimeSec (u32ToI64 (readBE32 (kAdd opt 8<bytes>)))
+            if bits >= 16 && bits <= 128 && not (ip6IsLocal network) && not (ip6IsMulticast network) && pref <= valid then
                 let mutable slot = -1
                 let mutable free = -1
                 for i = 0 to link.Prefixes.Length - 1 do

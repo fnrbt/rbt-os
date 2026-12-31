@@ -473,7 +473,7 @@ let netReq ip6 tcp (session: NetSession) (s: int) (h: int) (op: int) =
        not (netSessionDevice session nd) then netReplyMsg s op 0 nd ip port -1
     elif ((op = nmRoute || op = nmPing || op = nmTcpConnect || op = nmArp) &&
           not (netSessionPeer session ip)) ||
-         (op = nmTcpConnect6 && session.subnet >= 0) then
+         ((op = nmTcpConnect6 || op = nmTcpListen) && session.subnet >= 0) then
         netReplyMsg s op -1 -1 ip port -1
     else
         if op = nmStatus then sendStatus nmStatus s nd |> ignore

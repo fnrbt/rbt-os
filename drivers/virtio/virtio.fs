@@ -62,10 +62,40 @@ let vqfAvailIdx = 40<bytes>
 let vqfLastUsed = 48<bytes>
 let vqfLastLen = 56<bytes>
 
+// Per-queue descriptor ownership state (2 bits per descriptor, up to 2048 descriptors
+// per queue, 64 queues = 32 KiB = 8 contiguous pages):
+//   0 = free, 1 = allocated/in-flight, 2 = polled/reclaiming.
+let vqMaxQueues = 64
+let vqMaxQueueSize = 2048
+let private vqStateStride = 512<bytes>
+let mutable private vqStateBase : KPtr = kptrNull
+let mutable vqBadCompletions = 0
+
 // Allocate the table once (kernel init, before any vqInitQueue*).
 let vqCtxInit () =
     if vqCtxBase = kptrNull then
         vqCtxBase <- vqAllocPages 1<pages>
+    if vqStateBase = kptrNull then
+        vqStateBase <- vqAllocPages 8<pages>
+
+let private vqDescStateGet (qi: int) (idx: int) : int =
+    if vqStateBase = kptrNull || qi < 0 || qi >= vqMaxQueues || idx < 0 || idx >= vqMaxQueueSize then 0
+    else
+        let off = qi * vqStateStride + (idx >>> 2) * 1<bytes>
+        let shift = (idx &&& 3) * 2
+        (kRd8 vqStateBase off >>> shift) &&& 3
+
+let private vqDescStateSet (qi: int) (idx: int) (st: int) =
+    if vqStateBase <> kptrNull && qi >= 0 && qi < vqMaxQueues && idx >= 0 && idx < vqMaxQueueSize then
+        let off = qi * vqStateStride + (idx >>> 2) * 1<bytes>
+        let shift = (idx &&& 3) * 2
+        let cur = kRd8 vqStateBase off
+        let cleared = cur &&& ~~~(3 <<< shift)
+        kWr8 vqStateBase off (cleared ||| ((st &&& 3) <<< shift))
+
+let vqDescInFlight (qi: int) (idx: int) : bool =
+    let st = vqDescStateGet qi idx
+    st = 1 || st = 2
 
 let vqCtxK (qi: int) : KPtr = kAdd vqCtxBase (qi * vqCtxStride)
 let vqGetK (qi: int) (field: int<bytes>) : KPtr = kRdPtr (vqCtxK qi) field
@@ -76,25 +106,31 @@ let vqSetI (qi: int) (field: int<bytes>) (v: int) = kWr64 (vqCtxK qi) field (int
 // Ring memory for queue qi of `size` entries; returns the KPtr (kptrNull = no
 // memory). Shared by the legacy and the modern transport.
 let vqSetupRing (qi: int) (size: int) : KPtr =
-    let usedOff = vqUsedOff size
-    let mem = vqAllocPages (vqPages size usedOff)
-    if mem <> kptrNull then
-        let c = vqCtxK qi
-        vqSetI qi vqfSize size
-        kWrPtr c vqfDescBase mem
-        kWrPtr c vqfAvailBase (kAdd mem (vqDescOff size))
-        kWrPtr c vqfUsedBase (kAdd mem usedOff)
-        // Init free list: each descriptor next points to i+1
-        let mutable i = 0
-        while i < size - 1 do
-            kWr16 mem (vqDescNextOff i) (i + 1)
-            i <- i + 1
-        kWr16 mem (vqDescNextOff (size - 1)) 0xFFFF
-        vqSetI qi vqfFreeHead 0
-        vqSetI qi vqfAvailIdx 0
-        vqSetI qi vqfLastUsed 0
-        vqSetI qi vqfLastLen 0
-    mem
+    if qi < 0 || qi >= vqMaxQueues || size <= 0 || size > vqMaxQueueSize || (size &&& (size - 1)) <> 0 then kptrNull
+    else
+        if vqStateBase = kptrNull then vqStateBase <- vqAllocPages 8<pages>
+        if vqStateBase = kptrNull then kptrNull
+        else
+            let usedOff = vqUsedOff size
+            let mem = vqAllocPages (vqPages size usedOff)
+            if mem <> kptrNull then
+                let c = vqCtxK qi
+                vqSetI qi vqfSize size
+                kWrPtr c vqfDescBase mem
+                kWrPtr c vqfAvailBase (kAdd mem (vqDescOff size))
+                kWrPtr c vqfUsedBase (kAdd mem usedOff)
+                kZero (kAdd vqStateBase (qi * vqStateStride)) vqStateStride
+                // Init free list: each descriptor next points to i+1
+                let mutable i = 0
+                while i < size - 1 do
+                    kWr16 mem (vqDescNextOff i) (i + 1)
+                    i <- i + 1
+                kWr16 mem (vqDescNextOff (size - 1)) 0xFFFF
+                vqSetI qi vqfFreeHead 0
+                vqSetI qi vqfAvailIdx 0
+                vqSetI qi vqfLastUsed 0
+                vqSetI qi vqfLastLen 0
+            mem
 
 // Initialize a virtqueue for a device. Returns queue size or 0.
 let vqInitQueue (qi: int) (bar0: int) (queueIdx: int) =
@@ -111,16 +147,23 @@ let vqInitQueue (qi: int) (bar0: int) (queueIdx: int) =
             size
 
 let vqAllocDescQ (qi: int) =
+    let size = vqGetI qi vqfSize
     let freeHead = vqGetI qi vqfFreeHead
-    if freeHead = 0xFFFF then -1
+    if freeHead = 0xFFFF || freeHead < 0 || freeHead >= size || vqDescStateGet qi freeHead <> 0 then -1
     else
         let next = kRd16 (vqGetK qi vqfDescBase) (vqDescNextOff freeHead) &&& 0xFFFF
         vqSetI qi vqfFreeHead next
+        vqDescStateSet qi freeHead 1
         freeHead
 
 let vqFreeDescQ (qi: int) (idx: int) =
-    kWr16 (vqGetK qi vqfDescBase) (vqDescNextOff idx) (vqGetI qi vqfFreeHead)
-    vqSetI qi vqfFreeHead idx
+    let size = vqGetI qi vqfSize
+    if idx >= 0 && idx < size && vqDescInFlight qi idx then
+        vqDescStateSet qi idx 0
+        kWr16 (vqGetK qi vqfDescBase) (vqDescNextOff idx) (vqGetI qi vqfFreeHead)
+        vqSetI qi vqfFreeHead idx
+    else
+        vqBadCompletions <- vqBadCompletions + 1
 
 // Typed descriptor writers (device address).
 let vqSetDescD (qi: int) (idx: int) (a: DmaAddr) (len: int<bytes>) (flags: int) =
@@ -154,7 +197,8 @@ let vqUsedPending (qi: int) =
 let vqUsedLenQ (qi: int) = vqGetI qi vqfLastLen
 
 // Poll used ring. Returns descriptor index or -1. Sets vqLastUsedLen and the
-// queue's own last-length slot (vqUsedLenQ).
+// queue's own last-length slot (vqUsedLenQ). Rejects out-of-range or duplicate
+// host-supplied descriptor indices before any driver can index maps or free-lists.
 let vqPollUsed (qi: int) =
     let usedBase = vqGetK qi vqfUsedBase
     let lastUsed = vqGetI qi vqfLastUsed
@@ -166,10 +210,17 @@ let vqPollUsed (qi: int) =
         let elem = kAdd usedBase (vqUsedElemOff (lastUsed &&& (size - 1)))
         let descIdx = kRd32 elem 0<bytes>
         let len = kRd32 elem 4<bytes>
-        vqLastUsedLen <- len
-        vqSetI qi vqfLastLen len
         vqSetI qi vqfLastUsed (lastUsed + 1)
-        descIdx
+        if descIdx < 0 || descIdx >= size || vqDescStateGet qi descIdx <> 1 then
+            vqBadCompletions <- vqBadCompletions + 1
+            vqLastUsedLen <- 0
+            vqSetI qi vqfLastLen 0
+            -1
+        else
+            vqDescStateSet qi descIdx 2
+            vqLastUsedLen <- len
+            vqSetI qi vqfLastLen len
+            descIdx
 
 // ============================================================================
 // BGA (Bochs Graphics Adapter) framebuffer

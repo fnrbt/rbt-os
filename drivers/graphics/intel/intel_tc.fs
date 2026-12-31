@@ -66,8 +66,8 @@ let tcColdRequest (block: int) =
     let mutable ok = 0
     let mutable tries = 0
     while ok = 0 && tries < 3 do
-        let r = mdPcode 0x26 (if block = 1 then 0 else 1)
-        if r >= 0 && (block = 0 || (r &&& 1) = 0) then ok <- 1
+        let struct (st, r) = mdPcodeResult 0x26 (if block = 1 then 0 else 1)
+        if st && (block = 0 || (r &&& 1) = 0) then ok <- 1
         else delayUs 1000
         tries <- tries + 1
     if ok = 0 then

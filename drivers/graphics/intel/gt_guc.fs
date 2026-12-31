@@ -177,6 +177,69 @@ let gucPrepareXfer () =
     gtWr gucRegShimCtl ((1 <<< 1) ||| (1 <<< 9) ||| (1 <<< 10) ||| (1 <<< 15) ||| 1 ||| (1 <<< 2))
     gtWr gucRegPmConfig 1                                   // GT_DOORBELL_ENABLE
 
+// Unsigned right-shift of GGTT ADS base so high GGTT addresses (>= 2 GiB, e.g. 0xF00xxxxx)
+// are never sign-extended into SOFT_SCRATCH(5).
+let gucAdsScratchParam (ads: int) : int = (lsr32 ads 12) <<< 1
+
+// Populate minimal valid GuC v70 guc_ads (intel_guc_fwif.h) inside the 16 KiB ADS blob:
+//   0x0000: struct guc_ads (reg_state_list[5][16], scheduler_policies, gt_system_info,
+//           private_data, private_data_size, eng_state_size[5], golden_context_lrca[5],
+//           capture_instance[2][5], capture_class[2][5], capture_global[2])
+//   0x0400: struct guc_policies (dpc_promote_time=500000, max_num_work_items=15, is_valid=1)
+//   0x0500: struct guc_gt_system_info (engine_enabled_masks[5], generic_gt_sysinfo)
+//   0x0600: empty guc_mmio_reg_set / guc_capture_list headers
+//   0x2000: 8 KiB private_data workspace
+let gucInitAds (adsBase: KPtr) (adsGgtt: int) (engCount: int) (rcsStateBytes: int) (bcsStateBytes: int) (vcsStateBytes: int) =
+    if not (kIsNull adsBase) && adsGgtt <> 0 then
+        kZero adsBase 16384<bytes>
+        let policiesOff = 0x0400
+        let sysInfoOff = 0x0500
+        let regEmptyOff = 0x0600
+        let capEmptyOff = 0x0640
+        let privOff = 0x2000
+        let privSize = 0x2000
+        // Empty guc_mmio_reg_set (address=0, count=0) and empty guc_capture_list header (size=8, count=0)
+        kWr32 adsBase (regEmptyOff * 1<bytes>) 0
+        kWr32 adsBase ((regEmptyOff + 4) * 1<bytes>) 0
+        kWr32 adsBase (capEmptyOff * 1<bytes>) 8
+        kWr32 adsBase ((capEmptyOff + 4) * 1<bytes>) 0
+        // Point reg_state_list[5][16] (offsets 0x000..0x13C) at empty reg set
+        let mutable i = 0
+        while i < 80 do
+            kWr32 adsBase ((i * 4) * 1<bytes>) (adsGgtt + regEmptyOff)
+            i <- i + 1
+        // struct guc_policies at +0x400
+        kWr32 adsBase (policiesOff * 1<bytes>) 500000     // dpc_promote_time (us)
+        kWr32 adsBase ((policiesOff + 4) * 1<bytes>) 15   // max_num_work_items
+        kWr32 adsBase ((policiesOff + 8) * 1<bytes>) 1    // is_valid = 1
+        kWr32 adsBase ((policiesOff + 12) * 1<bytes>) 0   // global_flags
+        // struct guc_gt_system_info at +0x500
+        kWr8 adsBase (sysInfoOff * 1<bytes>) 1                                        // RENDER_CLASS (RCS0)
+        kWr8 adsBase ((sysInfoOff + 1) * 1<bytes>) (if engCount > GT_VCS then 1 else 0) // VIDEO_DECODE_CLASS (VCS0)
+        kWr8 adsBase ((sysInfoOff + 2) * 1<bytes>) 0                                  // VIDEO_ENHANCEMENT_CLASS
+        kWr8 adsBase ((sysInfoOff + 3) * 1<bytes>) 1                                  // COPY_ENGINE_CLASS (BCS0)
+        kWr8 adsBase ((sysInfoOff + 4) * 1<bytes>) 0                                  // OTHER_CLASS
+        kWr32 adsBase ((sysInfoOff + 8) * 1<bytes>) 1                                 // SLICE_ENABLED = 1
+        kWr32 adsBase ((sysInfoOff + 16) * 1<bytes>) 16                               // DOORBELL_COUNT_PER_SQIDI
+        // struct guc_ads header pointers
+        kWr32 adsBase 0x144<bytes> (adsGgtt + policiesOff)   // scheduler_policies
+        kWr32 adsBase 0x148<bytes> (adsGgtt + sysInfoOff)    // gt_system_info
+        kWr32 adsBase 0x14C<bytes> (adsGgtt + privOff)       // private_data
+        kWr32 adsBase 0x150<bytes> privSize                  // private_data_size
+        // eng_state_size[GUC_MAX_ENGINE_CLASSES] (0x154..0x164)
+        kWr32 adsBase 0x154<bytes> rcsStateBytes
+        kWr32 adsBase 0x158<bytes> vcsStateBytes
+        kWr32 adsBase 0x15C<bytes> 0
+        kWr32 adsBase 0x160<bytes> bcsStateBytes
+        kWr32 adsBase 0x164<bytes> 0
+        // capture_instance[2][5] (0x17C), capture_class[2][5] (0x1A4), capture_global[2] (0x1CC)
+        let capGgtt = adsGgtt + capEmptyOff
+        i <- 0
+        while i < 22 do
+            kWr32 adsBase ((0x17C + i * 4) * 1<bytes>) capGgtt
+            i <- i + 1
+        cpuSfence ()
+
 // guc_init_params / intel_guc_write_params
 let gucWriteParams did rev (ads: int) =
     gtWr (gucRegScratch 0) 0
@@ -184,7 +247,7 @@ let gucWriteParams did rev (ads: int) =
     gtWr (gucRegScratch 2) ((1 <<< 18) ||| (1 <<< 14) ||| (1 <<< 22))   // WA: POLLCS, PRE_PARSER, TSC_CHECK_ON_RC6
     gtWr (gucRegScratch 3) 0                                 // FEATURE: scheduler on, no SLPC
     gtWr (gucRegScratch 4) (1 <<< 6)                         // DEBUG: GUC_LOG_DISABLED
-    gtWr (gucRegScratch 5) ((ads >>> 12) <<< 1)              // ADS
+    gtWr (gucRegScratch 5) (gucAdsScratchParam ads)          // ADS (unsigned shift)
     gtWr (gucRegScratch 6) ((did <<< 16) ||| rev)            // DEVID
     let mutable i = 7
     while i <= 14 do
@@ -255,8 +318,12 @@ let gucCtSpace () =
 let gucCtSend (typ: int) (n: int) =
     let desc = kAdd gucBlob (gucH2gDesc * 1<bytes>)
     let size = gucH2gBytes / 4
+    let status = kRd32 desc 8<bytes>
     let head = kRd32 desc 0<bytes>
     let tail = kRd32 desc 4<bytes>
+    dmaRmb ()
+    if status <> 0 || head < 0 || head >= size || tail < 0 || tail >= size || n <= 0 || n >= size then 0
+    else
     let space = (head - tail - 1 + size) % size
     if space < n + 1 then 0
     else
@@ -409,17 +476,23 @@ let gucG2hPoll () =
     let desc = kAdd gucBlob (gucG2hDesc * 1<bytes>)
     let cmds = kAdd gucBlob (gucG2hCmds * 1<bytes>)
     let size = gucG2hBytes / 4
+    let status = kRd32 desc 8<bytes>
     let tail = kRd32 desc 4<bytes>
     dmaRmb ()
     let mutable head = kRd32 desc 0<bytes>
-    let mutable guard = 0
-    while head <> tail && guard < 256 do
-        let hdr = kRd32 cmds ((4 * head) * 1<bytes>)
-        let n = hdr &&& 0xFF
-        if n > 0 then gucOnMsg ((head + 1) % size) n size cmds
-        head <- (head + 1 + n) % size
-        guard <- guard + 1
-    kWr32 desc 0<bytes> head
+    if status = 0 && tail >= 0 && tail < size && head >= 0 && head < size then
+        let mutable guard = 0
+        let mutable valid = true
+        while valid && head <> tail && guard < 256 do
+            let avail = (tail - head + size) % size
+            let hdr = kRd32 cmds ((4 * head) * 1<bytes>)
+            let n = hdr &&& 0xFF
+            if 1 + n > avail then valid <- false
+            else
+                if n > 0 then gucOnMsg ((head + 1) % size) n size cmds
+                head <- (head + 1 + n) % size
+                guard <- guard + 1
+        kWr32 desc 0<bytes> head
 
 // ---- hang check per context (the GuC owns the engines) ----
 let gucHangOne (c: int) =
@@ -510,14 +583,18 @@ let gucBoot did rev (ads: int) =
         0
     else
         let hd = if gucFwH.[2] > 0 then gucDma gucFwH 0 gucHucUkernel else 1
-        gucPrepareXfer ()
-        gucWriteParams did rev ads
-        gucXferRsa ()
-        let gd = gucDma gucFwG 0x2000 gucUosMove
-        if hd = 0 || gd = 0 then
-            gucLog "uC DMA timeout\n"
+        if hd = 0 then
+            gucLog "HuC DMA timeout\n"
             0
-        else gucWaitBoot ()
+        else
+            gucPrepareXfer ()
+            gucWriteParams did rev ads
+            gucXferRsa ()
+            let gd = gucDma gucFwG 0x2000 gucUosMove
+            if gd = 0 then
+                gucLog "uC DMA timeout\n"
+                0
+            else gucWaitBoot ()
 
 let gucHucAuth () =
     if gucFwH.[2] > 0 then
@@ -540,6 +617,8 @@ let gtGucBringUp useIrq did rev (client: FwClient) (gucName: string) (hucName: s
     else
         let ads = gtAllocGgtt 16384 gucH
         let adsH = if ads <> 0 then gucH.[0] else 0
+        if ads <> 0 && adsH <> 0 then
+            gucInitAds (bufAddrPtr adsH) ads gtEngCount (gtEngCtxPages GT_RCS * 4096) (gtEngCtxPages GT_BCS * 4096) (if gtEngCount > GT_VCS then gtEngCtxPages GT_VCS * 4096 else 0)
         let w = gucWopcmInit ()
         let b = if w = 1 && ads <> 0 then gucBoot did rev ads else 0
         let ct = if b = 1 then gucCtEnable () else 0

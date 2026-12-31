@@ -318,9 +318,14 @@ let hdaRingStopped (ctl: int) : bool =
 let hdaGcapValid (gcap: int) : bool =
     gcap <> 0xFFFF && not (isOnes32 gcap) && ((gcap >>> 8) &&& 0xFF) <> 0
 
-// CORBSIZE/RIRBSIZE check: rejects disconnect (0xFF) and controllers advertising sizes without 256 entries.
+// CORBSIZE/RIRBSIZE check: rejects disconnect (0xFF). When caps bits[6:4]=0 (fixed size),
+// requires current size bits[1:0]=2 (256 entries); otherwise requires cap bit 6 (0x40 = 256 entries).
 let hdaRingSizeCapOk (raw: int) : bool =
-    raw <> 0xFF && not (isOnes32 raw) && (((raw >>> 4) &&& 0x7) = 0 || (raw &&& 0x40) <> 0)
+    if raw = 0xFF || isOnes32 raw then false
+    else
+        let cap = (raw >>> 4) &&& 0x7
+        if cap = 0 then (raw &&& 0x3) = 2
+        else (cap &&& 0x4) <> 0
 
 // Valid TGL+ display audio DDI port range (matches diPinOfPort 0..8).
 let hdaDisplayPortValid (port: int) : bool =
@@ -1416,27 +1421,67 @@ let private hdaCommand (d: HdaState) (c: int) =
             ack c
     else ack -22
 
+// Bring PCI function to D0, force Intel PCH TCSEL[2:0] -> TC0, and enable DMA snooping.
+let private hdaPchPrepare (b: Bdf) =
+    let pm = pciCapFind b 0x01
+    if pm >= 0x40<regoff> then
+        let csr = pciRd16 b (pm + 4<regoff>)
+        if csr <> 0xFFFF && (csr &&& 3) <> 0 then
+            pciWr16 b (pm + 4<regoff>) (csr &&& ~~~3)
+            spinUs 10000L<us>
+    if (pciRd32 b 0<regoff> &&& 0xFFFF) = 0x8086 then
+        let tcsel = pciRd16 b 0x44<regoff>
+        if tcsel <> 0xFFFF && (tcsel &&& 7) <> 0 then
+            pciWr16 b 0x44<regoff> (tcsel &&& ~~~7)
+        let devc = pciRd16 b 0x78<regoff>
+        if devc <> 0xFFFF && (devc &&& 0x0800) <> 0 then
+            pciWr16 b 0x78<regoff> (devc &&& ~~~0x0800)
+
 // ---------------------------------------------------------------- bring-up
 let private hdaWireInterrupt (b: Bdf) acpi =
+    // Disable legacy INTx BEFORE programming MSI/MSI-X to prevent spurious dual-delivery.
+    pciIntxDisable b
     let w = irqWaitAlloc ()
     if msiProgram b (irqWaitVector w) bspLapicId then
-        pciIntxDisable b
         struct (WaitIrq w, -1)
     elif msixOn b then
         msixSetVector b 0 (irqWaitVector w) bspLapicId
-        pciIntxDisable b
         struct (WaitIrq w, -1)
     else
         let route = pciIntxRoute acpi b
         if route >= 0 && ioapicBindIntx route w then
-            pciWr16 b 4<regoff> (pciRd16 b 4<regoff> &&& ~~~0x400)
+            let cmd = pciRd16 b 4<regoff>
+            if cmd <> 0xFFFF then pciWr16 b 4<regoff> (cmd &&& ~~~0x400)
             struct (WaitIrq w, route)
         else
             pciIntxDisable b
             irqWaitFree w true |> ignore
             struct (Never, -1)
 
-let private hdaInit (d: HdaState) () =
+let private hdaReleaseInterrupt (bdf: Bdf) (irq: Event) (route: int) =
+    match irq with
+    | WaitIrq w when route >= 0 ->
+        pciIntxDisable bdf
+        ioapicUnbindIntx route w
+        irqWaitFree w true |> ignore
+    | WaitIrq w ->
+        let mutable stopped = true
+        let msi = pciCapFind bdf 0x05
+        if msi >= 0x40<regoff> then
+            let off = msi + 2<regoff>
+            let ctl = pciRd16 bdf off
+            if ctl <> 0xFFFF && (ctl &&& 1) <> 0 then pciWr16 bdf off (ctl &&& ~~~1)
+            if (pciRd16 bdf off &&& 1) <> 0 then stopped <- false
+        let msix = pciCapFind bdf 0x11
+        if msix >= 0x40<regoff> then
+            let off = msix + 2<regoff>
+            let ctl = pciRd16 bdf off
+            if ctl <> 0xFFFF && (ctl &&& 0x8000) <> 0 then pciWr16 bdf off ((ctl ||| 0x4000) &&& ~~~0x8000)
+            if (pciRd16 bdf off &&& 0x8000) <> 0 then stopped <- false
+        irqWaitFree w stopped |> ignore
+    | _ -> ()
+
+let private hdaInit (d: HdaState) (bdf: Bdf) () =
     let gcap = hdaR16 d hdaGcap
     if not (hdaGcapValid gcap) then
         putS (if gcap = 0xFFFF then "[HDA] FAIL: controller disconnected\n" else "[HDA] FAIL: invalid GCAP (no streams)\n")
@@ -1456,12 +1501,16 @@ let private hdaInit (d: HdaState) () =
     else
     d.Corb <- corb
     d.PosBuf <- posBuf
+    // Quiesce any firmware DMA engines and reset the link BEFORE enabling Bus Mastering.
+    hdaStopEngines d ()
     if hdaResetLink d () = 0 then
         putS "[HDA] FAIL: controller did not leave reset\n"
         dmaFree d.Corb
         dmaFree d.PosBuf
         0
-    elif hdaSetupCorbRirb d () = 0 then
+    else
+    pciEnable bdf true false true
+    if hdaSetupCorbRirb d () = 0 then
         putS "[HDA] FAIL: CORB/RIRB reset failed\n"
         dmaFree d.Corb
         dmaFree d.PosBuf
@@ -1534,9 +1583,11 @@ let private hdaProc (ports, display, bar, bdf, acpi) =
     putS "[HDA] driver pid="
     putd (int (selfPid ()))
     nl ()
+    // Mask interrupts before wiring MSI/MSI-X/INTx and resetting link.
+    if not (isOnes32 (regRd32 bar hdaIntctl)) then regWr32 bar hdaIntctl 0
     let struct (irq, route) = hdaWireInterrupt bdf acpi
     let d = hdaState ports display bar irq route
-    if hdaInit d () = 0 then putS "[HDA] FAIL: invalid controller\n"
+    if hdaInit d bdf () = 0 then putS "[HDA] FAIL: invalid controller\n"
     else
         match irq with
         | WaitIrq _ when route >= 0 -> putS "[HDA] driver running, irq intx\n"
@@ -1576,16 +1627,12 @@ let private hdaProc (ports, display, bar, bdf, acpi) =
                     let demand = pcmControlWait ports normal hardware 2 (if d.Progress then 2 else 1)
                     let events = pcmWait d.Play.Queue d.Mix.Queue d.Capture demand
                     if syncUntil events (hdaMediaDue d) = 0 then hdaInterrupt d
-    match irq with
-    | WaitIrq w when route >= 0 ->
-        pciIntxDisable bdf
-        ioapicUnbindIntx route w
-        irqWaitFree w true |> ignore
-    | _ -> ()
+    hdaReleaseInterrupt bdf irq route
+    acpiCloseClient acpi
 
 let hdaBoot ports display bdf device acpi =
     let bar = pciBarOf bdf 0
-    if not (barIsMem bar) then 0L<procidentity>
+    if not (barIsMem bar) || barPrefetch bar || barBytes bar < 0x100L<bytes> then 0L<procidentity>
     else
         let wire who =
             let server = audioServerMove ports who
@@ -1593,7 +1640,9 @@ let hdaBoot ports display bdf device acpi =
             if not (audioServerWired server)
                || (display.Send <> 0L<sendendpoint> && (peer.Send = 0L<sendendpoint> || peer.Receive = 0L<recvendpoint>)) then None
             else
-                pciEnable bdf true false true
+                hdaPchPrepare bdf
+                // Enable MMIO decode only; Bus Mastering is enabled in hdaInit after link reset.
+                pciEnable bdf true false false
                 let mapped = barMap bar
                 if mapped = mmioOf 0L then None
                 else
