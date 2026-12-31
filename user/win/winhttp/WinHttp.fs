@@ -48,11 +48,29 @@ let private leave (unused: int64) : int64 = failwith "intrinsic"
 let private ticks (unused: int64) : int64 = failwith "intrinsic"
 [<CompilerIntrinsic("win64:RbtHttpSleep")>]
 let private sleep (milliseconds: int64) : int64 = failwith "intrinsic"
+/// Doorbell-only wakeup (0x10B0) for zero-copy SPSC rbt_ring WinHTTP requests.
+[<CompilerIntrinsic("win64:RbtHttpDoorbell")>]
+let private doorbell (op: int64) (arg1: int64) (arg2: int64) : int64 = failwith "intrinsic"
 
 // --- state block (winhttp.c reserves the space) --------------------------------
 
 let [<Literal>] SlotCount = 32L
 let [<Literal>] SlotBytes = 4736L
+let [<Literal>] RingBase = 151552L // 32 * 4736: optional shared SPSC rbt_ring base (0 = legacy RbtResourceCall)
+
+// Shared SPSC rbt_ring layout (matches WebGrant.WebRing):
+let [<Literal>] RingSqHead = 0L
+let [<Literal>] RingSqTail = 64L
+let [<Literal>] RingSqWaiting = 128L
+let [<Literal>] RingCqHead = 192L
+let [<Literal>] RingCqTail = 256L
+let [<Literal>] RingCqWaiting = 320L
+let [<Literal>] RingMaskOff = 384L
+let [<Literal>] RingPagesOff = 392L
+let [<Literal>] RingDoorbellsOff = 400L
+let [<Literal>] RingSqBase = 512L
+let [<Literal>] RingCqBase = 1024L
+let [<Literal>] RingEntryBytes = 24L
 
 // One slot. Refs = 0 means it is free; an open handle holds one reference itself.
 let [<Literal>] Refs = 0L
@@ -203,8 +221,60 @@ let private pin (s: int64) (handle: int64) (kind: int64) : int64 =
         leave 0L |> ignore
         result
 
+/// Submit a WebGrant op over the attached SPSC shared-memory ring (0x10B0 doorbell only),
+/// or fall back to legacy RbtResourceCall when no ring is mapped.
+let private invokeWeb (s: int64) (op: int64) (buffer: int64) (length: int64) : int64 =
+    let ring = ptrRead64 (s + RingBase)
+    if ring = 0L then resource ServiceWeb op buffer length
+    else
+        let mask = unsigned32 (ring + RingMaskOff)
+        let depth = mask + 1L
+        let sqHead = unsigned32 (ring + RingSqHead)
+        let sqTail = unsigned32 (ring + RingSqTail)
+        if ((sqHead - sqTail) &&& 0xFFFFFFFFL) >= depth then Pending
+        else
+            let slotIdx = sqHead &&& mask
+            let pagesBase = ptrRead64 (ring + RingPagesOff)
+            let sharedPage = pagesBase + slotIdx * BufferBytes
+            if length > 0L then copy sharedPage buffer length
+            let sqe = ring + RingSqBase + slotIdx * RingEntryBytes
+            ptrWrite32 sqe (int op)
+            ptrWrite32 (sqe + 4L) (int slotIdx)
+            ptrWrite32 (sqe + 8L) (int length)
+            ptrWrite64 (sqe + 16L) 0L
+            ptrWrite32 (ring + RingSqHead) (int ((sqHead + 1L) &&& 0xFFFFFFFFL))
+            if unsigned32 (ring + RingSqWaiting) <> 0L then
+                ptrWrite64 (ring + RingDoorbellsOff) (ptrRead64 (ring + RingDoorbellsOff) + 1L)
+                doorbell 2L 0L 0L |> ignore
+            let cqTail = unsigned32 (ring + RingCqTail)
+            let mutable spins = 0L
+            while unsigned32 (ring + RingCqHead) = cqTail && spins < 4096L do
+                spins <- spins + 1L
+            if unsigned32 (ring + RingCqHead) = cqTail then
+                ptrWrite32 (ring + RingCqWaiting) 1
+                if unsigned32 (ring + RingCqHead) = cqTail then
+                    ptrWrite64 (ring + RingDoorbellsOff) (ptrRead64 (ring + RingDoorbellsOff) + 1L)
+                    doorbell 2L 0L 0L |> ignore
+                ptrWrite32 (ring + RingCqWaiting) 0
+            if unsigned32 (ring + RingCqHead) = cqTail then Pending
+            else
+                let cqIdx = cqTail &&& mask
+                let cqe = ring + RingCqBase + cqIdx * RingEntryBytes
+                let result = ptrRead64 (cqe + 16L)
+                let replyPage = pagesBase + (unsigned32 (cqe + 4L) &&& mask) * BufferBytes
+                if result > 0L && result <= BufferBytes then copy buffer replyPage result
+                ptrWrite32 (ring + RingCqTail) (int ((cqTail + 1L) &&& 0xFFFFFFFFL))
+                result
+
+[<UnmanagedCallersOnly(EntryPoint = "RbtHttpAttachRing")>]
+let attachRing (s: int64) (ring: int64) : int64 =
+    enter 0L |> ignore
+    ptrWrite64 (s + RingBase) ring
+    leave 0L |> ignore
+    0L
+
 /// The last user of a closed request also ends it at the provider, before the slot is free.
-let private unpin (slot: int64) : unit =
+let private unpin (s: int64) (slot: int64) : unit =
     enter 0L |> ignore
     let last = load slot Refs = 1L
     let token = if last then load slot Token else 0L
@@ -213,7 +283,7 @@ let private unpin (slot: int64) : unit =
     leave 0L |> ignore
     if token <> 0L then
         put32 (slot + Buffer) token
-        resource ServiceWeb OpClose (slot + Buffer) 4L |> ignore
+        invokeWeb s OpClose (slot + Buffer) 4L |> ignore
         enter 0L |> ignore
         store slot Refs (load slot Refs - 1L)
         leave 0L |> ignore
@@ -229,14 +299,14 @@ let private acquire (s: int64) (handle: int64) : int64 =
         leave 0L |> ignore
         if busy = 0L then slot
         else
-            unpin slot
+            unpin s slot
             WrongState
 
-let private release (slot: int64) : unit =
+let private release (s: int64) (slot: int64) : unit =
     enter 0L |> ignore
     store slot Busy 0L
     leave 0L |> ignore
-    unpin slot
+    unpin s slot
 
 /// A cleared slot with two references: the handle's own and the caller's pin. It inherits
 /// the settings and text of the parent slot, if there is one.
@@ -274,7 +344,7 @@ let private closePinned (slot: int64) : bool =
 let private finishOpen (s: int64) (slot: int64) (error: int64) : int64 =
     let handle = handleOf s slot
     if error <> 0L then closePinned slot |> ignore
-    unpin slot
+    unpin s slot
     if error <> 0L then error else handle
 
 // --- provider calls --------------------------------------------------------------------
@@ -288,16 +358,16 @@ let private message (slot: int64) : int64 =
     buffer
 
 /// A call that never waits: the reply's size, or a negated error.
-let private call (slot: int64) (op: int64) (length: int64) : int64 =
-    let result = resource ServiceWeb op (slot + Buffer) length
+let private call (s: int64) (slot: int64) (op: int64) (length: int64) : int64 =
+    let result = invokeWeb s op (slot + Buffer) length
     if result < 0L then failure result else result
 
 /// Repeat a call while it is pending. The message stays intact meanwhile.
-let private await (slot: int64) (op: int64) (length: int64) (timeout: int64) : int64 =
+let private await (s: int64) (slot: int64) (op: int64) (length: int64) (timeout: int64) : int64 =
     let started = ticks 0L
     let mutable result = Pending
     while result = Pending do
-        let got = resource ServiceWeb op (slot + Buffer) length
+        let got = invokeWeb s op (slot + Buffer) length
         if got >= 0L then result <- got
         elif got <> Pending then result <- failure got
         else
@@ -340,7 +410,7 @@ let connect (s: int64) (session: int64) (host: int64) (port: int64) : int64 =
         if parent < 0L then parent
         else
             let slot = allocate s Connection parent
-            unpin parent
+            unpin s parent
             if slot < 0L then slot
             else
                 store slot Port port
@@ -402,7 +472,7 @@ let private putTarget (start: int64) (limit: int64) (text: int64) (escapes: int6
     at
 
 /// Ask the provider for the request. It decides whether host, port and scheme are granted.
-let private openAt (slot: int64) (verb: int64) (target: int64) (secure: bool) (escapes: int64) : int64 =
+let private openAt (s: int64) (slot: int64) (verb: int64) (target: int64) (secure: bool) (escapes: int64) : int64 =
     let buffer = message slot
     let hostBytes = load slot HostBytes
     let verbLength = if verb = 0L then 0L else wideLength verb 32L
@@ -425,7 +495,7 @@ let private openAt (slot: int64) (verb: int64) (target: int64) (secure: bool) (e
             put32 (buffer + 8L) hostBytes
             put32 (buffer + 12L) verbBytes
             put32 (buffer + 16L) (stop - targetAt)
-            let result = call slot OpOpen (stop - buffer)
+            let result = call s slot OpOpen (stop - buffer)
             if result < 0L then result
             elif result <> 4L || unsigned32 buffer = 0L then InternalError
             else
@@ -442,16 +512,16 @@ let openRequest (s: int64) (connection: int64) (verb: int64) (target: int64) (fl
         if parent < 0L then parent
         else
             let slot = allocate s Request parent
-            unpin parent
+            unpin s parent
             if slot < 0L then slot
             else
                 let escapes =
                     (if (flags &&& 4L) <> 0L then 1L else 0L) ||| (if (flags &&& 0x40L) <> 0L then 2L else 0L)
                     ||| (if (flags &&& 0x80L) <> 0L then 4L else 0L)
-                finishOpen s slot (openAt slot verb target ((flags &&& 0x800000L) <> 0L) escapes)
+                finishOpen s slot (openAt s slot verb target ((flags &&& 0x800000L) <> 0L) escapes)
 
 /// Give the provider one header, in parts if it is long.
-let private putHeader (slot: int64) (mode: int64) (name: int64) (nameLength: int64)
+let private putHeader (s: int64) (slot: int64) (mode: int64) (name: int64) (nameLength: int64)
                       (value: int64) (valueWidth: int64) (valueLength: int64) : int64 =
     if nameLength > 256L then InvalidHeader
     else
@@ -469,7 +539,7 @@ let private putHeader (slot: int64) (mode: int64) (name: int64) (nameLength: int
             if not (putText (buffer + 16L) name 2L nameBytes)
                || not (putText (buffer + 16L + nameBytes) (value + sent * valueWidth) valueWidth part) then
                 result <- InvalidHeader
-            else result <- call slot OpHeader (16L + nameBytes + part)
+            else result <- call s slot OpHeader (16L + nameBytes + part)
             sent <- sent + part
             first <- false
         result
@@ -482,8 +552,8 @@ let agentHeader (s: int64) (handle: int64) (name: int64) : int64 =
     if slot < 0L then slot
     else
         let size = load slot AgentBytes
-        let result = if size = 0L then 0L else putHeader slot ModeAdd name (wideLength name 256L) (slot + Agent) 1L size
-        release slot
+        let result = if size = 0L then 0L else putHeader s slot ModeAdd name (wideLength name 256L) (slot + Agent) 1L size
+        release s slot
         result
 
 [<UnmanagedCallersOnly(EntryPoint = "RbtHttpHeader")>]
@@ -492,14 +562,14 @@ let header (s: int64) (handle: int64) (comma: int64) (name: int64) (value: int64
     if slot < 0L then slot
     else
         let mode = if comma <> 0L then ModeComma else ModeAdd
-        let result = putHeader slot mode name (wideLength name 256L) value 2L (wideLength value MaxHeaderText)
-        release slot
+        let result = putHeader s slot mode name (wideLength name 256L) value 2L (wideLength value MaxHeaderText)
+        release s slot
         result
 
 let private isBlank (c: int64) : bool = c = 0x20L || c = 9L
 
 /// Lines "Name: value" separated by CRLF, or by either character. Earlier lines stay if one fails.
-let private putLines (slot: int64) (lines: int64) (length: int64) (mode: int64) : int64 =
+let private putLines (s: int64) (slot: int64) (lines: int64) (length: int64) (mode: int64) : int64 =
     let mutable result = 0L
     let mutable at = 0L
     while result = 0L && at < length do
@@ -515,7 +585,7 @@ let private putLines (slot: int64) (lines: int64) (length: int64) (mode: int64) 
                 let mutable last = at
                 while first < last && isBlank (word16 (lines + 2L * first)) do first <- first + 1L
                 while last > first && isBlank (word16 (lines + 2L * (last - 1L))) do last <- last - 1L
-                result <- putHeader slot mode (lines + 2L * start) (colon - start) (lines + 2L * first) 2L (last - first)
+                result <- putHeader s slot mode (lines + 2L * start) (colon - start) (lines + 2L * first) 2L (last - first)
         at <- at + 1L
     result
 
@@ -534,14 +604,14 @@ let headers (s: int64) (handle: int64) (lines: int64) (given: int64) (modifiers:
         let slot = acquire s handle
         if slot < 0L then slot
         else
-            let result = putLines slot lines length mode
-            release slot
+            let result = putLines s slot lines length mode
+            release s slot
             result
 
 // --- sending ----------------------------------------------------------------------------------
 
 /// The size on success. Data the provider accepted before an error is lost with the connection.
-let private writeAll (slot: int64) (data: int64) (length: int64) : int64 =
+let private writeAll (s: int64) (slot: int64) (data: int64) (length: int64) : int64 =
     let mutable result = 0L
     let mutable sent = 0L
     while result = 0L && sent < length do
@@ -549,7 +619,7 @@ let private writeAll (slot: int64) (data: int64) (length: int64) : int64 =
         let part = if length - sent < BufferBytes - 8L then length - sent else BufferBytes - 8L
         put32 (buffer + 4L) part
         copy (buffer + 8L) (data + sent) part
-        result <- await slot OpWrite (8L + part) (load slot SendTimeout)
+        result <- await s slot OpWrite (8L + part) (load slot SendTimeout)
         if result >= 0L then sent <- sent + part
     if result < 0L then result else length
 
@@ -566,14 +636,14 @@ let send (s: int64) (handle: int64) (data: int64) (length: int64) (total: int64)
             put32 (buffer + 4L) (load slot Options)
             put32 (buffer + 8L) size
             // The first call starts, and is always pending or an error. Only steps repeat.
-            let started = resource ServiceWeb OpSend buffer 12L
+            let started = invokeWeb s OpSend buffer 12L
             let result =
                 if started <> Pending then (if started < 0L then failure started else InternalError)
                 else
                     message slot |> ignore
-                    let connected = await slot OpStep 4L (load slot ConnectTimeout)
-                    if connected < 0L then connected else writeAll slot data length
-            release slot
+                    let connected = await s slot OpStep 4L (load slot ConnectTimeout)
+                    if connected < 0L then connected else writeAll s slot data length
+            release s slot
             result
 
 [<UnmanagedCallersOnly(EntryPoint = "RbtHttpWrite")>]
@@ -581,8 +651,8 @@ let write (s: int64) (handle: int64) (data: int64) (length: int64) : int64 =
     let slot = acquire s handle
     if slot < 0L then slot
     else
-        let result = writeAll slot data length
-        release slot
+        let result = writeAll s slot data length
+        release s slot
         result
 
 // --- receiving --------------------------------------------------------------------------------
@@ -593,12 +663,12 @@ let receive (s: int64) (handle: int64) : int64 =
     if slot < 0L then slot
     else
         message slot |> ignore
-        let result = await slot OpReceive 4L (load slot ResponseTimeout)
-        release slot
+        let result = await s slot OpReceive 4L (load slot ResponseTimeout)
+        release s slot
         result
 
 /// Fetch part of an attribute into the buffer, at 4: the number of bytes, or a negated error.
-let private fetch (slot: int64) (info: int64) (index: int64) (offset: int64) (name: int64) (nameLength: int64) : int64 =
+let private fetch (s: int64) (slot: int64) (info: int64) (index: int64) (offset: int64) (name: int64) (nameLength: int64) : int64 =
     let buffer = message slot
     put32 (buffer + 4L) (info &&& 0xFFFFL)
     put32 (buffer + 8L) index
@@ -606,7 +676,7 @@ let private fetch (slot: int64) (info: int64) (index: int64) (offset: int64) (na
     put32 (buffer + 16L) nameLength
     if not (putText (buffer + 20L) name 2L nameLength) then InvalidParameter
     else
-        let result = call slot OpQuery BufferBytes
+        let result = call s slot OpQuery BufferBytes
         if result < 0L then result elif result < 4L then InternalError else result - 4L
 
 /// The decimal number in the buffer, at 4, or an error.
@@ -620,11 +690,11 @@ let private parseNumber (slot: int64) (size: int64) (total: int64) (limit: int64
         i <- i + 1L
     value
 
-let private queryAt (slot: int64) (info: int64) (name: int64) (nameLength: int64) (target: int64)
+let private queryAt (s: int64) (slot: int64) (info: int64) (name: int64) (nameLength: int64) (target: int64)
                     (lengthAt: int64) (indexAt: int64) : int64 =
     let room = unsigned32 lengthAt
     let index = if indexAt = 0L then 0L else unsigned32 indexAt
-    let first = fetch slot info index 0L name nameLength
+    let first = fetch s slot info index 0L name nameLength
     if first < 0L then first
     else
         let total = unsigned32 (slot + Buffer)
@@ -653,7 +723,7 @@ let private queryAt (slot: int64) (info: int64) (name: int64) (nameLength: int64
                             ptrWrite16 (target + 2L * (at + i)) (ptrRead8 (slot + Buffer + 4L + i) &&& 0xFF)
                             i <- i + 1L
                         at <- at + size
-                        if at < total then size <- fetch slot info index at name nameLength
+                        if at < total then size <- fetch s slot info index at name nameLength
                 if result = 0L then ptrWrite16 (target + 2L * total) 0
                 result
         if result = 0L then
@@ -676,8 +746,8 @@ let query (s: int64) (handle: int64) (info: int64) (name: int64) (target: int64)
         let slot = acquire s handle
         if slot < 0L then slot
         else
-            let result = queryAt slot info name nameLength target lengthAt indexAt
-            release slot
+            let result = queryAt s slot info name nameLength target lengthAt indexAt
+            release s slot
             result
 
 [<UnmanagedCallersOnly(EntryPoint = "RbtHttpAvailable")>]
@@ -686,9 +756,9 @@ let available (s: int64) (handle: int64) : int64 =
     if slot < 0L then slot
     else
         let buffer = message slot
-        let result = await slot OpAvailable 4L (load slot ReceiveTimeout)
+        let result = await s slot OpAvailable 4L (load slot ReceiveTimeout)
         let size = if result = 4L then unsigned32 buffer elif result < 0L then result else InternalError
-        release slot
+        release s slot
         size
 
 /// Fill the target, short only at the end of the body or before an error, which the next call reports.
@@ -704,7 +774,7 @@ let read (s: int64) (handle: int64) (target: int64) (length: int64) : int64 =
             let buffer = message slot
             let limit = if length - at < BufferBytes then length - at else BufferBytes
             put32 (buffer + 4L) limit
-            let got = await slot OpRead (if limit < 8L then 8L else limit) (load slot ReceiveTimeout)
+            let got = await s slot OpRead (if limit < 8L then 8L else limit) (load slot ReceiveTimeout)
             if got <= 0L then
                 result <- got
                 go <- false
@@ -715,7 +785,7 @@ let read (s: int64) (handle: int64) (target: int64) (length: int64) : int64 =
                 copy (target + at) buffer got
                 at <- at + got
                 go <- at < length
-        release slot
+        release s slot
         if at > 0L then at else result
 
 // --- options --------------------------------------------------------------------------------------
@@ -766,7 +836,7 @@ let setOption (s: int64) (handle: int64) (option: int64) (value: int64) : int64 
         enter 0L |> ignore
         let result = applyOption slot option value
         leave 0L |> ignore
-        unpin slot
+        unpin s slot
         result
 
 [<UnmanagedCallersOnly(EntryPoint = "RbtHttpGetOption")>]
@@ -783,7 +853,7 @@ let getOption (s: int64) (handle: int64) (option: int64) : int64 =
             elif option = 88L then (if (load slot Options &&& Follow) <> 0L then 1L else 0L)
             else InvalidOption
         leave 0L |> ignore
-        unpin slot
+        unpin s slot
         result
 
 [<UnmanagedCallersOnly(EntryPoint = "RbtHttpSetTimeouts")>]
@@ -798,7 +868,7 @@ let setTimeouts (s: int64) (handle: int64) (connect: int64) (send: int64) (recei
             store slot SendTimeout (timeoutOf send)
             store slot ReceiveTimeout (timeoutOf receive)
         leave 0L |> ignore
-        unpin slot
+        unpin s slot
         result
 
 // --- close ----------------------------------------------------------------------------------------
@@ -810,7 +880,7 @@ let close (s: int64) (handle: int64) : int64 =
     if slot < 0L then slot
     else
         let first = closePinned slot
-        unpin slot
+        unpin s slot
         if first then 0L else InvalidHandle
 
 [<UnmanagedCallersOnly(EntryPoint = "RbtHttpCloseAll")>]
@@ -824,6 +894,6 @@ let closeAll (s: int64) : int64 =
         leave 0L |> ignore
         if live then
             closePinned slot |> ignore
-            unpin slot
+            unpin s slot
         index <- index + 1L
     0L

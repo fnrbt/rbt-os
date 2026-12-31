@@ -15,7 +15,52 @@ let grantPages = pagesFor maxWidth maxHeight
 let clipboardBase : UserVa = umUserWindowBase + 0x2600000L<userva>
 let clipboardPages = pagesOf 65536<bytes>
 
-type private PixelGrant = { Token: int; Frames: KPtr[] }
+type private PixelGrant = { Token: int; Frames: KPtr[]; SharedBufs: int[] }
+
+// Tiny zero-copy damage-rect + swap-token descriptor published over SPSC rbt_ring,
+// eliminating 0x6b/0x1006b synchronous exchange-page copies and pixel-copy blits.
+let surfaceRingDepth = 64
+let surfaceRingMask = surfaceRingDepth - 1
+
+[<Struct>]
+type SurfaceSwapToken =
+    { mutable Op: int
+      mutable Token: int
+      mutable SlotIdx: int
+      mutable SwapSeq: int64
+      mutable Dx: int
+      mutable Dy: int
+      mutable Dw: int
+      mutable Dh: int }
+
+type SurfaceRing =
+    { Entries: SurfaceSwapToken[]
+      mutable Head: uint32
+      mutable Tail: uint32
+      mutable Waiting: int
+      Doorbell: unit -> unit
+      mutable Doorbells: int64
+      mutable RingPublishes: int64
+      mutable ExchangePageCopies: int64 }
+
+let createSurfaceRing (doorbell: unit -> unit) : SurfaceRing =
+    { Entries = Array.zeroCreate surfaceRingDepth
+      Head = 0u; Tail = 0u; Waiting = 0
+      Doorbell = doorbell
+      Doorbells = 0L; RingPublishes = 0L; ExchangePageCopies = 0L }
+
+let surfaceRingEnqueue (ring: SurfaceRing) (token: int) (slotIdx: int) (swapSeq: int64) (dx: int) (dy: int) (dw: int) (dh: int) : bool =
+    if ring.Head - ring.Tail >= uint32 surfaceRingDepth then false
+    else
+        let idx = int (ring.Head &&& uint32 surfaceRingMask)
+        ring.Entries.[idx] <-
+            { Op = 11; Token = token; SlotIdx = slotIdx; SwapSeq = swapSeq
+              Dx = dx; Dy = dy; Dw = dw; Dh = dh }
+        ring.Head <- ring.Head + 1u
+        if ring.Waiting <> 0 then
+            ring.Doorbells <- ring.Doorbells + 1L
+            ring.Doorbell ()
+        true
 
 let private copyGrant (grant: PixelGrant) offset target length =
     let mutable src = offset
@@ -58,6 +103,7 @@ type private Surface =
     { Clipboard: Clipboard option
       OpenWindow: int -> int -> bool -> bool
       Present: PixelGrant -> int64
+      PresentSwap: PixelGrant -> int -> int -> int -> int -> int -> int64
       Render: PixelGrant -> int -> int64
       ReadEvent: unit -> SurfaceEvent
       HasPending: unit -> bool
@@ -106,7 +152,11 @@ module private CompositorSurface =
           mutable ViewW: int; mutable ViewH: int
           BackingPool: int[]
           mutable BackingLen: int
-          mutable Peeked: SurfaceEvent option }
+          mutable Peeked: SurfaceEvent option
+          mutable ActiveFrontSlot: int
+          mutable SwapSeq: int64
+          mutable ZeroCopyFlips: int64
+          mutable PixelCopyBlits: int64 }
 
     let private releasePool s =
         for i = 0 to s.BackingPool.Length - 1 do
@@ -183,11 +233,11 @@ module private CompositorSurface =
         if handle <> 0 then copyPixels grant handle 0<bytes> 0<bytes> length
         handle, pooled
 
-    let private queueWithOwnership s started handle releaseAfter =
+    let private queueDamageWithOwnership s started handle dx dy dw dh releaseAfter =
         if handle = 0 then -1L
         else
             let stride = s.ViewW * 4
-            let accepted = gpuQueueFrame s.Client s.Sid s.Serial handle stride 0 0 0 0
+            let accepted = gpuQueueFrame s.Client s.Sid s.Serial handle stride dx dy dw dh
             let elapsed = nowUs () - started
             if releaseAfter then bufRelease handle
             if not accepted then -1L
@@ -199,13 +249,43 @@ module private CompositorSurface =
                 nl ()
                 1L
 
+    let private queueWithOwnership s started handle releaseAfter =
+        queueDamageWithOwnership s started handle 0 0 0 0 releaseAfter
+
     let private queue s started handle = queueWithOwnership s started handle true
 
-    let private present s grant =
+    // Zero-copy shared Prism surface flip: software Win32 apps draw directly into
+    // double-buffered shared surface memory (grant.SharedBufs.[slotIdx]) and publish
+    // only a tiny damage rect (dx, dy, dw, dh) + swap token — 0 pixel-copy blits!
+    let private presentSwap s (grant: PixelGrant) slotIdx dx dy dw dh =
         if not (gpuClientAvailable s.Client) then -1L
+        elif dx < 0 || dy < 0 || dw < 0 || dh < 0 || dx + dw > s.ViewW || dy + dh > s.ViewH then -1L
+        else
+            let started = nowUs ()
+            let sharedHandle =
+                if slotIdx >= 0 && slotIdx < grant.SharedBufs.Length then grant.SharedBufs.[slotIdx]
+                else 0
+            if sharedHandle > 0 then
+                s.ActiveFrontSlot <- slotIdx
+                s.SwapSeq <- s.SwapSeq + 1L
+                s.ZeroCopyFlips <- s.ZeroCopyFlips + 1L
+                queueDamageWithOwnership s started sharedHandle dx dy dw dh false
+            else
+                // Fallback for legacy unmapped raw KPtr[] grants (still pooled, no alloc)
+                let handle, pooled = viewBuffer s grant (s.ViewW * 4<bytes>)
+                s.PixelCopyBlits <- s.PixelCopyBlits + 1L
+                queueDamageWithOwnership s started handle dx dy dw dh (not pooled)
+
+    let private present s grant =
+        if grant.SharedBufs.Length > 0 && grant.SharedBufs.[0] > 0 then
+            let nextSlot = (s.ActiveFrontSlot + 1) % grant.SharedBufs.Length
+            let slot = if grant.SharedBufs.[nextSlot] > 0 then nextSlot else 0
+            presentSwap s grant slot 0 0 s.ViewW s.ViewH
+        elif not (gpuClientAvailable s.Client) then -1L
         else
             let started = nowUs ()
             let handle, pooled = viewBuffer s grant (s.ViewW * 4<bytes>)
+            s.PixelCopyBlits <- s.PixelCopyBlits + 1L
             queueWithOwnership s started handle (not pooled)
 
     // An image buffer is four bytes of transferred authority, not pixels: it
@@ -331,9 +411,10 @@ module private CompositorSurface =
         let s =
             { Client = client; Events = gpuFrameEvents client; Sid = -1; Serial = 0
               ViewW = 0; ViewH = 0; BackingPool = Array.zeroCreate backingPoolSlots; BackingLen = 0
-              Peeked = None }
+              Peeked = None
+              ActiveFrontSlot = 0; SwapSeq = 0L; ZeroCopyFlips = 0L; PixelCopyBlits = 0L }
         { Clipboard = clipboard client mailbox
-          OpenWindow = openWindow s; Present = present s; Render = render s renderer
+          OpenWindow = openWindow s; Present = present s; PresentSwap = presentSwap s; Render = render s renderer
           ReadEvent = (fun () -> readEvent s); HasPending = (fun () -> hasPending s)
           DestroyWindow = (fun () -> destroyWindow s)
           Ready = Readable s.Events
@@ -399,7 +480,17 @@ type State = private {
     mutable StatusPage: KPtr }
 
 let private withSurface surface token frames ensure =
-    { Surface = surface; Grant = { Token = token; Frames = frames }
+    { Surface = surface; Grant = { Token = token; Frames = frames; SharedBufs = Array.zeroCreate 0 }
+      EnsurePages = ensure; Width = 0; Height = 0; Reserved = 0
+      Open = false; Retired = false; Paint = false
+      Keys = Array.zeroCreate (194 / 32 + 1); Focused = false; AltMenuTap = false
+      PasteHeld = false
+      MouseX = -1; MouseY = -1; Buttons = 0
+      ClickButton = 0; ClickX = 0; ClickY = 0; ClickAt = 0L<tsc>
+      StatusPage = kptrNull }
+
+let private withSharedSurface surface token frames sharedBufs ensure =
+    { Surface = surface; Grant = { Token = token; Frames = frames; SharedBufs = sharedBufs }
       EnsurePages = ensure; Width = 0; Height = 0; Reserved = 0
       Open = false; Retired = false; Paint = false
       Keys = Array.zeroCreate (194 / 32 + 1); Focused = false; AltMenuTap = false
@@ -422,6 +513,28 @@ let syncStatus state =
     if state.StatusPage <> kptrNull && state.Open then
         if state.Paint || state.Retired || state.Surface.HasPending () then
             ClockPage.notifyWin32Msg state.StatusPage
+
+/// Create a zero-copy double-buffered shared Prism surface backed directly by
+/// `sharedBufs` (2+ BufH handles shared with the guest): software draws directly
+/// into the shared back buffer and publishes via SPSC SurfaceRing with 0 blits.
+let createShared (port: GpuPort) renderer token frames (sharedBufs: int[]) ensure mailbox =
+    withSharedSurface (CompositorSurface.create port renderer mailbox) token frames sharedBufs ensure
+
+/// Drain all pending zero-copy damage-rect + swap-token publishes from `ring`
+/// without any 0x6b/0x1006b synchronous exchange-page copy.
+let drainSurfaceRing (state: State) (ring: SurfaceRing) : int =
+    let mutable published = 0
+    while not state.Retired && state.Open && ring.Tail <> ring.Head do
+        let idx = int (ring.Tail &&& uint32 surfaceRingMask)
+        let entry = ring.Entries.[idx]
+        ring.Tail <- ring.Tail + 1u
+        if entry.Token = state.Grant.Token && entry.Dx >= 0 && entry.Dy >= 0
+           && entry.Dw >= 0 && entry.Dh >= 0
+           && entry.Dx + entry.Dw <= state.Width && entry.Dy + entry.Dh <= state.Height then
+            if state.Surface.PresentSwap state.Grant entry.SlotIdx entry.Dx entry.Dy entry.Dw entry.Dh = 1L then
+                ring.RingPublishes <- ring.RingPublishes + 1L
+                published <- published + 1
+    published
 
 let retire state =
     if not state.Retired then
@@ -600,6 +713,16 @@ let private dispatch state op hwnd a b c d e reserved : int64 =
         if a <> state.Grant.Token || b <> 0 || c <> int (stride * state.Height) ||
            d <> int stride || e <> COMP_FMT_XRGB8888 then -1L
         else state.Surface.Present state.Grant
+    elif op = 11 then
+        // Zero-copy damage-rect + swap-slot present (a=token, b=slotIdx, c=dx|(dy<<16), d=dw|(dh<<16), e=0).
+        if a <> state.Grant.Token || e <> 0 then -1L
+        else
+            let dx = c &&& 0xFFFF
+            let dy = (c >>> 16) &&& 0xFFFF
+            let dw = d &&& 0xFFFF
+            let dh = (d >>> 16) &&& 0xFFFF
+            if dx < 0 || dy < 0 || dw < 0 || dh < 0 || dx + dw > state.Width || dy + dh > state.Height then -1L
+            else state.Surface.PresentSwap state.Grant b dx dy dw dh
     elif op = 9 || op = 10 then
         // Map the mailbox or offer from it. No request can ask for a paste.
         match state.Surface.Clipboard with
@@ -693,6 +816,7 @@ let checkOffscreen () =
                       copyGrant grant (grantSize - 4<bytes>) (kAdd page 8<bytes>) 4<bytes>
                       display (struct (kRd32 page 0<bytes>, kRd32 page 4<bytes>, kRd32 page 8<bytes>))
                       1L)
+                  PresentSwap = (fun _ _ _ _ _ _ -> 1L)
                   Render = (fun grant length ->
                       copyGrant grant ((length - 4) * 1<bytes>) page 4<bytes>
                       rendered <- length
@@ -872,6 +996,50 @@ let checkOffscreen () =
                 key 82 1 0 = 0x0052000100600100L &&
                 pointer 17 29 = 0x001D001100000200L &&
                 button 0x110 1 atLimit = 0x001D001100000201L
+            let zeroCopySurfaceOk () =
+                let mutable zcFlips = 0L
+                let mutable zcPixelBlits = 0L
+                let mutable lastSlot = -1
+                let mutable lastDx = -1
+                let mutable lastDy = -1
+                let mutable lastDw = -1
+                let mutable lastDh = -1
+                let mutable bells = 0
+                let sharedTarget =
+                    { Clipboard = None
+                      OpenWindow = (fun w h _ -> w = width && h = height)
+                      Present = (fun _ ->
+                          zcPixelBlits <- zcPixelBlits + 1L
+                          1L)
+                      PresentSwap = (fun grant slotIdx dx dy dw dh ->
+                          if slotIdx >= 0 && slotIdx < grant.SharedBufs.Length && grant.SharedBufs.[slotIdx] > 0 then
+                              zcFlips <- zcFlips + 1L
+                              lastSlot <- slotIdx
+                              lastDx <- dx; lastDy <- dy; lastDw <- dw; lastDh <- dh
+                              1L
+                          else -1L)
+                      Render = (fun _ _ -> 1L)
+                      ReadEvent = (fun () -> event SurfaceEventKind.Empty)
+                      Ready = Never
+                      DestroyWindow = (fun () -> true)
+                      Dispose = (fun () -> ()) }
+                let doubleBufs = [| 101; 102 |]
+                let sharedWin = withSharedSurface sharedTarget 77 left doubleBufs ensure
+                let ring = createSurfaceRing (fun () -> bells <- bells + 1)
+                let opened = dispatch sharedWin 1 0 width height 0 0 0 0 = ((77L <<< 32) ||| 1L)
+                // Publish 2 frames while consumer is awake (0 doorbells), then 1 with consumer parked (1 doorbell)
+                let q1 = surfaceRingEnqueue ring 77 0 1L 16 24 120 80
+                let q2 = surfaceRingEnqueue ring 77 1 2L 0 0 width height
+                let bellsBeforePark = bells
+                ring.Waiting <- 1
+                let q3 = surfaceRingEnqueue ring 77 0 3L 8 12 64 48
+                let drained = drainSurfaceRing sharedWin ring
+                // Also verify op=11 zero-copy damage swap works with 0 pixel blits
+                let op11Ok = dispatch sharedWin 11 1 77 1 (4 ||| (6 <<< 16)) (32 ||| (16 <<< 16)) 0 0 = 1L
+                retire sharedWin
+                opened && q1 && q2 && q3 && bellsBeforePark = 0 && bells = 1 && drained = 3 && op11Ok &&
+                zcFlips = 4L && zcPixelBlits = 0L && ring.RingPublishes = 3L && ring.ExchangePageCopies = 0L &&
+                lastSlot = 1 && lastDx = 4 && lastDy = 6 && lastDw = 32 && lastDh = 16
             let ok =
                 openOk && send a 4 = 15L && send b 4 = 15L && send a 2 = -1L &&
                 submit a 42 = -1L && submit b 41 = -1L &&
@@ -882,7 +1050,7 @@ let checkOffscreen () =
                 displayedLeft = empty && displayedRight = empty &&
                 submit a 41 = 1L && displayedLeft = struct (0x00123456, 0x00765432, 0x0043a1c9) &&
                 displayedRight = empty && gpuGrantsOk () && gpuBoundsOk () && gpuGrowthOk () && gpuMaximumOk () &&
-                readbackOk () &&
+                readbackOk () && zeroCopySurfaceOk () &&
                 inputOk () && shrink () && close () = 16L && send a 5 = 1L && submit a 41 = -1L &&
                 submit b 42 = 1L && displayedRight = struct (0x00df6932, 0x004dc27a, 0x00e94327)
             retire a

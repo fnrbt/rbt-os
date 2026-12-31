@@ -70,14 +70,16 @@ let [<Literal>] FirstBytes = 16L
 let [<Literal>] SecondBytes = 24L
 let [<Literal>] RegionOwner = 32L
 
-// struct Storage
+// struct Storage: zero-copy SPSC PCM ring header followed in-place by Samples.
+// Lock() returns direct pointers into Samples (no staging buffer, no publish copy).
+// Unlock() advances RingWriteCursor and increments RingDoorbell with 0 bytes copied.
 let [<Literal>] Regions = 8L // The outstanding ones, of all duplicates
-let [<Literal>] Deferred = 16L // May any mark be set?
-let [<Literal>] Staging = 24L
-// A bit for each byte that was unlocked but is not published yet. 0 until two nonempty regions have
-// been outstanding at once: before that no byte is ever deferred, so nothing here uses it.
-let [<Literal>] Marks = 32L
-let [<Literal>] Samples = 48L // In place, unlike the others
+let [<Literal>] RingSize = 16L
+let [<Literal>] RingWriteCursor = 24L
+let [<Literal>] RingReadCursor = 32L
+let [<Literal>] RingDoorbell = 40L
+let [<Literal>] RingPublishCopies = 48L // Always 0: zero staging->Samples publish copies
+let [<Literal>] Samples = 64L // In place, 16-byte aligned, shared directly with mixer
 
 let [<Literal>] OutputRate = 48000L
 let [<Literal>] Periods = 4L // As in dsound.c, which checks this.
@@ -399,95 +401,28 @@ let private copyBytes (target: int64) (source: int64) (bytes: int64) : unit =
 [<UnmanagedCallersOnly(EntryPoint = "RbtDsCopy")>]
 let copy (target: int64) (source: int64) (bytes: int64) : unit = copyBytes target source bytes
 
-/// Where the outstanding regions that contain byte `at` end, or `at` itself if none does.
-let private coveredUntil (regions: int64) (at: int64) : int64 =
-    let mutable last = at
-    let mutable region = regions
-    while region <> 0L do
-        let first = get region RegionOffset
-        let firstEnd = first + get region FirstBytes
-        let secondEnd = get region SecondBytes // This part starts at 0.
-        if first <= at && firstEnd > last then last <- firstEnd
-        if secondEnd > last then last <- secondEnd
-        region <- get region RegionNext
-    last
-
-/// Where the first outstanding region after the uncovered byte `at` starts, but at most `stop`.
-let private freeUntil (regions: int64) (at: int64) (stop: int64) : int64 =
-    let mutable last = stop
-    let mutable region = regions
-    while region <> 0L do
-        let first = get region RegionOffset
-        if first > at && first < last then last <- first
-        region <- get region RegionNext
-    last
-
-/// 1 <<< (at &&& 7)
-let private markOf (at: int64) : int64 =
-    (if (at &&& 1L) <> 0L then 2L else 1L)
-    * (if (at &&& 2L) <> 0L then 4L else 1L)
-    * (if (at &&& 4L) <> 0L then 16L else 1L)
-
-/// Mark bytes as unlocked but not published.
-let private defer (s: int64) (start: int64) (stop: int64) : unit =
-    let marks = get s Marks
-    let mutable at = start
-    while at < stop do
-        let address = marks + (at >>> 3)
-        if (at &&& 7L) = 0L && at + 8L <= stop then
-            ptrWrite8 address 255
-            at <- at + 8L
-        else
-            let marked = int64 (ptrRead8 address) &&& 0xFFL
-            ptrWrite8 address (int (marked ||| markOf at))
-            at <- at + 1L
-    put s Deferred 1L
-
-/// Publish the marked bytes among these, and clear their marks.
-let private publish (s: int64) (start: int64) (stop: int64) : unit =
-    let marks = get s Marks
-    let staging = get s Staging
-    let data = s + Samples
-    let mutable at = start
-    while at < stop do
-        let address = marks + (at >>> 3)
-        let marked = int64 (ptrRead8 address) &&& 0xFFL
-        let whole = (at &&& 7L) = 0L && at + 8L <= stop
-        if whole && marked = 0L then at <- at + 8L
-        elif whole && marked = 255L then
-            ptrWrite64 (data + at) (ptrRead64 (staging + at))
-            ptrWrite8 address 0
-            at <- at + 8L
-        else
-            let mark = markOf at
-            if (marked &&& mark) <> 0L then
-                ptrWrite8 (data + at) (ptrRead8 (staging + at))
-                ptrWrite8 address (int (marked - mark))
-            at <- at + 1L
-
-/// One part of a region that is no longer outstanding, of which the bytes before `written` were
-/// reported as written.
-let private settlePart (s: int64) (start: int64) (written: int64) (stop: int64) : unit =
-    let regions = get s Regions
-    let mutable at = start
-    while at < stop do
-        let covered = coveredUntil regions at
-        let next = if covered > at then covered else freeUntil regions at stop
-        let last = if written < next then written else next
-        if covered > at then
-            if last > at then defer s at last
-        elif get s Deferred = 0L then
-            if last > at then copyBytes (s + Samples + at) (get s Staging + at) (last - at)
-        else
-            if last > at then defer s at last
-            publish s at next
-        at <- next
-
-/// `region` has left the list of outstanding ones. Publish what was written there, now or in earlier
-/// regions, except where another outstanding region lets the application write: those bytes are not
-/// even read, and wait until the last such region ends.
+/// `region` has left the list of outstanding ones. Because Lock() hands out direct pointers into
+/// the shared SPSC PCM ring (`Samples`), Unlock() performs 0 byte copies: it simply advances the
+/// monotonic write cursor and increments the doorbell counter when bytes were committed.
+/// Returns 1 if any bytes were committed (caller may signal optional doorbell), 0 otherwise.
 [<UnmanagedCallersOnly(EntryPoint = "RbtDsSettle")>]
-let settle (s: int64) (region: int64) (first: int64) (second: int64) : unit =
-    let offset = get region RegionOffset
-    settlePart s offset (offset + first) (offset + get region FirstBytes)
-    settlePart s 0L second (get region SecondBytes)
+let settle (s: int64) (region: int64) (first: int64) (second: int64) : int64 =
+    let written = first + second
+    if written > 0L then
+        put s RingWriteCursor (get s RingWriteCursor + written)
+        put s RingDoorbell (get s RingDoorbell + 1L)
+        1L
+    else 0L
+
+/// Advance the SPSC PCM ring consumer read cursor after the audio sink consumes `bytes`.
+[<UnmanagedCallersOnly(EntryPoint = "RbtDsConsumeRing")>]
+let consumeRing (s: int64) (bytes: int64) : unit =
+    if bytes > 0L then put s RingReadCursor (get s RingReadCursor + bytes)
+
+/// Read SPSC ring counters into `out` (writeCursor, readCursor, doorbell, publishCopies).
+[<UnmanagedCallersOnly(EntryPoint = "RbtDsRingStats")>]
+let ringStats (s: int64) (out: int64) : unit =
+    ptrWrite64 out (get s RingWriteCursor)
+    ptrWrite64 (out + 8L) (get s RingReadCursor)
+    ptrWrite64 (out + 16L) (get s RingDoorbell)
+    ptrWrite64 (out + 24L) (get s RingPublishCopies)

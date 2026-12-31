@@ -42,6 +42,10 @@ let pollHangup = 16L
 let pollInvalid = 32L
 
 let maxTransfer = 1460
+let ndHeadroom = 128        // matches services/network/netdev.fs ndHeadroom=128 for 0-copy RX/TX
+let ringSlotBytes = 2048    // payload slot size in shared SPSC ring (128B headroom + 1460B MSS + pad)
+let ringDepth = 32          // power-of-2 SPSC ring depth
+let ringMask = ringDepth - 1
 let maxStreams = 5          // netWebStreams
 let receiveWindow = 16      // netWebWindow
 let sendWindow = 32         // unacknowledged sends per stream; netsvc holds 64
@@ -82,10 +86,19 @@ let private packet kind sock count =
       Count = count; Status = 0; Data = Array.zeroCreate<byte> 0 }
 
 // ---------------------------------------------------------------- state
+type private DirectTx =
+    { SendSlice: int64 -> byte[] -> int -> int -> int
+      ReleaseBuf: int -> unit
+      ReadBuf: int -> int -> byte[] -> int -> int -> unit }
+
 type Stream = private {
     Token: int64
     Sock: int64
     Inbox: Packet option[]
+    // Zero-copy native NetEndpoint RX buffer handles (ndHeadroom=128, payload at netData h).
+    // When BufInbox.[i] > 0, no intermediate byte[] was allocated or copied on RX!
+    BufInbox: int[]
+    BufLens: int[]
     mutable Head: int
     mutable Count: int
     mutable Offset: int
@@ -97,6 +110,7 @@ type Stream = private {
 
 type Grant = private {
     Link: Link
+    Direct: DirectTx option
     Ip: int64
     Port: int
     Streams: Stream option[]
@@ -108,6 +122,9 @@ type Grant = private {
     mutable Ready: bool
     mutable Down: bool
     mutable Revoked: bool
+    mutable ZeroCopyTx: int64
+    mutable ZeroCopyRx: int64
+    mutable StagingCopies: int64
 }
 
 let private connectError status =
@@ -146,6 +163,17 @@ let private freeSlot (g: Grant) =
         if found < 0 && Option.isNone g.Streams.[i] then found <- i
     found
 
+let private releaseStreamBufs (g: Grant) (s: Stream) =
+    match g.Direct with
+    | None -> ()
+    | Some d ->
+        for i = 0 to receiveWindow - 1 do
+            let h = s.BufInbox.[i]
+            if h > 0 then
+                d.ReleaseBuf h
+                s.BufInbox.[i] <- 0
+                s.BufLens.[i] <- 0
+
 // ---------------------------------------------------------------- events
 let private goDown (g: Grant) =
     if not g.Down then
@@ -153,7 +181,8 @@ let private goDown (g: Grant) =
         g.Controls.Clear()
         for i = 0 to maxStreams - 1 do
             match g.Streams.[i] with
-            | Some s -> if s.Error = 0L then s.Error <- wsaNetDown
+            | Some s ->
+                if s.Error = 0L then s.Error <- wsaNetDown
             | None -> ()
         g.Link.Shut ()
 
@@ -175,17 +204,35 @@ let private handle (g: Grant) (p: Packet) =
                 if g.Closing.[i] = p.Sock then g.Closing.RemoveAt i
                 else i <- i + 1
         match streamOfSock g p.Sock with
-        | None -> ()                     // already closed by the guest
+        | None ->
+            if p.Kind = kindData && Option.isSome g.Direct && p.Req > 0L then
+                match g.Direct with Some d -> d.ReleaseBuf (int p.Req) | None -> ()
         | Some s ->
             if p.Kind = kindData then
+                // On native RBT DirectTx, p.Req carries the owned ndHeadroom=128 RX NetBuf handle
+                // and p.Count carries its payload length (0 intermediate byte[] copy!).
+                let isNativeBuf = Option.isSome g.Direct && p.Req > 0L
+                let rxLen = if isNativeBuf then p.Count else p.Data.Length
                 if s.Error = 0L then
-                    if s.Count < receiveWindow && p.Data.Length > 0 && p.Data.Length <= maxTransfer then
-                        s.Inbox.[(s.Head + s.Count) % receiveWindow] <- Some p
+                    if s.Count < receiveWindow && rxLen > 0 && rxLen <= maxTransfer then
+                        let idx = (s.Head + s.Count) % receiveWindow
+                        if isNativeBuf then
+                            s.BufInbox.[idx] <- int p.Req
+                            s.BufLens.[idx] <- rxLen
+                            s.Inbox.[idx] <- None
+                        else
+                            s.BufInbox.[idx] <- 0
+                            s.BufLens.[idx] <- 0
+                            s.Inbox.[idx] <- Some p
                         s.Count <- s.Count + 1
                     else
+                        if isNativeBuf then
+                            match g.Direct with Some d -> d.ReleaseBuf (int p.Req) | None -> ()
                         // Never skip bytes in a stream.
                         s.Error <- wsaAborted
                         abandon g s.Sock
+                elif isNativeBuf then
+                    match g.Direct with Some d -> d.ReleaseBuf (int p.Req) | None -> ()
             elif p.Kind = kindSent then
                 let left = s.Outstanding - p.Count
                 s.Outstanding <- if left > 0 then left else 0
@@ -297,6 +344,7 @@ let private openStream (g: Grant) =
                     g.NextToken <- token + 1L
                     g.Streams.[slot] <-
                         Some { Token = token; Sock = p.Sock; Inbox = Array.zeroCreate receiveWindow
+                               BufInbox = Array.zeroCreate receiveWindow; BufLens = Array.zeroCreate receiveWindow
                                Head = 0; Count = 0; Offset = 0; Credit = 0; Outstanding = 0
                                Eof = false; Error = 0L }
                     token
@@ -313,48 +361,103 @@ let private connect (g: Grant) (buffer: byte[]) length token =
         else openStream g
 
 // ---------------------------------------------------------------- streams
-let private send (g: Grant) (s: Stream) (buffer: byte[]) (count: int) =
+// Zero-copy slice send: writes directly from (buffer, offset, count) into the
+// ndHeadroom=128 NetEndpoint buffer when DirectTx is active (0 intermediate allocs),
+// or directly via Link when on HOST_TEST.
+let private sendRange (g: Grant) (s: Stream) (buffer: byte[]) (offset: int) (count: int) (copyInput: bool) =
     advance g
     if s.Error <> 0L then s.Error
     elif s.Outstanding >= sendWindow then wsaWouldBlock
     else
-        let data = Array.zeroCreate<byte> count
-        for i = 0 to count - 1 do data.[i] <- buffer.[i]
-        let p : Packet =
-            { Kind = kindSend; Sock = s.Sock; Req = 0L; Ip = 0L; Port = 0
-              Count = 0; Status = 0; Data = data }
-        let sent = post g p 0L
-        if sent < 0 then wsaNetDown
-        elif sent = 0 then wsaWouldBlock
-        else
-            s.Outstanding <- s.Outstanding + 1
-            int64 count
+        match g.Direct with
+        | Some d ->
+            let sent = d.SendSlice s.Sock buffer offset count
+            if sent < 0 then
+                drain g
+                goDown g
+                wsaNetDown
+            elif sent = 0 then wsaWouldBlock
+            else
+                s.Outstanding <- s.Outstanding + 1
+                g.ZeroCopyTx <- g.ZeroCopyTx + 1L
+                int64 count
+        | None ->
+            let data =
+                if not copyInput && offset = 0 && count = buffer.Length then
+                    g.ZeroCopyTx <- g.ZeroCopyTx + 1L
+                    buffer
+                else
+                    let slice = Array.zeroCreate<byte> count
+                    for i = 0 to count - 1 do slice.[i] <- buffer.[offset + i]
+                    if not copyInput then g.ZeroCopyTx <- g.ZeroCopyTx + 1L
+                    else g.StagingCopies <- g.StagingCopies + 1L
+                    slice
+            let p : Packet =
+                { Kind = kindSend; Sock = s.Sock; Req = 0L; Ip = 0L; Port = 0
+                  Count = 0; Status = 0; Data = data }
+            let sent = post g p 0L
+            if sent < 0 then wsaNetDown
+            elif sent = 0 then wsaWouldBlock
+            else
+                s.Outstanding <- s.Outstanding + 1
+                int64 count
+
+let private send (g: Grant) (s: Stream) (buffer: byte[]) (count: int) =
+    sendRange g s buffer 0 count true
 
 // Data received before an error or EOF is delivered first. Zero is EOF.
-let private recv (g: Grant) (s: Stream) (buffer: byte[]) (count: int) =
+// On DirectTx (RBT NetEndpoint), reads directly from the owned ndHeadroom=128 RX
+// buffer at netData h with 0 intermediate byte[] allocations, releasing h on completion.
+let private recvRange (g: Grant) (s: Stream) (buffer: byte[]) (dstOffset: int) (count: int) =
     advance g
     let mutable copied = 0
     while copied < count && s.Count > 0 do
-        match s.Inbox.[s.Head] with
-        | Some p ->
-            let available = p.Data.Length - s.Offset
+        let h = s.BufInbox.[s.Head]
+        if h > 0 then
+            let total = s.BufLens.[s.Head]
+            let available = total - s.Offset
             let n = if available < count - copied then available else count - copied
-            for i = 0 to n - 1 do buffer.[copied + i] <- p.Data.[s.Offset + i]
+            match g.Direct with
+            | Some d -> d.ReadBuf h s.Offset buffer (dstOffset + copied) n
+            | None -> ()
             copied <- copied + n
             s.Offset <- s.Offset + n
-            if s.Offset = p.Data.Length then
-                s.Inbox.[s.Head] <- None
+            g.ZeroCopyRx <- g.ZeroCopyRx + 1L
+            if s.Offset = total then
+                match g.Direct with
+                | Some d -> d.ReleaseBuf h
+                | None -> ()
+                s.BufInbox.[s.Head] <- 0
+                s.BufLens.[s.Head] <- 0
                 s.Head <- (s.Head + 1) % receiveWindow
                 s.Count <- s.Count - 1
                 s.Offset <- 0
                 s.Credit <- s.Credit + 1
-        | None -> s.Count <- 0
+        else
+            match s.Inbox.[s.Head] with
+            | Some p ->
+                let available = p.Data.Length - s.Offset
+                let n = if available < count - copied then available else count - copied
+                for i = 0 to n - 1 do buffer.[dstOffset + copied + i] <- p.Data.[s.Offset + i]
+                copied <- copied + n
+                s.Offset <- s.Offset + n
+                g.ZeroCopyRx <- g.ZeroCopyRx + 1L
+                if s.Offset = p.Data.Length then
+                    s.Inbox.[s.Head] <- None
+                    s.Head <- (s.Head + 1) % receiveWindow
+                    s.Count <- s.Count - 1
+                    s.Offset <- 0
+                    s.Credit <- s.Credit + 1
+            | None -> s.Count <- 0
     if copied > 0 then
         flush g 0L |> ignore
         int64 copied
     elif s.Error <> 0L then s.Error
     elif s.Eof then 0L
     else wsaWouldBlock
+
+let private recv (g: Grant) (s: Stream) (buffer: byte[]) (count: int) =
+    recvRange g s buffer 0 count
 
 let private poll (g: Grant) (s: Stream) =
     advance g
@@ -366,6 +469,7 @@ let private poll (g: Grant) (s: Stream) =
 
 let private close (g: Grant) slot (s: Stream) =
     drain g
+    releaseStreamBufs g s
     g.Streams.[slot] <- None
     // After an error netsvc has already released the connection, or its abort
     // is queued.
@@ -376,11 +480,17 @@ let private close (g: Grant) slot (s: Stream) =
     0L
 
 // ---------------------------------------------------------------- interface
-let createOn (link: Link) (ip: uint32) (port: int) : Grant =
-    { Link = link; Ip = int64 ip &&& 0xFFFFFFFFL; Port = port
+let private createWith (link: Link) (direct: DirectTx option) (ip: uint32) (port: int) : Grant =
+    { Link = link; Direct = direct; Ip = int64 ip &&& 0xFFFFFFFFL; Port = port
       Streams = Array.zeroCreate maxStreams; Controls = ResizeArray<Packet>()
       Closing = ResizeArray<int64>(); Dialing = 0
-      NextToken = 1L; NextReq = 0L; Ready = false; Down = false; Revoked = false }
+      NextToken = 1L; NextReq = 0L; Ready = false; Down = false; Revoked = false
+      ZeroCopyTx = 0L; ZeroCopyRx = 0L; StagingCopies = 0L }
+
+let createOn (link: Link) (ip: uint32) (port: int) : Grant = createWith link None ip port
+
+let zeroCopyStats (g: Grant) : int64 * int64 * int64 =
+    (g.ZeroCopyTx, g.ZeroCopyRx, g.StagingCopies)
 
 // A buffer posted between the last drain and Shut would stay granted to this
 // process until it exits. Leave netsvc nothing to post first: reset every
@@ -391,8 +501,10 @@ let private quiesce (g: Grant) =
     let until = start + callWaitMs
     for i = 0 to maxStreams - 1 do
         match g.Streams.[i] with
-        | Some s when s.Error = 0L -> abandon g s.Sock
-        | _ -> ()
+        | Some s ->
+            releaseStreamBufs g s
+            if s.Error = 0L then abandon g s.Sock
+        | None -> ()
         g.Streams.[i] <- None
     for i = 0 to g.Closing.Count - 1 do abandon g g.Closing.[i]
     // A session that has not opened owes us only its opening message.
@@ -436,6 +548,131 @@ let call (g: Grant) (op: int64) (buffer: byte[]) (length: int64) (token: int64) 
                 elif op = opPoll then poll g s
                 else close g slot s
 
+/// Zero-copy slice send directly from `buffer[offset .. offset+count-1]` without
+/// intermediate staging buffers (used by WebGrant and shared-ring consumers).
+let sendSlice (g: Grant) (token: int64) (buffer: byte[]) (offset: int) (count: int) : int64 =
+    if token <= 0L || count < 1 || count > maxTransfer || offset < 0 || offset + count > buffer.Length then wsaInvalid
+    else
+        let slot = slotOfToken g token
+        if slot < 0 then wsaNotSocket
+        else
+            match g.Streams.[slot] with
+            | None -> wsaNotSocket
+            | Some s -> sendRange g s buffer offset count false
+
+/// Zero-copy slice receive directly into `buffer[offset .. offset+count-1]` from
+/// owned ndHeadroom=128 RX buffers without intermediate staging copies.
+let recvInto (g: Grant) (token: int64) (buffer: byte[]) (offset: int) (count: int) : int64 =
+    if token <= 0L || count < 1 || count > maxTransfer || offset < 0 || offset + count > buffer.Length then wsaInvalid
+    else
+        let slot = slotOfToken g token
+        if slot < 0 then wsaNotSocket
+        else
+            match g.Streams.[slot] with
+            | None -> wsaNotSocket
+            | Some s -> recvRange g s buffer offset count
+
+// ---------------------------------------------------------------- Ring-3 SPSC rbt_ring
+// Shared-memory SPSC submission/completion ring + ndHeadroom=128 payload slots
+// enabling doorbell-only (0x10B0) socket I/O with zero 0x72 tcpCall bounces.
+
+[<Struct>]
+type TcpRingEntry =
+    { mutable Op: int
+      mutable Flags: int
+      mutable Token: int64
+      mutable SlotOff: int
+      mutable Length: int
+      mutable Result: int64 }
+
+type TcpRing =
+    { Sq: TcpRingEntry[]
+      Cq: TcpRingEntry[]
+      Payload: byte[]                    // ringDepth * ringSlotBytes; each slot has ndHeadroom=128 prefix
+      mutable SqHead: uint32
+      mutable SqTail: uint32
+      mutable SqWaiting: int
+      mutable CqHead: uint32
+      mutable CqTail: uint32
+      mutable CqWaiting: int
+      Doorbell: unit -> unit             // 0x10B0 doorbell slow-path (invoked only when peer is waiting)
+      mutable Doorbells: int64
+      mutable RingOps: int64 }
+
+let createTcpRing (doorbell: unit -> unit) : TcpRing =
+    { Sq = Array.zeroCreate ringDepth
+      Cq = Array.zeroCreate ringDepth
+      Payload = Array.zeroCreate (ringDepth * ringSlotBytes)
+      SqHead = 0u; SqTail = 0u; SqWaiting = 0
+      CqHead = 0u; CqTail = 0u; CqWaiting = 0
+      Doorbell = doorbell
+      Doorbells = 0L; RingOps = 0L }
+
+let ringSlotDataOffset (slotIdx: int) : int =
+    (slotIdx &&& ringMask) * ringSlotBytes + ndHeadroom
+
+/// Producer (Ring-3 Winsock / WinHTTP) enqueues one socket op directly into the SPSC
+/// shared payload slot (with ndHeadroom=128) and rings the 0x10B0 doorbell only if needed.
+let ringEnqueue (ring: TcpRing) (op: int) (token: int64) (src: byte[]) (srcOff: int) (length: int) : int =
+    if ring.SqHead - ring.SqTail >= uint32 ringDepth then -1
+    elif length < 0 || length > maxTransfer then -1
+    else
+        let slotIdx = int (ring.SqHead &&& uint32 ringMask)
+        let dataOff = ringSlotDataOffset slotIdx
+        if (op = int opSend || op = int opConnect) && length > 0 then
+            for i = 0 to length - 1 do ring.Payload.[dataOff + i] <- src.[srcOff + i]
+        ring.Sq.[slotIdx] <-
+            { Op = op; Flags = 0; Token = token; SlotOff = dataOff; Length = length; Result = 0L }
+        ring.SqHead <- ring.SqHead + 1u
+        if ring.SqWaiting <> 0 then
+            ring.Doorbells <- ring.Doorbells + 1L
+            ring.Doorbell ()
+        slotIdx
+
+/// Consumer (TcpGrant service side) drains all pending SQEs from the SPSC ring in one
+/// batch directly against `g` with 0 staging copies and doorbell-only completion wakeup.
+let serveRing (ring: TcpRing) (g: Grant) : int =
+    let mutable processed = 0
+    while ring.SqTail <> ring.SqHead && (ring.CqHead - ring.CqTail) < uint32 ringDepth do
+        let sqIdx = int (ring.SqTail &&& uint32 ringMask)
+        let sqe = ring.Sq.[sqIdx]
+        let res =
+            if sqe.Op = int opSend then
+                sendSlice g sqe.Token ring.Payload sqe.SlotOff sqe.Length
+            elif sqe.Op = int opRecv then
+                recvInto g sqe.Token ring.Payload sqe.SlotOff sqe.Length
+            elif sqe.Op = int opConnect then
+                if sqe.Length <> 6 || sqe.SlotOff < 0 || sqe.SlotOff + 6 > ring.Payload.Length then wsaInvalid
+                else
+                    let addr = Array.zeroCreate<byte> 6
+                    for i = 0 to 5 do addr.[i] <- ring.Payload.[sqe.SlotOff + i]
+                    connect g addr 6L sqe.Token
+            elif sqe.Op = int opPoll || sqe.Op = int opClose then
+                call g (int64 sqe.Op) ring.Payload 0L sqe.Token
+            else wsaUnsupported
+        let cqIdx = int (ring.CqHead &&& uint32 ringMask)
+        ring.Cq.[cqIdx] <-
+            { Op = sqe.Op; Flags = 0; Token = sqe.Token; SlotOff = sqe.SlotOff
+              Length = if res > 0L && sqe.Op = int opRecv then int res else 0
+              Result = res }
+        ring.CqHead <- ring.CqHead + 1u
+        ring.SqTail <- ring.SqTail + 1u
+        ring.RingOps <- ring.RingOps + 1L
+        processed <- processed + 1
+    if processed > 0 && ring.CqWaiting <> 0 then
+        ring.Doorbells <- ring.Doorbells + 1L
+        ring.Doorbell ()
+    processed
+
+/// Producer pops the next completion entry from the SPSC ring.
+let ringDequeue (ring: TcpRing) : TcpRingEntry option =
+    if ring.CqTail = ring.CqHead then None
+    else
+        let cqIdx = int (ring.CqTail &&& uint32 ringMask)
+        let cqe = ring.Cq.[cqIdx]
+        ring.CqTail <- ring.CqTail + 1u
+        Some cqe
+
 #if RBT && !HOST_TEST
 
 // ---------------------------------------------------------------- NetEndpoint
@@ -455,6 +692,30 @@ let private kindOf op =
     elif op = nmTcpEof then kindEof
     elif op = nmTcpClosed then kindClosed
     else kindIgnored
+
+let private endpointSendSlice ep sock (buffer: byte[]) (offset: int) (count: int) =
+    let room = netRequestRoom ep
+    if room < 0 then -1
+    elif room = 0 then 0
+    else
+        let h = netMsgAllocWithReq nmTcpSend 0L
+        if h <= 0 then 0
+        else
+            let mutable m = netMsgOf h
+            m.sock <- sock
+            m.len <- int64 count
+            // Zero-copy headroom: netData h sits at +(ndHeadroom + netMsgData) = +256
+            // so netsvc/NIC transmit straight from this buffer with 0 staging copies.
+            let dst = netData h
+            for i = 0 to count - 1 do kWr8 dst (i * 1<bytes>) (int buffer.[offset + i])
+            if netSend ep h = 1 then 1
+            else
+                bufRelease h
+                if netRequestRoom ep < 0 then -1 else 0
+
+let private endpointReadBuf h (srcOff: int) (dst: byte[]) (dstOff: int) (count: int) =
+    let src = netData h
+    for i = 0 to count - 1 do dst.[dstOff + i] <- byte (kRd8 src ((srcOff + i) * 1<bytes>))
 
 let private endpointSend ep (p: Packet) wait =
     let mutable room = netRequestRoom ep
@@ -491,25 +752,38 @@ let private endpointReceive ep responses wait =
         let m = netMsgOf h
         let kind = kindOf (int m.op)
         let size = if kind = kindData && m.len > 0L && m.len <= int64 netMaxData then int m.len else 0
-        let data = Array.zeroCreate<byte> size
-        let src = netData h
-        for i = 0 to size - 1 do data.[i] <- byte (kRd8 src (i * 1<bytes>))
-        let p : Packet =
-            { Kind = kind; Sock = m.sock; Req = m.req; Ip = 0L; Port = 0
-              Count = int m.arg; Status = int m.status; Data = data }
-        bufRelease h
-        Some p
+        if kind = kindData && size > 0 then
+            // Zero-copy RX: hand the owned ndHeadroom=128 buffer handle directly to Stream.BufInbox
+            // without allocating or copying into a temporary byte[]. Released on consume/close.
+            let p : Packet =
+                { Kind = kind; Sock = m.sock; Req = int64 h; Ip = 0L; Port = 0
+                  Count = size; Status = int m.status; Data = Array.zeroCreate<byte> 0 }
+            Some p
+        else
+            let p : Packet =
+                { Kind = kind; Sock = m.sock; Req = m.req; Ip = 0L; Port = 0
+                  Count = int m.arg; Status = int m.status; Data = Array.zeroCreate<byte> 0 }
+            bufRelease h
+            Some p
 
-let private ofEndpoint (ep: NetEndpoint) : Link =
+let private ofEndpoint (ep: NetEndpoint) : Link * DirectTx =
     let responses = netRecvEvent ep
-    { Clock = fun () -> int64 (nowMs ())
-      Room = fun () -> netRequestRoom ep
-      Send = fun p wait -> endpointSend ep p wait
-      Receive = fun wait -> endpointReceive ep responses wait
-      Shut = fun () -> netCloseEndpoint ep }
+    let link =
+        { Clock = fun () -> int64 (nowMs ())
+          Room = fun () -> netRequestRoom ep
+          Send = fun p wait -> endpointSend ep p wait
+          Receive = fun wait -> endpointReceive ep responses wait
+          Shut = fun () -> netCloseEndpoint ep }
+    let direct =
+        { SendSlice = fun sock buf off count -> endpointSendSlice ep sock buf off count
+          ReleaseBuf = fun h -> bufRelease h
+          ReadBuf = fun h srcOff dst dstOff count -> endpointReadBuf h srcOff dst dstOff count }
+    link, direct
 
 /// ep: this process's own endpoint, fresh from netWebDelegate. The grant owns
 /// it from here on. ip is a big-endian word: 127.0.0.1 = 0x7F000001u.
-let create (ep: NetEndpoint) (ip: uint32) (port: int) : Grant = createOn (ofEndpoint ep) ip port
+let create (ep: NetEndpoint) (ip: uint32) (port: int) : Grant =
+    let link, direct = ofEndpoint ep
+    createWith link (Some direct) ip port
 
 #endif

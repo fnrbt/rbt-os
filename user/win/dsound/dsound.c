@@ -64,29 +64,34 @@ struct Region {
     struct Buffer *owner; // NULL in a buffer's own region while that is unused
 };
 
-// Sample memory, shared by duplicates. Every Lock gives pointers into `staging`, which always holds
-// what the application wrote last. The mixer reads only `data`. Unlock copies from the one to the
-// other, but bytes that another outstanding region contains are marked instead, and copied when the
-// last such region ends.
+// Zero-copy SPSC shared PCM ring backing a DirectSound secondary buffer (shared by duplicates).
+// Every Lock() hands out direct pointers into `data` (the shared PCM ring itself, 0 staging memory).
+// Unlock() simply advances the atomic write cursor and increments the doorbell (0 bytes copied).
 struct Storage {
     LONG refs;
     struct Region *regions;
-    int64_t deferred;
-    BYTE *staging;
-    BYTE *marks; // On the heap from when two nonempty regions first coexist; NULL before.
+    int64_t ringSize;
+    int64_t ringWriteCursor;   // Atomic monotonic bytes committed by producer Unlock()
+    int64_t ringReadCursor;    // Atomic monotonic bytes consumed by mixer/audio sink
+    int64_t ringDoorbell;      // Incremented on Unlock() commits to wake sink
+    int64_t ringPublishCopies; // Always 0: zero staging->data publish copies
+    int64_t reserved;
     _Alignas(16) BYTE data[];
 };
 _Static_assert(offsetof(struct Region, offset) == 8 && offsetof(struct Region, first) == 16 &&
                offsetof(struct Region, second) == 24 && offsetof(struct Region, owner) == 32 &&
-               offsetof(struct Storage, regions) == 8 && offsetof(struct Storage, deferred) == 16 &&
-               offsetof(struct Storage, staging) == 24 && offsetof(struct Storage, marks) == 32 &&
-               offsetof(struct Storage, data) == 48, "Dsound.fs lock layouts");
+               offsetof(struct Storage, regions) == 8 && offsetof(struct Storage, ringSize) == 16 &&
+               offsetof(struct Storage, ringWriteCursor) == 24 && offsetof(struct Storage, ringReadCursor) == 32 &&
+               offsetof(struct Storage, ringDoorbell) == 40 && offsetof(struct Storage, ringPublishCopies) == 48 &&
+               offsetof(struct Storage, data) == 64, "Dsound.fs lock layouts");
 
 int64_t WINAPI RbtDsLock(int64_t size, int64_t offset, int64_t bytes, int64_t flags, int64_t cursor,
                          int64_t wraps, struct Region *);
 struct Region *WINAPI RbtDsFind(struct Region *regions, const struct Buffer *owner, int64_t offset, int64_t first,
                                 int64_t second);
-void WINAPI RbtDsSettle(struct Storage *, const struct Region *, int64_t first, int64_t second);
+int64_t WINAPI RbtDsSettle(struct Storage *, const struct Region *, int64_t first, int64_t second);
+void WINAPI RbtDsConsumeRing(struct Storage *, int64_t bytes);
+void WINAPI RbtDsRingStats(const struct Storage *, int64_t *out);
 void WINAPI RbtDsCopy(void *target, const void *source, int64_t bytes);
 
 typedef IDirectSound8 Sound;
@@ -125,13 +130,30 @@ static struct {
     DWORD outstanding; // Periods rendered and not yet consumed
     uint64_t consumed; // Output frames
 } sink;
+// Shared SPSC output PCM ring between mixer and audio sink (0 staging copies).
+static struct {
+    int64_t writeSeq;
+    int64_t readSeq;
+    int64_t doorbell;
+    int64_t zeroCopyCommits;
+    int64_t publishCopies;
+    _Alignas(16) int16_t pcm[Periods][PeriodFrames * 2];
+} pcmRing;
 // The worker's own while it runs.
 static _Alignas(16) WAVEHDR headers[Periods];
-static _Alignas(16) int16_t pcm[Periods][PeriodFrames * 2];
 static int64_t accumulator[PeriodFrames * 2];
 
 static const WAVEFORMATEX mixFormat = {WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0};
-_Static_assert(sizeof(pcm[0]) == PeriodBytes, "period size");
+_Static_assert(sizeof(pcmRing.pcm[0]) == PeriodBytes, "period size");
+
+void WINAPI RbtDsQueryStats(int64_t *publishCopies, int64_t *zeroCopyCommits, int64_t *doorbells)
+{
+    EnterCriticalSection(&lock);
+    if (publishCopies) *publishCopies = __atomic_load_n(&pcmRing.publishCopies, __ATOMIC_ACQUIRE);
+    if (zeroCopyCommits) *zeroCopyCommits = __atomic_load_n(&pcmRing.zeroCopyCommits, __ATOMIC_ACQUIRE);
+    if (doorbells) *doorbells = __atomic_load_n(&pcmRing.doorbell, __ATOMIC_ACQUIRE);
+    LeaveCriticalSection(&lock);
+}
 
 static void *allocate(size_t size) { return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size); }
 static void release(void *memory) { if (memory) HeapFree(GetProcessHeap(), 0, memory); }
@@ -187,8 +209,9 @@ static BOOL render(DWORD period)
     for (struct Buffer *buffer = buffers; buffer; buffer = buffer->next)
         if (buffer->storage && RbtDsMix(&buffer->voice, accumulator, PeriodFrames, period)) any = TRUE;
     if (!any) return FALSE;
-    RbtDsFinish(accumulator, pcm[period], PeriodFrames, primary ? primary->voice.left : 65536,
+    RbtDsFinish(accumulator, pcmRing.pcm[period], PeriodFrames, primary ? primary->voice.left : 65536,
                 primary ? primary->voice.right : 65536);
+    __atomic_fetch_add(&pcmRing.writeSeq, 1, __ATOMIC_RELEASE);
     ++sink.outstanding;
     return TRUE;
 }
@@ -197,9 +220,11 @@ static void consume(DWORD period)
 {
     --sink.outstanding;
     sink.consumed += PeriodFrames;
+    __atomic_fetch_add(&pcmRing.readSeq, 1, __ATOMIC_RELEASE);
     for (struct Buffer *buffer = buffers; buffer; buffer = buffer->next) {
         struct Consumed move;
         if (!buffer->storage || !RbtDsConsume(&buffer->voice, period, &move)) continue;
+        RbtDsConsumeRing(buffer->storage, move.advance * buffer->voice.align);
         for (DWORD i = 0; i < buffer->positionCount; ++i) {
             const DSBPOSITIONNOTIFY *position = &buffer->positions[i];
             if (position->dwOffset == (DWORD)DSBPN_OFFSETSTOP
@@ -318,7 +343,7 @@ static HRESULT start_sink(void)
     }
     DWORD prepared = 0;
     for (; prepared < Periods; ++prepared) {
-        headers[prepared] = (WAVEHDR){.lpData = (LPSTR)pcm[prepared], .dwBufferLength = PeriodBytes};
+        headers[prepared] = (WAVEHDR){.lpData = (LPSTR)pcmRing.pcm[prepared], .dwBufferLength = PeriodBytes};
         if (waveOutPrepareHeader(wave, &headers[prepared], sizeof headers[prepared]) != MMSYSERR_NOERROR)
             goto close_wave;
     }
@@ -404,8 +429,7 @@ static ULONG WINAPI bufferAddRef(Buf *self)
     return (ULONG)refs;
 }
 
-// Lock held. Ends all locks of a buffer that is going away, and returns them. What was written there
-// is not published, but other buffers' bytes that waited for these locks are.
+// Lock held. Ends all locks of a buffer that is going away, and returns them.
 static struct Region *abandon(struct Buffer *buffer)
 {
     struct Storage *storage = buffer->storage;
@@ -420,9 +444,6 @@ static struct Region *abandon(struct Buffer *buffer)
         region->next = dropped;
         dropped = region;
     }
-    // Only now, as they may overlap each other. Each publishes what no remaining region contains.
-    for (const struct Region *region = dropped; region; region = region->next) RbtDsSettle(storage, region, 0, 0);
-    if (!storage->regions) storage->deferred = 0; // Every mark was in some outstanding region.
     return dropped;
 }
 
@@ -450,7 +471,6 @@ static ULONG WINAPI bufferRelease(Buf *self)
             dropped = region->next;
             if (region != &buffer->region) release(region);
         }
-        if (unused) release(unused->marks);
         release(unused);
         release(buffer->positions);
         release(buffer);
@@ -571,17 +591,9 @@ static HRESULT WINAPI getStatus(Buf *self, DWORD *out)
 
 static HRESULT WINAPI bufferInitialize(Buf *, IDirectSound *, const DSBUFFERDESC *) { return DSERR_ALREADYINITIALIZED; }
 
-// Lock held. Would this be the first region to coexist with another one, neither of them empty? The
-// scan ends early: without marks, at most one outstanding region is not empty.
-static BOOL needs_marks(const struct Storage *storage, const struct Region *region)
-{
-    if (storage->marks || !region->first) return FALSE; // `second` is 0 if `first` is.
-    const struct Region *other = storage->regions;
-    while (other && !other->first) other = other->next;
-    return other != NULL;
-}
-
 // Locks may overlap, repeat or be empty, in one buffer and among duplicates. Each needs its own Unlock.
+// Zero-copy: Lock returns direct pointers into the shared SPSC PCM ring (`storage->data`), with no
+// staging buffer and no marks bitmap allocation.
 static HRESULT WINAPI lockBuffer(Buf *self, DWORD offset, DWORD bytes, void **first, DWORD *firstBytes,
                                  void **second, DWORD *secondBytes, DWORD flags)
 {
@@ -596,7 +608,6 @@ static HRESULT WINAPI lockBuffer(Buf *self, DWORD offset, DWORD bytes, void **fi
 
     HRESULT hr;
     struct Region *region, *spare = NULL;
-    BYTE *marks = NULL;
     EnterCriticalSection(&lock);
     for (;;) {
         region = buffer->region.owner ? spare : &buffer->region;
@@ -607,38 +618,27 @@ static HRESULT WINAPI lockBuffer(Buf *self, DWORD offset, DWORD bytes, void **fi
                                 flags & DSBLOCK_FROMWRITECURSOR ? RbtDsWriteCursor(&buffer->voice) : 0,
                                 second != NULL, region))
                 hr = DSERR_INVALIDPARAM;
-            if (hr != DS_OK || marks || !needs_marks(storage, region)) break;
+            break;
         }
-        // Do not make the mixer wait for the heap. Anything may change meanwhile, so start over. Each of
-        // the two is allocated at most once here.
+        // Do not make the mixer wait for the heap. Anything may change meanwhile, so start over.
         LeaveCriticalSection(&lock);
-        if (region) marks = allocate((buffer->bytes + 7) / 8);
-        else spare = allocate(sizeof *spare);
-        if (region ? !marks : !spare) {
-            release(marks);
-            release(spare);
-            return DSERR_OUTOFMEMORY;
-        }
+        spare = allocate(sizeof *spare);
+        if (!spare) return DSERR_OUTOFMEMORY;
         EnterCriticalSection(&lock);
     }
     if (hr == DS_OK) {
-        if (marks && !storage->marks) { // Otherwise another thread was first.
-            storage->marks = marks;
-            marks = NULL;
-        }
         region->owner = buffer;
         region->next = storage->regions;
         storage->regions = region;
         if (region == spare) spare = NULL;
-        *first = storage->staging + region->offset;
+        *first = storage->data + region->offset;
         *firstBytes = (DWORD)region->first;
         if (region->second) {
-            *second = storage->staging;
+            *second = storage->data;
             *secondBytes = (DWORD)region->second;
         }
     }
     LeaveCriticalSection(&lock);
-    release(marks);
     release(spare);
     return hr;
 }
@@ -651,6 +651,7 @@ static BOOL has_region(const struct Buffer *buffer)
     return region != NULL;
 }
 
+// Zero-copy commit: advances the atomic SPSC write cursor + optional doorbell (0 bytes copied).
 // Commits even if the buffer was lost meanwhile: its memory was not.
 static HRESULT WINAPI unlockBuffer(Buf *self, void *first, DWORD firstBytes, void *second, DWORD secondBytes)
 {
@@ -659,17 +660,28 @@ static HRESULT WINAPI unlockBuffer(Buf *self, void *first, DWORD firstBytes, voi
     if (!storage) return DSERR_PRIOLEVELNEEDED;
     HRESULT hr = DS_OK;
     struct Region *region = NULL, *unused = NULL;
-    const int64_t offset = (int64_t)((uintptr_t)first - (uintptr_t)storage->staging);
+    const int64_t offset = (int64_t)((uintptr_t)first - (uintptr_t)storage->data);
     EnterCriticalSection(&lock);
-    if (!secondBytes || second == storage->staging)
+    if (!secondBytes || second == storage->data)
         region = RbtDsFind(storage->regions, buffer, offset, firstBytes, secondBytes);
     if (!region) hr = has_region(buffer) ? DSERR_INVALIDPARAM : DSERR_INVALIDCALL;
     else {
         struct Region **link = &storage->regions;
         while (*link != region) link = &(*link)->next;
         *link = region->next;
-        RbtDsSettle(storage, region, firstBytes, secondBytes);
-        if (!storage->regions) storage->deferred = 0; // Every mark was in some outstanding region.
+        const int64_t committed = RbtDsSettle(storage, region, firstBytes, secondBytes);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        if (committed) {
+            __atomic_fetch_add(&pcmRing.zeroCopyCommits, 1, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&pcmRing.doorbell, 1, __ATOMIC_RELEASE);
+            // Optional doorbell: wake audio worker if any voice on this shared ring is playing.
+            for (const struct Buffer *other = buffers; other; other = other->next) {
+                if (other->storage == storage && other->voice.playing) {
+                    wake();
+                    break;
+                }
+            }
+        }
         if (region == &buffer->region) region->owner = NULL;
         else unused = region;
     }
@@ -928,15 +940,15 @@ static HRESULT create_secondary(const DSBUFFERDESC *desc, IDirectSoundBuffer **o
     if (bytes % format->nBlockAlign) return DSERR_INVALIDPARAM;
 
     struct Buffer *buffer = new_buffer(format, desc->dwFlags, bytes);
-    struct Storage *storage = buffer ? allocate(sizeof *storage + (size_t)bytes * 2) : NULL;
+    struct Storage *storage = buffer ? allocate(sizeof *storage + (size_t)bytes) : NULL;
     if (!storage) {
         release(buffer);
         return DSERR_OUTOFMEMORY;
     }
     storage->refs = 1;
-    storage->staging = storage->data + bytes;
-    if (format->wBitsPerSample == 8) // Silence, in both `data` and `staging`
-        for (DWORD i = 0; i < bytes * 2; ++i) storage->data[i] = 0x80;
+    storage->ringSize = bytes;
+    if (format->wBitsPerSample == 8) // Silence, directly in the shared PCM ring
+        for (DWORD i = 0; i < bytes; ++i) storage->data[i] = 0x80;
     buffer->storage = storage;
     struct Voice *voice = &buffer->voice;
     voice->data = storage->data;

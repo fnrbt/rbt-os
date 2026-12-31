@@ -10,8 +10,8 @@
 #include <windows.h>
 #include <winhttp.h>
 
-// Laid out by WinHttp.fs: 32 slots of 4736 bytes.
-static int64_t state[32 * 4736 / 8];
+// Laid out by WinHttp.fs: 32 slots of 4736 bytes, plus RingBase (8 bytes + pad) at 151552.
+static int64_t state[(32 * 4736 + 16) / 8];
 static CRITICAL_SECTION lock;
 
 // WinHttp.fs. Each returns a result >= 0 or a negated error.
@@ -32,6 +32,7 @@ int64_t WINAPI RbtHttpGetOption(int64_t *, int64_t handle, int64_t option);
 int64_t WINAPI RbtHttpSetTimeouts(int64_t *, int64_t handle, int64_t connect, int64_t send, int64_t receive);
 int64_t WINAPI RbtHttpClose(int64_t *, int64_t handle);
 int64_t WINAPI RbtHttpCloseAll(int64_t *);
+int64_t WINAPI RbtHttpAttachRing(int64_t *, void *ring);
 
 // --- imported by WinHttp.fs as win64:NAME --------------------------------------
 
@@ -39,6 +40,17 @@ int64_t WINAPI RbtHttpLock(int64_t unused) { (void)unused; EnterCriticalSection(
 int64_t WINAPI RbtHttpUnlock(int64_t unused) { (void)unused; LeaveCriticalSection(&lock); return 0; }
 int64_t WINAPI RbtHttpTicks(int64_t unused) { (void)unused; return GetTickCount(); }
 int64_t WINAPI RbtHttpSleep(int64_t milliseconds) { Sleep((DWORD)milliseconds); return 0; }
+
+// Doorbell-only wakeup over RingLink (0x10B0) for zero-copy SPSC rbt_ring WinHTTP transfers.
+int64_t WINAPI RbtHttpDoorbell(int64_t op, int64_t arg1, int64_t arg2)
+{
+    int64_t ret = 0x10B0;
+    register int64_t r10 __asm__("r10") = op;
+    register int64_t rdx __asm__("rdx") = arg1;
+    register int64_t r8 __asm__("r8") = arg2;
+    __asm__ volatile("syscall" : "+a"(ret) : "r"(r10), "r"(rdx), "r"(r8) : "rcx", "r11", "memory");
+    return ret;
+}
 
 // --- results --------------------------------------------------------------------
 

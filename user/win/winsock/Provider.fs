@@ -59,6 +59,9 @@ let private closeHandle (handle: int64) : int64 = failwith "intrinsic"
 /// WPUModifyIFSHandle: the socket for this event, or a negated error.
 [<CompilerIntrinsic("win64:RbtWspAdopt")>]
 let private adopt (catalogId: int64) (event: int64) : int64 = failwith "intrinsic"
+/// Doorbell-only wakeup (0x10B0) for zero-copy SPSC rbt_ring transfers.
+[<CompilerIntrinsic("win64:RbtWspDoorbell")>]
+let private doorbell (op: int64) (arg1: int64) (arg2: int64) : int64 = failwith "intrinsic"
 
 // --- state block (provider.c reserves the space) ------------------------------
 
@@ -68,6 +71,24 @@ let [<Literal>] InfoBytes = 628L
 let [<Literal>] Slots = 640L
 let [<Literal>] SlotBytes = 112L
 let [<Literal>] SlotCount = 64L
+let [<Literal>] RingBase = 7808L // Optional shared SPSC rbt_ring base pointer (0 = legacy RbtTcpCall)
+
+// Shared SPSC rbt_ring layout (matches TcpGrant.TcpRing with ndHeadroom=128 payload slots):
+let [<Literal>] RingSqHead = 0L
+let [<Literal>] RingSqTail = 64L
+let [<Literal>] RingSqWaiting = 128L
+let [<Literal>] RingCqHead = 192L
+let [<Literal>] RingCqTail = 256L
+let [<Literal>] RingCqWaiting = 320L
+let [<Literal>] RingMaskOff = 384L
+let [<Literal>] RingPayloadOff = 392L
+let [<Literal>] RingDoorbellsOff = 400L
+let [<Literal>] RingTransfersOff = 408L
+let [<Literal>] RingSqBase = 512L
+let [<Literal>] RingCqBase = 1536L
+let [<Literal>] RingEntryBytes = 32L
+let [<Literal>] RingSlotBytes = 2048L
+let [<Literal>] RingHeadroom = 128L
 
 // One slot. Refs = 0 means it is free; an open socket holds one reference itself.
 let [<Literal>] Refs = 0L
@@ -178,9 +199,80 @@ let private takeRetired (slot: int64) : int64 =
         token
     else 0L
 
+/// Copy `count` bytes between two raw addresses in 64-bit chunks.
+let private copyMem (dst: int64) (src: int64) (count: int64) : unit =
+    let mutable i = 0L
+    while i + 8L <= count do
+        ptrWrite64 (dst + i) (ptrRead64 (src + i))
+        i <- i + 8L
+    while i < count do
+        ptrWrite8 (dst + i) (ptrRead8 (src + i))
+        i <- i + 1L
+
+/// Submit one socket operation directly over the shared SPSC rbt_ring + ndHeadroom=128
+/// payload pages, ringing the 0x10B0 doorbell only when the peer is parked.
+let private ringCall (ring: int64) (op: int64) (buffer: int64) (length: int64) (token: int64) : int64 =
+    let mask = unsigned32 (ring + RingMaskOff)
+    let depth = mask + 1L
+    let sqHead = unsigned32 (ring + RingSqHead)
+    let sqTail = unsigned32 (ring + RingSqTail)
+    if ((sqHead - sqTail) &&& 0xFFFFFFFFL) >= depth then WouldBlock
+    else
+        let slotIdx = sqHead &&& mask
+        let payloadBase = ptrRead64 (ring + RingPayloadOff)
+        let slotOff = slotIdx * RingSlotBytes + RingHeadroom
+        if (op = OpSend || op = OpConnect) && length > 0L then
+            copyMem (payloadBase + slotOff) buffer length
+        let sqe = ring + RingSqBase + slotIdx * RingEntryBytes
+        ptrWrite32 sqe (int op)
+        ptrWrite32 (sqe + 4L) 0
+        ptrWrite64 (sqe + 8L) token
+        ptrWrite32 (sqe + 16L) (int slotOff)
+        ptrWrite32 (sqe + 20L) (int length)
+        ptrWrite64 (sqe + 24L) 0L
+        ptrWrite32 (ring + RingSqHead) (int ((sqHead + 1L) &&& 0xFFFFFFFFL))
+        if unsigned32 (ring + RingSqWaiting) <> 0L then
+            ptrWrite64 (ring + RingDoorbellsOff) (ptrRead64 (ring + RingDoorbellsOff) + 1L)
+            doorbell 2L 0L 0L |> ignore
+        let mutable cqTail = unsigned32 (ring + RingCqTail)
+        let mutable spins = 0L
+        while unsigned32 (ring + RingCqHead) = cqTail && spins < 4096L do
+            spins <- spins + 1L
+        if unsigned32 (ring + RingCqHead) = cqTail then
+            ptrWrite32 (ring + RingCqWaiting) 1
+            if unsigned32 (ring + RingCqHead) = cqTail then
+                ptrWrite64 (ring + RingDoorbellsOff) (ptrRead64 (ring + RingDoorbellsOff) + 1L)
+                doorbell 2L 0L 0L |> ignore
+            ptrWrite32 (ring + RingCqWaiting) 0
+        if unsigned32 (ring + RingCqHead) = cqTail then WouldBlock
+        else
+            let cqIdx = cqTail &&& mask
+            let cqe = ring + RingCqBase + cqIdx * RingEntryBytes
+            let result = ptrRead64 (cqe + 24L)
+            let cqeOff = unsigned32 (cqe + 16L)
+            if op = OpRecv && result > 0L && result <= length then
+                copyMem buffer (payloadBase + cqeOff) result
+            ptrWrite32 (ring + RingCqTail) (int ((cqTail + 1L) &&& 0xFFFFFFFFL))
+            ptrWrite64 (ring + RingTransfersOff) (ptrRead64 (ring + RingTransfersOff) + 1L)
+            result
+
+/// Dispatch a transport op via SPSC rbt_ring when attached (0x10B0 doorbell only),
+/// falling back to legacy RbtTcpCall when no ring is mapped.
+let private transportCall (s: int64) (op: int64) (buffer: int64) (length: int64) (token: int64) : int64 =
+    let ring = ptrRead64 (s + RingBase)
+    if ring <> 0L then ringCall ring op buffer length token
+    else tcp op buffer length token
+
+[<UnmanagedCallersOnly(EntryPoint = "RbtWspAttachRing")>]
+let attachRing (s: int64) (ring: int64) : int64 =
+    enter 0L |> ignore
+    ptrWrite64 (s + RingBase) ring
+    leave 0L |> ignore
+    0L
+
 /// Lock not held.
-let private closeToken (token: int64) : unit =
-    if token > 0L then tcp OpClose 0L 0L token |> ignore
+let private closeToken (s: int64) (token: int64) : unit =
+    if token > 0L then transportCall s OpClose 0L 0L token |> ignore
 
 /// Find an open socket and pin it. 0 if there is none; every other result needs unpin.
 let private pin (s: int64) (handle: int64) : int64 =
@@ -206,7 +298,7 @@ let private unpin (slot: int64) : unit =
     if left = 0L && event <> 0L then closeHandle event |> ignore
 
 /// Close a pinned socket. Blocked calls on it wake; the last of them releases what is left.
-let private closePinned (slot: int64) : int64 =
+let private closePinned (s: int64) (slot: int64) : int64 =
     enter 0L |> ignore
     if has slot Closing then
         leave 0L |> ignore
@@ -217,11 +309,11 @@ let private closePinned (slot: int64) : int64 =
         let token = takeRetired slot
         if load slot EventHandle <> 0L then setEvent (load slot EventHandle) |> ignore
         leave 0L |> ignore
-        closeToken token
+        closeToken s token
         0L
 
 /// One transport call on a pinned socket's token. NotConnected if it has none.
-let private call (slot: int64) (op: int64) (buffer: int64) (length: int64) : int64 =
+let private call (s: int64) (slot: int64) (op: int64) (buffer: int64) (length: int64) : int64 =
     enter 0L |> ignore
     let token = if has slot Retired then 0L else load slot Token
     if token <= 0L then
@@ -230,12 +322,12 @@ let private call (slot: int64) (op: int64) (buffer: int64) (length: int64) : int
     else
         store slot Users (load slot Users + 1L)
         leave 0L |> ignore
-        let result = tcp op buffer length token
+        let result = transportCall s op buffer length token
         enter 0L |> ignore
         store slot Users (load slot Users - 1L)
         let retired = takeRetired slot
         leave 0L |> ignore
-        closeToken retired
+        closeToken s retired
         result
 
 /// 0 if data may flow in the direction that `shut` would end.
@@ -307,7 +399,7 @@ let cleanup (s: int64) (all: int64) : int64 =
             if live then store slot Refs (load slot Refs + 1L)
             leave 0L |> ignore
             if live then
-                closePinned slot |> ignore
+                closePinned s slot |> ignore
                 unpin slot
             index <- index + 1L
         0L
@@ -368,7 +460,7 @@ let socket (s: int64) (family: int64) (kind: int64) (protocol: int64) (given: in
         if slot < 0L then slot
         else
             let handle = publish slot catalogId
-            if handle <= 0L then closePinned slot |> ignore
+            if handle <= 0L then closePinned s slot |> ignore
             unpin slot
             if handle = 0L then CallFailure else handle
 
@@ -377,7 +469,7 @@ let close (s: int64) (handle: int64) : int64 =
     let slot = pin s handle
     if slot = 0L then NotSocket
     else
-        let result = closePinned slot
+        let result = closePinned s slot
         unpin slot
         result
 
@@ -399,7 +491,7 @@ let private beginConnect (slot: int64) : int64 =
     leave 0L |> ignore
     result
 
-let private endConnect (slot: int64) (address: int64) (result: int64) : int64 =
+let private endConnect (s: int64) (slot: int64) (address: int64) (result: int64) : int64 =
     let error =
         if result > 0L then 0L
         else
@@ -417,7 +509,7 @@ let private endConnect (slot: int64) (address: int64) (result: int64) : int64 =
     let closed = has slot Closing
     let retired = takeRetired slot
     leave 0L |> ignore
-    closeToken retired
+    closeToken s retired
     if closed then Interrupted else error
 
 /// The transport returns once the connection is made or refused, within its own time limit. It
@@ -441,7 +533,7 @@ let connect (s: int64) (handle: int64) (name: int64) (length: int64) (extra: int
                 else
                     let started = beginConnect slot
                     if started < 0L then started
-                    else endConnect slot frame (tcp OpConnect frame 6L 0L)
+                    else endConnect s slot frame (transportCall s OpConnect frame 6L 0L)
         unpin slot
         result
 
@@ -466,7 +558,7 @@ let private totalLength (buffers: int64) (count: int64) : int64 =
 /// Move data between the buffers and the transport. Receiving returns as soon as it has something;
 /// sending goes on until all is sent, or without blocking until the transport is full. Bytes already
 /// moved are always reported: an error after them is left for the next call to find.
-let private transfer (slot: int64) (op: int64) (shut: int64) (buffers: int64) (count: int64) (limit: int64) : int64 =
+let private transfer (s: int64) (slot: int64) (op: int64) (shut: int64) (buffers: int64) (count: int64) (limit: int64) : int64 =
     let blocking = (readLocked slot Flags &&& NonBlocking) = 0L
     let mutable started = ticks 0L
     let mutable moved = 0L
@@ -482,7 +574,7 @@ let private transfer (slot: int64) (op: int64) (shut: int64) (buffers: int64) (c
         else
             let left = length - offset
             let want = if left < MaxTransfer then left else MaxTransfer
-            let result = call slot op (ptrRead64 (buffers + index * 16L + 8L) + offset) want
+            let result = call s slot op (ptrRead64 (buffers + index * 16L + 8L) + offset) want
             if result > 0L && result <= want then
                 moved <- moved + result
                 offset <- offset + result
@@ -518,7 +610,7 @@ let private transferOn (s: int64) (handle: int64) (op: int64) (shut: int64) (buf
                 if ready < 0L || total = 0L then ready
                 else
                     let own = readLocked slot (if op = OpRecv then RecvTimeout else SendTimeout)
-                    transfer slot op shut buffers count (if own = 0L then DefaultWaitMs else own)
+                    transfer s slot op shut buffers count (if own = 0L then DefaultWaitMs else own)
         unpin slot
         result
 
@@ -549,15 +641,15 @@ let shutdown (s: int64) (handle: int64) (how: int64) : int64 =
                 0L
         let retired = takeRetired slot
         leave 0L |> ignore
-        closeToken retired
+        closeToken s retired
         unpin slot
         result
 
 // --- select ------------------------------------------------------------------
 
 /// What a pinned socket is ready for, as 1 read, 2 write, 4 except; or NotSocket once closed.
-let private readiness (slot: int64) : int64 =
-    let polled = call slot OpPoll 0L 0L
+let private readiness (s: int64) (slot: int64) : int64 =
+    let polled = call s slot OpPoll 0L 0L
     enter 0L |> ignore
     let state = load slot State
     let result =
@@ -596,12 +688,12 @@ let private unpinSet (count: int64) (pins: int64) : unit =
         index <- index + 1L
 
 /// Bit i of `mask` tells whether socket i is ready for `interest`. Returns their number or an error.
-let private scanSet (count: int64) (pins: int64) (interest: int64) (mask: int64) : int64 =
+let private scanSet (s: int64) (count: int64) (pins: int64) (interest: int64) (mask: int64) : int64 =
     let mutable bits = 0L
     let mutable ready = 0L
     let mutable index = 0L
     while ready >= 0L && index < count do
-        let state = readiness (ptrRead64 (pins + index * 8L))
+        let state = readiness s (ptrRead64 (pins + index * 8L))
         if state < 0L then ready <- state
         elif (state &&& interest) <> 0L then
             bits <- bits ||| (1L <<< int index)
@@ -637,7 +729,7 @@ let private timeLimit (time: int64) : int64 =
 let [<Literal>] FramePins = 32L
 let [<Literal>] FrameSet = 512L // SlotCount * 8
 
-let private selectPinned (reads: int64) (writes: int64) (excepts: int64) (limit: int64) (endless: bool) (frame: int64) : int64 =
+let private selectPinned (s: int64) (reads: int64) (writes: int64) (excepts: int64) (limit: int64) (endless: bool) (frame: int64) : int64 =
     let readCount = setCount reads
     let writeCount = setCount writes
     let exceptCount = setCount excepts
@@ -650,12 +742,12 @@ let private selectPinned (reads: int64) (writes: int64) (excepts: int64) (limit:
     let mutable result = 0L
     let mutable go = true
     while go do
-        result <- scanSet readCount readPins 1L frame
+        result <- scanSet s readCount readPins 1L frame
         if result >= 0L then
-            let more = scanSet writeCount writePins 2L (frame + 8L)
+            let more = scanSet s writeCount writePins 2L (frame + 8L)
             result <- if more < 0L then more else result + more
         if result >= 0L then
-            let more = scanSet exceptCount exceptPins 4L (frame + 16L)
+            let more = scanSet s exceptCount exceptPins 4L (frame + 16L)
             result <- if more < 0L then more else result + more
         let waited = elapsed started
         if result <> 0L || waited >= limit then go <- false
@@ -696,7 +788,7 @@ let select (s: int64) (reads: int64) (writes: int64) (excepts: int64) (time: int
             pinSet s reads readCount readPins
             && pinSet s writes writeCount writePins
             && pinSet s excepts exceptCount exceptPins
-        let result = if ours then selectPinned reads writes excepts limit (time = 0L) frame else NotSocket
+        let result = if ours then selectPinned s reads writes excepts limit (time = 0L) frame else NotSocket
         unpinSet readCount readPins
         unpinSet writeCount writePins
         unpinSet exceptCount exceptPins

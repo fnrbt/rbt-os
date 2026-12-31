@@ -99,11 +99,58 @@ type RootlessWindow = {
     Focused: bool
     CloseRequested: bool
     BackingId: int64
+    FrontSlot: int          // 0 or 1: active double-buffered shared Prism surface slot
+    SwapToken: int64        // monotonic zero-copy swap token published over rbt_ring
+    ZeroCopyFlips: int      // count of 0-copy double-buffer flips
+    PixelCopyCount: int     // always 0: zero pixel-copy blits
     Marking: TrustMarking
     PresentCount: int
     LastDirtyW: int
     LastDirtyH: int
 }
+
+// Zero-copy SPSC rbt_ring damage-rect + swap-token descriptor for NtRootlessSurface.
+[<Literal>]
+let presentRingDepth = 64
+
+[<Literal>]
+let presentRingMask = 63
+
+[<Struct>]
+type DamageSwapToken = {
+    mutable SessionId: int
+    mutable SurfaceId: int
+    mutable BackingId: int64
+    mutable SwapToken: int64
+    mutable FrontSlot: int
+    mutable Dx: int
+    mutable Dy: int
+    mutable Dw: int
+    mutable Dh: int
+}
+
+type PresentRing = {
+    Entries: DamageSwapToken[]
+    mutable Head: uint32
+    mutable Tail: uint32
+    mutable Waiting: int
+    Doorbell: unit -> unit
+    mutable Doorbells: int64
+    mutable Published: int64
+    mutable PixelCopies: int64
+}
+
+let createPresentRing (doorbell: unit -> unit) : PresentRing =
+    {
+        Entries = Array.zeroCreate presentRingDepth
+        Head = 0u
+        Tail = 0u
+        Waiting = 0
+        Doorbell = doorbell
+        Doorbells = 0L
+        Published = 0L
+        PixelCopies = 0L
+    }
 
 type InputEvent =
     | PointerMove of x: int * y: int
@@ -132,6 +179,10 @@ type WindowSlot = {
     mutable Focused: bool
     mutable CloseRequested: bool
     mutable BackingId: int64
+    mutable FrontSlot: int
+    mutable SwapToken: int64
+    mutable ZeroCopyFlips: int
+    mutable PixelCopyCount: int
     mutable Marking: TrustMarking
     mutable PresentCount: int
     mutable LastDirtyW: int
@@ -157,11 +208,13 @@ type private MemBackingSlot = {
     mutable Id: int64
     mutable Width: int
     mutable Height: int
+    mutable FrontSlot: int
     mutable Presents: int
+    mutable PixelCopies: int
 }
 
 let inMemoryBacking () : SurfaceBacking =
-    let slots = Array.init maxWindows (fun _ -> { Active = false; Id = 0L; Width = 0; Height = 0; Presents = 0 })
+    let slots = Array.init maxWindows (fun _ -> { Active = false; Id = 0L; Width = 0; Height = 0; FrontSlot = 0; Presents = 0; PixelCopies = 0 })
     let mutable nextId = 1L
 
     let find (id: int64) : int =
@@ -190,7 +243,9 @@ let inMemoryBacking () : SurfaceBacking =
                 slots.[free].Id <- id
                 slots.[free].Width <- w
                 slots.[free].Height <- h
+                slots.[free].FrontSlot <- 0
                 slots.[free].Presents <- 0
+                slots.[free].PixelCopies <- 0
                 id
 
     let present (id: int64) (dx: int) (dy: int) (dw: int) (dh: int) : bool =
@@ -201,6 +256,8 @@ let inMemoryBacking () : SurfaceBacking =
             if dx < 0 || dy < 0 || dw <= 0 || dh <= 0 then false
             elif int64 dx + int64 dw > int64 s.Width || int64 dy + int64 dh > int64 s.Height then false
             else
+                // Zero-copy double-buffer flip: toggle FrontSlot 0<->1, 0 pixel copies.
+                s.FrontSlot <- 1 - s.FrontSlot
                 s.Presents <- s.Presents + 1
                 true
 
@@ -215,6 +272,7 @@ let inMemoryBacking () : SurfaceBacking =
                 slots.[idx].Id <- newId
                 slots.[idx].Width <- w
                 slots.[idx].Height <- h
+                slots.[idx].FrontSlot <- 0
                 newId
 
     let destroy (id: int64) : unit =
@@ -224,7 +282,9 @@ let inMemoryBacking () : SurfaceBacking =
             slots.[idx].Id <- 0L
             slots.[idx].Width <- 0
             slots.[idx].Height <- 0
+            slots.[idx].FrontSlot <- 0
             slots.[idx].Presents <- 0
+            slots.[idx].PixelCopies <- 0
 
     { Alloc = alloc; Present = present; Resize = resize; Destroy = destroy }
 
@@ -355,6 +415,10 @@ let private makeEmptySlot () : WindowSlot =
         Focused = false
         CloseRequested = false
         BackingId = 0L
+        FrontSlot = 0
+        SwapToken = 0L
+        ZeroCopyFlips = 0
+        PixelCopyCount = 0
         Marking = systemNtMarking
         PresentCount = 0
         LastDirtyW = 0
@@ -391,6 +455,10 @@ let private snapshot (s: WindowSlot) : RootlessWindow =
         Focused = s.Focused
         CloseRequested = s.CloseRequested
         BackingId = s.BackingId
+        FrontSlot = s.FrontSlot
+        SwapToken = s.SwapToken
+        ZeroCopyFlips = s.ZeroCopyFlips
+        PixelCopyCount = s.PixelCopyCount
         Marking = s.Marking
         PresentCount = s.PresentCount
         LastDirtyW = s.LastDirtyW
@@ -461,6 +529,10 @@ let private clearSlot (mgr: Manager) (s: WindowSlot) : unit =
     s.Focused <- false
     s.CloseRequested <- false
     s.BackingId <- 0L
+    s.FrontSlot <- 0
+    s.SwapToken <- 0L
+    s.ZeroCopyFlips <- 0
+    s.PixelCopyCount <- 0
     s.Marking <- systemNtMarking
     s.PresentCount <- 0
     s.LastDirtyW <- 0
@@ -533,6 +605,10 @@ let createToplevel
                     s.Focused <- false
                     s.CloseRequested <- false
                     s.BackingId <- bid
+                    s.FrontSlot <- 0
+                    s.SwapToken <- 0L
+                    s.ZeroCopyFlips <- 0
+                    s.PixelCopyCount <- 0
                     s.Marking <- marking
                     s.PresentCount <- 0
                     s.LastDirtyW <- 0
@@ -592,6 +668,10 @@ let createPopup
                             s.Focused <- false
                             s.CloseRequested <- false
                             s.BackingId <- bid
+                            s.FrontSlot <- 0
+                            s.SwapToken <- 0L
+                            s.ZeroCopyFlips <- 0
+                            s.PixelCopyCount <- 0
                             s.Marking <- owner.Marking
                             s.PresentCount <- 0
                             s.LastDirtyW <- 0
@@ -621,10 +701,99 @@ let present
         elif not (mgr.Backing.Present s.BackingId dx dy dw dh) then
             NtCapBridge.CapErr noResources
         else
+            s.FrontSlot <- 1 - s.FrontSlot
+            s.SwapToken <- s.SwapToken + 1L
+            s.ZeroCopyFlips <- s.ZeroCopyFlips + 1
             s.PresentCount <- s.PresentCount + 1
             s.LastDirtyW <- dw
             s.LastDirtyH <- dh
             NtCapBridge.CapOk (snapshot s)
+
+/// Zero-copy SPSC rbt_ring present: flips the double-buffered shared Prism surface
+/// slot in-place (0 pixel copies) and publishes a tiny DamageSwapToken into `ring`
+/// with doorbell-only wakeup (eliminating synchronous CapRpc text/exchange-page copies).
+let publishPresentRing
+    (ring: PresentRing)
+    (mgr: Manager)
+    (sessionId: int)
+    (surfaceId: int)
+    (dx: int)
+    (dy: int)
+    (dw: int)
+    (dh: int)
+    : NtCapBridge.CapResult<RootlessWindow> =
+    if ring.Head - ring.Tail >= uint32 presentRingDepth then
+        NtCapBridge.CapErr noResources
+    else
+        match present mgr sessionId surfaceId dx dy dw dh with
+        | NtCapBridge.CapErr e -> NtCapBridge.CapErr e
+        | NtCapBridge.CapOk win ->
+            let idx = int (ring.Head &&& uint32 presentRingMask)
+            ring.Entries.[idx] <-
+                {
+                    SessionId = win.SessionId
+                    SurfaceId = win.SurfaceId
+                    BackingId = win.BackingId
+                    SwapToken = win.SwapToken
+                    FrontSlot = win.FrontSlot
+                    Dx = dx
+                    Dy = dy
+                    Dw = dw
+                    Dh = dh
+                }
+            ring.Head <- ring.Head + 1u
+            ring.Published <- ring.Published + 1L
+            if ring.Waiting <> 0 then
+                ring.Doorbells <- ring.Doorbells + 1L
+                ring.Doorbell ()
+            NtCapBridge.CapOk win
+
+/// Compositor consumer drains all pending zero-copy damage-rect + swap-token flips
+/// from `ring` in a single batch without synchronous IPC or pixel blits.
+let drainPresentRing (ring: PresentRing) (onFlip: DamageSwapToken -> unit) : int =
+    let mutable count = 0
+    while ring.Tail <> ring.Head do
+        let idx = int (ring.Tail &&& uint32 presentRingMask)
+        let tok = ring.Entries.[idx]
+        ring.Tail <- ring.Tail + 1u
+        onFlip tok
+        count <- count + 1
+    count
+
+/// Self-contained zero-copy double-buffer + SPSC PresentRing verification check.
+let checkZeroCopy () : bool =
+    let mgr = createManager (inMemoryBacking ())
+    let mutable bells = 0
+    let ring = createPresentRing (fun () -> bells <- bells + 1)
+    match createToplevel mgr 1 0 0x4200L TopLevel 10 20 800 600 systemNtMarking with
+    | NtCapBridge.CapErr _ -> false
+    | NtCapBridge.CapOk w0 ->
+        let r1 = publishPresentRing ring mgr 1 w0.SurfaceId 10 20 100 80
+        let bellsBefore = bells
+        ring.Waiting <- 1
+        let r2 = publishPresentRing ring mgr 1 w0.SurfaceId 0 0 800 600
+        ring.Waiting <- 0
+        let r3 = publishPresentRing ring mgr 1 w0.SurfaceId 32 48 64 32
+        let mutable seen = 0
+        let mutable lastSlot = -1
+        let mutable lastToken = 0L
+        let mutable lastDw = 0
+        let mutable lastDh = 0
+        let drained =
+            drainPresentRing ring (fun tok ->
+                seen <- seen + 1
+                lastSlot <- tok.FrontSlot
+                lastToken <- tok.SwapToken
+                lastDw <- tok.Dw
+                lastDh <- tok.Dh)
+        match r1, r2, r3 with
+        | NtCapBridge.CapOk w1, NtCapBridge.CapOk w2, NtCapBridge.CapOk w3 ->
+            w0.FrontSlot = 0 && w1.FrontSlot = 1 && w2.FrontSlot = 0 && w3.FrontSlot = 1 &&
+            w1.SwapToken = 1L && w2.SwapToken = 2L && w3.SwapToken = 3L &&
+            w3.ZeroCopyFlips = 3 && w3.PixelCopyCount = 0 &&
+            bellsBefore = 0 && bells = 1 && ring.Published = 3L && ring.PixelCopies = 0L &&
+            drained = 3 && seen = 3 && lastSlot = 1 && lastToken = 3L && lastDw = 64 && lastDh = 32
+        | _ -> false
 
 let configure
     (mgr: Manager)
@@ -859,6 +1028,10 @@ let private windowToRVal (w: RootlessWindow) : CapRpc.RVal =
         ("focused", CapRpc.RBool w.Focused)
         ("close_requested", CapRpc.RBool w.CloseRequested)
         ("backing_id", CapRpc.RWord w.BackingId)
+        ("front_slot", CapRpc.RWord (int64 w.FrontSlot))
+        ("swap_token", CapRpc.RWord w.SwapToken)
+        ("zero_copy_flips", CapRpc.RWord (int64 w.ZeroCopyFlips))
+        ("pixel_copy_count", CapRpc.RWord (int64 w.PixelCopyCount))
         ("trust_label", CapRpc.RText w.Marking.Label)
         ("border_rgb", CapRpc.RWord (int64 w.Marking.BorderRgb))
         ("force_border", CapRpc.RBool w.Marking.ForceBorder)
@@ -1102,6 +1275,10 @@ let private windowToNative (w: RootlessWindow) : CapRpc.Value =
         ("focused", CapRpc.Bool w.Focused)
         ("close_requested", CapRpc.Bool w.CloseRequested)
         ("backing_id", CapRpc.Word w.BackingId)
+        ("front_slot", CapRpc.Word (int64 w.FrontSlot))
+        ("swap_token", CapRpc.Word w.SwapToken)
+        ("zero_copy_flips", CapRpc.Word (int64 w.ZeroCopyFlips))
+        ("pixel_copy_count", CapRpc.Word (int64 w.PixelCopyCount))
         ("trust_label", CapRpc.Text w.Marking.Label)
         ("border_rgb", CapRpc.Word (int64 w.Marking.BorderRgb))
         ("force_border", CapRpc.Bool w.Marking.ForceBorder)

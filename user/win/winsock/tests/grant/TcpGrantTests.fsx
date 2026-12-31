@@ -443,6 +443,48 @@ test "transport loss" (fun () ->
     revoke g
     equal "shut once" peer.Shuts 1)
 
+test "zero-copy SPSC rbt_ring with ndHeadroom=128 and doorbell-only wakeup" (fun () ->
+    let _, g = start 63
+    let mutable bells = 0
+    let ring = createTcpRing (fun () -> bells <- bells + 1)
+    // Connect over SPSC ring without ringing doorbell while consumer is awake (SqWaiting = 0)
+    equal "ndHeadroom alignment" (ringSlotDataOffset 0) ndHeadroom
+    equal "ndHeadroom slot 1" (ringSlotDataOffset 1) (ringSlotBytes + ndHeadroom)
+    let cslot = ringEnqueue ring (int opConnect) 0L address 0 6
+    equal "connect enqueued" (cslot >= 0) true
+    equal "0 doorbells when consumer awake" bells 0
+    equal "served connect" (serveRing ring g) 1
+    let token =
+        match ringDequeue ring with
+        | Some cqe when cqe.Result > 0L -> cqe.Result
+        | other -> failwithf "expected token CQE, got %A" other
+    // Batch multiple zero-copy TX + RX ops over SPSC ring with doorbell only when parked
+    let payload = pattern 1024 19
+    ring.SqWaiting <- 1
+    let sslot = ringEnqueue ring (int opSend) token payload 0 payload.Length
+    equal "send enqueued" (sslot >= 0) true
+    equal "doorbell rung once when consumer parked" bells 1
+    ring.SqWaiting <- 0
+    let rslot = ringEnqueue ring (int opRecv) token [||] 0 payload.Length
+    equal "recv enqueued" (rslot >= 0) true
+    equal "no extra doorbell when consumer awake" bells 1
+    equal "served batch" (serveRing ring g) 2
+    match ringDequeue ring with
+    | Some cqe -> equal "send CQE bytes" cqe.Result (int64 payload.Length)
+    | None -> failwith "missing send CQE"
+    match ringDequeue ring with
+    | Some cqe ->
+        equal "recv CQE bytes" cqe.Result (int64 payload.Length)
+        equal "recv payload matches" (Array.sub ring.Payload cqe.SlotOff payload.Length) payload
+    | None -> failwith "missing recv CQE"
+    let zcTx, zcRx, staging = zeroCopyStats g
+    equal "zero-copy TX count" (zcTx > 0L) true
+    equal "zero-copy RX count" (zcRx > 0L) true
+    equal "zero staging copies on ring path" staging 0L
+    equal "ring ops tracked" ring.RingOps 3L
+    equal "close" (close g token) 0L
+    revoke g)
+
 let mutable failed = 0
 for name, body in tests do
     try

@@ -130,6 +130,9 @@ type Grant = private {
     Packet: byte[]
     mutable NextId: int
     mutable Closed: bool
+    mutable ZeroCopyFlushes: int64
+    mutable ZeroCopyReceives: int64
+    mutable StagingCopies: int64
 }
 
 // ---------------------------------------------------------------- text
@@ -279,6 +282,15 @@ let private queue (r: Request) (bytes: byte[]) =
             r.Out <- joined
         r.OutAt <- 0
 
+let private queueSlice (r: Request) (bytes: byte[]) (offset: int) (count: int) =
+    if not r.SendFailed && count > 0 then
+        let left = r.Out.Length - r.OutAt
+        let joined = Array.zeroCreate<byte> (left + count)
+        for i = 0 to left - 1 do joined.[i] <- r.Out.[r.OutAt + i]
+        for i = 0 to count - 1 do joined.[left + i] <- bytes.[offset + i]
+        r.Out <- joined
+        r.OutAt <- 0
+
 let private queuePlain (r: Request) (bytes: byte[]) =
     if bytes.Length > 0 then
         match r.Tls with
@@ -287,15 +299,18 @@ let private queuePlain (r: Request) (bytes: byte[]) =
 
 let private isSent (r: Request) = r.OutAt = r.Out.Length
 
-/// Send what fits now. After a failure the peer's answer, if any, can still be received.
+/// Send what fits now directly from r.Out[r.OutAt..] via TcpGrant.sendSlice (0 g.Packet staging
+/// copy, 0 intermediate byte[] alloc on native RBT NetEndpoint). After a failure the peer's answer,
+/// if any, can still be received.
 let private flush (g: Grant) (r: Request) =
     let mutable go = r.Token > 0L
     while go && not (isSent r) do
         let left = r.Out.Length - r.OutAt
         let count = if left < TcpGrant.maxTransfer then left else TcpGrant.maxTransfer
-        for i = 0 to count - 1 do g.Packet.[i] <- r.Out.[r.OutAt + i]
-        let sent = TcpGrant.call g.Tcp TcpGrant.opSend g.Packet (int64 count) r.Token
-        if sent > 0L then r.OutAt <- r.OutAt + int sent
+        let sent = TcpGrant.sendSlice g.Tcp r.Token r.Out r.OutAt count
+        if sent > 0L then
+            r.OutAt <- r.OutAt + int sent
+            g.ZeroCopyFlushes <- g.ZeroCopyFlushes + 1L
         else
             go <- false
             if sent <> TcpGrant.wsaWouldBlock then
@@ -341,16 +356,35 @@ let private receive (g: Grant) (r: Request) =
     let mutable budget = 64
     while budget > 0 && r.Token > 0L && r.End = 0L && r.In.ReadableLength < maxBuffered do
         budget <- budget - 1
-        let count = TcpGrant.call g.Tcp TcpGrant.opRecv g.Packet (int64 TcpGrant.maxTransfer) r.Token
-        if count = TcpGrant.wsaWouldBlock then budget <- 0
-        elif count < 0L then r.End <- webBroken
-        elif count = 0L then
-            // Without close_notify anyone on the path could have cut the stream short.
-            r.End <- if Option.isSome r.Tls then webBroken else 1L
-        else
-            match r.Tls with
-            | None -> r.In.WriteBytes(g.Packet, 0, int count)
-            | Some tls -> decrypt r tls (Array.sub g.Packet 0 (int count))
+        match r.Tls with
+        | None ->
+            // Zero-copy RX: receive directly from TcpGrant's ndHeadroom=128 RX buffer into
+            // r.In's writable tail slab (eliminating g.Packet staging copy and WriteBytes copy).
+            let dst = r.In.GetWritableArray TcpGrant.maxTransfer
+            let off = r.In.WriteOffset
+            let count = TcpGrant.recvInto g.Tcp r.Token dst off TcpGrant.maxTransfer
+            if count = TcpGrant.wsaWouldBlock then budget <- 0
+            elif count < 0L then r.End <- webBroken
+            elif count = 0L then r.End <- 1L
+            else
+                r.In.Advance(int count)
+                g.ZeroCopyReceives <- g.ZeroCopyReceives + 1L
+        | Some tls ->
+            let count = TcpGrant.recvInto g.Tcp r.Token g.Packet 0 TcpGrant.maxTransfer
+            if count = TcpGrant.wsaWouldBlock then budget <- 0
+            elif count < 0L then r.End <- webBroken
+            elif count = 0L then
+                // Without close_notify anyone on the path could have cut the stream short.
+                r.End <- webBroken
+            else
+                g.ZeroCopyReceives <- g.ZeroCopyReceives + 1L
+                let wire =
+                    if int count = g.Packet.Length then g.Packet
+                    else
+                        let exact = Array.zeroCreate<byte> (int count)
+                        for i = 0 to int count - 1 do exact.[i] <- g.Packet.[i]
+                        exact
+                decrypt r tls wire
 
 let private headOf (g: Grant) (r: Request) : byte[] option =
     let fields = ResizeArray<string * string>()
@@ -607,11 +641,33 @@ let private write (g: Grant) (r: Request) (page: byte[]) (length: int) =
         let ready = step g r
         if ready <> 0L then ready
         else
-            let data = Array.sub page 8 size
             match r.Kept with
-            | Some kept -> kept.WriteBytes(data, 0, size)
+            | Some kept -> kept.WriteBytes(page, 8, size)
             | None -> ()
-            queuePlain r data
+            // Zero-copy plaintext fast path: send directly from page[8..8+size] via
+            // TcpGrant.sendSlice without allocating an Array.sub copy or queueing in r.Out.
+            match r.Tls with
+            | None when isSent r && not r.SendFailed && r.Token > 0L ->
+                let mutable at = 0
+                let mutable go = true
+                while go && at < size do
+                    let chunk = if size - at < TcpGrant.maxTransfer then size - at else TcpGrant.maxTransfer
+                    let sent = TcpGrant.sendSlice g.Tcp r.Token page (8 + at) chunk
+                    if sent > 0L then
+                        at <- at + int sent
+                        g.ZeroCopyFlushes <- g.ZeroCopyFlushes + 1L
+                    else
+                        go <- false
+                        if sent <> TcpGrant.wsaWouldBlock then
+                            r.SendFailed <- true
+                if at < size && not r.SendFailed then
+                    queueSlice r page (8 + at) (size - at)
+            | None ->
+                queueSlice r page 8 size
+            | Some tls ->
+                let data = Array.zeroCreate<byte> size
+                for i = 0 to size - 1 do data.[i] <- page.[8 + i]
+                queue r (tls.Send data)
             r.BodyLeft <- r.BodyLeft - int64 size
             flush g r
             0L
@@ -839,7 +895,11 @@ let createOn (crypto: Crypto.CryptoProvider) (tcp: TcpGrant.Grant) (origin: Orig
     else
         Some { Origin = origin; Tcp = tcp; Trust = (if origin.Secure then trust else None); Crypto = crypto
                Requests = Array.zeroCreate maxRequests; Packet = Array.zeroCreate<byte> TcpGrant.maxTransfer
-               NextId = 1; Closed = false }
+               NextId = 1; Closed = false
+               ZeroCopyFlushes = 0L; ZeroCopyReceives = 0L; StagingCopies = 0L }
+
+let zeroCopyStats (g: Grant) : int64 * int64 * int64 =
+    (g.ZeroCopyFlushes, g.ZeroCopyReceives, g.StagingCopies)
 
 /// Idempotent. Every request is gone and every connection closed when this returns.
 let revoke (g: Grant) : unit =
@@ -914,6 +974,84 @@ let call (g: Grant) (op: int64) (page: byte[]) (length: int64) : int64 =
         // Verifying a certificate can end the trust it relies on.
         if isLive g then result else webDenied
 
+// ---------------------------------------------------------------- Ring-3 SPSC rbt_ring
+// Shared-memory SPSC ring + shared 4 KiB payload pages enabling doorbell-only (0x10B0)
+// WinHTTP requests directly over Ring-3 <-> Ring-3 shared memory without RbtResourceCall
+// pager staging bounces.
+let webRingDepth = 16
+let webRingMask = webRingDepth - 1
+
+[<Struct>]
+type WebRingEntry =
+    { mutable Op: int
+      mutable SlotIdx: int
+      mutable Length: int
+      mutable Result: int64 }
+
+type WebRing =
+    { Sq: WebRingEntry[]
+      Cq: WebRingEntry[]
+      Pages: byte[][]                   // webRingDepth shared 4 KiB payload pages
+      mutable SqHead: uint32
+      mutable SqTail: uint32
+      mutable SqWaiting: int
+      mutable CqHead: uint32
+      mutable CqTail: uint32
+      mutable CqWaiting: int
+      Doorbell: unit -> unit
+      mutable Doorbells: int64
+      mutable RingOps: int64 }
+
+let createWebRing (doorbell: unit -> unit) : WebRing =
+    { Sq = Array.zeroCreate webRingDepth
+      Cq = Array.zeroCreate webRingDepth
+      Pages = Array.init webRingDepth (fun _ -> Array.zeroCreate<byte> pageSize)
+      SqHead = 0u; SqTail = 0u; SqWaiting = 0
+      CqHead = 0u; CqTail = 0u; CqWaiting = 0
+      Doorbell = doorbell
+      Doorbells = 0L; RingOps = 0L }
+
+/// Producer acquires the next shared payload page in-place (0 copies!) and submits the SQE.
+let webRingSubmit (ring: WebRing) (op: int64) (length: int) (fill: byte[] -> unit) : int =
+    if ring.SqHead - ring.SqTail >= uint32 webRingDepth || length < 4 || length > pageSize then -1
+    else
+        let slotIdx = int (ring.SqHead &&& uint32 webRingMask)
+        fill ring.Pages.[slotIdx]
+        ring.Sq.[slotIdx] <- { Op = int op; SlotIdx = slotIdx; Length = length; Result = 0L }
+        ring.SqHead <- ring.SqHead + 1u
+        if ring.SqWaiting <> 0 then
+            ring.Doorbells <- ring.Doorbells + 1L
+            ring.Doorbell ()
+        slotIdx
+
+/// Consumer (WebGrant) serves all pending SQEs in-place on the shared payload page
+/// (0 page-staging copies) and rings the 0x10B0 doorbell only when producer is parked.
+let serveWebRing (ring: WebRing) (g: Grant) : int =
+    let mutable processed = 0
+    while ring.SqTail <> ring.SqHead && (ring.CqHead - ring.CqTail) < uint32 webRingDepth do
+        let sqIdx = int (ring.SqTail &&& uint32 webRingMask)
+        let sqe = ring.Sq.[sqIdx]
+        let page = ring.Pages.[sqe.SlotIdx &&& webRingMask]
+        let res = call g (int64 sqe.Op) page (int64 sqe.Length)
+        let cqIdx = int (ring.CqHead &&& uint32 webRingMask)
+        ring.Cq.[cqIdx] <- { Op = sqe.Op; SlotIdx = sqe.SlotIdx; Length = (if res > 0L then int res else 0); Result = res }
+        ring.CqHead <- ring.CqHead + 1u
+        ring.SqTail <- ring.SqTail + 1u
+        ring.RingOps <- ring.RingOps + 1L
+        processed <- processed + 1
+    if processed > 0 && ring.CqWaiting <> 0 then
+        ring.Doorbells <- ring.Doorbells + 1L
+        ring.Doorbell ()
+    processed
+
+let webRingDequeue (ring: WebRing) : (WebRingEntry * byte[]) option =
+    if ring.CqTail = ring.CqHead then None
+    else
+        let cqIdx = int (ring.CqTail &&& uint32 webRingMask)
+        let cqe = ring.Cq.[cqIdx]
+        ring.CqTail <- ring.CqTail + 1u
+        Some (cqe, ring.Pages.[cqe.SlotIdx &&& webRingMask])
+
 #if RBT && !HOST_TEST
 
 /// The Web provider of one launch (NtResources service 5). Endpoint: this process's own, fresh
@@ -929,7 +1067,9 @@ let create (endpoint: NetEndpoint) (secure: bool) (host: string) (ip: uint32) (p
         let serve op (shared: KPtr) (length: int64) =
             if length < 0L || length > int64 pageSize then webInvalid
             else
-                for i = 0 to int length - 1 do page.[i] <- byte (kRd8 shared (i * 1<bytes>))
+                // Only copy the exact request bytes (never unused trailing page space).
+                let inBytes = int length
+                for i = 0 to inBytes - 1 do page.[i] <- byte (kRd8 shared (i * 1<bytes>))
                 let result = call grant op page length
                 if result > 0L then
                     for i = 0 to int result - 1 do kWr8 shared (i * 1<bytes>) (int page.[i])

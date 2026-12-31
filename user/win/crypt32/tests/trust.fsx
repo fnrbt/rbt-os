@@ -291,6 +291,23 @@ for roots in [ [| rootA.Der |]; [| rootC.Der; rootA.Der |] ] do
         check (sprintf "revoked by its %s, %d roots" name roots.Length) (not (NtTrust.verify (fresh ()) host chainA))
         check (sprintf "no index when revoked by its %s, %d roots" name roots.Length) (NtTrust.verifyRoot (fresh ()) host chainA = None)
 
+// Zero-copy read-only Der.Slice views (0 Array.sub copies)
+let sliceChainA = chainA |> List.map Der.sliceOf
+check "verifySlices accepts read-only chain" (NtTrust.verifySlices first host sliceChainA)
+check "verifyRootSlices finds root index 0" (NtTrust.verifyRootSlices first host sliceChainA = Some 0)
+check "verifyRootSlices finds root index 1" (NtTrust.verifyRootSlices first host [ Der.sliceOf leafC.Der ] = Some 1)
+check "verifySlices refuses untrusted chain" (not (NtTrust.verifySlices first host (chainB |> List.map Der.sliceOf)))
+match NtTrust.rootSlice first 0, NtTrust.rootCert first 0 with
+| Some s0, Some c0 ->
+    check "rootSlice matches rootA length" (s0.Off = 0 && s0.Len = rootA.Der.Length)
+    check "rootSlice aliases grant root directly (0 copy)" (Object.ReferenceEquals(s0.Buf, c0.Raw))
+    check "rootSlice content equals rootA" (Der.toBytes s0 = rootA.Der)
+| _ -> check "rootSlice and rootCert returned Some" false
+check "rootSlice out of range" (NtTrust.rootSlice first -1 = None && NtTrust.rootSlice first 2 = None)
+let zcOps, arraySubCopies = NtTrust.zeroCopyStats first
+check "zero-copy slice ops counted" (zcOps >= 6L)
+check "zero Array.sub copies in NtTrust" (arraySubCopies = 0L)
+
 if failures > 0 then
     printfn "%d of %d checks failed" failures checks
     exit 1

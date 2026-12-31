@@ -343,6 +343,38 @@ test "output size limits" (fun () ->
         p.Close ())
     equal "empty job" text "PRINT-DATA \n")
 
+test "zero-copy shared buffer handoff (0 commit copies)" (fun () ->
+    let p, takeSlice, stats, handoff = PrintGrant.createZeroCopy 65536
+    // 1. Direct shared buffer handoff: owner gets the exact same buffer reference (0 copies!)
+    let shared = pattern 8192 17
+    let job1 = handoff shared 128 4096
+    equal "handoff job ID" (job1 > 0L) true
+    equal "busy while mailbox full" (handoff shared 0 16) busy
+    match takeSlice () with
+    | None -> failwith "missing shared print slice"
+    | Some s ->
+        equal "exact buffer identity (0 copies)" (obj.ReferenceEquals(s.Data, shared)) true
+        equal "exact offset" s.Offset 128
+        equal "exact length" s.Length 4096
+    // 2. Multi-chunk append + commit also performs 0 commit copies via PrintSlice ownership transfer
+    let job2 = start p
+    let c1 = pattern 4092 21
+    let c2 = pattern 1000 22
+    equal "append 1" (append p job2 c1) 0L
+    equal "append 2" (append p job2 c2) 0L
+    equal "commit 2" (commit p job2) 0L
+    match takeSlice () with
+    | None -> failwith "missing committed print slice"
+    | Some s ->
+        equal "slice offset" s.Offset 0
+        equal "slice length" s.Length (c1.Length + c2.Length)
+        equal "slice bytes" (Array.sub s.Data 0 s.Length) (Array.append c1 c2)
+    let handoffs, commitCopies = stats ()
+    equal "zero-copy handoffs" handoffs 2L
+    equal "zero commit copies" commitCopies 0L
+    p.Close ()
+    equal "handoff refused after close" (handoff shared 0 16) denied)
+
 let mutable failed = 0
 for name, body in tests do
     try

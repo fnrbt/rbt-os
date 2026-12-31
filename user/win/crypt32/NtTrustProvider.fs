@@ -66,16 +66,16 @@ let private clearStage (s: Session) : unit =
 let private readRoot (s: Session) (page: KPtr) : int64 =
     let index = get32 page 0
     let offset = get32 page 4
-    match NtTrust.root s.Grant index with
+    match NtTrust.rootSlice s.Grant index with
     | None -> denied
     | Some der ->
-        if offset < 0 || offset >= der.Length then denied
+        if offset < 0 || offset >= der.Len then denied
         else
-            let count = min (pageLength - 8) (der.Length - offset)
-            put32 page 0 der.Length
+            let count = min (pageLength - 8) (der.Len - offset)
+            put32 page 0 der.Len
             put32 page 4 count
             for i = 0 to count - 1 do
-                kWr8 page ((8 + i) * 1<bytes>) (int der.[offset + i])
+                kWr8 page ((8 + i) * 1<bytes>) (int der.Buf.[der.Off + offset + i])
             int64 (8 + count)
 
 let private stage (s: Session) (page: KPtr) : int64 =
@@ -107,7 +107,9 @@ let private split (data: byte[]) (expected: int) : byte[][] =
                 int data.[at] ||| (int data.[at + 1] <<< 8) ||| (int data.[at + 2] <<< 16) ||| (int data.[at + 3] <<< 24)
             if length <= 0 || length > data.Length - at - 4 then ok <- false
             else
-                certs.Add(Array.sub data (at + 4) length)
+                let cert = Array.zeroCreate<byte> length
+                for i = 0 to length - 1 do cert.[i] <- data.[at + 4 + i]
+                certs.Add cert
                 at <- at + 4 + length
     if ok && certs.Count = expected then certs.ToArray() else Array.zeroCreate<byte[]> 0
 
@@ -124,26 +126,27 @@ let private isHostText (page: KPtr) (length: int) : bool =
         if c <= 0x20 || c >= 0x7F then ok <- false
     ok
 
-let private select (certs: byte[][]) (kept: bool[]) : byte[] list =
-    let chosen = ResizeArray<byte[]>()
-    for i = 0 to certs.Length - 1 do
-        if kept.[i] then chosen.Add certs.[i]
+let private selectSlices (slices: Der.Slice[]) (kept: bool[]) : Der.Slice list =
+    let chosen = ResizeArray<Der.Slice>()
+    for i = 0 to slices.Length - 1 do
+        if kept.[i] then chosen.Add slices.[i]
     List.ofSeq chosen
 
 /// Drop every certificate that reaching this root does not need. What is left is one path.
-let private prune (grant: NtTrust.Grant) (host: string option) (certs: byte[][]) (root: int) : bool[] =
-    let kept = Array.create certs.Length true
-    for step = 1 to certs.Length - 1 do
-        let i = certs.Length - step
+let private prune (grant: NtTrust.Grant) (host: string option) (slices: Der.Slice[]) (root: int) : bool[] =
+    let kept = Array.create slices.Length true
+    for step = 1 to slices.Length - 1 do
+        let i = slices.Length - step
         kept.[i] <- false
-        match NtTrust.verifyRoot grant host (select certs kept) with
+        match NtTrust.verifyRootSlices grant host (selectSlices slices kept) with
         | Some index when index = root -> ()
         | _ -> kept.[i] <- true
     kept
 
 /// Put a path in order by its names, leaf first. None unless it uses all of it and ends at the root.
 let private order (certs: X509.Certificate[]) (kept: bool[]) (root: X509.Certificate) : int[] option =
-    let left = Array.sub kept 0 kept.Length
+    let left = Array.zeroCreate<bool> kept.Length
+    for i = 0 to kept.Length - 1 do left.[i] <- kept.[i]
     let path = ResizeArray<int>()
     let mutable current = 0
     while current >= 0 do
@@ -170,13 +173,13 @@ let private allowsServerAuth (cert: X509.Certificate) : bool =
     List.isEmpty cert.ExtKeyUsage || List.contains X509.oidServerAuth cert.ExtKeyUsage
 
 /// Explain a refusal. This never accepts anything.
-let private refusal (grant: NtTrust.Grant) (host: string option) (certs: byte[][]) : int =
+let private refusal (grant: NtTrust.Grant) (host: string option) (ders: byte[][]) (slices: Der.Slice[]) : int =
     match host with
     | None -> untrusted
     | Some name ->
-        if not (NtTrust.verify grant None (List.ofArray certs)) then untrusted
+        if not (NtTrust.verifySlices grant None (List.ofArray slices)) then untrusted
         else
-            match parse certs.[0] with
+            match parse ders.[0] with
             | None -> untrusted
             | Some leaf -> if X509.matchesHost name leaf then wrongUsage else wrongName
 
@@ -191,23 +194,23 @@ let private answer (page: KPtr) (verdict: int) (root: int) (path: int[]) : int64
 let private refuse (page: KPtr) (verdict: int) : int64 = answer page verdict 0 (Array.zeroCreate<int> 0)
 
 let private judge (s: Session) (page: KPtr) (host: string option) (flags: int) (ders: byte[][]) : int64 =
-    match NtTrust.verifyRoot s.Grant host (List.ofArray ders) with
-    | None -> refuse page (refusal s.Grant host ders)
+    let slices = Array.init ders.Length (fun i -> Der.sliceOf ders.[i])
+    match NtTrust.verifyRootSlices s.Grant host (List.ofArray slices) with
+    | None -> refuse page (refusal s.Grant host ders slices)
     | Some index ->
         let certs = Array.choose parse ders
-        match NtTrust.root s.Grant index with
+        match NtTrust.rootCert s.Grant index with
         | None -> denied
-        | Some der ->
-            match parse der with
-            | Some root when certs.Length = ders.Length ->
-                match order certs (prune s.Grant host ders index) root with
+        | Some root ->
+            if certs.Length = ders.Length then
+                match order certs (prune s.Grant host slices index) root with
                 | None -> refuse page untrusted
                 | Some path ->
                     let usable =
                         flags &&& flagServerAuth = 0
                         || (allowsServerAuth root && Array.forall (fun i -> allowsServerAuth certs.[i]) path)
                     if usable then answer page trusted index path else refuse page wrongUsage
-            | _ -> refuse page untrusted
+            else refuse page untrusted
 
 let private verify (s: Session) (page: KPtr) : int64 =
     let data = s.Staged

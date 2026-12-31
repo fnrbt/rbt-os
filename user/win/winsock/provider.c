@@ -11,8 +11,9 @@
 #include <ws2spi.h>
 #include <windows.h>
 
-// Laid out by Provider.fs: the startup count, a WSAPROTOCOL_INFOW, then 64 slots of 112 bytes.
-static int64_t state[(640 + 64 * 112) / 8];
+// Laid out by Provider.fs: the startup count, a WSAPROTOCOL_INFOW, 64 slots of 112 bytes,
+// plus RingBase (8 bytes) + padding at offset 7808 for zero-copy SPSC rbt_ring transport.
+static int64_t state[(640 + 64 * 112 + 16) / 8];
 _Static_assert(sizeof(WSAPROTOCOL_INFOW) == 628 && offsetof(WSAPROTOCOL_INFOW, dwCatalogEntryId) == 36 &&
                offsetof(WSAPROTOCOL_INFOW, iAddressFamily) == 76 && offsetof(WSAPROTOCOL_INFOW, iSocketType) == 88 &&
                offsetof(WSAPROTOCOL_INFOW, iProtocol) == 92, "Provider.fs protocol info layout");
@@ -45,6 +46,7 @@ int64_t WINAPI RbtWspPeerName(int64_t *, SOCKET, struct sockaddr *, int *length)
 int64_t WINAPI RbtWspUnsupported(int64_t *, SOCKET);
 int64_t WINAPI RbtWspAddressToText(const struct sockaddr *, int64_t size, WCHAR *, DWORD *length, int64_t *frame);
 int64_t WINAPI RbtWspTextToAddress(const WCHAR *, int64_t family, struct sockaddr *, int *length);
+int64_t WINAPI RbtWspAttachRing(int64_t *, void *ring);
 
 // --- imported by Provider.fs as win64:NAME ------------------------------------
 
@@ -57,6 +59,17 @@ int64_t WINAPI RbtWspCloseHandle(int64_t handle) { return CloseHandle((HANDLE)(i
 int64_t WINAPI RbtWspWait(int64_t event, int64_t milliseconds)
 {
     return WaitForSingleObject((HANDLE)(intptr_t)event, (DWORD)milliseconds);
+}
+
+// Doorbell-only wakeup over RingLink (0x10B0) for zero-copy SPSC rbt_ring transfers.
+int64_t WINAPI RbtWspDoorbell(int64_t op, int64_t arg1, int64_t arg2)
+{
+    int64_t ret = 0x10B0;
+    register int64_t r10 __asm__("r10") = op;
+    register int64_t rdx __asm__("rdx") = arg1;
+    register int64_t r8 __asm__("r8") = arg2;
+    __asm__ volatile("syscall" : "+a"(ret) : "r"(r10), "r"(rdx), "r"(r8) : "rcx", "r11", "memory");
+    return ret;
 }
 
 int64_t WINAPI RbtWspAdopt(int64_t catalogId, int64_t event)

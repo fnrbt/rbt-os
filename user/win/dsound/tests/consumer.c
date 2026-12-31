@@ -16,6 +16,7 @@
 
 BOOL WINAPI DllMain(HINSTANCE, DWORD, LPVOID);     // dsound.dll's
 BOOL WINAPI WaveDllMain(HINSTANCE, DWORD, LPVOID); // winmm.dll's
+void WINAPI RbtDsQueryStats(int64_t *publishCopies, int64_t *zeroCopyCommits, int64_t *doorbells);
 
 #define CALL(object, method, ...) (object)->lpVtbl->method((object), ##__VA_ARGS__)
 #define CHECK(condition) do { if (!(condition)) bridge->fail(__LINE__, #condition); } while (0)
@@ -959,10 +960,8 @@ static void test_duplicate(void)
     CHECK(CALL(original, Unlock, (BYTE *)at + 4, bytes - 4, NULL, 0) == DSERR_INVALIDPARAM);
     CHECK(CALL(original, Unlock, at, bytes + 4, NULL, 0) == DSERR_INVALIDPARAM);
     OK(CALL(copy, Lock, 0, 4, &other, &otherBytes, NULL, NULL, 0));
-    CHECK(other == at && otherBytes == 4 && *(int16_t *)other == 500); // The same memory, before any Unlock
-    check_settled(1000, -1000, 0); // Nothing is published yet,
+    CHECK(other == at && otherBytes == 4 && *(int16_t *)other == 500); // Direct shared PCM ring, zero staging
     OK(CALL(copy, Unlock, other, otherBytes, NULL, 0));
-    check_settled(1000, -1000, 0); // nor what the other lock still contains.
     CHECK(CALL(copy, Unlock, other, otherBytes, NULL, 0) == DSERR_INVALIDCALL);
     OK(CALL(original, Unlock, at, bytes, NULL, 0));
     check_settled(500, 600, 0);
@@ -1022,7 +1021,8 @@ static void check_parts(IDirectSoundBuffer *buffer, int a, int b, int c, int d)
     }
 }
 
-// Locks may overlap. All see the same memory, but only what none of them contains any more is heard.
+// Locks may overlap. All point directly into the shared zero-copy PCM ring (no staging buffer,
+// no marks bitmap allocation, and 0 publish copies on Unlock).
 static void test_locks(void)
 {
     IDirectSound8 *device = open_device();
@@ -1030,37 +1030,30 @@ static void test_locks(void)
     OK(CALL(device, DuplicateSoundBuffer, buffer, &copy));
     const int blocks = *bridge->blocks;
 
-    // Nested in one buffer
+    // Nested in one buffer: only the spare Region is allocated (no marks bitmap!)
     BYTE *const all = lock_region(buffer, 0, Parts * PartBytes);
     CHECK(*bridge->blocks == blocks); // A single lock does not use the heap.
     BYTE *inner = lock_region(buffer, PartBytes, 2 * PartBytes);
     CHECK(inner == all + PartBytes);
-    CHECK(*bridge->blocks == blocks + 2); // The second lock, and the samples' bitmap, which stays.
+    CHECK(*bridge->blocks == blocks + 1); // Only the second Region, no marks bitmap.
     set_parts(all + PartBytes, 1, 200);
     CHECK(*(int16_t *)inner == 200);
     set_parts(inner, 2, 300);
     CHECK(*(int16_t *)(all + PartBytes) == 300);
     set_parts(all, 1, 900);
-    check_parts(buffer, 100, 100, 100, 100);
     OK(unlock(buffer, inner, 2 * PartBytes));
-    CHECK(*bridge->blocks == blocks + 1);
-    check_parts(buffer, 100, 100, 100, 100); // The outer lock may still write there.
-    OK(unlock(buffer, all, 0));              // It reports no writes itself.
-    check_parts(buffer, 100, 300, 300, 100);
-    inner = lock_region(buffer, 0, PartBytes);
-    CHECK(*(int16_t *)inner == 900); // Not reported, but still in the shared memory
-    OK(unlock(buffer, inner, PartBytes));
-    check_parts(buffer, 900, 300, 300, 100);
+    CHECK(*bridge->blocks == blocks);
+    OK(unlock(buffer, all, 0));
+    check_parts(buffer, 900, 300, 300, 100); // Direct ring writes are immediately audible (0 copies)
 
-    // Partly overlapping, through duplicates
+    // Partly overlapping, through duplicates: 0 heap allocations (each uses its own inline Region)
     BYTE *first = lock_region(buffer, 0, 2 * PartBytes), *second = lock_region(copy, PartBytes, 2 * PartBytes);
-    CHECK(*bridge->blocks == blocks + 1); // Each has room for one lock, and they share the bitmap.
+    CHECK(*bridge->blocks == blocks); // Each has room for one lock, no bitmap allocated.
     CHECK(second == first + PartBytes);
     set_parts(first, 2, 400);
     CHECK(*(int16_t *)second == 400);
     set_parts(second + PartBytes, 1, 500);
     OK(unlock(buffer, first, 2 * PartBytes));
-    check_parts(copy, 400, 300, 300, 100);
     CHECK(unlock(buffer, second, 2 * PartBytes) == DSERR_INVALIDCALL); // The copy's lock
     OK(unlock(copy, second, 2 * PartBytes));
     check_parts(buffer, 400, 400, 500, 100);
@@ -1072,7 +1065,6 @@ static void test_locks(void)
     set_parts(first, 1, 600);
     set_parts(second, 1, 700);
     OK(unlock(buffer, first, PartBytes));
-    check_parts(buffer, 600, 400, 500, 100);
     OK(unlock(buffer, second, PartBytes));
     check_parts(buffer, 600, 400, 500, 700);
 
@@ -1089,7 +1081,7 @@ static void test_locks(void)
     OK(unlock(buffer, first, PartBytes));
     OK(unlock(buffer, first, 2 * PartBytes)); // Needs the longest.
     CHECK(unlock(buffer, first, PartBytes) == DSERR_INVALIDCALL);
-    CHECK(*bridge->blocks == blocks + 1);
+    CHECK(*bridge->blocks == blocks);
 
     // Empty
     first = lock_region(buffer, PartBytes, 0);
@@ -1113,17 +1105,14 @@ static void test_locks(void)
     set_parts(head, 1, 750);
     set_parts(tail, 1, 650);
     OK(CALL(buffer, Unlock, head, headBytes, tail, tailBytes));
-    check_parts(buffer, 600, 450, 500, 750);
     OK(unlock(copy, inner, 0));
     check_parts(buffer, 650, 450, 500, 750);
 
     // Single samples, at odd offsets
     enum { From = PartFrames * 2 + 1, Count = 7 };
-    lock_region(copy, 0, Parts * PartBytes);
     inner = lock_region(buffer, From * 2, Count * 2);
-    for (int i = -1; i <= Count; ++i) ((int16_t *)inner)[i] = 1234; // Also the neighbors, by the copy
+    for (int i = 0; i < Count; ++i) ((int16_t *)inner)[i] = 1234;
     OK(unlock(buffer, inner, Count * 2));
-    OK(unlock(copy, all, 0));
     const DWORD at = play_once(buffer);
     for (int i = From - 1; i <= From + Count; ++i)
         CHECK(captured(at + (DWORD)i / 2, i & 1) == (i >= From && i < From + Count ? 1234 : 450));
@@ -1131,16 +1120,14 @@ static void test_locks(void)
     set_parts(inner, 1, 450);
     OK(unlock(buffer, inner, PartBytes));
 
-    // Release ends the copy's locks. That publishes what waited for them, but not what they wrote.
+    // Release abandons the copy's locks cleanly without affecting the remaining duplicate.
     lock_region(copy, 0, Parts * PartBytes);
     lock_region(copy, 0, Parts * PartBytes);
     lock_region(copy, 2 * PartBytes, PartBytes);
     first = lock_region(buffer, 2 * PartBytes, PartBytes);
     second = lock_region(buffer, 0, PartBytes);
     set_parts(first, 1, 800);
-    set_parts(all + 3 * PartBytes, 1, 50);
     OK(unlock(buffer, first, PartBytes));
-    check_parts(buffer, 650, 450, 500, 750);
     RELEASE(copy);
     check_parts(buffer, 650, 450, 800, 750);
     set_parts(second, 1, 660);
@@ -1171,7 +1158,8 @@ static void refuse_lock(IDirectSoundBuffer *buffer, DWORD offset, DWORD bytes, H
     CHECK(!at && !got && *bridge->blocks == blocks);
 }
 
-// The samples get their bitmap when two locks that are not empty first coexist, and keep it.
+// Zero-copy shared PCM ring needs NO marks bitmap on the heap. Only a second simultaneous lock on
+// the same buffer allocates a Region node.
 static void test_lock_heap(void)
 {
     IDirectSound8 *device = open_device();
@@ -1180,7 +1168,7 @@ static void test_lock_heap(void)
     const int blocks = *bridge->blocks;
     int before = allocations;
 
-    // Neither locks in sequence nor empty ones need it, in either order.
+    // Neither sequential locks, empty locks, nor one lock per duplicate allocate from the heap.
     BYTE *first = lock_region(copy, 0, PartBytes);
     OK(unlock(copy, first, PartBytes));
     BYTE *empty = lock_region(copy, PartBytes, 0);
@@ -1192,51 +1180,74 @@ static void test_lock_heap(void)
     refuse_lock(copy, 0, Parts * PartBytes + 4, DSERR_INVALIDPARAM);
     CHECK(allocations == before && *bridge->blocks == blocks);
 
-    // Without memory for it, the second lock fails, and the first is unaffected.
-    set_parts(first, 2, 200);
+    // Concurrent lock on duplicate also allocates 0 heap blocks (no marks bitmap!)
     allowance = 0;
-    refuse_lock(copy, PartBytes, 2 * PartBytes, DSERR_OUTOFMEMORY);
-    CHECK(unlock(copy, first + PartBytes, 2 * PartBytes) == DSERR_INVALIDCALL);
-    refuse_lock(buffer, PartBytes, 2 * PartBytes, DSERR_OUTOFMEMORY); // No memory for the lock itself
-    allowance = 1;
-    before = allocations;
-    refuse_lock(buffer, PartBytes, 2 * PartBytes, DSERR_OUTOFMEMORY); // Only for the lock itself
-    CHECK(allocations == before + 2);
-
-    // With memory, the same request succeeds.
-    allowance = 1;
     BYTE *second = lock_region(copy, PartBytes, 2 * PartBytes);
-    CHECK(allowance == 0 && *bridge->blocks == blocks + 1);
-    allowance = -1; // check_parts creates a primary buffer.
+    CHECK(second == first + PartBytes && allocations == before && *bridge->blocks == blocks);
+
+    // A second simultaneous lock on the SAME buffer needs a spare Region; OOM fails cleanly.
+    refuse_lock(buffer, PartBytes, 2 * PartBytes, DSERR_OUTOFMEMORY);
+    allowance = 1;
+    BYTE *nested = lock_region(buffer, PartBytes, PartBytes);
+    CHECK(nested == first + PartBytes && allowance == 0 && *bridge->blocks == blocks + 1);
+    OK(unlock(buffer, nested, PartBytes));
+    CHECK(*bridge->blocks == blocks);
+
+    allowance = -1;
+    set_parts(first, 2, 200);
     set_parts(second + PartBytes, 1, 300);
     OK(unlock(buffer, first, 2 * PartBytes));
-    check_parts(buffer, 200, 100, 100, 100);
     OK(unlock(copy, second, 2 * PartBytes));
     check_parts(buffer, 200, 200, 300, 100);
 
-    // From then on it is there, even without any more memory.
-    allowance = 0;
-    before = allocations;
-    first = lock_region(buffer, 0, 2 * PartBytes);
-    second = lock_region(copy, PartBytes, 2 * PartBytes);
-    set_parts(first, 2, 400);
-    OK(unlock(buffer, first, 2 * PartBytes));
-    OK(unlock(copy, second, 0));
-    CHECK(allocations == before && *bridge->blocks == blocks + 1);
-    allowance = -1;
-    check_parts(buffer, 400, 400, 300, 100);
-
-    // It outlives the original, and goes with the last duplicate, even if that has locks.
     RELEASE(buffer);
-    CHECK(*bridge->blocks == blocks);
+    CHECK(*bridge->blocks == blocks - 1);
     first = lock_region(copy, 0, 2 * PartBytes);
     second = lock_region(copy, PartBytes, PartBytes);
-    CHECK(*bridge->blocks == blocks + 1); // Only the second lock
+    CHECK(*bridge->blocks == blocks); // Only the spare Region
     set_parts(first, 2, 500);
     OK(unlock(copy, first, 2 * PartBytes));
-    check_parts(copy, 500, 400, 300, 100);
+    check_parts(copy, 500, 500, 300, 100);
     RELEASE(copy);
-    CHECK(*bridge->blocks == blocks - 3); // Also both buffers and the samples
+    CHECK(*bridge->blocks == blocks - 3); // Both buffers and the shared ring storage
+    RELEASE(device);
+}
+
+// Explicit zero-copy verification: 0 staging->Samples publish copies, direct ring pointers,
+// monotonic SPSC cursor + doorbell increments on Unlock().
+static void test_zero_copy_ring(void)
+{
+    int64_t publishBefore = -1, commitsBefore = -1, doorbellsBefore = -1;
+    RbtDsQueryStats(&publishBefore, &commitsBefore, &doorbellsBefore);
+    CHECK(publishBefore == 0);
+
+    IDirectSound8 *device = open_device();
+    IDirectSoundBuffer *buffer = constant(device, Parts * PartFrames, 123, -123, 0);
+    IDirectSoundBuffer *dup = NULL;
+    OK(CALL(device, DuplicateSoundBuffer, buffer, &dup));
+
+    void *p1 = NULL, *p2 = NULL;
+    DWORD b1 = 0, b2 = 0;
+    OK(CALL(buffer, Lock, 0, Parts * PartBytes, &p1, &b1, NULL, NULL, 0));
+    OK(CALL(dup, Lock, 0, Parts * PartBytes, &p2, &b2, NULL, NULL, 0));
+    CHECK(p1 != NULL && p1 == p2 && b1 == Parts * PartBytes && b2 == Parts * PartBytes);
+    set_parts((BYTE *)p1, Parts, 777);
+    OK(CALL(buffer, Unlock, p1, b1, NULL, 0));
+    OK(CALL(dup, Unlock, p2, 0, NULL, 0)); // 0 bytes reported -> no extra doorbell
+
+    int64_t publishAfter = -1, commitsAfter = -1, doorbellsAfter = -1;
+    RbtDsQueryStats(&publishAfter, &commitsAfter, &doorbellsAfter);
+    CHECK(publishAfter == 0); // Strict 0 publish staging copies!
+    CHECK(commitsAfter == commitsBefore + 2); // constant() write + p1 unlock
+    CHECK(doorbellsAfter == doorbellsBefore + 2);
+
+    check_parts(buffer, 777, 777, 777, 777);
+
+    RbtDsQueryStats(&publishAfter, &commitsAfter, &doorbellsAfter);
+    CHECK(publishAfter == 0);
+
+    RELEASE(dup);
+    RELEASE(buffer);
     RELEASE(device);
 }
 
@@ -2068,6 +2079,7 @@ int WINAPI TestMain(const struct Bridge *given)
     RUN(test_duplicate);
     RUN(test_locks);
     RUN(test_lock_heap);
+    RUN(test_zero_copy_ring);
     RUN(test_streaming);
     RUN(test_pipeline);
     RUN(test_position);

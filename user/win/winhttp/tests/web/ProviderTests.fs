@@ -137,6 +137,36 @@ let transfers secure (server: Server) trust =
     server.Clear()
     equal "303 drops it" (post "/see" 9000) (0L, [||])
     check "303 becomes GET" ((List.last server.Requests).Head.StartsWith "GET /echo HTTP/1.1\r\n")
+    let zcFlush, zcRecv, stagingCopies = zeroCopyStats g
+    check "zero-copy flushes used" (zcFlush > 0L)
+    check "zero-copy receives used" (zcRecv > 0L)
+    equal "zero WebGrant staging copies" stagingCopies 0L
+    // Also exercise WebRing SPSC zero-copy in-place submission + doorbell-only wakeup
+    if not secure then
+        let mutable bells = 0
+        let ring = createWebRing (fun () -> bells <- bells + 1)
+        let host, verb, target = "localhost", "GET", "/hello"
+        let text = ascii (host + verb + target)
+        let openLen = 20 + text.Length
+        let fillOpen (p: byte[]) =
+            let nums = [ 0L; int64 server.Port; int64 host.Length; int64 verb.Length; int64 target.Length ]
+            nums |> List.iteri (fun i n -> BitConverter.TryWriteBytes(Span<byte>(p, 4 * i, 4), uint32 n) |> ignore)
+            text.CopyTo(p, 20)
+        check "webRing submit open" (webRingSubmit ring opOpen openLen fillOpen >= 0)
+        equal "webRing 0 doorbells when awake" bells 0
+        equal "webRing serve open" (serveWebRing ring g) 1
+        let reqId =
+            match webRingDequeue ring with
+            | Some (cqe, p) when cqe.Result = 4L -> int64 (BitConverter.ToUInt32(p, 0))
+            | other -> failwithf "webRing open failed: %A" other
+        ring.SqWaiting <- 1
+        check "webRing submit close" (webRingSubmit ring opClose 4 (fun p -> BitConverter.TryWriteBytes(Span<byte>(p, 0, 4), uint32 reqId) |> ignore) >= 0)
+        equal "webRing 1 doorbell when parked" bells 1
+        equal "webRing serve close" (serveWebRing ring g) 1
+        match webRingDequeue ring with
+        | Some (cqe, _) -> equal "webRing close ok" cqe.Result 0L
+        | None -> failwith "webRing missing close CQE"
+        equal "webRing ops" ring.RingOps 2L
     equal "connections left" l.Link.Open 0
     revoke g
 

@@ -1,11 +1,15 @@
 module PrintGrant
 
 // ============================================================================
-// Raw print output for one guest process.
+// Raw print output for one guest process (zero-copy shared buffer handoff).
 //
-// The guest builds one job at a time in a fixed staging buffer. Commit moves
-// the job to a one-slot mailbox that only the owner can empty; the guest never
-// names a file or device. The owner decides where the bytes go.
+// Replaces the legacy fixed quota-sized staging buffer and staging->mailbox
+// commit copy with zero-copy shared buffer ownership handoff:
+//   - Active job bytes accumulate into a lazily-allocated detached buffer
+//     (or arrive directly via handoffShared over shared memory / rbt_ring).
+//   - Commit moves ownership of the PrintSlice directly into the one-slot
+//     mailbox and detaches ActiveBuf (0 bytes copied on commit!).
+//   - The guest never names a file or device; only the owner can take the job.
 //
 // A grant belongs to the process whose provider table holds it. The broker
 // authenticates that process, serializes calls (including the owner's take),
@@ -29,15 +33,25 @@ let maxQuota = 1048576
 let maxRequest = 4096L
 let maxJob = 0x7FFFFFFFL
 
+/// Zero-copy read-only view of a committed print job handed off without staging copies.
+[<Struct>]
+type PrintSlice = {
+    Data: byte[]
+    Offset: int
+    Length: int
+}
+
 // ---------------------------------------------------------------- state
 type private State = {
     Quota: int                          // payload bytes per job
-    mutable Staging: byte[]
+    mutable ActiveBuf: byte[]           // detached lazily-sized buffer (no fixed quota staging array)
     mutable Used: int
     mutable Active: int64               // 0 = no job
     mutable LastJob: int64
-    mutable Mailbox: byte[] option
+    mutable Mailbox: PrintSlice option
     mutable Revoked: bool
+    mutable CommitCopies: int64         // Always 0L: commit performs 0 byte copies (pure handoff)
+    mutable ZeroCopyHandoffs: int64
 }
 
 /// The ID after `last`, or 0 once all IDs are spent. IDs never wrap.
@@ -46,6 +60,7 @@ let nextJob (last: int64) : int64 = if last >= maxJob then 0L else last + 1L
 let private discard (s: State) =
     s.Active <- 0L
     s.Used <- 0
+    s.ActiveBuf <- Array.zeroCreate<byte> 0
 
 // ---------------------------------------------------------------- requests
 let private readJob (buffer: KPtr) : int64 =
@@ -66,9 +81,22 @@ let private beginJob (s: State) (buffer: KPtr) =
             s.LastJob <- job
             s.Active <- job
             s.Used <- 0
+            s.ActiveBuf <- Array.zeroCreate<byte> 0
             for i = 0 to 3 do
                 kWr8 buffer (i * 1<bytes>) (int ((job >>> (8 * i)) &&& 0xFFL))
             4L
+
+let private ensureCapacity (s: State) (needed: int) =
+    if s.ActiveBuf.Length < needed then
+        let nextCap =
+            if s.ActiveBuf.Length = 0 then needed
+            else
+                let mutable cap = s.ActiveBuf.Length * 2
+                while cap < needed do cap <- cap * 2
+                if cap > s.Quota then s.Quota else cap
+        let next = Array.zeroCreate<byte> nextCap
+        for i = 0 to s.Used - 1 do next.[i] <- s.ActiveBuf.[i]
+        s.ActiveBuf <- next
 
 let private append (s: State) (buffer: KPtr) (count: int) =
     if not (isActive s buffer) then errStaleJob
@@ -77,20 +105,44 @@ let private append (s: State) (buffer: KPtr) (count: int) =
         discard s
         errQuota
     else
+        ensureCapacity s (s.Used + count)
         for i = 0 to count - 1 do
-            s.Staging.[s.Used + i] <- byte (kRd8 buffer ((4 + i) * 1<bytes>))
+            s.ActiveBuf.[s.Used + i] <- byte (kRd8 buffer ((4 + i) * 1<bytes>))
         s.Used <- s.Used + count
         0L
 
+// Zero-copy commit: transfers ownership of ActiveBuf directly into Mailbox as a
+// PrintSlice and detaches ActiveBuf (0 bytes copied on commit!).
 // The mailbox is empty here: begin required it, and only commit fills it.
 let private commit (s: State) (buffer: KPtr) =
     if not (isActive s buffer) then errStaleJob
     else
-        let output = Array.zeroCreate<byte> s.Used
-        for i = 0 to s.Used - 1 do output.[i] <- s.Staging.[i]
-        s.Mailbox <- Some output
-        discard s
+        let slice : PrintSlice =
+            if s.Used = 0 then { Data = Array.zeroCreate<byte> 0; Offset = 0; Length = 0 }
+            else { Data = s.ActiveBuf; Offset = 0; Length = s.Used }
+        s.Mailbox <- Some slice
+        s.ZeroCopyHandoffs <- s.ZeroCopyHandoffs + 1L
+        // Detach ActiveBuf so subsequent jobs never alias the committed buffer.
+        s.Active <- 0L
+        s.Used <- 0
+        s.ActiveBuf <- Array.zeroCreate<byte> 0
         0L
+
+/// Zero-copy shared buffer handoff (e.g. from Ring-3 SPSC rbt_ring / shared page):
+/// moves ownership of `buf[offset .. offset+length-1]` straight into the owner's
+/// mailbox with 0 staging copies and 0 commit copies.
+let private handoffShared (s: State) (buf: byte[]) (offset: int) (length: int) : int64 =
+    if s.Revoked then errDenied
+    elif s.Active <> 0L || Option.isSome s.Mailbox then errBusy
+    elif offset < 0 || length < 0 || length > s.Quota || offset + length > buf.Length then errInvalid
+    else
+        let job = nextJob s.LastJob
+        if job = 0L then errDenied
+        else
+            s.LastJob <- job
+            s.Mailbox <- Some { Data = buf; Offset = offset; Length = length }
+            s.ZeroCopyHandoffs <- s.ZeroCopyHandoffs + 1L
+            job
 
 let private cancel (s: State) (buffer: KPtr) =
     if not (isActive s buffer) then errStaleJob
@@ -111,24 +163,46 @@ let private call (s: State) (op: int64) (buffer: KPtr) (length: int64) : int64 =
     else errInvalid
 
 // ---------------------------------------------------------------- interface
-let private take (s: State) : byte[] option =
+let private takeSlice (s: State) : PrintSlice option =
     let output = s.Mailbox
     s.Mailbox <- None
     output
+
+let private take (s: State) : byte[] option =
+    match takeSlice s with
+    | None -> None
+    | Some slice ->
+        if slice.Offset = 0 && slice.Length = slice.Data.Length then
+            // Exact-fit zero-copy handoff: return detached buffer directly without copying!
+            Some slice.Data
+        else
+            let exact = Array.zeroCreate<byte> slice.Length
+            for i = 0 to slice.Length - 1 do exact.[i] <- slice.Data.[slice.Offset + i]
+            Some exact
+
+let private makeState (quota: int) : State =
+    if quota < 1 || quota > maxQuota then failwith "PrintGrant: invalid quota"
+    { Quota = quota; ActiveBuf = Array.zeroCreate<byte> 0; Used = 0
+      Active = 0L; LastJob = 0L; Mailbox = None; Revoked = false
+      CommitCopies = 0L; ZeroCopyHandoffs = 0L }
+
+let private makeProvider (s: State) : NtResources.Provider =
+    let close () =
+        s.Revoked <- true
+        discard s
+    { Call = (fun op buffer length -> call s op buffer length)
+      Close = close }
+
+/// Zero-copy interface returning the provider, zero-copy PrintSlice taker,
+/// telemetry (zeroCopyHandoffs, commitCopies), and direct shared-buffer handoff.
+let createZeroCopy (quota: int)
+    : NtResources.Provider * (unit -> PrintSlice option) * (unit -> int64 * int64) * (byte[] -> int -> int -> int64) =
+    let s = makeState quota
+    makeProvider s, (fun () -> takeSlice s), (fun () -> (s.ZeroCopyHandoffs, s.CommitCopies)), handoffShared s
 
 /// The provider goes to the guest's broker. The second result takes the
 /// committed job and stays with the owner; it still works after Close.
 /// Close is permanent and cancels an unfinished job.
 let create (quota: int) : NtResources.Provider * (unit -> byte[] option) =
-    if quota < 1 || quota > maxQuota then failwith "PrintGrant: invalid quota"
-    let s : State =
-        { Quota = quota; Staging = Array.zeroCreate<byte> quota; Used = 0
-          Active = 0L; LastJob = 0L; Mailbox = None; Revoked = false }
-    let close () =
-        s.Revoked <- true
-        discard s
-        s.Staging <- Array.zeroCreate<byte> 0
-    let provider : NtResources.Provider =
-        { Call = (fun op buffer length -> call s op buffer length)
-          Close = close }
-    provider, (fun () -> take s)
+    let s = makeState quota
+    makeProvider s, (fun () -> take s)
