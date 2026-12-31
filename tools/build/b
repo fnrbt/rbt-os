@@ -2467,7 +2467,9 @@ def resolve_deps(comp, ctx):
         if not files:
             raise BuildError("empty OS file list")
         if comp == "kernel":
-            ctx.update(flags=EFI_FLAGS, sources=[RBT_PRELUDE, *(f for f in files if f != RBT_PRELUDE)])
+            entry = "kernelMain" if "os/kernel.fs" in files else "main"
+            flags = ("--kernel", "--entry", entry, "--define", "ADDR64", "--define", "RBT", "--preempt-poll")
+            ctx.update(flags=flags, sources=[RBT_PRELUDE, *(f for f in files if f != RBT_PRELUDE)])
     if comp != "efi":
         if CONTRACTS in ctx["sources"]:
             index = ctx["sources"].index(CONTRACTS)

@@ -1832,4 +1832,6 @@ let main () : int64 =
     dmaWmb ()
     putS "[RBT] Ready.\n"
     kernelSchedule ()
+
+let kernelMain () : int64 = main ()
 #endif

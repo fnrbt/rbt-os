@@ -1020,6 +1020,7 @@ let checkOffscreen () =
                           else -1L)
                       Render = (fun _ _ -> 1L)
                       ReadEvent = (fun () -> event SurfaceEventKind.Empty)
+                      HasPending = (fun () -> false)
                       Ready = Never
                       DestroyWindow = (fun () -> true)
                       Dispose = (fun () -> ()) }
