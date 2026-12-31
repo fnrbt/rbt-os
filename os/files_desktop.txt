@@ -382,6 +382,7 @@ user/nt/NtFileVolume.fs
 os/usermode.fs
 os/shm.fs
 os/chan.fs
+lib/ipc/RbtBatch.fs
 services/storage/block_cap.fs
 services/storage/BlockDevices.fs
 lib/storage/disk_part.fs

@@ -205,6 +205,7 @@ os/user_process.fs
 os/env_memory.fs
 os/shm.fs
 os/chan.fs
+lib/ipc/RbtBatch.fs
 services/storage/block_cap.fs
 services/storage/BlockDevices.fs
 user/libc/PalHost.fs
