@@ -3183,13 +3183,58 @@ let bufFrozenCopyOut (FrozenBuf h) (off: int<bytes>) (dst: KPtr) (n: int<bytes>)
                 at <- at + count
         true
 
+// Copy `count` bytes from raw kernel pointer `src` into `dst.[dstOff .. dstOff + count - 1]`
+// using 64-bit word loads rather than per-byte scatter-gather lookups.
+let private copyKPtrToBytes (src: KPtr) (dst: byte[]) (dstOff: int) (count: int) =
+    let mutable i = 0
+    let n8 = count &&& ~~~7
+    while i < n8 do
+        let w = kRd64 src (i * 1<bytes>)
+        dst.[dstOff + i]     <- byte (w &&& 0xFFL)
+        dst.[dstOff + i + 1] <- byte ((w >>> 8) &&& 0xFFL)
+        dst.[dstOff + i + 2] <- byte ((w >>> 16) &&& 0xFFL)
+        dst.[dstOff + i + 3] <- byte ((w >>> 24) &&& 0xFFL)
+        dst.[dstOff + i + 4] <- byte ((w >>> 32) &&& 0xFFL)
+        dst.[dstOff + i + 5] <- byte ((w >>> 40) &&& 0xFFL)
+        dst.[dstOff + i + 6] <- byte ((w >>> 48) &&& 0xFFL)
+        dst.[dstOff + i + 7] <- byte ((w >>> 56) &&& 0xFFL)
+        i <- i + 8
+    while i < count do
+        dst.[dstOff + i] <- byte (kRd8 src (i * 1<bytes>))
+        i <- i + 1
+
+// Extent-at-a-time copy from a verified FrozenBuf slice [off, off + length) into a byte[].
+// Performs ONE scatter-gather lookup per contiguous extent (never per byte).
+let bufFrozenSliceBytes (FrozenBuf h) (off: int) (length: int) : byte[] option =
+    if off < 0 || length < 0 then None
+    elif length = 0 then
+        let e = bufFrozenRange h (off * 1<bytes>) 0<bytes>
+        if kIsNull e then None else Some [||]
+    else
+        let n = length * 1<bytes>
+        let e = bufFrozenRange h (off * 1<bytes>) n
+        if kIsNull e then None
+        else
+            let out = Array.zeroCreate<byte> length
+            if bufIsSg e = 0 then
+                copyKPtrToBytes (kAdd (bufMemOf e) (off * 1<bytes>)) out 0 length
+            else
+                let cs = 4096 <<< bufSgOrder
+                let mutable at = 0
+                while at < length do
+                    let start = off + at
+                    let ci = start / cs
+                    let within = start - ci * cs
+                    let v = bufSgWord (bufMemOf e) ci
+                    let chunkLen = 4096 <<< bufSgChunkOrder v
+                    let count = min (length - at) (chunkLen - within)
+                    copyKPtrToBytes (kAdd (bufSgChunk v) (within * 1<bytes>)) out at count
+                    at <- at + count
+            Some out
+
 // A single range check pins the view for the copy. No writable alias escapes.
 let bufFrozenBytes (FrozenBuf h) (length: int) =
-    let n = length * 1<bytes>
-    let e = bufFrozenRange h 0<bytes> n
-    if kIsNull e then None
-    elif bufIsSg e = 0 then Some (Rt.bytesCopyOut (bufMemOf e) n)
-    else Some (Array.init length (fun i -> byte (kRd8 (bufSgAt e i 1) 0<bytes>)))
+    bufFrozenSliceBytes (FrozenBuf h) 0 length
 
 let bufFrozenRd8 (FrozenBuf h) (off: int<bytes>) =
     let e = bufFrozenRange h off 1<bytes>
@@ -3204,10 +3249,13 @@ let bufFrozenLength (FrozenBuf h) =
 
 // Bounded protocol strings only. Conversion allocates in the receiver's heap;
 // the held grant pins the source throughout, without exposing a writable alias.
-let bufFrozenText (FrozenBuf h) =
+let bufFrozenTextBounded (FrozenBuf h) (maxLen: int) =
     let e = bufFrozenRange h 0<bytes> 0<bytes>
-    if kIsNull e || (bufEnt e).Len > 4096 || bufIsSg e <> 0 then None
+    if kIsNull e || maxLen < 0 || (bufEnt e).Len > maxLen || bufIsSg e <> 0 then None
     else Some (strFromBytes (bufMemOf e) ((bufEnt e).Len * 1<bytes>))
+
+let bufFrozenText (FrozenBuf h) =
+    bufFrozenTextBounded (FrozenBuf h) 4096
 
 // Trusted compiler output only. A frozen data grant alone is NOT executable.
 // Private generations never recycle; an old port cannot call a replacement.
@@ -3421,8 +3469,7 @@ let rboMintFromBytes (minter: RboMinter) (data: byte[]) : TrustedRbo option =
                         if kIsNull dst || k <= 0 then
                             off <- data.Length + 1
                         else
-                            for i = 0 to k - 1 do
-                                kWr8 dst (i * 1<bytes>) (int data.[off + i])
+                            kCopyArrayBytes dst data off k
                             off <- off + k
                     off = data.Length
             if not copied then

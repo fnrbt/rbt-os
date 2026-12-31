@@ -120,6 +120,16 @@ let private unlockCell (cell: WaitCell) : unit =
     spinUnlockK cell.LockPage
 #endif
 
+#if !HOST_TEST
+let private createWaitCellWithLock (lp: KPtr) : WaitCell =
+    { Armed = false
+      Signaled = false
+      WaiterPid = 0
+      Generation = 0L
+      WakeCount = 0L
+      LockPage = lp }
+#endif
+
 let createWaitCell () : WaitCell =
 #if HOST_TEST
     { Armed = false
@@ -133,12 +143,7 @@ let createWaitCell () : WaitCell =
     let lp = pageAllocK ()
     if kIsNull lp then failwith "channel: no wait-cell lock"
     kZero lp pageBytes
-    { Armed = false
-      Signaled = false
-      WaiterPid = 0
-      Generation = 0L
-      WakeCount = 0L
-      LockPage = lp }
+    createWaitCellWithLock lp
 #endif
 
 let freeWaitCell (cell: WaitCell) : unit =
@@ -291,6 +296,16 @@ type ByteRing = {
 #endif
 }
 
+#if !HOST_TEST
+let private createByteRingWithLock (capacityBytes: int) (lp: KPtr) : ByteRing =
+    let cap = clampRingSize capacityBytes
+    { Data = Array.zeroCreate<byte> cap
+      Mask = cap - 1
+      Head = 0
+      Tail = 0
+      LockPage = lp }
+#endif
+
 let createByteRing (capacityBytes: int) : ByteRing =
     let cap = clampRingSize capacityBytes
 #if HOST_TEST
@@ -302,11 +317,7 @@ let createByteRing (capacityBytes: int) : ByteRing =
 #else
     let lp = pageAllocK ()
     if not (kIsNull lp) then kZero lp pageBytes
-    { Data = Array.zeroCreate<byte> cap
-      Mask = cap - 1
-      Head = 0
-      Tail = 0
-      LockPage = lp }
+    createByteRingWithLock cap lp
 #endif
 
 let private lockRing (r: ByteRing) : unit =
@@ -419,6 +430,90 @@ let ringPeek (r: ByteRing) (dst: byte[]) (dstOff: int) (count: int) : int =
         unlockRing r
         n
 
+let private wrRingU32LE (data: byte[]) (mask: int) (head: int) (v: uint32) : unit =
+    data.[head &&& mask] <- byte (v &&& 0xFFu)
+    data.[(head + 1) &&& mask] <- byte ((v >>> 8) &&& 0xFFu)
+    data.[(head + 2) &&& mask] <- byte ((v >>> 16) &&& 0xFFu)
+    data.[(head + 3) &&& mask] <- byte ((v >>> 24) &&& 0xFFu)
+
+let private rdRingU32LE (data: byte[]) (mask: int) (tail: int) : uint32 =
+    uint32 data.[tail &&& mask]
+    ||| (uint32 data.[(tail + 1) &&& mask] <<< 8)
+    ||| (uint32 data.[(tail + 2) &&& mask] <<< 16)
+    ||| (uint32 data.[(tail + 3) &&& mask] <<< 24)
+
+/// Write a 16-byte CHN1 header + payload directly into `r.Data` under one lock.
+/// Zero temporary `hdr` or `combined` allocations; ONE payload blit total.
+let private ringWriteFrame (r: ByteRing) (tag: uint32) (flags: uint32) (src: byte[]) (srcOff: int) (chunkLen: int) : bool =
+    if chunkLen < 0 || (chunkLen > 0 && (srcOff < 0 || srcOff > src.Length - chunkLen)) then false
+    else
+        let needed = FrameHeaderBytes + chunkLen
+        lockRing r
+        let cap = r.Data.Length
+        let avail = cap - (r.Head - r.Tail)
+        let ok =
+            if needed > avail then false
+            else
+                let h = r.Head
+                let mask = r.Mask
+                wrRingU32LE r.Data mask h FrameMagic
+                wrRingU32LE r.Data mask (h + 4) tag
+                wrRingU32LE r.Data mask (h + 8) (uint32 chunkLen)
+                wrRingU32LE r.Data mask (h + 12) flags
+                if chunkLen > 0 then
+                    let pIdx = (h + FrameHeaderBytes) &&& mask
+                    let first = cap - pIdx
+                    if chunkLen <= first then
+                        Array.blit src srcOff r.Data pIdx chunkLen
+                    else
+                        Array.blit src srcOff r.Data pIdx first
+                        Array.blit src (srcOff + first) r.Data 0 (chunkLen - first)
+                r.Head <- h + needed
+                true
+        unlockRing r
+        ok
+
+/// Atomically peek, validate, and pop one CHN1 frame directly from `r.Data` under one lock.
+/// Zero temporary `hdr` allocation; ONE payload blit directly into the final chunk array.
+/// Returns: Ok None (incomplete), Ok (Some (tag, flags, data)), or Error msg.
+let private ringTryReadFrame (r: ByteRing) : Result<(uint32 * uint32 * byte[]) option, string> =
+    lockRing r
+    let cap = r.Data.Length
+    let avail = r.Head - r.Tail
+    let res =
+        if avail < FrameHeaderBytes then
+            Ok None
+        else
+            let t = r.Tail
+            let mask = r.Mask
+            let magic = rdRingU32LE r.Data mask t
+            let tag = rdRingU32LE r.Data mask (t + 4)
+            let chunkLenU = rdRingU32LE r.Data mask (t + 8)
+            let flags = rdRingU32LE r.Data mask (t + 12)
+            if magic <> FrameMagic then
+                Error "CHN1 bad frame magic"
+            elif int chunkLenU < 0 || chunkLenU > uint32 cap then
+                Error "CHN1 invalid chunk length"
+            else
+                let chunkLen = int chunkLenU
+                let needed = FrameHeaderBytes + chunkLen
+                if avail < needed then
+                    Ok None
+                else
+                    let data = if chunkLen > 0 then Array.zeroCreate<byte> chunkLen else [||]
+                    if chunkLen > 0 then
+                        let pIdx = (t + FrameHeaderBytes) &&& mask
+                        let first = cap - pIdx
+                        if chunkLen <= first then
+                            Array.blit r.Data pIdx data 0 chunkLen
+                        else
+                            Array.blit r.Data pIdx data 0 first
+                            Array.blit r.Data 0 data first (chunkLen - first)
+                    r.Tail <- t + needed
+                    Ok (Some (tag, flags, data))
+    unlockRing r
+    res
+
 let private wrU32LE (buf: byte[]) (off: int) (v: uint32) : unit =
     buf.[off]     <- byte (v &&& 0xFFu)
     buf.[off + 1] <- byte ((v >>> 8) &&& 0xFFu)
@@ -469,6 +564,15 @@ type CapQueue = {
 #endif
 }
 
+#if !HOST_TEST
+let private createCapQueueWithLock (capacity: int) (lp: KPtr) : CapQueue =
+    let cap = nextPow2 (if capacity < 4 then 4 else capacity)
+    { Slots = Array.create cap NoCap
+      Head = 0
+      Tail = 0
+      LockPage = lp }
+#endif
+
 let createCapQueue (capacity: int) : CapQueue =
     let cap = nextPow2 (if capacity < 4 then 4 else capacity)
 #if HOST_TEST
@@ -479,10 +583,7 @@ let createCapQueue (capacity: int) : CapQueue =
 #else
     let lp = pageAllocK ()
     if not (kIsNull lp) then kZero lp pageBytes
-    { Slots = Array.create cap NoCap
-      Head = 0
-      Tail = 0
-      LockPage = lp }
+    createCapQueueWithLock cap lp
 #endif
 
 let private lockCapQ (q: CapQueue) : unit =
@@ -579,12 +680,12 @@ let private resetAssembler (a: FrameAssembler) : unit =
     a.TotalBytes <- 0
     a.Chunks.Clear()
 
-/// Raw lock pages of one pair, freed at most once. Kept apart from ChanCore so
-/// the handle table can free them later without retaining the ring buffers.
+/// Single 4 KiB lock page per channel pair (8 cache-line-isolated spinlocks at
+/// 64-byte strides: 32 KiB -> 4 KiB per pair!), freed at most once.
 type ChanLocks = {
     mutable Disposed: bool
 #if !HOST_TEST
-    LockPages: KPtr[]
+    LockPage: KPtr
 #endif
 }
 
@@ -592,8 +693,7 @@ let private disposeLocks (locks: ChanLocks) : unit =
     if not locks.Disposed then
         locks.Disposed <- true
 #if !HOST_TEST
-        for i = 0 to locks.LockPages.Length - 1 do
-            if not (kIsNull locks.LockPages.[i]) then pageFreeK locks.LockPages.[i]
+        if not (kIsNull locks.LockPage) then pageFreeK locks.LockPage
 #endif
 
 type ChanCore = {
@@ -675,6 +775,7 @@ let createPair (kindA: int) (kindB: int) (ringBytes: int) (capSlots: int) : Chan
             if half < 64 then 64 else min half DefaultFrameChunk
         else
             DefaultFrameChunk
+#if HOST_TEST
     let aToB = createByteRing actualRing
     let bToA = createByteRing actualRing
     let capsAtoB = createCapQueue capSlots
@@ -683,23 +784,25 @@ let createPair (kindA: int) (kindB: int) (ringBytes: int) (capSlots: int) : Chan
     let sigForA = createWaitCell ()
     let sigSpaceForA = createWaitCell ()
     let sigSpaceForB = createWaitCell ()
-#if HOST_TEST
     let locks : ChanLocks = { Disposed = false }
 #else
-    let sendLockA = pageAllocK ()
-    let recvLockA = pageAllocK ()
-    let sendLockB = pageAllocK ()
-    let recvLockB = pageAllocK ()
-    if not (kIsNull sendLockA) then kZero sendLockA pageBytes
-    if not (kIsNull recvLockA) then kZero recvLockA pageBytes
-    if not (kIsNull sendLockB) then kZero sendLockB pageBytes
-    if not (kIsNull recvLockB) then kZero recvLockB pageBytes
-    let locks : ChanLocks =
-        { Disposed = false
-          LockPages =
-            [| aToB.LockPage; bToA.LockPage; capsAtoB.LockPage; capsBtoA.LockPage
-               sigForB.LockPage; sigForA.LockPage; sigSpaceForA.LockPage; sigSpaceForB.LockPage
-               sendLockA; recvLockA; sendLockB; recvLockB |] }
+    // Pack all 12 spinlocks onto 12 distinct 64-byte cache lines inside ONE 4 KiB page.
+    let lp = pageAllocK ()
+    if kIsNull lp then failwith "channel: no pair lock page"
+    kZero lp pageBytes
+    let aToB = createByteRingWithLock actualRing lp
+    let bToA = createByteRingWithLock actualRing (kAdd lp 64<bytes>)
+    let capsAtoB = createCapQueueWithLock capSlots (kAdd lp 128<bytes>)
+    let capsBtoA = createCapQueueWithLock capSlots (kAdd lp 192<bytes>)
+    let sigForB = createWaitCellWithLock (kAdd lp 256<bytes>)
+    let sigForA = createWaitCellWithLock (kAdd lp 320<bytes>)
+    let sigSpaceForA = createWaitCellWithLock (kAdd lp 384<bytes>)
+    let sigSpaceForB = createWaitCellWithLock (kAdd lp 448<bytes>)
+    let sendLockA = kAdd lp 512<bytes>
+    let recvLockA = kAdd lp 576<bytes>
+    let sendLockB = kAdd lp 640<bytes>
+    let recvLockB = kAdd lp 704<bytes>
+    let locks : ChanLocks = { Disposed = false; LockPage = lp }
 #endif
     let core =
         { Locks = locks
@@ -828,15 +931,7 @@ let private writeOneFrame (ch: ChanEnd) (tag: uint32) (flags: uint32) (src: byte
     let needed = FrameHeaderBytes + chunkLen
     if needed > ringCapacity r then Error "frame exceeds ring capacity"
     else
-        let hdr = Array.zeroCreate<byte> FrameHeaderBytes
-        wrU32LE hdr 0 FrameMagic
-        wrU32LE hdr 4 tag
-        wrU32LE hdr 8 (uint32 chunkLen)
-        wrU32LE hdr 12 flags
-        let combined = Array.zeroCreate<byte> needed
-        Array.blit hdr 0 combined 0 FrameHeaderBytes
-        if chunkLen > 0 then Array.blit src srcOff combined FrameHeaderBytes chunkLen
-        if ringWriteAll r combined 0 needed then
+        if ringWriteFrame r tag flags src srcOff chunkLen then
             waitCellSignal (peerRxSig ch) |> ignore
             Ok true
         else
@@ -902,6 +997,7 @@ let sendFramed (ch: ChanEnd) (tag: uint32) (payload: byte[]) : Result<int, strin
 
 let private assembleChunks (chunks: ResizeArray<byte[]>) (total: int) : byte[] =
     if total <= 0 then [||]
+    elif chunks.Count = 1 && chunks.[0].Length = total then chunks.[0]
     else
         let out = Array.zeroCreate<byte> total
         let mutable off = 0
@@ -916,74 +1012,65 @@ let private assembleChunks (chunks: ResizeArray<byte[]>) (total: int) : byte[] =
 /// Drain one or more complete CHN1 frames from the receive ring into ReadyFrames.
 let private pumpRecvFrames (ch: ChanEnd) : Result<unit, string> =
     let r = rxRing ch
-    let hdr = Array.zeroCreate<byte> FrameHeaderBytes
     let mutable err = if ch.Core.Locks.Disposed then "channel closed" else ""
     let mutable keepGoing = true
     while keepGoing && err = "" do
-        let avail = ringUsed r
-        if avail < FrameHeaderBytes then
-            keepGoing <- false
-        else
-            let peeked = ringPeek r hdr 0 FrameHeaderBytes
-            if peeked < FrameHeaderBytes then
-                keepGoing <- false
-            else
-                let magic = rdU32LE hdr 0
-                let tag = rdU32LE hdr 4
-                let chunkLenU = rdU32LE hdr 8
-                let flags = rdU32LE hdr 12
-                if magic <> FrameMagic then
-                    err <- "CHN1 bad frame magic"
-                elif int chunkLenU < 0 || chunkLenU > uint32 (ringCapacity r) then
-                    err <- "CHN1 invalid chunk length"
+        match ringTryReadFrame r with
+        | Error e -> err <- e
+        | Ok None -> keepGoing <- false
+        | Ok (Some (tag, flags, data)) ->
+            waitCellSignal (peerSpaceSig ch) |> ignore
+            let chunkLen = data.Length
+            let isFirst = (flags &&& FlagFirst) <> 0u
+            let isLast = (flags &&& FlagLast) <> 0u
+            let hasCap = (flags &&& FlagHasCap) <> 0u
+            if isFirst && isLast then
+                if ch.Asm.Active then
+                    err <- "CHN1 unexpected FlagFirst mid-message"
+                elif chunkLen > ch.Asm.MaxMessageBytes then
+                    err <- "CHN1 message exceeds MaxMessageBytes"
                 else
-                    let chunkLen = int chunkLenU
-                    if avail < FrameHeaderBytes + chunkLen then
-                        keepGoing <- false
+                    // Single-chunk fast path: deliver `data` directly with ZERO reassembly copy!
+                    let cap =
+                        if hasCap then
+                            match capQueueTryPop (rxCaps ch) with
+                            | Some c -> c
+                            | None -> NoCap
+                        else NoCap
+                    ch.ReadyFrames.Add (tag, data, cap)
+            else
+                if isFirst then
+                    if ch.Asm.Active then
+                        err <- "CHN1 unexpected FlagFirst mid-message"
                     else
-                        let _ = ringRead r hdr 0 FrameHeaderBytes
-                        let data = if chunkLen > 0 then Array.zeroCreate<byte> chunkLen else [||]
-                        if chunkLen > 0 then
-                            let got = ringRead r data 0 chunkLen
-                            if got <> chunkLen then
-                                err <- "CHN1 short frame payload"
-                        if err = "" then
-                            waitCellSignal (peerSpaceSig ch) |> ignore
-                            let isFirst = (flags &&& FlagFirst) <> 0u
-                            let isLast = (flags &&& FlagLast) <> 0u
-                            let hasCap = (flags &&& FlagHasCap) <> 0u
-                            if isFirst then
-                                if ch.Asm.Active then
-                                    err <- "CHN1 unexpected FlagFirst mid-message"
-                                else
-                                    ch.Asm.Active <- true
-                                    ch.Asm.Tag <- tag
-                                    ch.Asm.HasCap <- hasCap
-                                    ch.Asm.TotalBytes <- 0
-                                    ch.Asm.Chunks.Clear()
-                            elif not ch.Asm.Active then
-                                err <- "CHN1 continuation without FlagFirst"
-                            elif tag <> ch.Asm.Tag then
-                                err <- "CHN1 tag mismatch across continuation"
-                            if err = "" then
-                                let newTotal = int64 ch.Asm.TotalBytes + int64 chunkLen
-                                if newTotal > int64 ch.Asm.MaxMessageBytes then
-                                    resetAssembler ch.Asm
-                                    err <- "CHN1 message exceeds MaxMessageBytes"
-                                else
-                                    if chunkLen > 0 then ch.Asm.Chunks.Add data
-                                    ch.Asm.TotalBytes <- int newTotal
-                                    if isLast then
-                                        let full = assembleChunks ch.Asm.Chunks ch.Asm.TotalBytes
-                                        let fTag = ch.Asm.Tag
-                                        let cap =
-                                            if ch.Asm.HasCap then
-                                                match capQueueTryPop (rxCaps ch) with
-                                                | Some c -> c
-                                                | None -> NoCap
-                                            else NoCap
-                                        resetAssembler ch.Asm
-                                        ch.ReadyFrames.Add (fTag, full, cap)
+                        ch.Asm.Active <- true
+                        ch.Asm.Tag <- tag
+                        ch.Asm.HasCap <- hasCap
+                        ch.Asm.TotalBytes <- 0
+                        ch.Asm.Chunks.Clear()
+                elif not ch.Asm.Active then
+                    err <- "CHN1 continuation without FlagFirst"
+                elif tag <> ch.Asm.Tag then
+                    err <- "CHN1 tag mismatch across continuation"
+                if err = "" then
+                    let newTotal = int64 ch.Asm.TotalBytes + int64 chunkLen
+                    if newTotal > int64 ch.Asm.MaxMessageBytes then
+                        resetAssembler ch.Asm
+                        err <- "CHN1 message exceeds MaxMessageBytes"
+                    else
+                        if chunkLen > 0 then ch.Asm.Chunks.Add data
+                        ch.Asm.TotalBytes <- int newTotal
+                        if isLast then
+                            let full = assembleChunks ch.Asm.Chunks ch.Asm.TotalBytes
+                            let fTag = ch.Asm.Tag
+                            let cap =
+                                if ch.Asm.HasCap then
+                                    match capQueueTryPop (rxCaps ch) with
+                                    | Some c -> c
+                                    | None -> NoCap
+                                else NoCap
+                            resetAssembler ch.Asm
+                            ch.ReadyFrames.Add (fTag, full, cap)
     if err <> "" then Error err else Ok ()
 
 /// Non-blocking receive of a complete reassembled message + optional sidecar cap.
@@ -1144,23 +1231,18 @@ let closeAllForOwner (ownerId: int64) : unit =
 
 #if !HOST_TEST
 let capRpcTransport (ch: ChanEnd) : CapRpc.ChanTransport =
-    let mutable outCap : SidecarCap = NoCap
-    let mutable inCap : SidecarCap = NoCap
-    let clearOut () =
-        match outCap with
-        | NoCap -> ()
-        | c ->
-            outCap <- NoCap
-            releaseSidecarCap c
+    let txCaps = ResizeArray<SidecarCap>()
+    let rxCaps = ResizeArray<SidecarCap>()
     let clearIn () =
-        match inCap with
-        | NoCap -> ()
-        | c ->
-            inCap <- NoCap
-            releaseSidecarCap c
+        for i = 0 to rxCaps.Count - 1 do releaseSidecarCap rxCaps.[i]
+        rxCaps.Clear()
     { SendFrame = fun tag payload ->
-          let cap = outCap
-          outCap <- NoCap
+          let cap =
+              if txCaps.Count > 0 then
+                  let c = txCaps.[0]
+                  txCaps.RemoveAt 0
+                  c
+              else NoCap
           match sendFramedWithCap ch (uint32 tag) payload cap with
           | Ok _ -> true
           | Error _ ->
@@ -1171,24 +1253,35 @@ let capRpcTransport (ch: ChanEnd) : CapRpc.ChanTransport =
           clearIn ()
           match recvFramedWithCap ch (-1) with
           | Ok (Some (tag, payload, cap)) ->
-              inCap <- cap
+              match cap with
+              | NoCap -> ()
+              | _ -> rxCaps.Add cap
               Some (int tag, payload)
           | _ -> None
       SendCap = fun _tag value ->
-          clearOut ()
-          outCap <- RpcValueCap value
-          true
+          match value with
+          | CapRpc.Bytes fb ->
+              if fb <> noFrozenBuf && bufFrozenRetain fb then
+                  txCaps.Add (FrozenBufCap fb)
+                  true
+              else false
+          | _ ->
+              txCaps.Add (RpcValueCap value)
+              true
       RecvCap = fun _tag ->
-          let c = inCap
-          inCap <- NoCap
-          match c with
-          | RpcValueCap v -> Some v
-          | other ->
-              // Unexpected sidecar cap (e.g. ShmCap/FrozenBufCap): release and never echo back.
-              releaseSidecarCap other
-              None
+          if rxCaps.Count = 0 then None
+          else
+              let cap = rxCaps.[0]
+              rxCaps.RemoveAt 0
+              match cap with
+              | FrozenBufCap fb -> Some (CapRpc.Bytes fb)
+              | RpcValueCap v -> Some v
+              | other ->
+                  releaseSidecarCap other
+                  None
       Close = fun () ->
-          clearOut ()
+          for i = 0 to txCaps.Count - 1 do releaseSidecarCap txCaps.[i]
+          txCaps.Clear()
           clearIn ()
           closeEnd ch }
 

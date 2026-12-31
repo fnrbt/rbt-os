@@ -44,12 +44,31 @@ let private transfer machine va writing count consume =
         pos <- pos + n
     ok
 
+let private copyFromK (src: KPtr) (dst: byte[]) (dstOff: int) (len: int) =
+    let mutable i = 0
+    let limit8 = len - 7
+    while i < limit8 do
+        let w = kRd64 src (i * 1<bytes>)
+        let d = dstOff + i
+        dst.[d]     <- byte w
+        dst.[d + 1] <- byte (w >>> 8)
+        dst.[d + 2] <- byte (w >>> 16)
+        dst.[d + 3] <- byte (w >>> 24)
+        dst.[d + 4] <- byte (w >>> 32)
+        dst.[d + 5] <- byte (w >>> 40)
+        dst.[d + 6] <- byte (w >>> 48)
+        dst.[d + 7] <- byte (w >>> 56)
+        i <- i + 8
+    while i < len do
+        dst.[dstOff + i] <- byte (kRd8 src (i * 1<bytes>))
+        i <- i + 1
+
 let private bytes machine va writing (data: byte[]) count =
     transfer machine va writing count (fun p pos n ->
         if writing then
-            for i = 0 to n-1 do kWr8 p (i * 1<bytes>) (int data.[pos+i])
+            kCopyArrayBytes p data pos n
         else
-            for i = 0 to n-1 do data.[pos+i] <- byte (kRd8 p (i * 1<bytes>))
+            copyFromK p data pos n
         true)
 
 let private readBuffer machine va length =
@@ -236,6 +255,8 @@ let private makeTab gate (ports: Ports) anchors nowSec chrome machine id url can
         | _ -> -1L
     let close () =
         for i = 0 to sockets.Length-1 do closeSocket i
+        for i = 0 to request.Length-1 do request.[i] <- 0uy
+        for i = 0 to reply.Length-1 do reply.[i] <- 0uy
         WebMedia.close media
         machine.Dispose ()
     let readable () =

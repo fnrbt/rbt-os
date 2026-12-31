@@ -508,8 +508,7 @@ let private freezeChunk (data: byte[]) : FrozenBuf =
         while off < len do
             let n = min (len - off) (bufSpan h off)
             let p = bufAtPtr h off n
-            for i = 0 to n - 1 do
-                kWr8 p (i * 1<bytes>) (int data.[off + i])
+            kCopyArrayBytes p data off n
             off <- off + n
         bufSetLen h len
         let frozen = bufFreeze h
@@ -586,21 +585,11 @@ let ofFrozenRange (buf: FrozenBuf) (offset: int<bytes>) (len: int<bytes>) (conte
             let ct = normalizeContentType contentType
             let statFn () = Ok { Size = int64 n; DigestHex = ""; ContentType = ct; ReadOnly = true }
             let readAt (relOff: int64) (take: int) =
-                let out = Array.zeroCreate<byte> take
-                if take > 0 then
-                    let srcOff = off + int relOff
-                    let tmp = bufAllocPrivate (take * 1<bytes>)
-                    if tmp <> 0 && bufIsContig tmp = 1 then
-                        let p = bufAddrPtr tmp
-                        bufFrozenCopyOut buf (srcOff * 1<bytes>) p (take * 1<bytes>) |> ignore
-                        for i = 0 to take - 1 do
-                            out.[i] <- byte (kRd8 p (i * 1<bytes>))
-                        bufRelease tmp
-                    else
-                        if tmp <> 0 then bufRelease tmp
-                        for i = 0 to take - 1 do
-                            out.[i] <- byte (bufFrozenRd8 buf ((srcOff + i) * 1<bytes>))
-                Ok out
+                if take = 0 then Ok [||]
+                else
+                    match bufFrozenSliceBytes buf (off + int relOff) take with
+                    | Some out -> Ok out
+                    | None -> Err BackendError
             createWithHooks (int64 n) ct statFn None readAt
 
 /// Zero-copy on-demand Blob view over an entire FrozenBuf.

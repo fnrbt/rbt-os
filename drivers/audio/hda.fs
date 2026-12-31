@@ -169,7 +169,9 @@ type private HdaState =
       mutable AnMixCount: int
       mutable AnAdcIdx: int
       Connections: int[]
-      AdcInputs: int[] }
+      AdcInputs: int[]
+      StatusPool: int[]
+      mutable ServiceStreams: (HdaState -> unit) }
 
 let private hdaState (ports: AudioServer) (display: DisplayAudioPort) bar irq route =
     { Client = ports
@@ -230,7 +232,9 @@ let private hdaState (ports: AudioServer) (display: DisplayAudioPort) bar irq ro
       AnMixCount = 0
       AnAdcIdx = 0
       Connections = Array.zeroCreate 256
-      AdcInputs = Array.zeroCreate 256 }
+      AdcInputs = Array.zeroCreate 256
+      StatusPool = Array.zeroCreate 2
+      ServiceStreams = fun _ -> () }
 
 let private tg (d: HdaState) (i: int) : int = int (kRd64 d.Mem (i * 8<bytes>))
 let private ts (d: HdaState) (i: int) (v: int) = kWr64 d.Mem (i * 8<bytes>) (int64 v)
@@ -493,11 +497,8 @@ let private hdaVerb (d: HdaState) (cad: int) (nid: int) (verb: int) (payload: in
         let cmd =
             if verb < 16 then (cad <<< 28) ||| (nid <<< 20) ||| (verb <<< 16) ||| (payload &&& 0xFFFF)
             else (cad <<< 28) ||| (nid <<< 20) ||| ((verb &&& 0xFFF) <<< 8) ||| (payload &&& 0xFF)
-        // While synchronously awaiting a codec response, a stream IOC
-        // must not hold the shared interrupt asserted. Its latched status
-        // is serviced after the verb, when stream interrupts are restored.
-        let mask = hdaR32 d hdaIntctl
-        if mask <> 0xC0000000 then hdaW32 d hdaIntctl 0xC0000000
+        // Keep stream IOC bits enabled in hdaIntctl during codec verbs so audio DMA
+        // never stalls for up to 20 ms! Service any active stream IOC inline on wake.
         d.CorbWpos <- hdaCorbNext d.CorbWpos
         kWr32 (dmaBufK d.Corb) (d.CorbWpos * 4<bytes>) cmd
         dmaWmb ()
@@ -509,6 +510,9 @@ let private hdaVerb (d: HdaState) (cad: int) (nid: int) (verb: int) (payload: in
         let mutable finished = false
         while pending && not finished do
             hdaAckRirb d
+            let intsts = hdaR32 d hdaIntsts
+            if not (isOnes32 intsts) && (intsts &&& 0x3FFFFFFF) <> 0 then
+                d.ServiceStreams d
             hdaRearm d
             if hdaR16 d hdaRirbWp = 0xFFFF then
                 gone <- true
@@ -532,7 +536,6 @@ let private hdaVerb (d: HdaState) (cad: int) (nid: int) (verb: int) (payload: in
                 | _ ->
                     if syncUntil d.Irq timeout = 1 then hdaInterrupt d
         if pending then d.VerbTimeouts <- d.VerbTimeouts + 1
-        if not gone && mask <> 0xC0000000 then hdaW32 d hdaIntctl mask
         result
 
 let private hdaParam (d: HdaState) (cad: int) (nid: int) (p: int) = hdaVerb d cad nid 0xF00 p
@@ -1317,9 +1320,32 @@ let private hdaService (d: HdaState) (sense: bool) =
     stService d 0
     stService d 1
 
-// Status record for stream s, in a buf the client releases.
+// Acquire a pooled 4 KiB status buffer whose client ref has been released (bufRefs = 1),
+// avoiding a fresh 4 KiB page allocation on every audCmdStatus / audCmdProgress reply.
+let private hdaAcquireStatusBuf (d: HdaState) : int * bool =
+    let mutable found = 0
+    let mutable emptySlot = -1
+    let mutable i = 0
+    while found = 0 && i < d.StatusPool.Length do
+        let h = d.StatusPool.[i]
+        if h > 0 && bufRefs h = 1 then
+            bufRetain h
+            found <- h
+        elif h = 0 && emptySlot < 0 then
+            emptySlot <- i
+        i <- i + 1
+    if found > 0 then found, true
+    else
+        let h = bufAlloc (AS_FIELDS * 8)
+        if h > 0 && emptySlot >= 0 then
+            bufRetain h
+            d.StatusPool.[emptySlot] <- h
+            h, true
+        else h, false
+
+// Status record for stream s, in a pooled buf the client releases.
 let private hdaStatus (d: HdaState) (s: int) =
-    let h = bufAlloc (AS_FIELDS * 8)
+    let h, _pooled = hdaAcquireStatusBuf d
     if h > 0 then
         let a = bufAddrK (bufH h)
         let put field (value: int) = kWr64 a (field * 8<bytes>) (int64 value)
@@ -1593,6 +1619,9 @@ let private hdaProc (ports, display, bar, bdf, acpi) =
         | WaitIrq _ when route >= 0 -> putS "[HDA] driver running, irq intx\n"
         | WaitIrq _ -> putS "[HDA] driver running, irq msi\n"
         | _ -> putS "[HDA] driver running, no IRQ route, DMA period deadlines\n"
+        d.ServiceStreams <- fun st ->
+            stService st 0
+            stService st 1
         diProbe d ()
         let control = EndpointReadable ports.Control
         let interrupt = Wrap(irq, fun _ -> 0)
@@ -1609,6 +1638,10 @@ let private hdaProc (ports, display, bar, bdf, acpi) =
                     if tg d (564 + s) <> 0 then stStop d s |> ignore
                     else stFlushFill d s
                 if not (isOnes32 (hdaR32 d hdaIntctl)) then hdaW32 d hdaIntctl 0
+                for i = 0 to d.StatusPool.Length - 1 do
+                    if d.StatusPool.[i] > 0 then
+                        bufRelease d.StatusPool.[i]
+                        d.StatusPool.[i] <- 0
                 hdaStopEngines d ()
             else
                 let period = tgL d 574

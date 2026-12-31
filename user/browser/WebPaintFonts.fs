@@ -144,6 +144,32 @@ let private matches (request: byte[]) size (reply: byte[]) =
                     pos <- ending
         if valid && pos = size then 5 + stride * count else -1
 
+let mutable private cachedRegularStrike : Pcf.Font option = None
+let mutable private cachedRegularBytes : byte[] = [||]
+let mutable private cachedBoldStrike : Pcf.Font option = None
+let mutable private cachedBoldBytes : byte[] = [||]
+
+let private cachedFaceBytes (isBold: bool) (font: Text.FontData) : byte[] =
+    let pcf = strike font
+    if isBold then
+        match cachedBoldStrike with
+        | Some prev when obj.ReferenceEquals(prev, pcf) && cachedBoldBytes.Length > 0 ->
+            cachedBoldBytes
+        | _ ->
+            let built = faceBytes pcf
+            cachedBoldStrike <- Some pcf
+            cachedBoldBytes <- built
+            built
+    else
+        match cachedRegularStrike with
+        | Some prev when obj.ReferenceEquals(prev, pcf) && cachedRegularBytes.Length > 0 ->
+            cachedRegularBytes
+        | _ ->
+            let built = faceBytes pcf
+            cachedRegularStrike <- Some pcf
+            cachedRegularBytes <- built
+            built
+
 // For a face slice the transport moves the trailing bytes to a VM-owned
 // immutable chain, inserts that handle at byte 1, and returns the 9-byte header.
 let query regular bold (request: byte[]) size (reply: byte[]) =
@@ -161,7 +187,7 @@ let query regular bold (request: byte[]) size (reply: byte[]) =
             let count = BitConverter.ToInt32(request, 9)
             if (id <> regularId && id <> boldId) || start < 0 || count <= 0 then -1
             else
-                let data = faceBytes (strike (if id = boldId then bold else regular))
+                let data = cachedFaceBytes (id = boldId) (if id = boldId then bold else regular)
                 let length = min count (data.Length - start)
                 if length < 0 || length > reply.Length - 9 then -1
                 else

@@ -385,19 +385,42 @@ let private finishCapture (d: UacState) =
         d.CaptureBuffer <- 0<bufh>
         d.CaptureOffset <- 0<bytes>
 
-// Left-align the signed S16 sample, moving backwards to expand in place
-// inside the same USB grant. Inbound 24-bit channels keep their high word.
+// Expand signed S16_LE samples to S24_3LE in place (moving backwards inside the
+// same USB grant). Replicates the top 7 magnitude bits into the LSB (0x7FFF -> 0x7FFF7F,
+// 0 -> 0x000000, -32768 -> 0x800000) so S16 -> S24_3LE -> S16 round-trips all 65,536
+// values with 0 LSB error under round-to-nearest capture.
 let uacExpand24 (data: KPtr) frames =
     let mutable i = frames * 2
     while i > 0 do
         i <- i - 1
-        let v = kRd16 data (i * 2<bytes>)
-        kWr8 data (i * 3<bytes>) 0
-        kWr16 data (i * 3<bytes> + 1<bytes>) v
+        let raw = kRd16 data (i * 2<bytes>)
+        let s = (raw ^^^ 0x8000) - 0x8000
+        let lsb = if s >= 0 then (s >>> 8) &&& 0x7F else 0
+        kWr8 data (i * 3<bytes>) lsb
+        kWr16 data (i * 3<bytes> + 1<bytes>) raw
+
+// Inbound S24_3LE -> S16_LE applies round-to-nearest (+0x80) with signed 16-bit
+// saturation instead of truncating the LSB, eliminating -0.5 LSB DC bias.
+let private uacRound24To16 (src: KPtr) (baseOfs: int<bytes>) : int =
+    let b0 = kRd8 src baseOfs
+    let hiRaw = kRd16 src (baseOfs + 1<bytes>)
+    let hi = (hiRaw ^^^ 0x8000) - 0x8000
+    let s24 = (hi <<< 8) ||| b0
+    let rounded = (s24 + 128) >>> 8
+    let clamped = if rounded > 32767 then 32767 elif rounded < -32768 then -32768 else rounded
+    clamped &&& 0xFFFF
 
 let uacCaptureFrames (dst: KPtr) (src: KPtr) channels (sample: int<bytes>) count =
     let width = channels * sample
     if width = uacFrame then kCopy dst src (count * uacFrame)
+    elif sample = 3<bytes> then
+        let mutable i = 0
+        while i < count do
+            let baseOfs = i * width
+            let left = uacRound24To16 src baseOfs
+            let right = if channels = 1 then left else uacRound24To16 src (baseOfs + 3<bytes>)
+            kWr32 dst (i * uacFrame) (left ||| (right <<< 16))
+            i <- i + 1
     else
         let mutable i = 0
         while i < count do

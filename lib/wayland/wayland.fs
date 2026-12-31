@@ -1368,7 +1368,7 @@ let private mapFrame (s: SurfaceEntry) (raw: CommittedFrame) (tw: int) (th: int)
     let fw = if useGeo then s.GeoW else w
     let fh = if useGeo then s.GeoH else h
     let t = s.BufferTransform
-    if t = 0 && w = fw && h = fh && fw = raw.Width && fh = raw.Height && sw = fw * 256 && sh = fh * 256 then
+    if t = 0 && w = fw && h = fh && fw = raw.Width && fh = raw.Height && sw = fw * 256 && sh = fh * 256 && raw.Offset = 0 then
         raw
     else
         // Surface -> buffer byte strides: horizontal flip, then CCW rotation.
@@ -1384,16 +1384,18 @@ let private mapFrame (s: SurfaceEntry) (raw: CommittedFrame) (tw: int) (th: int)
             elif t = 5 then (0, stride, 4)
             elif t = 6 then (bottom, 4, -stride)
             else (bottom + right, -stride, -4)
+        let srcBase = raw.Offset + origin
         let rowBytes = fw * 4
         let pixels = Array.zeroCreate<byte> (rowBytes * fh)
         if dx = 4 && sw = w * 256 then
-            let start = origin + samplePixel sx sw x0 w * 4
+            let start = srcBase + samplePixel sx sw x0 w * 4
             let mutable y = 0
             while y < fh do
                 let row = start + samplePixel sy sh (y0 + y) h * dy
                 copyBytes raw.Pixels row pixels (y * rowBytes) rowBytes
                 y <- y + 1
         else
+            let src = raw.Pixels
             let offsets = Array.zeroCreate<int> fw
             let mutable x = 0
             while x < fw do
@@ -1401,13 +1403,19 @@ let private mapFrame (s: SurfaceEntry) (raw: CommittedFrame) (tw: int) (th: int)
                 x <- x + 1
             let mutable y = 0
             while y < fh do
-                let row = origin + samplePixel sy sh (y0 + y) h * dy
+                let row = srcBase + samplePixel sy sh (y0 + y) h * dy
+                let dstRow = y * rowBytes
                 x <- 0
                 while x < fw do
-                    copyBytes raw.Pixels (row + offsets.[x]) pixels (y * rowBytes + x * 4) 4
+                    let si = row + offsets.[x]
+                    let di = dstRow + x * 4
+                    pixels.[di]     <- src.[si]
+                    pixels.[di + 1] <- src.[si + 1]
+                    pixels.[di + 2] <- src.[si + 2]
+                    pixels.[di + 3] <- src.[si + 3]
                     x <- x + 1
                 y <- y + 1
-        { raw with Width = fw; Height = fh; Stride = rowBytes; Pixels = pixels }
+        { raw with Width = fw; Height = fh; Stride = rowBytes; Pixels = pixels; Offset = 0 }
 
 // Stable while the surface stays mapped; a fresh, never reused value otherwise.
 let private mappingGeneration (srv: WaylandServer) (s: SurfaceEntry) : int64 =
@@ -1430,21 +1438,56 @@ let private commitPixels (srv: WaylandServer) (s: SurfaceEntry) (width: int) (he
          || (int64 s.SrcY + int64 s.SrcH) * int64 scale > int64 th * 256L then
         failProtocol srv s.ViewportId WP_VIEWPORT_ERR_OUT_OF_BUFFER "viewport_out_of_buffer"
     else
-        let pixels =
-            if s.HasPendingBuffer then
-                let snapshot = Array.zeroCreate<byte> (height * stride)
-                copyBytes src offset snapshot 0 snapshot.Length
-                snapshot
-            else src
+        // Avoid double-copying when mapFrame will produce a transformed/scaled output buffer:
+        // only snapshot src upfront on the 1:1 identity path when s.HasPendingBuffer is true.
+        let sx = if s.SrcW > 0 then s.SrcX else 0
+        let sy = if s.SrcW > 0 then s.SrcY else 0
+        let sw = if s.SrcW > 0 then s.SrcW else (tw / scale) * 256
+        let sh = if s.SrcW > 0 then s.SrcH else (th / scale) * 256
+        let w = if s.DstW > 0 then s.DstW else tw / scale
+        let h = if s.DstH > 0 then s.DstH else th / scale
+        let useGeo =
+            s.GeoW > 0 && s.GeoH > 0 && s.GeoX >= 0 && s.GeoY >= 0
+            && s.GeoX <= w - s.GeoW && s.GeoY <= h - s.GeoH
+        let fw = if useGeo then s.GeoW else w
+        let fh = if useGeo then s.GeoH else h
+        let isIdentity =
+            s.BufferTransform = 0 && w = fw && h = fh && fw = width && fh = height
+            && sw = fw * 256 && sh = fh * 256
         let generation = mappingGeneration srv s
-        let raw =
-            { SurfaceId = s.SurfaceId; Generation = generation; Width = width; Height = height
-              Stride = stride; Format = format; Pixels = pixels
-              Offset = 0; Title = s.Title; AppId = s.AppId }
-        s.RawFrame <- Some raw
-        s.RawIsDma <- false
-        enqueueCommitted srv (mapFrame s raw tw th) |> ignore
-        Ok ()
+        if not isIdentity then
+            // Read directly from (src, offset) inside mapFrame -> single pass, zero intermediate snapshot!
+            let rawIn =
+                { SurfaceId = s.SurfaceId; Generation = generation; Width = width; Height = height
+                  Stride = stride; Format = format; Pixels = src
+                  Offset = offset; Title = s.Title; AppId = s.AppId }
+            let mapped = mapFrame s rawIn tw th
+            // Retain a snapshot for future state-only re-commits only if needed; mapped already owns its Pixels
+            s.RawFrame <-
+                Some
+                    (if s.HasPendingBuffer then
+                        let snap = Array.zeroCreate<byte> (height * stride)
+                        copyBytes src offset snap 0 snap.Length
+                        { rawIn with Pixels = snap; Offset = 0 }
+                     else rawIn)
+            s.RawIsDma <- false
+            enqueueCommitted srv mapped |> ignore
+            Ok ()
+        else
+            let pixels, rawOffset =
+                if s.HasPendingBuffer then
+                    let snapshot = Array.zeroCreate<byte> (height * stride)
+                    copyBytes src offset snapshot 0 snapshot.Length
+                    snapshot, 0
+                else src, offset
+            let raw =
+                { SurfaceId = s.SurfaceId; Generation = generation; Width = width; Height = height
+                  Stride = stride; Format = format; Pixels = pixels
+                  Offset = rawOffset; Title = s.Title; AppId = s.AppId }
+            s.RawFrame <- Some raw
+            s.RawIsDma <- false
+            enqueueCommitted srv (mapFrame s raw tw th) |> ignore
+            Ok ()
 
 // Imports are shown whole at 1:1. The geometry rule is the one in mapFrame: a
 // rectangle that does not fit the surface is ignored.

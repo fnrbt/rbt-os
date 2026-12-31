@@ -12,20 +12,150 @@ open Fsssl.Connection
 let private align16 n = (n + 15) &&& ~~~15
 
 let private withBuf (size: int) (f: KPtr -> 'T) : 'T =
-    let h = cryptoCtxNew (max 64 size)
+    let allocSize = max 64 size
+    let h = cryptoCtxNew allocSize
     if bufRaw h = 0 then failwith "tls: out of buffer memory"
+    let b = bufAddrK h
     try
-        f (bufAddrK h)
+        f b
     finally
+        kZero b (allocSize * 1<bytes>)
         cryptoCtxFree h
 
+/// Bulk byte[] -> KPtr copy via Raw.copyBytesFrom (eliminates scalar kWr8 loop).
 let private copyIn (dst: KPtr) (off: int) (src: byte[]) (srcOff: int) (len: int) =
-    for i = 0 to len - 1 do
-        kWr8 dst ((off + i) * 1<bytes>) (int src.[srcOff + i])
+    if len > 0 then
+        kCopyArrayBytes (kAdd dst (off * 1<bytes>)) src srcOff len
 
+/// Word-bulk KPtr -> byte[] copy using 64-bit loads (8x fewer loads than scalar kRd8).
 let private copyOut (src: KPtr) (srcOff: int) (dst: byte[]) (dstOff: int) (len: int) =
-    for i = 0 to len - 1 do
+    let mutable i = 0
+    let limit8 = len - 7
+    while i < limit8 do
+        let w = kRd64 src ((srcOff + i) * 1<bytes>)
+        let d = dstOff + i
+        dst.[d]     <- byte w
+        dst.[d + 1] <- byte (w >>> 8)
+        dst.[d + 2] <- byte (w >>> 16)
+        dst.[d + 3] <- byte (w >>> 24)
+        dst.[d + 4] <- byte (w >>> 32)
+        dst.[d + 5] <- byte (w >>> 40)
+        dst.[d + 6] <- byte (w >>> 48)
+        dst.[d + 7] <- byte (w >>> 56)
+        i <- i + 8
+    while i < len do
         dst.[dstOff + i] <- byte (kRd8 src ((srcOff + i) * 1<bytes>))
+        i <- i + 1
+
+let private zeroArray (a: byte[]) =
+    for i = 0 to a.Length - 1 do a.[i] <- 0uy
+
+// Per-process AES key-schedule cache & reusable AEAD work buffer:
+// eliminates per-record cryptoAesInit() and per-record cryptoCtxNew/Free,
+// while zeroing all plaintext/nonce/AAD/tag scratch immediately after each op.
+type private AesKeyCacheSlot =
+    { mutable Key: byte[]
+      mutable CtxBuf: BufH
+      mutable Stamp: int }
+
+type private AeadCacheState =
+    { Slots: AesKeyCacheSlot[]
+      mutable Clock: int
+      mutable WorkBuf: BufH
+      mutable WorkCap: int }
+
+let private aesCacheSize = 16
+
+[<PerProc>]
+let mutable private aeadCache : AeadCacheState option = None
+
+let private getAeadCache () =
+    match aeadCache with
+    | Some c -> c
+    | None ->
+        let slots = Array.init aesCacheSize (fun _ -> { Key = [||]; CtxBuf = bufH 0; Stamp = 0 })
+        let c = { Slots = slots; Clock = 0; WorkBuf = bufH 0; WorkCap = 0 }
+        aeadCache <- Some c
+        c
+
+let private bytesEqual (a: byte[]) (b: byte[]) =
+    if a.Length <> b.Length then false
+    else
+        let mutable i = 0
+        let mutable eq = true
+        while eq && i < a.Length do
+            if a.[i] <> b.[i] then eq <- false
+            i <- i + 1
+        eq
+
+let private getOrInitAesCtx (key: byte[]) (feat: int) : KPtr =
+    let cache = getAeadCache ()
+    cache.Clock <- cache.Clock + 1
+    let mutable hit = -1
+    let mutable i = 0
+    while hit < 0 && i < cache.Slots.Length do
+        let s = cache.Slots.[i]
+        if bufRaw s.CtxBuf <> 0 && bytesEqual s.Key key then
+            s.Stamp <- cache.Clock
+            hit <- i
+        i <- i + 1
+    if hit >= 0 then
+        bufAddrK cache.Slots.[hit].CtxBuf
+    else
+        // Choose an empty slot or LRU slot to evict (zeroing evicted key schedule).
+        let mutable victim = 0
+        let mutable minStamp = System.Int32.MaxValue
+        for k = 0 to cache.Slots.Length - 1 do
+            let s = cache.Slots.[k]
+            if bufRaw s.CtxBuf = 0 then
+                victim <- k
+                minStamp <- -1
+            elif minStamp >= 0 && s.Stamp < minStamp then
+                victim <- k
+                minStamp <- s.Stamp
+        let slot = cache.Slots.[victim]
+        if bufRaw slot.CtxBuf <> 0 then
+            kZero (bufAddrK slot.CtxBuf) (CRYPTO_AES_CTX * 1<bytes>)
+            cryptoCtxFree slot.CtxBuf
+            slot.CtxBuf <- bufH 0
+            zeroArray slot.Key
+            slot.Key <- [||]
+        let ctxH = cryptoCtxNew (align16 CRYPTO_AES_CTX + align16 key.Length)
+        if bufRaw ctxH = 0 then kptrNull
+        else
+            let ctxPtr = bufAddrK ctxH
+            let keyOff = align16 CRYPTO_AES_CTX
+            let keyPtr = kAdd ctxPtr (keyOff * 1<bytes>)
+            copyIn ctxPtr keyOff key 0 key.Length
+            let rounds = cryptoAesInit (kRaw ctxPtr) (kRaw keyPtr) key.Length feat
+            // Wipe raw key copy immediately after expanding key schedule.
+            kZero keyPtr (align16 key.Length * 1<bytes>)
+            if rounds <> 6 + key.Length / 4 then
+                kZero ctxPtr (CRYPTO_AES_CTX * 1<bytes>)
+                cryptoCtxFree ctxH
+                kptrNull
+            else
+                slot.Key <- Array.copy key
+                slot.CtxBuf <- ctxH
+                slot.Stamp <- cache.Clock
+                ctxPtr
+
+let private ensureWorkBuf (needed: int) : KPtr * int =
+    let cache = getAeadCache ()
+    let want = max 4096 (align16 needed)
+    if bufRaw cache.WorkBuf <> 0 && cache.WorkCap >= want then
+        bufAddrK cache.WorkBuf, cache.WorkCap
+    else
+        if bufRaw cache.WorkBuf <> 0 then
+            kZero (bufAddrK cache.WorkBuf) (cache.WorkCap * 1<bytes>)
+            cryptoCtxFree cache.WorkBuf
+            cache.WorkBuf <- bufH 0
+            cache.WorkCap <- 0
+        let h = cryptoCtxNew want
+        if bufRaw h = 0 then failwith "tls: out of buffer memory"
+        cache.WorkBuf <- h
+        cache.WorkCap <- want
+        bufAddrK h, want
 
 let private digestSize alg =
     match alg with
@@ -90,55 +220,57 @@ let private aeadOp decrypt chacha (key: byte[]) (nonce: byte[]) (aad: byte[]) (s
     else
         let feat = cryptoFeatures ()
         let dataLen = if decrypt then src.Length - 16 else src.Length
-        let ctxOff = 0
-        let keyOff = if chacha then 0 else align16 CRYPTO_AES_CTX
-        let nonceOff = keyOff + align16 key.Length
+        let keyOff = 0
+        let nonceOff = if chacha then align16 key.Length else 0
         let aadOff = nonceOff + align16 nonce.Length
         let srcOff = aadOff + align16 aad.Length
         let dstOff = srcOff + align16 (max 1 dataLen)
         let tagOff = dstOff + align16 (max 1 dataLen)
         let total = tagOff + 16
-        withBuf total (fun b ->
-            let keyPtr = kAdd b (keyOff * 1<bytes>)
-            let noncePtr = kAdd b (nonceOff * 1<bytes>)
-            let aadPtr = kAdd b (aadOff * 1<bytes>)
-            let srcPtr = kAdd b (srcOff * 1<bytes>)
-            let dstPtr = kAdd b (dstOff * 1<bytes>)
-            let tagPtr = kAdd b (tagOff * 1<bytes>)
-            copyIn b keyOff key 0 key.Length
-            copyIn b nonceOff nonce 0 nonce.Length
-            if aad.Length > 0 then copyIn b aadOff aad 0 aad.Length
-            if dataLen > 0 then copyIn b srcOff src 0 dataLen
-            if decrypt then copyIn b tagOff src dataLen 16
-            let ok =
-                if chacha then
-                    if key.Length <> 32 then 0
-                    elif decrypt then
-                        cryptoChacha20Poly1305Decrypt (kRaw keyPtr) (kRaw noncePtr) (kRaw aadPtr) aad.Length
-                                                      (kRaw srcPtr) (kRaw dstPtr) dataLen (kRaw tagPtr)
-                    else
-                        cryptoChacha20Poly1305Encrypt (kRaw keyPtr) (kRaw noncePtr) (kRaw aadPtr) aad.Length
-                                                      (kRaw srcPtr) (kRaw dstPtr) dataLen (kRaw tagPtr)
-                else
-                    let ctxPtr = kAdd b (ctxOff * 1<bytes>)
-                    let rounds = cryptoAesInit (kRaw ctxPtr) (kRaw keyPtr) key.Length feat
-                    if rounds <> 6 + key.Length / 4 then 0
+        let ctxPtr = if chacha then kptrNull else getOrInitAesCtx key feat
+        if not chacha && kIsNull ctxPtr then None
+        else
+            let (b, _) = ensureWorkBuf total
+            try
+                let keyPtr = kAdd b (keyOff * 1<bytes>)
+                let noncePtr = kAdd b (nonceOff * 1<bytes>)
+                let aadPtr = kAdd b (aadOff * 1<bytes>)
+                let srcPtr = kAdd b (srcOff * 1<bytes>)
+                let dstPtr = kAdd b (dstOff * 1<bytes>)
+                let tagPtr = kAdd b (tagOff * 1<bytes>)
+                if chacha then copyIn b keyOff key 0 key.Length
+                copyIn b nonceOff nonce 0 nonce.Length
+                if aad.Length > 0 then copyIn b aadOff aad 0 aad.Length
+                if dataLen > 0 then copyIn b srcOff src 0 dataLen
+                if decrypt then copyIn b tagOff src dataLen 16
+                let ok =
+                    if chacha then
+                        if key.Length <> 32 then 0
+                        elif decrypt then
+                            cryptoChacha20Poly1305Decrypt (kRaw keyPtr) (kRaw noncePtr) (kRaw aadPtr) aad.Length
+                                                          (kRaw srcPtr) (kRaw dstPtr) dataLen (kRaw tagPtr)
+                        else
+                            cryptoChacha20Poly1305Encrypt (kRaw keyPtr) (kRaw noncePtr) (kRaw aadPtr) aad.Length
+                                                          (kRaw srcPtr) (kRaw dstPtr) dataLen (kRaw tagPtr)
                     elif decrypt then
                         cryptoAesGcmDecrypt (kRaw ctxPtr) (kRaw noncePtr) nonce.Length (kRaw aadPtr) aad.Length
                                             (kRaw srcPtr) (kRaw dstPtr) dataLen (kRaw tagPtr) 16 feat
                     else
                         cryptoAesGcmEncrypt (kRaw ctxPtr) (kRaw noncePtr) nonce.Length (kRaw aadPtr) aad.Length
                                             (kRaw srcPtr) (kRaw dstPtr) dataLen (kRaw tagPtr) 16 feat
-            if ok <> 1 then None
-            elif decrypt then
-                let pt = Array.zeroCreate<byte> dataLen
-                if dataLen > 0 then copyOut b dstOff pt 0 dataLen
-                Some pt
-            else
-                let out = Array.zeroCreate<byte> (dataLen + 16)
-                if dataLen > 0 then copyOut b dstOff out 0 dataLen
-                copyOut b tagOff out dataLen 16
-                Some out)
+                if ok <> 1 then None
+                elif decrypt then
+                    let pt = Array.zeroCreate<byte> dataLen
+                    if dataLen > 0 then copyOut b dstOff pt 0 dataLen
+                    Some pt
+                else
+                    let out = Array.zeroCreate<byte> (dataLen + 16)
+                    if dataLen > 0 then copyOut b dstOff out 0 dataLen
+                    copyOut b tagOff out dataLen 16
+                    Some out
+            finally
+                // Zero all plaintext, ciphertext, nonce, key, AAD, and tag scratch immediately.
+                kZero b (total * 1<bytes>)
 
 let private aeadProvider chacha keyLen : AeadProvider =
     { KeyLength = keyLen
@@ -376,11 +508,11 @@ let private drainPending (c: Conn) (buf: byte[]) (off: int) (len: int) : int =
         let head = c.Pending.[0]
         let avail = head.Length - c.PendingOff
         let n = min avail (len - copied)
-        for i = 0 to n - 1 do
-            buf.[off + copied + i] <- head.[c.PendingOff + i]
+        if n > 0 then Array.blit head c.PendingOff buf (off + copied) n
         copied <- copied + n
         c.PendingOff <- c.PendingOff + n
         if c.PendingOff = head.Length then
+            zeroArray head
             c.Pending.RemoveAt 0
             c.PendingOff <- 0
     copied
@@ -462,7 +594,7 @@ let write (c: Conn) (buf: byte[]) (off: int) (len: int) : int =
         let mutable ok = true
         while ok && sent < len do
             let n = min 16384 (len - sent)
-            let chunk = Array.sub buf (off + sent) n
+            let chunk = if off + sent = 0 && n = buf.Length then buf else Array.sub buf (off + sent) n
             let wire = c.Tls.Send chunk
             if not (sendAll c.Sock wire) then
                 c.Failed <- true
@@ -525,3 +657,7 @@ let close (c: Conn) =
         let wire = c.Tls.Close()
         if wire.Length > 0 then sendAll c.Sock wire |> ignore
     c.Failed <- true
+    zeroArray c.RecvBuf
+    for i = 0 to c.Pending.Count - 1 do zeroArray c.Pending.[i]
+    c.Pending.Clear()
+    c.PendingOff <- 0

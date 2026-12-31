@@ -1156,10 +1156,7 @@ let graphics =
                 let freezeFace role (v: Fonts.View) (selected: Fonts.FontInfo option) =
                     let buf =
                         match selected with
-                        | Some info ->
-                            match Fonts.readFace v info.Handle with
-                            | Some bytes -> Fonts.freezeBytes bytes
-                            | None -> noFrozenBuf
+                        | Some info -> Fonts.openFaceFrozen v info.Handle
                         | None -> noFrozenBuf
                     Fonts.logSelection role (if buf = noFrozenBuf then None else selected) "renderer default"
                     buf

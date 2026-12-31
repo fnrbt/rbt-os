@@ -79,6 +79,7 @@ type NetMsg = {
 }
 let netMsgBytes = 88
 let netMsgData = 128
+let netMsgRxOff = 32    // 8-byte aligned NetMsg slot inside ndHeadroom=128 (+32..+120 < +128) for 0-copy RX
 let netMaxData = 1460
 
 let nmOpen = 1          // opens the wired session; reply nmOpen sock=session
@@ -133,7 +134,10 @@ let netMsgAlloc (op: int) = netMsgAllocWithReq op netCurReq
 
 let netMsgOf (h: int) = overlay<NetMsg> (ndFrameK h)
 let netMsgOp (h: int) = int (overlay<NetMsg> (ndFrameK h)).op
-let netData (h: int) = kAdd (ndFrameK h) (netMsgData * 1<bytes>)
+let netData (h: int) =
+    let o = ndDataOff h
+    if o > 0 then kAdd (bufAddrPtr h) (o * 1<bytes>)
+    else kAdd (bufAddrPtr h) ((ndHeadroom + netMsgData) * 1<bytes>)
 
 // ---------------------------------------------------------------- app port
 type NetEndpoint = private { request: SendEndpoint; response: RecvEndpoint }

@@ -421,7 +421,7 @@ module Slices =
             q.[p + 2] <- max q.[p + 2] r
             q.[p + 3] <- max q.[p + 3] b
 
-    let private scan c dark light pitch width origin y0 y1 =
+    let private scanSingle c probe pitch width origin y0 y1 =
         let mutable l = width
         let mutable t = y1
         let mutable r = 0
@@ -432,11 +432,33 @@ module Slices =
             let mutable found = false
             for y = y0 to y1 - 1 do
                 let row = (y - origin) * pitch
-                for col = x to finish - 1 do
+                let mutable col = x
+                // Fast-skip untouched transparent pixel pairs (64-bit zero check)
+                while col + 1 < finish do
                     let off = (row + col * 4) * 1<bytes>
-                    let low = (kRd32 dark off >>> 8) &&& 255
-                    let high = (kRd32 light off >>> 8) &&& 255
-                    if high - low < 128 then
+                    let pair = kRd64 probe off
+                    if pair <> 0L then
+                        let p0 = int pair
+                        let a0 = (p0 >>> 24) &&& 255
+                        if a0 >= 128 || (a0 = 0 && p0 <> 0) then
+                            found <- true
+                            l <- min l col
+                            r <- max r (col + 1)
+                            t <- min t y
+                            b <- max b (y + 1)
+                        let p1 = int (pair >>> 32)
+                        let a1 = (p1 >>> 24) &&& 255
+                        if a1 >= 128 || (a1 = 0 && p1 <> 0) then
+                            found <- true
+                            l <- min l (col + 1)
+                            r <- max r (col + 2)
+                            t <- min t y
+                            b <- max b (y + 1)
+                    col <- col + 2
+                if col < finish then
+                    let p0 = kRd32 probe ((row + col * 4) * 1<bytes>)
+                    let a0 = (p0 >>> 24) &&& 255
+                    if a0 >= 128 || (a0 = 0 && p0 <> 0) then
                         found <- true
                         l <- min l col
                         r <- max r (col + 1)
@@ -450,29 +472,29 @@ module Slices =
                 b <- y0
             x <- finish
 
+    // Single-pass alpha probe: prefill one band buffer with transparent 0, blit
+    // the overlay ONCE (eliminating the double black+white blit+scan), and fast-skip
+    // zero pixel pairs via 64-bit loads.
     let private refresh c width height (blit: int64 -> int -> int -> int -> int -> int -> unit) =
         if not c.Known then
             c.Used <- 0
             let pitch = width * 4
             let size = pitch * bandRows
-            let pages = (2 * size + 4095) / 4096
-            let dark = pageAllocContiguousK pages
+            let pages = (size + 4095) / 4096
+            let probe = pageAllocContiguousK pages
             // Try again next frame, but keep the shell visible in this one.
-            if kIsNull dark then cover c 0 0 width height
+            if kIsNull probe then cover c 0 0 width height
             else
-                let light = kAdd dark (size * 1<bytes>)
                 for band = 0 to (height + bandRows - 1) / bandRows - 1 do
                     let y0 = band * bandRows
                     let y1 = min height (y0 + bandRows)
                     let origin = int64 y0 * int64 pitch
-                    kFill32 dark (width * (y1 - y0)) 0
-                    kFill32 light (width * (y1 - y0)) 0xFFFFFF
-                    blit (int64 dark - origin) pitch 0 y0 width y1
-                    blit (int64 light - origin) pitch 0 y0 width y1
+                    kFill32 probe (width * (y1 - y0)) 0
+                    blit (int64 probe - origin) pitch 0 y0 width y1
                     for step = 0 to (y1 - y0 + stepRows - 1) / stepRows - 1 do
                         let top = y0 + step * stepRows
-                        scan c dark light pitch width y0 top (min y1 (top + stepRows))
-                pageFreeContiguousK dark (pages * 1<pages>)
+                        scanSingle c probe pitch width y0 top (min y1 (top + stepRows))
+                pageFreeContiguousK probe (pages * 1<pages>)
                 c.Known <- true
 
     let occludeOverlay s c width height blit =

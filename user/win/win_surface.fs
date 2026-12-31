@@ -97,10 +97,22 @@ let private decodeEvent sid (p: KPtr) n =
     else event SurfaceEventKind.Ignored
 
 module private CompositorSurface =
+    let private backingPoolSlots = 3
+
     type State =
         { Client: GpuClient; Events: Event
           mutable Sid: int; mutable Serial: int
-          mutable ViewW: int; mutable ViewH: int }
+          mutable ViewW: int; mutable ViewH: int
+          BackingPool: int[]
+          mutable BackingLen: int }
+
+    let private releasePool s =
+        for i = 0 to s.BackingPool.Length - 1 do
+            let h = s.BackingPool.[i]
+            if h > 0 then
+                bufRelease h
+                s.BackingPool.[i] <- 0
+        s.BackingLen <- 0
 
     let private message size hdr =
         let m = msgAlloc size
@@ -108,6 +120,7 @@ module private CompositorSurface =
         m
 
     let private dispose s =
+        releasePool s
         gpuClose s.Client
         s.Sid <- -1
 
@@ -125,6 +138,7 @@ module private CompositorSurface =
                 true
 
     let private destroyWindow s =
+        releasePool s
         let ok = gpuDestroyWindow s.Client s.Sid
         // If the RPC failed, closure of the lane reaps any surviving surface.
         if ok then s.Sid <- -1 else dispose s
@@ -138,21 +152,42 @@ module private CompositorSurface =
             copyGrant grant (srcOff + copied) (bufAtK (bufH buf) dst (int n)) n
             copied <- copied + n
 
-    // The guest thread is stopped. Snapshot its grant straight into the
-    // compositor buffer, never lending it writable guest pages.
-    let private viewBuffer s grant (stride: int<bytes>) =
-        let length = stride * s.ViewH
-        let handle = bufAllocTry (int length)
-        if handle <> 0 then copyPixels grant handle 0<bytes> 0<bytes> length
-        handle
+    // Reuse an idle backing buffer from the 3-slot pool (bufRefs h = 1 means the
+    // compositor already released its reference), eliminating 8.29 MB/frame allocs!
+    let private acquireBacking s (length: int) : int * bool =
+        if s.BackingLen <> length then releasePool s
+        let mutable found = 0
+        let mutable emptySlot = -1
+        let mutable i = 0
+        while found = 0 && i < s.BackingPool.Length do
+            let h = s.BackingPool.[i]
+            if h > 0 && bufRefs h = 1 then found <- h
+            elif h = 0 && emptySlot < 0 then emptySlot <- i
+            i <- i + 1
+        if found > 0 then found, true
+        else
+            let h = bufAllocTry length
+            if h > 0 && emptySlot >= 0 then
+                s.BackingPool.[emptySlot] <- h
+                s.BackingLen <- length
+                h, true
+            else h, false
 
-    let private queue s started handle =
+    // The guest thread is stopped. Snapshot its grant straight into a reused
+    // compositor backing buffer, never lending writable guest pages.
+    let private viewBuffer s grant (stride: int<bytes>) : int * bool =
+        let length = stride * s.ViewH
+        let handle, pooled = acquireBacking s (int length)
+        if handle <> 0 then copyPixels grant handle 0<bytes> 0<bytes> length
+        handle, pooled
+
+    let private queueWithOwnership s started handle releaseAfter =
         if handle = 0 then -1L
         else
             let stride = s.ViewW * 4
             let accepted = gpuQueueFrame s.Client s.Sid s.Serial handle stride 0 0 0 0
             let elapsed = nowUs () - started
-            bufRelease handle
+            if releaseAfter then bufRelease handle
             if not accepted then -1L
             else
                 putS "[WIN] present accepted bytes="
@@ -162,11 +197,14 @@ module private CompositorSurface =
                 nl ()
                 1L
 
+    let private queue s started handle = queueWithOwnership s started handle true
+
     let private present s grant =
         if not (gpuClientAvailable s.Client) then -1L
         else
             let started = nowUs ()
-            queue s started (viewBuffer s grant (s.ViewW * 4<bytes>))
+            let handle, pooled = viewBuffer s grant (s.ViewW * 4<bytes>)
+            queueWithOwnership s started handle (not pooled)
 
     // An image buffer is four bytes of transferred authority, not pixels: it
     // is never read or copied here, only checked and passed on.
@@ -268,7 +306,7 @@ module private CompositorSurface =
         let client = gpuOpen port
         let s =
             { Client = client; Events = gpuFrameEvents client; Sid = -1; Serial = 0
-              ViewW = 0; ViewH = 0 }
+              ViewW = 0; ViewH = 0; BackingPool = Array.zeroCreate backingPoolSlots; BackingLen = 0 }
         { Clipboard = clipboard client mailbox
           OpenWindow = openWindow s; Present = present s; Render = render s renderer
           ReadEvent = (fun () -> readEvent s); DestroyWindow = (fun () -> destroyWindow s)

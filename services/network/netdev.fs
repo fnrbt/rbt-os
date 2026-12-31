@@ -34,8 +34,10 @@ module Netdev
 //   +8   nd      device index, stamped by the stack (RX on receipt, TX on send)
 //   +12  l3off | l4off << 8 (TX with offload; 0 = driver parses)
 //   +16  RSS/flow hash when ndfRxHash
-//   +20  driver header area (virtio-net: 12 bytes, right before the frame)
-//   +32  frame (Ethernet header first) or message payload; bufLen = its length
+//   +20  frame offset (0 => default ndHeadroom=128; else explicit byte offset)
+//   +24  data offset  (0 => default ndHeadroom+netMsgData=256; else explicit payload offset)
+//   +116 driver header area (virtio-net: 12 bytes, right before +128)
+//   +128 frame (Ethernet header first) or message payload; bufLen = its length
 //
 // Ownership: a handle on a ring moves its reference to the reader.  The
 // driver releases TX bufs when the hardware is done (or drops them while the
@@ -59,9 +61,11 @@ let ndOffAux = 4
 let ndOffDev = 8
 let ndOffHdrs = 12
 let ndOffHash = 16
-let ndOffDrv = 20
-let ndHeadroom = 32
-let ndBufBytes = 2048 + ndHeadroom      // one standard frame (1518 + VLAN) per buf
+let ndOffFrame = 20          // 0 => default ndHeadroom (128); else explicit frame/NetMsg byte offset
+let ndOffData = 24           // 0 => default ndHeadroom + netMsgData (256); else explicit payload byte offset
+let ndOffDrv = 116           // 12-byte virtio-net header area immediately before ndHeadroom
+let ndHeadroom = 128         // matches netMsgData = 128 for 0-copy wired NIC <-> netsvc <-> TCP RX & TX
+let ndBufBytes = 2048 + ndHeadroom      // one standard frame (1518 + VLAN) per buf (fits in 1 x 4 KiB page)
 let ndTsoBufBytes = 65536 + ndHeadroom  // a TSO super-frame (physically contiguous pages)
 
 // TX flags
@@ -164,9 +168,17 @@ let ndBufAlloc () =
         bufWr32 h ndOffFlags 0
         bufWr32 h ndOffAux 0
         bufWr32 h ndOffHdrs 0
+        bufWr32 h ndOffFrame 0
+        bufWr32 h ndOffData 0
         bufSetLen h 0
     h
-let ndFrameK (h: int) : KPtr = kAdd (bufAddrPtr h) (ndHeadroom * 1<bytes>)
+let ndFrameOff (h: int) =
+    let o = bufRd32 h ndOffFrame
+    if o > 0 then o else ndHeadroom
+let ndSetFrameOff (h: int) (off: int) = bufWr32 h ndOffFrame off
+let ndDataOff (h: int) = bufRd32 h ndOffData
+let ndSetDataOff (h: int) (off: int) = bufWr32 h ndOffData off
+let ndFrameK (h: int) : KPtr = kAdd (bufAddrPtr h) (ndFrameOff h * 1<bytes>)
 let ndLen (h: int) = bufLen h
 let ndSetLen (h: int) (n: int) = bufSetLen h n
 let ndFlags (h: int) = bufRd32 h ndOffFlags

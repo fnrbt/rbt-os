@@ -68,7 +68,16 @@ type private Entry =
 type Catalog =
     private
         { Pack: FrozenBuf
-          Entries: Entry[] }
+          Entries: Entry[]
+          FaceSlabs: FrozenBuf[] }
+
+/// Zero-copy read-only slab view of an allowed font face.
+/// Carries a retained FrozenBuf reference + byte range — ZERO payload copies.
+type FaceSlab =
+    { Buffer: FrozenBuf
+      Offset: int
+      Length: int
+      Info: FontInfo }
 
 type View =
     private
@@ -239,7 +248,9 @@ let openCatalog (pack: FrozenBuf) : Catalog option =
                                 entries.[i] <- { Info = info; Offset = pos }
                                 pos <- pos + dataLen
                     i <- i + 1
-                if valid then Some { Pack = pack; Entries = entries } else None
+                if valid then
+                    Some { Pack = pack; Entries = entries; FaceSlabs = Array.create count noFrozenBuf }
+                else None
 
 let private listContainsGeneric (xs: GenericFamily list) (g: GenericFamily) : bool =
     let t = genericTag g
@@ -392,22 +403,86 @@ let matchSpec(view: View) (spec: string) : FontInfo option =
         s <- s.Substring(0, s.Length - 5)
     matchQuery view s weight italic
 
-let private findAllowedEntry (view: View) (handle: int) : Entry option =
-    if view.Revoked then None
+let private findAllowedEntryIndex (view: View) (handle: int) : int =
+    if view.Revoked then -1
     else
-        let mutable found : Entry option = None
+        let mutable found = -1
         let mutable i = 0
-        while i < view.Catalog.Entries.Length && found.IsNone do
+        while i < view.Catalog.Entries.Length && found < 0 do
             let e = view.Catalog.Entries.[i]
             if e.Info.Handle = handle && isAllowed view e.Info then
-                found <- Some e
+                found <- i
             i <- i + 1
         found
 
+let private findAllowedEntry (view: View) (handle: int) : Entry option =
+    let idx = findAllowedEntryIndex view handle
+    if idx < 0 then None else Some view.Catalog.Entries.[idx]
+
+let private isUnfilteredPolicy (p: FilterPolicy) : bool =
+    p.AllowedGenerics.IsNone && p.AllowedFamilies.IsNone && p.MaxWeight.IsNone && p.AllowItalic
+
+/// Return a retained read-only FrozenBuf containing ONLY the requested font face.
+/// Materialized at most once per face directly from the boot pack via bulk `bufFrozenCopyOut`
+/// (zero managed byte[], zero scalar kRd8/kWr8 loops) and cached for 0-copy reuse thereafter.
+let openFaceFrozen (view: View) (handle: int) : FrozenBuf =
+    let idx = findAllowedEntryIndex view handle
+    if idx < 0 then noFrozenBuf
+    else
+        let cached = view.Catalog.FaceSlabs.[idx]
+        if cached <> noFrozenBuf then
+            if bufFrozenRetain cached then cached else noFrozenBuf
+        else
+            let e = view.Catalog.Entries.[idx]
+            let len = e.Info.Size
+            let h = bufAllocPrivate (max 1 len * 1<bytes>)
+            if h = 0 then noFrozenBuf
+            else
+                let mutable ok = true
+                let mutable off = 0
+                while ok && off < len do
+                    let n = min (len - off) (bufSpan h off)
+                    let p = bufAtPtr h off n
+                    if kIsNull p || not (bufFrozenCopyOut view.Catalog.Pack ((e.Offset + off) * 1<bytes>) p (n * 1<bytes>)) then
+                        ok <- false
+                    off <- off + n
+                if not ok then
+                    bufRelease h
+                    noFrozenBuf
+                else
+                    bufSetLen h len
+                    let frozen = bufFreeze h
+                    if frozen = noFrozenBuf then
+                        bufRelease h
+                        noFrozenBuf
+                    else
+                        view.Catalog.FaceSlabs.[idx] <- frozen
+                        if bufFrozenRetain frozen then frozen else noFrozenBuf
+
+/// Map an allowed font face as a zero-copy read-only slab.
+/// Unfiltered views map directly onto the boot pack FrozenBuf (0 copies even on first call);
+/// attenuated views map onto the face's isolated cached RO FrozenBuf (0 copies on repeat,
+/// zero cross-face data exposure). Caller releases with `releaseFaceSlab`.
+let openFaceSlab (view: View) (handle: int) : FaceSlab option =
+    match findAllowedEntry view handle with
+    | None -> None
+    | Some e ->
+        if isUnfilteredPolicy view.Policy then
+            if bufFrozenRetain view.Catalog.Pack then
+                Some { Buffer = view.Catalog.Pack; Offset = e.Offset; Length = e.Info.Size; Info = e.Info }
+            else None
+        else
+            let frozen = openFaceFrozen view handle
+            if frozen = noFrozenBuf then None
+            else Some { Buffer = frozen; Offset = 0; Length = e.Info.Size; Info = e.Info }
+
+let releaseFaceSlab (slab: FaceSlab) : unit =
+    bufFrozenRelease slab.Buffer
+
 /// Open an allowed font face as a non-RAM-pinned read-only Blob/1 capability.
-/// Reads directly from the boot pack FrozenBuf on demand without duplicating
-/// the full TTF into a managed byte[]. Revoking `view` immediately invalidates
-/// the returned Blob and all slices derived from it.
+/// Reads directly from the boot pack FrozenBuf via extent-at-a-time `bufFrozenSliceBytes`
+/// without temporary `bufAllocPrivate` bounce buffers or per-byte `kRd8` loops.
+/// Revoking `view` immediately invalidates the returned Blob and all slices derived from it.
 let openFaceBlob (view: View) (handle: int) : Blob.Blob option =
     match findAllowedEntry view handle with
     | None -> None
@@ -420,20 +495,11 @@ let openFaceBlob (view: View) (handle: int) : Blob.Blob option =
             else Blob.Ok ({ Size = total; DigestHex = ""; ContentType = ct; ReadOnly = true } : Blob.BlobStat)
         let readAt (offset: int64) (len: int) =
             if view.Revoked || not (isAllowed view e.Info) then Blob.Err Blob.Revoked
+            elif len = 0 then Blob.Ok [||]
             else
-                let out = Array.zeroCreate<byte> len
-                let srcOff = baseOff + int offset
-                if len > 0 then
-                    let tmp = bufAllocPrivate (len * 1<bytes>)
-                    if tmp <> 0 && bufIsContig tmp = 1 then
-                        let p = bufAddrPtr tmp
-                        bufFrozenCopyOut view.Catalog.Pack (srcOff * 1<bytes>) p (len * 1<bytes>) |> ignore
-                        for i = 0 to len - 1 do out.[i] <- byte (kRd8 p (i * 1<bytes>))
-                        bufRelease tmp
-                    else
-                        if tmp <> 0 then bufRelease tmp
-                        for i = 0 to len - 1 do out.[i] <- byte (rdU8 view.Catalog.Pack (srcOff + i))
-                Blob.Ok out
+                match bufFrozenSliceBytes view.Catalog.Pack (baseOff + int offset) len with
+                | Some out -> Blob.Ok out
+                | None -> Blob.Err Blob.BackendError
         match Blob.createWithHooks total ct statFn None readAt with
         | Blob.Ok blob -> Some blob
         | Blob.Err _ -> None
@@ -524,10 +590,12 @@ let freezeBytes (data: byte[]) : FrozenBuf =
         while off < len do
             let n = min (len - off) (bufSpan h off)
             let p = bufAtPtr h off n
-            for i = 0 to n - 1 do kWr8 p (i * 1<bytes>) (int data.[off + i])
+            kCopyArrayBytes p data off n
             off <- off + n
         bufSetLen h len
-        bufFreeze h
+        let frozen = bufFreeze h
+        if frozen = noFrozenBuf then bufRelease h
+        frozen
 
 let capRpcService (view: View) : CapRpc.Value =
     CapRpc.service "Fonts/1" [|
@@ -551,12 +619,10 @@ let capRpcService (view: View) : CapRpc.Value =
             else
                 match arg with
                 | CapRpc.Word h ->
-                    match readFace view (int h) with
-                    | Some bytes ->
-                        let frozen = freezeBytes bytes
-                        if frozen = noFrozenBuf then CapRpc.Error CapRpc.exhausted
-                        else CapRpc.Bytes frozen
-                    | None -> CapRpc.Error CapRpc.denied
+                    // Zero-copy RO FrozenBuf slab (cached per face; 0 byte[] copies!)
+                    let frozen = openFaceFrozen view (int h)
+                    if frozen = noFrozenBuf then CapRpc.Error CapRpc.denied
+                    else CapRpc.Bytes frozen
                 | _ -> CapRpc.Error CapRpc.badType)
         CapRpc.methodOf 6 "open" CapRpc.wordKind CapRpc.objectKind (fun arg ->
             if view.Revoked then CapRpc.Error CapRpc.denied

@@ -235,6 +235,26 @@ let connect (ip: int) (port: int) =
 
 let private valid (buf: byte[]) off len = off >= 0 && len >= 0 && off <= buf.Length - len
 
+// Word-bulk KPtr -> byte[] copy using 64-bit loads (8x fewer loads than scalar kRd8).
+let private copyFromK (src: KPtr) (srcOff: int) (dst: byte[]) (dstOff: int) (len: int) =
+    let mutable i = 0
+    let limit8 = len - 7
+    while i < limit8 do
+        let w = kRd64 src ((srcOff + i) * 1<bytes>)
+        let d = dstOff + i
+        dst.[d]     <- byte w
+        dst.[d + 1] <- byte (w >>> 8)
+        dst.[d + 2] <- byte (w >>> 16)
+        dst.[d + 3] <- byte (w >>> 24)
+        dst.[d + 4] <- byte (w >>> 32)
+        dst.[d + 5] <- byte (w >>> 40)
+        dst.[d + 6] <- byte (w >>> 48)
+        dst.[d + 7] <- byte (w >>> 56)
+        i <- i + 8
+    while i < len do
+        dst.[dstOff + i] <- byte (kRd8 src ((srcOff + i) * 1<bytes>))
+        i <- i + 1
+
 // Short writes are permitted. Count grants, not bytes: even tiny writes
 // occupy one slot until the remote TCP has acknowledged that whole buffer.
 let send sock (buf: byte[]) off len =
@@ -257,8 +277,7 @@ let send sock (buf: byte[]) off len =
                     let mutable m = netMsgOf h
                     m.sock <- int64 sock
                     m.len <- int64 n
-                    let dst = netData h
-                    for i = 0 to n - 1 do kWr8 dst (i * 1<bytes>) (int buf.[off + i])
+                    kCopyArrayBytes (netData h) buf off n
                 if not (post h) then -2
                 else
                     s.Outstanding <- s.Outstanding + 1
@@ -283,8 +302,7 @@ let private read wait deadline sock (buf: byte[]) off len =
                 let rawSize = int (netMsgOf h).len
                 let size = max 0 (min netMaxData rawSize)
                 let n = min (max 0 (size - s.Offset)) (len - copied)
-                let src = netData h
-                for i = 0 to n - 1 do buf.[off + copied + i] <- byte (kRd8 src ((s.Offset + i) * 1<bytes>))
+                if n > 0 then copyFromK (netData h) s.Offset buf (off + copied) n
                 copied <- copied + n
                 s.Offset <- s.Offset + n
                 if s.Offset = size then

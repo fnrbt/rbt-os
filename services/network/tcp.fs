@@ -341,6 +341,43 @@ let tcEnqueue (s: TcpStack) session h =
 
 let private tcPayload (q: TcpQueued) offset = kAdd (netData q.Buf) ((int (offset - q.At)) * 1<bytes>)
 
+// Zero-copy TX fast path: when sending a complete app-owned nmTcpSend buffer
+// whose payload already sits at +(ndHeadroom + netMsgData) = +256 and no NIC
+// TX ring entry still holds a reference (bufRefs = 1), prepend L2/L3/L4
+// headers directly ahead of +256 and hand the retained grant to the NIC (0 copies).
+let private tcSegBuf (s: TcpStack) (c: TcpConn) flags off (q: TcpQueued) len =
+    let r = c.Route
+    let head = if r.Source.V6 then 74 else 54
+    let frameOff = ndHeadroom + netMsgData - head
+    if len <= 0 || off <> q.At || len <> q.Len || flags &&& 2 <> 0 ||
+       frameOff < 48 || bufRefs q.Buf <> 1 then
+        tcSeg s c flags off (tcPayload q off) len
+    else
+        let mac = if ndLinkUp.[r.Link] = 0 then -1L else s.Resolve r
+        let room = if mac < 0L then -1 else ndTxSpace r.Link
+        if room <= 0 then
+            if room = 0 then s.Blocked <- Choose(ndStackWritable r.Link, s.Blocked)
+            false
+        else
+            let h = q.Buf
+            ndSetFrameOff h frameOff
+            ndSetDataOff h (ndHeadroom + netMsgData)
+            ndSetAux h 0
+            ndSetHdrs h 0
+            let f = ndFrameK h
+            tcHeader c f mac flags off len false |> ignore
+            let features =
+                if r.Source.V6 then
+                    let t = kAdd f 54<bytes>
+                    writeBE16 (kAdd t 16<bytes>) (ip6Checksum f t 6 (head + len - 54))
+                    0
+                else ndfTxIpCsum ||| ndfTxL4Csum
+            bufRetain h
+            let sent = s.Tx r.Link h (head + len) features = 1
+            if not sent then ndSetFrameOff h 0
+            elif flags &&& 16 <> 0 then c.AckDue <- false
+            sent
+
 let private tcTso (s: TcpStack) (c: TcpConn) winEnd =
     let mss = c.PeerMss
     let mutable stop = c.Next
@@ -361,6 +398,8 @@ let private tcTso (s: TcpStack) (c: TcpConn) winEnd =
             let h = bufAlloc (ndHeadroom + 54 + bytes)
             if h <= 0 then false
             else
+                ndSetFrameOff h 0
+                ndSetDataOff h 0
                 let f = ndFrameK h
                 tcHeader c f mac 0x18 c.Nxt mss true |> ignore
                 let mutable at = kAdd f 54<bytes>
@@ -388,7 +427,7 @@ let private tcPush (s: TcpStack) (c: TcpConn) =
         let q = c.Queue.[c.Next % tcQMax]
         if not (tso && c.Nxt = q.At && q.Len = c.PeerMss && tcTso s c winEnd) then
             let len = int (min (int64 c.PeerMss) (min (winEnd - c.Nxt) (q.At + int64 q.Len - c.Nxt)))
-            if tcSeg s c 0x18 c.Nxt (tcPayload q c.Nxt) len then
+            if tcSegBuf s c 0x18 c.Nxt q len then
                 c.Nxt <- c.Nxt + int64 len
                 if c.Nxt = q.At + int64 q.Len then c.Next <- c.Next + 1
             else go <- false
@@ -402,7 +441,7 @@ let private tcRetransmit (s: TcpStack) (c: TcpConn) =
     if c.Una < c.End then
         let q = c.Queue.[c.Head % tcQMax]
         let len = int (min (int64 c.PeerMss) (min (c.Nxt - c.Una) (q.At + int64 q.Len - c.Una)))
-        tcSeg s c 0x18 c.Una (tcPayload q c.Una) len
+        tcSegBuf s c 0x18 c.Una q len
     elif c.FinSent then tcSeg s c 0x11 c.Una kptrNull 0
     else false
 
@@ -459,17 +498,52 @@ let private tcDeliver (s: TcpStack) (c: TcpConn) h start len =
     if c.Closing && c.ReadSlots >= 0 then true  // full close, not a half-close
     elif c.ReadSlots = 0 then false
     else
-        let out = tcMessage s c.Session nmTcpData 0L
-        if out <= 0 then false
+        let port = netReplyPort c.Session
+        let room = endpointSendRoom port
+        if room <= 0 then
+            if room = 0 then s.Blocked <- Choose(EndpointWritable(port, 1), s.Blocked)
+            false
         else
-            let mutable m = netMsgOf out
-            m.sock <- int64 c.Socket
-            m.len <- int64 len
-            netCopy (netData out) (kAdd (ndFrameK h) start) len
-            if s.Reply c.Session out <> 1 then false
+            let dataOff = ndHeadroom + int start
+            // Zero-copy RX fast path: write NetMsg into the pre-reserved ndHeadroom=128
+            // region (+32..+120, untouched by NIC DMA at +128..), point ndOffData at the
+            // TCP payload in-place, and hand the NIC grant straight to the app (0 copies).
+            if bufRefs h = 1 && ndFrameOff h = ndHeadroom &&
+               dataOff >= netMsgRxOff + netMsgBytes && not (kIsNull (bufAtPtr h dataOff len)) then
+                bufRetain h
+                ndSetFrameOff h netMsgRxOff
+                ndSetDataOff h dataOff
+                kZero (ndFrameK h) (netMsgBytes * 1<bytes>)
+                ndSetFlags h ndfMsg
+                ndSetAux h nmTcpData
+                ndSetLen h netMsgBytes
+                let mutable m = netMsgOf h
+                m.op <- int64 nmTcpData
+                m.req <- 0L
+                m.sock <- int64 c.Socket
+                m.len <- int64 len
+                if s.Reply c.Session h = 1 then
+                    if c.ReadSlots > 0 then c.ReadSlots <- c.ReadSlots - 1
+                    true
+                else
+                    // Restore header metadata; Ethernet/IP/TCP frame at +128.. was untouched.
+                    ndSetFrameOff h 0
+                    ndSetDataOff h 0
+                    ndSetFlags h 0
+                    ndSetAux h 0
+                    false
             else
-                if c.ReadSlots > 0 then c.ReadSlots <- c.ReadSlots - 1
-                true
+                let out = tcMessage s c.Session nmTcpData 0L
+                if out <= 0 then false
+                else
+                    let mutable m = netMsgOf out
+                    m.sock <- int64 c.Socket
+                    m.len <- int64 len
+                    netCopy (netData out) (kAdd (ndFrameK h) start) len
+                    if s.Reply c.Session out <> 1 then false
+                    else
+                        if c.ReadSlots > 0 then c.ReadSlots <- c.ReadSlots - 1
+                        true
 
 let private tcFlushReceive (s: TcpStack) (c: TcpConn) =
     if not c.ConnectDue && not c.PeerFin then

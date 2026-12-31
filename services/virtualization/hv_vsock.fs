@@ -1400,6 +1400,36 @@ let private rwl1DecodePayload (buf: byte[]) (poff: int) (ft: uint16) (plen: int)
         else Ok (Rwl1ShmClose pid)
     else Error (Rwl1UnknownType ft)
 
+// Direct zero-copy apply of RWL1_FRAME_SHM_DATA straight from the framing buffer into
+// slot.Bytes without allocating an intermediate payload byte[] (eliminates 1-2 full-frame copies).
+let private rwl1ApplyShmDataDirect
+    (s: Rwl1Session)
+    (buf: byte[])
+    (poff: int)
+    (plen: int)
+    : Result<struct (uint32 * uint32), Rwl1Error> =
+    let pid = readU32Le buf poff
+    let offset = readU32Le buf (poff + 4)
+    let dlen = readU32Le buf (poff + 8)
+    let avail = plen - RWL1_SHM_DATA_HDR_SIZE
+    if pid = 0u then Error Rwl1InvalidPoolId
+    elif uint64 dlen <> uint64 avail then Error (Rwl1InvalidLength (RWL1_FRAME_SHM_DATA, plen))
+    else
+        let idx = rwl1FindPool s pid
+        if idx < 0 then Error (Rwl1PoolNotFound pid)
+        else
+            let slot = s.Pools.[idx]
+            let cap = uint64 slot.Size
+            let offU = uint64 offset
+            let lenU = uint64 avail
+            if offU > cap || lenU > cap - offU then Error Rwl1PoolOutOfBounds
+            else
+                if s.StoreBytes && avail > 0 then
+                    copyBytes buf (poff + RWL1_SHM_DATA_HDR_SIZE) slot.Bytes (int offset) avail
+                s.LastPoolId <- pid
+                s.ShmOps <- s.ShmOps + 1
+                Ok (struct (pid, offset))
+
 // Dispatches each validated and applied frame before any later frame is applied,
 // so pool bytes borrowed inside dispatch reflect exactly that stream position.
 // After a rejection the remaining complete frames of the batch are skipped
@@ -1416,56 +1446,88 @@ let rwl1FeedOrdered
     | Some err -> Rwl1FeedFailed err
     | None ->
         if not (isValidSlice chunk off len) then rwl1Poison s (Rwl1InvalidLength (0us, len))
-        elif len > 0 && not (rwl1EnsureCap s len) then rwl1Poison s (Rwl1PayloadTooLarge (uint32 len))
         else
-            if len > 0 then
-                copyBytes chunk off s.Buf s.BufLen len
-                s.BufLen <- s.BufLen + len
-            let buf = s.Buf
-            let total = s.BufLen
-            let mutable pos = 0
-            let mutable errOpt : Rwl1Error option = None
-            let mutable rejected : string option = None
-            let mutable go = true
-            while go && total - pos >= RWL1_HEADER_SIZE do
-                match rwl1ValidateHeader buf pos s.MaxFrameBytes with
-                | Error e ->
-                    errOpt <- Some e
-                    go <- false
-                | Ok (struct (ft, plen)) ->
-                    let frameBytes = RWL1_HEADER_SIZE + plen
-                    if total - pos < frameBytes then
-                        go <- false
-                    elif rejected.IsSome then
-                        pos <- pos + frameBytes
+            // Fast path: when no partial frame is buffered in s.Buf, parse directly out of
+            // `chunk` so RWL1_FRAME_SHM_DATA copies straight from `chunk` -> `slot.Bytes`
+            // (1 single copy instead of chunk -> s.Buf -> temp byte[] -> slot.Bytes!).
+            let direct = s.BufLen = 0
+            if not direct && len > 0 && not (rwl1EnsureCap s len) then
+                rwl1Poison s (Rwl1PayloadTooLarge (uint32 len))
+            else
+                let buf, startPos, total =
+                    if direct then
+                        chunk, off, off + len
                     else
-                        match rwl1DecodePayload buf (pos + RWL1_HEADER_SIZE) ft plen with
-                        | Error e ->
-                            errOpt <- Some e
+                        if len > 0 then
+                            copyBytes chunk off s.Buf s.BufLen len
+                            s.BufLen <- s.BufLen + len
+                        s.Buf, 0, s.BufLen
+                let mutable pos = startPos
+                let mutable errOpt : Rwl1Error option = None
+                let mutable rejected : string option = None
+                let mutable go = true
+                let emptyBytes = Array.zeroCreate<byte> 0
+                while go && total - pos >= RWL1_HEADER_SIZE do
+                    match rwl1ValidateHeader buf pos s.MaxFrameBytes with
+                    | Error e ->
+                        errOpt <- Some e
+                        go <- false
+                    | Ok (struct (ft, plen)) ->
+                        let frameBytes = RWL1_HEADER_SIZE + plen
+                        if total - pos < frameBytes then
                             go <- false
-                        | Ok frame ->
-                            match rwl1ApplyFrame s frame with
-                            | Some e ->
+                        elif rejected.IsSome then
+                            pos <- pos + frameBytes
+                        elif ft = RWL1_FRAME_SHM_DATA then
+                            match rwl1ApplyShmDataDirect s buf (pos + RWL1_HEADER_SIZE) plen with
+                            | Error e ->
                                 errOpt <- Some e
                                 go <- false
-                            | None ->
+                            | Ok (struct (pid, offset)) ->
                                 pos <- pos + frameBytes
-                                match dispatch frame with
+                                match dispatch (Rwl1ShmData (pid, offset, emptyBytes)) with
                                 | Ok () -> ()
                                 | Error reason -> rejected <- Some reason
-            let outcome =
-                match errOpt with
-                | Some e -> rwl1Poison s e
-                | None ->
-                    let rem = total - pos
-                    if pos > 0 && rem > 0 then
-                        copyBytes buf pos buf 0 rem
-                    s.BufLen <- rem
-                    Rwl1FeedOk
-            // A rejection always precedes any framing error found while skipping.
-            match rejected with
-            | Some reason -> Rwl1FeedRejected reason
-            | None -> outcome
+                        else
+                            match rwl1DecodePayload buf (pos + RWL1_HEADER_SIZE) ft plen with
+                            | Error e ->
+                                errOpt <- Some e
+                                go <- false
+                            | Ok frame ->
+                                match rwl1ApplyFrame s frame with
+                                | Some e ->
+                                    errOpt <- Some e
+                                    go <- false
+                                | None ->
+                                    pos <- pos + frameBytes
+                                    match dispatch frame with
+                                    | Ok () -> ()
+                                    | Error reason -> rejected <- Some reason
+                let outcome =
+                    match errOpt with
+                    | Some e -> rwl1Poison s e
+                    | None ->
+                        let rem = total - pos
+                        if direct then
+                            if rem > 0 then
+                                if not (rwl1EnsureCap s rem) then
+                                    rwl1Poison s (Rwl1PayloadTooLarge (uint32 rem))
+                                else
+                                    copyBytes chunk pos s.Buf 0 rem
+                                    s.BufLen <- rem
+                                    Rwl1FeedOk
+                            else
+                                s.BufLen <- 0
+                                Rwl1FeedOk
+                        else
+                            if pos > 0 && rem > 0 then
+                                copyBytes buf pos buf 0 rem
+                            s.BufLen <- rem
+                            Rwl1FeedOk
+                // A rejection always precedes any framing error found while skipping.
+                match rejected with
+                | Some reason -> Rwl1FeedRejected reason
+                | None -> outcome
 
 type private Rwl1Collector =
     { mutable Collected: Rwl1Frame[]

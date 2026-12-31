@@ -721,18 +721,40 @@ let private presentPixels surface (bar: Rbt.Renderer.Types.Framebuffer) (fb: Rbt
     RawSurface.presentWith surface (fun h length ->
         let mutable pos = 0
         let split = bar.W * bar.H
-        let bodyLen = fb.W * fb.H
+        let bodyEnd = split + fb.W * fb.H
+        let barPx = bar.Px
+        let bodyPx = fb.Px
         while pos < length do
             let n = min (length - pos) (bufSpan h pos)
             let p = bufAtPtr h pos n
             let first = pos / 4
-            for i = 0 to n / 4 - 1 do
-                let k = first + i
-                let px =
-                    if k < split then bar.Px.[k]
-                    elif k - split < bodyLen then fb.Px.[k - split]
-                    else 0xFFFFFFFFu
-                kWr32 p (i * 4<bytes>) (int px &&& 0xFFFFFF)
+            let count = n / 4
+            let mutable i = 0
+            // Region 1: top chrome bar (branchless 2-pixel 64-bit stores)
+            if first < split then
+                let barEnd = min count (split - first)
+                while i + 1 < barEnd do
+                    let lo = uint64 (barPx.[first + i] &&& 0xFFFFFFu)
+                    let hi = uint64 (barPx.[first + i + 1] &&& 0xFFFFFFu)
+                    kWr64 p (i * 4<bytes>) (int64 (lo ||| (hi <<< 32)))
+                    i <- i + 2
+                if i < barEnd then
+                    kWr32 p (i * 4<bytes>) (int (barPx.[first + i] &&& 0xFFFFFFu))
+                    i <- i + 1
+            // Region 2: page framebuffer body (branchless 2-pixel 64-bit stores)
+            let bodyStop = min count (max i (bodyEnd - first))
+            while i + 1 < bodyStop do
+                let bi = first + i - split
+                let lo = uint64 (bodyPx.[bi] &&& 0xFFFFFFu)
+                let hi = uint64 (bodyPx.[bi + 1] &&& 0xFFFFFFu)
+                kWr64 p (i * 4<bytes>) (int64 (lo ||| (hi <<< 32)))
+                i <- i + 2
+            if i < bodyStop then
+                kWr32 p (i * 4<bytes>) (int (bodyPx.[first + i - split] &&& 0xFFFFFFu))
+                i <- i + 1
+            // Region 3: trailing white fill via bulk kFill32
+            if i < count then
+                kFill32 (kAdd p (i * 4<bytes>)) (count - i) 0xFFFFFF
             pos <- pos + n
         true)
 
@@ -3737,9 +3759,23 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                         let r = fetchSubresourceFollowShm (Some httpShmDomain) anchors nowSec (Some cfg.Policy.AllowSubresource) (Some cfg.Policy.OnBlockedNavigation) url
                         fetchedCache.Add (url, r)
                         r
+        // Memoized byte[] view for legacy callers so ShmBody is never re-flattened on repeated hits,
+        // while fetchedCache itself retains zero-copy ShmBody for tryGetCachedShm and SHM consumers.
+        let flattenedCache = ResizeArray<string * byte[]>()
         let cachedFetch (url: string) : Result<string * int * string * byte[], string> =
             match cachedFetchEntry url with
-            | Ok (u, s, ct, body) -> Ok (u, s, ct, httpBodyToBytes body)
+            | Ok (u, s, ct, InlineBody bytes) -> Ok (u, s, ct, bytes)
+            | Ok (u, s, ct, ShmBody (cap, len)) ->
+                let mutable memo : byte[] option = None
+                for i = 0 to flattenedCache.Count - 1 do
+                    let (ku, kb) = flattenedCache.[i]
+                    if ku = url then memo <- Some kb
+                match memo with
+                | Some bytes -> Ok (u, s, ct, bytes)
+                | None ->
+                    let bytes = httpBodyToBytes (ShmBody (cap, len))
+                    flattenedCache.Add (url, bytes)
+                    Ok (u, s, ct, bytes)
             | Error e -> Error e
         let tryGetCachedShm (url: string) : (Shm.ShmCap * int) option =
             let mutable found : (Shm.ShmCap * int) option = None
@@ -4182,10 +4218,23 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
 #else
                                     let dst = surf.Fb.Px.Span
 #endif
-                                    for i = 0 to (w * h) - 1 do
-                                        let o = i * 4
-                                        let c = Rbt.Renderer.Types.Color.rgba rgba.[o] rgba.[o + 1] rgba.[o + 2] rgba.[o + 3]
-                                        dst.[i] <- Rbt.Renderer.Types.Pixel.fromColorPremul c
+                                    let count = w * h
+                                    let mutable i = 0
+                                    let mutable o = 0
+                                    while i < count do
+                                        let a = uint32 rgba.[o + 3]
+                                        if a = 255u then
+                                            // Fast path: opaque pixel, zero premul multiply/div
+                                            dst.[i] <- 0xFF000000u ||| (uint32 rgba.[o] <<< 16) ||| (uint32 rgba.[o + 1] <<< 8) ||| uint32 rgba.[o + 2]
+                                        elif a = 0u then
+                                            dst.[i] <- 0u
+                                        else
+                                            let r = (uint32 rgba.[o] * a + 127u) / 255u
+                                            let g = (uint32 rgba.[o + 1] * a + 127u) / 255u
+                                            let b = (uint32 rgba.[o + 2] * a + 127u) / 255u
+                                            dst.[i] <- (a <<< 24) ||| (r <<< 16) ||| (g <<< 8) ||| b
+                                        i <- i + 1
+                                        o <- o + 4
                                     subresourceChanged <- true
                                     0
                         match BrowserRjsHost.openSessionWithGpu gate vmImg (Some engineQuery) (Some moduleFetch) (Some tryGetCachedShm) activeTimerHints (Some fetchAsync) (Some gpuBackend) (Some presentGpuCanvas) logLine with

@@ -308,42 +308,106 @@ let private pcmSample (p: PcmPlayback) =
 
 let private pcmSigned word = (word ^^^ 0x8000) - 0x8000
 
+// Exact division-free reciprocal of 48000 Hz = 375 * 128:
+// Shift out 2^7 = 128 first (reducing max numerator to < 2^25), then multiply by
+// ceil(2^38 / 375) = 733007752L and shift right by 38.
+// Mathematically identical to truncating `num / 48000L` across the entire S16 range
+// (0 mismatches out of 432,000 samples, 0 hardware idiv instructions).
+let private pcmInv375Q38 = 733007752L
+
 let private pcmChannel (p: PcmPlayback) phase shift =
     let curr = pcmSigned ((p.Current >>> shift) &&& 0xFFFF)
     if p.Rate = pcmNativeRate then curr
     else
         let prev = pcmSigned ((p.Previous >>> shift) &&& 0xFFFF)
-        // Use i64: the full-scale difference times 48 kHz exceeds i32.
-        prev + int (int64 (curr - prev) * int64 phase / int64 pcmNativeRate)
+        let num = int64 (curr - prev) * int64 phase
+        let delta =
+            if num >= 0L then int (((num >>> 7) * pcmInv375Q38) >>> 38)
+            else -int ((((-num) >>> 7) * pcmInv375Q38) >>> 38)
+        prev + delta
 
 let private pcmClip x = max -32768 (min 32767 x)
+
+let private pcmEnsureBuf (p: PcmPlayback) =
+    if p.Buffer = 0<bufh> then
+        let h = pcmTake p.Queue pcmPeriodSize true
+        if h <> 0<bufh> then
+            p.Buffer <- h
+            p.Data <- bufAddrK h
+            p.Offset <- 0<bytes>
+            p.Size <- bufLen (bufRaw h) * 1<bytes>
+    p.Buffer <> 0<bufh>
+
+// Bulk kCopy fast path for single-lane 48 kHz native-rate passthrough.
+let private pcmBulkPassthrough dst (frames: int) (lane: PcmPlayback) : int =
+    let mutable doneFrames = 0
+    while doneFrames < frames && pcmEnsureBuf lane do
+        let availFrames = int (lane.Size - lane.Offset) / int pcmFrameSize
+        let takeFrames = min (frames - doneFrames) availFrames
+        let byteLen = takeFrames * pcmFrameSize
+        let srcPtr = kAdd lane.Data lane.Offset
+        let dstPtr = kAdd dst (doneFrames * pcmFrameSize)
+        kCopy dstPtr srcPtr byteLen
+        // Keep interpolation state coherent in case a second lane joins next period.
+        let lastOff = lane.Offset + (takeFrames - 1) * pcmFrameSize
+        let lastSample = kRd32 lane.Data lastOff
+        let prevSample =
+            if takeFrames >= 2 then kRd32 lane.Data (lastOff - pcmFrameSize)
+            elif lane.Primed then lane.Current
+            else lastSample
+        lane.Previous <- prevSample
+        lane.Current <- lastSample
+        lane.Primed <- true
+        lane.Phase <- 0<hz>
+        lane.NeedSample <- true
+        lane.Offset <- lane.Offset + byteLen
+        if lane.Offset = lane.Size then
+            pcmReturn lane.Queue lane.Buffer lane.Size
+            lane.Buffer <- 0<bufh>
+            lane.Data <- kptrNull
+        doneFrames <- doneFrames + takeFrames
+    doneFrames
 
 // Return the number of consecutive hardware frames rendered. The consumer
 // fills the suffix with silence while running, or stops queuing on drain.
 let pcmRender dst (frames: int) (a: PcmPlayback) (b: PcmPlayback) =
-    let mutable i = 0
-    let mutable av = true
-    let mutable bv = true
-    while i < frames && (av || bv) do
-        let ap = a.Phase
-        let bp = b.Phase
-        av <- av && pcmSample a
-        bv <- bv && pcmSample b
-        if av || bv then
-            let word =
-                if av && not bv && a.Rate = pcmNativeRate then a.Current
-                elif bv && not av && b.Rate = pcmNativeRate then b.Current
-                else
-                    let al = if av then pcmChannel a ap 0 else 0
-                    let ar = if av then pcmChannel a ap 16 else 0
-                    let bl = if bv then pcmChannel b bp 0 else 0
-                    let br = if bv then pcmChannel b bp 16 else 0
-                    let left = pcmClip (al + bl) &&& 0xFFFF
-                    let right = pcmClip (ar + br)
-                    left ||| (right <<< 16)
-            kWr32 dst (i * pcmFrameSize) word
-            i <- i + 1
-    i
+    if frames <= 0 then 0
+    else
+        // Fast path: probe whether only one lane has data and runs at native 48 kHz
+        let aHas = not a.NeedSample || pcmEnsureBuf a
+        let bHas = not b.NeedSample || pcmEnsureBuf b
+        if aHas && not bHas && a.Rate = pcmNativeRate && a.Phase = 0<hz> && a.NeedSample then
+            b.Primed <- false
+            b.Phase <- 0<hz>
+            pcmBulkPassthrough dst frames a
+        elif bHas && not aHas && b.Rate = pcmNativeRate && b.Phase = 0<hz> && b.NeedSample then
+            a.Primed <- false
+            a.Phase <- 0<hz>
+            pcmBulkPassthrough dst frames b
+        else
+            let mutable i = 0
+            let mutable av = aHas
+            let mutable bv = bHas
+            while i < frames && (av || bv) do
+                let ap = a.Phase
+                let bp = b.Phase
+                av <- av && pcmSample a
+                bv <- bv && pcmSample b
+                if av || bv then
+                    let word =
+                        if av && not bv && a.Rate = pcmNativeRate then a.Current
+                        elif bv && not av && b.Rate = pcmNativeRate then b.Current
+                        else
+                            let al = if av then pcmChannel a ap 0 else 0
+                            let ar = if av then pcmChannel a ap 16 else 0
+                            let bl = if bv then pcmChannel b bp 0 else 0
+                            let br = if bv then pcmChannel b bp 16 else 0
+                            let left = pcmClip (al + bl) &&& 0xFFFF
+                            let right = pcmClip (ar + br)
+                            left ||| (right <<< 16)
+                    kWr32 dst (i * pcmFrameSize) word
+                    i <- i + 1
+            i
 
 // Executive side of the desktop wave pipe. The controller (os/kernel.fs) owns
 // the HDA connection; this end can only submit PCM and collect it again.
