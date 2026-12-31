@@ -1563,6 +1563,28 @@ let attachWithGpuAndPresent
                             [| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |]
                         | 22 | 23 -> [| 9uy |] // prefetchSheets, submitForm ack
                         | 7 | 9 | 15 -> [| 12uy |] // pollImage, fontFace, fetchScript: pending/absent
+                        | 30 -> // batched pollImage: all pending
+                            let count =
+                                if payload.Length >= 5 then
+                                    let c = readI32Le payload 1
+                                    if c < 0 then 0 elif c > 64 then 64 else c
+                                else 0
+                            let out = Array.zeroCreate<byte> (5 + count)
+                            out.[0] <- 30uy
+                            writeI32Le out 1 count
+                            for i = 0 to count - 1 do out.[5 + i] <- 12uy
+                            out
+                        | 31 -> // batched fontFace: all pending
+                            let count =
+                                if payload.Length >= 5 then
+                                    let c = readI32Le payload 1
+                                    if c < 0 then 0 elif c > 64 then 64 else c
+                                else 0
+                            let out = Array.zeroCreate<byte> (5 + count)
+                            out.[0] <- 31uy
+                            writeI32Le out 1 count
+                            for i = 0 to count - 1 do out.[5 + i] <- 12uy
+                            out
                         | 10 -> [| 11uy; 1uy; 0uy; 0uy; 0uy |] // mediaResource id=1
                         | 205 -> // CookieQuery: read=empty string (tag 1 + len 0), write=ack (tag 9)
                             if payload.Length >= 2 && payload.[1] = 0uy then
@@ -1631,6 +1653,34 @@ let attachWithGpuAndPresent
                             state.Log ("[VM-PROBE] browser_buffer_copy_bytes writeGuest failed va=0x" + u64ToHex blockVa + " n=" + intToDec n)
                             Some 0L
                     | _ -> Some 0L
+                | "browser_buffer_copy_utf16" ->
+                    let chain = int rdi
+                    let blockVa = rsi
+                    let offset = int rdx
+                    if blockVa = 0L then Some 0L
+                    else
+                        let hdr = Array.zeroCreate<byte> stringHeaderSize
+                        if not (state.ReadGuest blockVa hdr 0 stringHeaderSize) then Some 0L
+                        elif int hdr.[0] <> heapTagString then Some 0L
+                        else
+                            let units = int (readU32Le hdr 0 >>> 8)
+                            if units <= 0 || units > maxInputLen / 2 then Some 0L
+                            else
+                                let byteLen = units * 2
+                                let dst = Array.zeroCreate<byte> byteLen
+                                let copied =
+                                    match bufferTryGetBytes state.Buffers chain with
+                                    | Some bytes when offset >= 0 && offset < bytes.Length ->
+                                        let avail = (bytes.Length - offset) &&& ~~~1
+                                        let n = if byteLen < avail then byteLen else avail
+                                        if n > 0 then Array.blit bytes offset dst 0 n
+                                        n
+                                    | _ -> 0
+                                if state.WriteGuest (blockVa + int64 stringHeaderSize) dst 0 byteLen then
+                                    Some (int64 copied)
+                                else
+                                    state.Log ("[VM-PROBE] browser_buffer_copy_utf16 writeGuest failed va=0x" + u64ToHex blockVa + " n=" + intToDec byteLen)
+                                    Some 0L
                 | "browser_buffer_retain" -> Some (int64 (bufferRetain state.Buffers (int rdi)))
                 | "browser_buffer_slice" -> Some (int64 (bufferSlice state.Buffers (int rdi) (int rsi) (int rdx)))
                 | "browser_buffer_append" -> Some (int64 (bufferAppend state.Buffers (int rdi) (int rsi)))

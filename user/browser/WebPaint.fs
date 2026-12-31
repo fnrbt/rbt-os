@@ -16,11 +16,30 @@ type Display =
       Bold: Text.FontData
       Fonts: WebFont.Registry
       Frame: Framebuffer
-      mutable Background: Color }
+      mutable Background: Color
+      mutable HasFullFrame: bool
+      mutable LastScrollX: float
+      mutable LastScrollY: float
+      mutable LastDocEpoch: int
+      mutable CurrentDocEpoch: int }
 
 let create () =
     { Regular = NotoSans.regular (); Bold = NotoSans.bold (); Fonts = WebFont.create ()
-      Frame = Framebuffer.create width height Color.white; Background = Color.white }
+      Frame = Framebuffer.create width height Color.white; Background = Color.white
+      HasFullFrame = false; LastScrollX = -1.0; LastScrollY = -1.0
+      LastDocEpoch = -1; CurrentDocEpoch = 0 }
+
+let invalidateFrame (display: Display) =
+    display.HasFullFrame <- false
+
+let setDocument (display: Display) (docEpoch: int) =
+    if display.CurrentDocEpoch <> docEpoch then
+        display.CurrentDocEpoch <- docEpoch
+        display.HasFullFrame <- false
+
+let nextDocument (display: Display) =
+    display.CurrentDocEpoch <- display.CurrentDocEpoch + 1
+    display.HasFullFrame <- false
 
 let fontQuery display request size reply =
     WebPaintFonts.query display.Regular display.Bold request size reply
@@ -28,7 +47,7 @@ let fontQuery display request size reply =
 let registerFont display data = WebFont.register display.Fonts data
 
 type private Reader =
-    { Data: byte[]; End: int; mutable Pos: int; mutable Valid: bool
+    { Data: byte[]; End: int; mutable Pos: int; mutable Valid: bool; mutable IsDamagePatch: bool
       mutable Ops: int; mutable Glyphs: int; mutable PatternPixels: int
       Display: Display; Image: int -> (int * int * Framebuffer) option }
 
@@ -553,6 +572,13 @@ let rec private decode r sx sy depth =
             let b = box r
             let clip = outline b (radius r)
             emit (BackdropFilter(clip, NonZero, filters r, []))
+        | 58 ->
+            let b = box r
+            let bg = color r
+            let inner = decode r sx sy (depth+1)
+            if depth = 0 && count = 1 && nesting = 0 && bg.A = 255uy then
+                r.IsDamagePatch <- true
+            emit (Clip(outline b None, NonZero, FillRect(b, bg) :: inner))
         | _ -> r.Valid <- false
         i <- i+1
     if nesting <> 0 then r.Valid <- false
@@ -564,12 +590,23 @@ let paint display (data: byte[]) offset count scrollX scrollY resolveImage =
     if offset < 0 || count < 4 || count > 4194304 || offset > data.Length - count ||
        not (scrollX >= 0.0 && scrollX <= 1048576.0 && scrollY >= 0.0 && scrollY <= 1048576.0) then false
     else
-        let r = { Data = data; Pos = offset; End = offset+count; Valid = true
+        let r = { Data = data; Pos = offset; End = offset+count; Valid = true; IsDamagePatch = false
                   Ops = 65536; Glyphs = 131072; PatternPixels = 1048576; Display = display; Image = resolveImage }
         let commands = decode r scrollX scrollY 0
         if not r.Valid || r.Pos <> r.End then false
         else
             let view = Matrix3x2.translate (-scrollX) (-scrollY)
-            Raster.clearFb display.Frame display.Background
+            let canReuseFrame =
+                r.IsDamagePatch
+                && display.HasFullFrame
+                && display.LastDocEpoch = display.CurrentDocEpoch
+                && display.LastScrollX = scrollX
+                && display.LastScrollY = scrollY
+            if not canReuseFrame then
+                Raster.clearFb display.Frame display.Background
+                display.HasFullFrame <- true
+            display.LastScrollX <- scrollX
+            display.LastScrollY <- scrollY
+            display.LastDocEpoch <- display.CurrentDocEpoch
             for cmd in commands do Raster.dispatchWithTransformAA display.Frame view 4 cmd
             true

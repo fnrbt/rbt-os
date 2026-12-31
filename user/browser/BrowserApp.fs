@@ -1239,6 +1239,38 @@ let FetchedCacheCap = 256
 let DecodedImagesCap = 64
 
 [<Literal>]
+let ImageCacheCap = 256
+
+let private imageCacheGet (cache: ResizeArray<string * (byte[] * byte[] option)>) (url: string) : (byte[] * byte[] option) option =
+    let mutable idx = -1
+    let mutable i = 0
+    while idx < 0 && i < cache.Count do
+        let (u, _) = cache.[i]
+        if u = url then idx <- i
+        i <- i + 1
+    if idx < 0 then None
+    else
+        let entry = cache.[idx]
+        if idx < cache.Count - 1 then
+            cache.RemoveAt idx
+            cache.Add entry
+        Some (snd entry)
+
+let private imageCachePut (cap: int) (cache: ResizeArray<string * (byte[] * byte[] option)>) (url: string) (value: byte[] * byte[] option) : unit =
+    if cap > 0 then
+        let mutable idx = -1
+        let mutable i = 0
+        while idx < 0 && i < cache.Count do
+            let (u, _) = cache.[i]
+            if u = url then idx <- i
+            i <- i + 1
+        if idx >= 0 then
+            cache.RemoveAt idx
+        while cache.Count >= cap do
+            cache.RemoveAt 0
+        cache.Add (url, value)
+
+[<Literal>]
 let MaxVmTurns = 64
 
 [<Literal>]
@@ -3663,10 +3695,20 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                 | Ok (_, _, _, body) -> releaseHttpBody body
                 | Error _ -> ()
             fetchedCache.Clear()
+        let mutable docGen = 0
+        let syncPaintDoc () =
+            let tabId =
+                match chromeOpt with
+                | Some c -> BrowserChrome.active c
+                | None -> 0
+            WebPaint.setDocument display ((docGen <<< 8) ||| (tabId &&& 0xFF))
         let resetPageState () =
             releaseFetchedCache ()
             decodedImages.Clear()
             imageCache.Clear()
+            docGen <- docGen + 1
+            syncPaintDoc ()
+            WebPaint.invalidateFrame display
             subresourceChanged <- false
             activeTimerHints <- BrowserVmSlots.createTimerHintState ()
             scrollY <- 0.0
@@ -3834,11 +3876,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                 match wrString r with
                 | Error e -> Some (hMakeVmError e)
                 | Ok url ->
-                    let mutable cached : (byte[] * byte[] option) option = None
-                    for i = 0 to imageCache.Count - 1 do
-                        let (u, r) = imageCache.[i]
-                        if u = url then cached <- Some r
-                    match cached with
+                    match imageCacheGet imageCache url with
                     | Some r -> Some r
                     | None ->
                         let answer =
@@ -3871,9 +3909,91 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                             makeVmError "unsupported image"
                                 | Ok (_, status, _, _) -> makeVmError (httpStatusErr status)
                                 | Error e -> makeVmError e
-                        imageCache.Add (url, answer)
+                        imageCachePut ImageCacheCap imageCache url answer
                         Some answer
+            | 30 when payload.Length >= 5 ->
+                let r : WireReader = { Data = payload; Pos = 1 }
+                match wrInt r with
+                | Ok count when count >= 1 && count <= 64 ->
+                    let out = ResizeArray<byte>()
+                    out.Add 30uy
+                    vmWrI32 out count
+                    let mutable inlineBudget = 262144
+                    for _ = 0 to count - 1 do
+                        match wrString r with
+                        | Error e ->
+                            out.Add 2uy
+                            vmWrUtf16 out e
+                        | Ok url ->
+                            let answer =
+                                match imageCacheGet imageCache url with
+                                | Some v -> v
+                                | None ->
+                                    let a =
+                                        if decodedImages.Count >= DecodedImagesCap then makeVmError "image limit"
+                                        else
+                                            match cachedFetch url with
+                                            | Ok (_, status, ct, body) when status >= 200 && status < 400 && body.Length > 0 ->
+                                                if isSvgPayload ct url body then
+                                                    subresourceChanged <- true
+                                                    let svgOut = ResizeArray<byte>()
+                                                    svgOut.Add 10uy
+                                                    vmWrI32 svgOut 0
+                                                    vmWrUtf16 svgOut "image/svg+xml"
+                                                    (svgOut.ToArray(), Some body)
+                                                else
+                                                    match decodeRasterImage body with
+                                                    | Some fb ->
+                                                        subresourceChanged <- true
+                                                        decodedImages.Add (fb.W, fb.H, fb)
+                                                        let handle = decodedImages.Count
+                                                        putS "[WEB-LIVE] IMG handle="; putd handle
+                                                        putS " "; putd fb.W; putS "x"; putd fb.H; nl ()
+                                                        let imgOut = Array.zeroCreate<byte> 13
+                                                        imgOut.[0] <- 7uy
+                                                        vmWrI32LeArr imgOut 1 handle
+                                                        vmWrI32LeArr imgOut 5 fb.W
+                                                        vmWrI32LeArr imgOut 9 fb.H
+                                                        (imgOut, None)
+                                                    | None ->
+                                                        makeVmError "unsupported image"
+                                            | Ok (_, status, _, _) -> makeVmError (httpStatusErr status)
+                                            | Error e -> makeVmError e
+                                    imageCachePut ImageCacheCap imageCache url a
+                                    a
+                            let (rep, extraOpt) = answer
+                            if rep.Length >= 13 && rep.[0] = 7uy then
+                                for k = 0 to 12 do out.Add rep.[k]
+                            elif rep.Length >= 5 && rep.[0] = 10uy then
+                                match extraOpt with
+                                | Some svgBytes when svgBytes.Length <= 32768 && svgBytes.Length <= inlineBudget ->
+                                    inlineBudget <- inlineBudget - svgBytes.Length
+                                    out.Add 10uy
+                                    vmWrUtf16 out "image/svg+xml"
+                                    vmWrI32 out svgBytes.Length
+                                    for k = 0 to svgBytes.Length - 1 do out.Add svgBytes.[k]
+                                | _ ->
+                                    out.Add 11uy
+                            elif rep.Length >= 1 && rep.[0] = 2uy then
+                                for k = 0 to rep.Length - 1 do out.Add rep.[k]
+                            else
+                                out.Add 12uy
+                    Some (out.ToArray(), None)
+                | _ -> Some (makeVmError "invalid image batch")
             | 9 -> Some (makeVmError "system fonts")
+            | 31 when payload.Length >= 5 ->
+                let r : WireReader = { Data = payload; Pos = 1 }
+                match wrInt r with
+                | Ok count when count >= 1 && count <= 64 ->
+                    let out = ResizeArray<byte>()
+                    out.Add 31uy
+                    vmWrI32 out count
+                    for _ = 0 to count - 1 do
+                        let _ = wrString r
+                        out.Add 2uy
+                        vmWrUtf16 out "system fonts"
+                    Some (out.ToArray(), None)
+                | _ -> Some (makeVmError "invalid font batch")
             | _ ->
                 let res = dispatchHostQuery hostState payload
                 if hostState.SubresourceChanged then
@@ -3902,6 +4022,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                             lastOpsOff <- f.OpsOffset
                             lastOpsLen <- f.OpsLength
                         if lastOpsLen > 0 then
+                            syncPaintDoc ()
                             WebPaint.paint display lastOpsBuf lastOpsOff lastOpsLen 0.0 scrollYVal resolveImage |> ignore
                         presentCurrent display.Frame |> ignore
                         putS "[WEB-LIVE] SCROLL y="; putd (int scrollYVal); nl ()
@@ -3925,6 +4046,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                             lastOpsBuf <- frameReply
                             lastOpsOff <- f.OpsOffset
                             lastOpsLen <- f.OpsLength
+                            syncPaintDoc ()
                             WebPaint.paint display lastOpsBuf lastOpsOff lastOpsLen 0.0 scrollY resolveImage |> ignore
                             let presentOk = presentCurrent display.Frame
                             if logChange && f.OpsLength <> prevOpsLen then
@@ -4145,7 +4267,9 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                                 lastOpsLen <- f.OpsLength
                                             let paintOk =
                                                 if f.OpsUnchanged || f.OpsLength <= 0 then true
-                                                else WebPaint.paint display frameReply f.OpsOffset f.OpsLength 0.0 0.0 resolveImage
+                                                else
+                                                    syncPaintDoc ()
+                                                    WebPaint.paint display frameReply f.OpsOffset f.OpsLength 0.0 0.0 resolveImage
                                             match chromeOpt with
                                             | Some c -> BrowserChrome.commit c (BrowserChrome.active c) finalUrl f.Title
                                             | None -> minimalStatus <- ""
