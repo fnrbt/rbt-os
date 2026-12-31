@@ -54,17 +54,17 @@ type App<'Window, 'Pid> =
           Runner: AppRunner.Runner<'Window, 'Pid>
           State: State<'Pid> }
 
-/// Android always runs from its one disk. Its guest display is 400x640.
+/// Android always runs from its one disk. Showcase landscape display 960x600.
 let private android (installed: Installation) (label: string) (presentation: string) : Target option =
     if not installed.HasDisk then None
     else
-        let display = if installed.Accelerated then Dedicated (400, 640, 24) else Bridge
+        let display = if installed.Accelerated then Dedicated (960, 600, 112) else Bridge
         Some { Label = label; Presentation = presentation; Display = display }
 
 /// The only profiles there are. A known ID on other hardware is refused, never adapted.
 let private targetOf (installed: Installation) : Target option =
     match installed.ComponentId with
-    | "android-calculator" -> android installed "Android Calculator" "waydroid.com.android.calculator2"
+    | "android-calculator" -> android installed "Waydroid Android 13" "waydroid.com.android.calculator2"
     | "android-abi" -> android installed "Android ABI" "waydroid.org.rbt.abi"
     | "mesa-probe" ->
         if installed.Accelerated && not installed.HasDisk then

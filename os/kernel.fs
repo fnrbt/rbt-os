@@ -1076,7 +1076,8 @@ let private displayAudio =
     | None -> struct (displayAudioAbsent, displayAudioAbsent)
 pageInitPatWc ()
 let private recPlan = BootExt.recPrepare ()
-let private vsockDisplayPlan = VsockDisplay.prepare (Option.isSome (BootExt.recCaptureServer recPlan))
+let private demoV3Plan = DemoV3.prepare (Option.isSome (BootExt.recCaptureServer recPlan))
+let private vsockDisplayPlan = VsockDisplay.prepare (Option.isSome (BootExt.recCaptureServer recPlan) || Option.isSome demoV3Plan)
 let private rootDisplayLane = wireWindow "Desktop Home" 0 0 (desktopHome || dualGpuDemo)
 // Opt-in graphics lane for one trusted NT desktop client, apart from the guest scanouts.
 let private ntClientEnabled =
@@ -1171,13 +1172,19 @@ let graphics =
     let ports = if ntClientEnabled then Array.append ports [| ntClientServer |] else ports
     let directApps = if rootEnv then 0L else appFile
     let gpuDesktopInputs =
-        match vsockDisplayPlan with
+        match demoV3Plan with
         | Some p -> p.InputRx :: desktopInputs
-        | None -> desktopInputs
+        | None ->
+            match vsockDisplayPlan with
+            | Some p -> p.InputRx :: desktopInputs
+            | None -> desktopInputs
     let gpuCapture =
         match BootExt.recCaptureServer recPlan with
         | Some s -> Some s
-        | None -> VsockDisplay.captureServer vsockDisplayPlan
+        | None ->
+            match DemoV3.captureServer demoV3Plan with
+            | Some s -> Some s
+            | None -> VsockDisplay.captureServer vsockDisplayPlan
     // The launcher alone chooses whether the two guest connections can
     // multiplex top-levels. Ordinary VM scanouts get a single window.
     let guestGrant =
@@ -1186,13 +1193,11 @@ let graphics =
             match hvInput with
             | Some boot when boot.FbMode > 0 -> Presentation.Grant.Framebuffer
             | _ -> Presentation.Grant.Window
-    // The NT client and the Win32 pair start this worker for their own lanes.
-    // Do not run a second one beside it: their desktop is composed on the CPU.
-    // Likewise a VirGL Home appliance, whose private worker uses this image.
-    let applianceWorker =
-        homeLinux && (match hvInput with Some boot -> boot.HomeAppliance && boot.Virgl | None -> false)
+    // Direct shared-.text Rbt.Gpu (DirectGpuHost + DirectVirgl) supports independent
+    // seams concurrently, so a VirGL Home appliance can run DirectGpuHost on the root
+    // desktop alongside DirectVirgl in hv-gpu (0 proxy workers).
     let guestWorker =
-        ntClientEnabled || applianceWorker ||
+        ntClientEnabled ||
         (winProbe && fwcfgFind "opt/fsc/win-left" = 0 && fwcfgFind "opt/fsc/win-right" = 0)
     // Called by gpuStart in this process, before it wires the GPU process.
     let startWorker (count: int) : Render.Port[] =
@@ -1664,6 +1669,7 @@ bufFrozenRelease fontPack
 bufFrozenRelease vmLiveImage
 let recTriggerRing = BootExt.recBoot recPlan recVfsRing
 VsockDisplay.boot vsockDisplayPlan
+DemoV3.boot demoV3Plan
 startFirmwareTest storageBoot.Started firmware.Test
 
 // --- Wi-Fi: wired control, network and per-radio firmware clients ---

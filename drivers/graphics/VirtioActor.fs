@@ -29,7 +29,7 @@ let private encode op (a: int[]) (p: int[]) =
         header 0x103 48 0 0
     elif op = release then
         p.[0] <- id
-        header 0x102 32 1 0
+        header 0x102 32 0 0
     elif op = detachBacking then
         p.[0] <- id
         header 0x107 32 1 0
@@ -78,7 +78,7 @@ let private encode op (a: int[]) (p: int[]) =
         p.[8] <- id
         p.[10] <- a.[2] * 4
         p.[11] <- a.[4]
-        header 0x205 72 1 a.[5]
+        header 0x205 72 0 a.[5]
     elif op = upload || op = readback then
         let buffer = a.[1] = 0
         p.[3] <- if buffer then a.[4] else a.[2]
@@ -87,7 +87,7 @@ let private encode op (a: int[]) (p: int[]) =
         p.[8] <- id
         p.[10] <- if buffer then a.[4] else a.[2] * 4
         p.[11] <- a.[4]
-        header (if op = upload then 0x205 else 0x206) 72 1 a.[5]
+        header (if op = upload then 0x205 else 0x206) 72 (if op = upload then 0 else 1) a.[5]
     elif op = submit then
         p.[0] <- a.[0]
         header 0x207 32 1 a.[5]

@@ -305,7 +305,7 @@ let private wireVirglDirect (home: bool) (netGuests: NdPort[]) (hvInput: HvBootI
     match hvInput with
     | Some boot when boot.HomeAppliance && boot.Virgl ->
         let port =
-            if not home || netGuests.Length > 0 || renderEnrolled () then None
+            if not home || (netGuests.Length > 0 && fwcfgFind "opt/fsc/hv/egress-any" = 0) || renderEnrolled () then None
             else DirectVirgl.create ()
         putS (if port.IsSome then "[DIRECT-VIRGL] direct port wired\n" else "[DIRECT-VIRGL] direct port denied\n")
         Some { boot with VirglWorker = port }

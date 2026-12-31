@@ -29,7 +29,9 @@ type private Session =
       Vault: Value option
       Resources: Resources option
       Program: BoxImage option
-      Compositor: Compositor }
+      Compositor: Compositor
+      FontPack: FrozenBuf
+      Art: FrozenBuf[] }
 
 let private save target (bindings: byte[]) =
     let h = bufAllocPrivate (bindings.Length * 1<bytes>)
@@ -76,7 +78,7 @@ let private launchApp port kind pages vault index start =
         | Remote _ as route -> start port kind pages (Some route)
         | _ -> gpuClosePort port; 0L<procidentity>
 
-let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width height depth childLimit vault resources program compositor clock poolPages themeName =
+let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width height depth childLimit vault resources program compositor clock poolPages themeName fontPack art =
     let wire child =
         // A failed policy load delegates this lane once to the recovery app.
         let display = gpuMovePort port child
@@ -94,11 +96,14 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
                 | Linked code -> CompositImage.share code child
             let decoder = match bound with Some { Web = Some w } -> w.Decoder | _ -> noFrozenBuf
             let trust = match bound with Some { Web = Some w } -> w.TrustAnchors | _ -> noFrozenBuf
-            if not (shared && RunnerMenu.share media child && bufFrozenShare browser child && bufFrozenShare decoder child && bufFrozenShare trust child) then None
+            let sharedFonts = fontPack = noFrozenBuf || bufFrozenShare fontPack child
+            let sharedArt = DesktopArt.share art child
+            if not (shared && sharedFonts && RunnerMenu.share media child && bufFrozenShare browser child && bufFrozenShare decoder child && bufFrozenShare trust child) then None
             elif (match program with Some code -> not (boxShare code child) | _ -> false) then None
             else
                 Some { Display = display; ThemeName = themeName; Width = width; Height = height; Depth = depth; ChildLimit = childLimit; Vault = env
-                       Resources = bound; Program = program; Compositor = compositor; Clock = clock; PoolPages = poolPages }
+                       Resources = bound; Program = program; Compositor = compositor; Clock = clock; PoolPages = poolPages
+                       FontPack = fontPack; Art = sharedArt }
         if not (gpuPortAvailable display) then None
         else
             match vault with
@@ -109,6 +114,8 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
         | FromProvider -> ()
         | BootObject bytes -> bufFrozenReclaim bytes child
         | Linked code -> CompositImage.reclaim code child
+        if fontPack <> noFrozenBuf then bufFrozenReclaim fontPack child
+        DesktopArt.reclaim art child
         Option.iter (fun code -> boxReclaim code child) program
         Option.iter (fun r ->
             RunnerMenu.reclaim r.Media child
@@ -119,11 +126,12 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
         endpointAbort child
     // Wisp and its framebuffer live in the package's separate moving heap.
     // The adapter needs one package during linking, then only cached chrome.
-    let window = 2 * (CompositImage.maxBytes + 2 * 1024 * 1024)
+    let window = 2 * (CompositImage.maxBytes + 2 * 1024 * 1024) + 32 * 1024 * 1024
     // The user may also choose a wallpaper here whatever the initial theme, so
     // reserve address space for it. Nothing is committed until one is painted.
     let heap = gpuLiveDesktopHeap (int64 window) width height
-    spawnWithWiring "desktop" 0 heap 524288L<bytes> wire entry abort
+    let cpu = if rtOnlineCpus >= 5 then 4 else 0
+    spawnWithWiring "desktop" cpu heap 524288L<bytes> wire entry abort
 
 let private resolve vault =
     match vault with
@@ -145,8 +153,37 @@ let private direct (client, vault) =
     Proc.waitRetired id deadlineNever |> ignore
     Option.iter (fun route -> release route |> ignore) vault
 
+let private loadHomeTypography (pack: FrozenBuf) : struct (DesktopHost.UiFonts option * (byte[] * byte[]) option) =
+    if pack = noFrozenBuf then struct (None, None)
+    else
+        let res =
+            match Fonts.openCatalog pack with
+            | None -> struct (None, None)
+            | Some cat ->
+                match Fonts.uiFaces (Fonts.grant cat (Fonts.filterByGenerics [Fonts.SansSerif])) with
+                | None -> struct (None, None)
+                | Some (regular, semibold) ->
+                    try
+                        let reg = WebFont.create ()
+                        let face (bytes: byte[]) =
+                            let h = WebFont.register reg bytes
+                            if h < 3 then None else WebFont.scalableFace reg h
+                        match face regular, face semibold with
+                        | Some rf, Some sf ->
+                            putS "[HOME] Inter fonts loaded\n"
+                            struct (Some { DesktopHost.Regular = rf; DesktopHost.Bold = sf; DesktopHost.Wm2Title = None; DesktopHost.Menu = None }, Some (regular, semibold))
+                        | _ -> struct (None, None)
+                    with _ -> struct (None, None)
+        bufFrozenRelease pack
+        res
+
 let rec private run (session: Session) =
     bufCapStrict ()
+    DesktopArt.take session.Art
+    let fontPack =
+        if session.FontPack <> noFrozenBuf && bufFrozenTake session.FontPack then session.FontPack
+        else noFrozenBuf
+    let struct (uiFonts, uiFaces) = loadHomeTypography fontPack
     match session.Resources with
     | Some r ->
         if not (RunnerMenu.take r.Media) then failwith "runner media"
@@ -186,7 +223,7 @@ let rec private run (session: Session) =
     match code, installation, server with
     | Some image, Some (target, bindings), Some instance ->
         putS "[HOME] loaded compositor\n"
-        desktop session instance image target bindings
+        desktop session uiFonts uiFaces instance image target bindings
     | _ ->
         // Recovery never inherits a damaged installation's document grant.
         if installation.IsSome then
@@ -198,6 +235,7 @@ let rec private run (session: Session) =
         direct (session.Display, None)
         Option.iter (fun route -> release route |> ignore) session.Vault
         Option.iter boxRelease code
+    DesktopArt.release ()
     Option.iter (fun r ->
         RunnerMenu.release r.Media
         bufFrozenRelease r.Browser
@@ -205,7 +243,7 @@ let rec private run (session: Session) =
             bufFrozenRelease w.Decoder
             bufFrozenRelease w.TrustAnchors) r.Web) session.Resources
 
-and private desktop (session: Session) instance initial target (bindings: byte[]) =
+and private desktop (session: Session) (uiFonts: DesktopHost.UiFonts option) (uiFaces: (byte[] * byte[]) option) instance initial target (bindings: byte[]) =
     let mutable image = initial
     let mutable revision = version image
     // Slot 6 only marks where the program wants the runner entries.
@@ -375,7 +413,7 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
             spawnDesktop run client (min 720 (session.Width - 40)) (min 512 (session.Height - 80))
                 (session.Depth - 1) (min 2 session.ChildLimit) vault None (if vault.IsNone then Some image else None)
                 (if vault.IsSome then FromProvider else Linked (Option.get (CompositImage.image instance)))
-                session.Clock session.PoolPages appearance.Value
+                session.Clock session.PoolPages appearance.Value noFrozenBuf [||]
         match session.Vault with
         | None -> startChild None
         | Some parent ->
@@ -429,10 +467,11 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
     let launchAppliance app : GpuServerPort option =
         match ComponentApp.display app with
         | ComponentApp.Dedicated (width, _, top) ->
-            // Graphics and input only: never a clipboard lane, documents or Render.
+            // Graphics and input only: WindowFactory lets rootless Android apps open
+            // independent Spine windows directly on the RBT-OS desktop.
             let title = ComponentApp.label app
             let x = max 0 ((session.Width - width) / 2)
-            let struct (client, server) = wireWindow title x top true
+            let struct (client, server) = wireWindowFactory title x top true
             if not (gpuPortAvailable client) then
                 // Neither port exists, and the one start is not used up.
                 putS "[HOME] unavailable "; putS title; putS ": no window"; nl ()
@@ -442,8 +481,7 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
                 putcLineAcquire ()
                 putS "[HOME] dedicated window origin="; putd x; putS ","; putd top; nl ()
                 putcLineRelease ()
-                let marking = HvCompose.linuxMarking linux ComponentLinux
-                Some (gpuMarkLinuxPort server marking.Label marking.AccentRgb)
+                Some server
             else
                 gpuClosePort client
                 gpuCloseServerPort server
@@ -659,11 +697,13 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
         { CpuUsage = usage; Uptime = int64 (nowMs ()) / 1000L
           MemUsed = int64 (session.PoolPages - pageFreeCount ()) * pageSizeL
           MemTotal = int64 session.PoolPages * pageSizeL }
-    gpuDesktopProc session.Display session.Width session.Height session.ThemeName
+    gpuDesktopProc session.Display session.Width session.Height uiFonts session.ThemeName
         { Server = instance; Launch = select; Current = (fun () -> panel); Wayland = wayland; AddServices = addServices
-          Restyled = Some (fun spec -> appearance.Value <- spec); UiFaces = None
+          Restyled = Some (fun spec -> appearance.Value <- spec); UiFaces = uiFaces
           Clock = session.Clock; Stats = stats; Reopen = (fun () -> monitor); Pending = -1
-          Ready = (fun () -> putS "[HOME] ready "; putd session.Width; putc 32; putd session.Height; nl ()) }
+          Ready = (fun () ->
+              demoV3HomeReady <- 1
+              putS "[HOME] ready "; putd session.Width; putc 32; putd session.Height; nl ()) }
         |> ignore
     if bridge <> 0 then
         hvWaylandBridgeWatch 0
@@ -715,7 +755,19 @@ let start client directEditor vault gate linux browser web clock poolPages theme
             let image = if vault.IsSome then None else seed "opt/fsc/home" |> Option.bind Rbo.load
             let package = if vault.IsSome then noFrozenBuf else fwBootObject "opt/fsc/compositor" CompositImage.maxBytes
             let compositor = if vault.IsSome then FromProvider else BootObject package
-            let child = spawnDesktop run client 1024 768 2 8 (Option.map remote vault) (Some resources) image compositor clock poolPages themeName
+            let deskW = 1280
+            let deskH = 800
+            let fontPack = Fonts.readBootPack ()
+            let art =
+                Array.init DesktopArt.count (fun a ->
+                    let source = fwBootObject ("opt/fsc/" + DesktopArt.fileName a) DesktopArt.sourceBytes
+                    if DesktopArt.valid source then source
+                    else
+                        bufFrozenRelease source
+                        noFrozenBuf)
+            let child = spawnDesktop run client deskW deskH 2 8 (Option.map remote vault) (Some resources) image compositor clock poolPages themeName fontPack art
+            if fontPack <> noFrozenBuf then bufFrozenRelease fontPack
+            DesktopArt.releaseAll art
             bufFrozenRelease package
             Option.iter boxRelease image
             RunnerMenu.release media

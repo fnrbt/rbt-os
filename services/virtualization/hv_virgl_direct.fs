@@ -19,10 +19,40 @@ open Rbt.Gpu.Frontends
 //   - full `HvGpuVirgl` command validation & monotonic `r.RenderSeq` swapchain ordering
 //   - zero-copy host image leases (`vgpuTakeImage` + `vgpuImageFits`) for Wayland export
 
-let private maxLeases = 64
+let private maxLeases = 128
 let private startupLimit = 5000L<ms>
 let private ringWords = 4
-let private maxLiveBytes = 268435456UL
+let private maxLiveBytes = 1073741824UL
+
+module private DirectVirglProf =
+    let mutable exchUs = 0L
+    let mutable pushUs = 0L
+    let mutable pushN = 0
+    let mutable exchN = 0
+    let mutable subN = 0
+    let mutable wrN = 0
+    let mutable presN = 0
+    let addPush (dt: int64) =
+        pushUs <- pushUs + dt
+        pushN <- pushN + 1
+    let recordExchange (op: int) (dt: int64) =
+        exchUs <- exchUs + dt
+        exchN <- exchN + 1
+        if op = 4 then subN <- subN + 1
+        elif op = 3 || op = 12 then wrN <- wrN + 1
+        elif op = 8 then presN <- presN + 1
+        if presN >= 120 then
+            let feUs = exchUs - pushUs
+            putS "[PROF-DVIRGL] pres="; putd presN
+            putS " exchN="; putd exchN
+            putS " sub="; putd subN
+            putS " wr="; putd wrN
+            putS " pushN="; putd pushN
+            putS " exch_ms="; putd (int (exchUs / 1000L))
+            putS " fe_ms="; putd (int (feUs / 1000L))
+            putS " push_ms="; putd (int (pushUs / 1000L))
+            nl ()
+            exchUs <- 0L; pushUs <- 0L; pushN <- 0; exchN <- 0; subN <- 0; wrN <- 0; presN <- 0
 
 /// Cross-process capability port granting direct in-process VirGL execution.
 /// Holds only revocation endpoints and verified profile bits (no closures).
@@ -162,7 +192,7 @@ let openSession (port: Port) : Session option =
                                 decodeDxbc = DirectDxbc.decode,
                                 decodeSpirV = DirectSpirV.decode,
                                 maxLiveBytes = maxLiveBytes)
-                        let compCap = 16
+                        let compCap = 256
                         let compSerials = Array.zeroCreate<uint64> compCap
                         let compOutputs = Array.create compCap Service.Output.Done
                         let compState = [| 0; 0 |] // [0] = head, [1] = count
@@ -201,11 +231,20 @@ let openSession (port: Port) : Session option =
                                     leaseIds.[i] <- 0u
                             vgpuReapImages ()
 
+                        let mutable profPushUs = 0L
+                        let mutable profPushN = 0
                         let push (serial: uint64) (frame: byte[]) : Result<unit, string> =
                             if closed.[0] then Error "direct VirGL lane is closed"
                             elif not (vgpuIsVirglReady ()) then Error "host VirGL unavailable"
+                            elif compState.[1] >= compCap then Error Protocol.QueueFull
                             else
-                                match svc.SubmitWithExtent(serial, frame, frame.Length) with
+                                let pt0 = nowUs ()
+                                let res = svc.SubmitWithExtent(serial, frame, frame.Length)
+                                let pdt = int64 (nowUs () - pt0)
+                                profPushUs <- profPushUs + pdt
+                                profPushN <- profPushN + 1
+                                DirectVirglProf.addPush pdt
+                                match res with
                                 | Error e -> Error e
                                 | Ok (struct (Service.Output.Done, _, _)) ->
                                     if enqueueComp serial Service.Output.Done then Ok ()
@@ -283,13 +322,25 @@ let retireSession (s: Session) : unit =
         clearLeases s.Leases
         s.Ctrl.RevokeContext s.Cap
 
+let mutable private rejectLogCount = 0
+
 /// Execute one VirGL control/submit/present request directly in-process (zero IPC).
 let exchange (port: Port) (s: Session) (request: byte[]) : byte[] option =
     if s.Retired || not (ready port) then
         retireSession s
         None
     else
-        try Some (s.Worker.Handle(request))
+        try
+            let t0 = nowUs ()
+            let op = if request.Length >= 8 then int request.[4] else -1
+            let reply = s.Worker.Handle(request)
+            let dt = int64 (nowUs () - t0)
+            DirectVirglProf.recordExchange op dt
+            let rej = s.Worker.LastReject
+            if rej.Length > 0 && rejectLogCount < 24 then
+                rejectLogCount <- rejectLogCount + 1
+                putS "[DIRECT-VIRGL] reject: "; putS rej; nl ()
+            Some reply
         with _ ->
             retireSession s
             None

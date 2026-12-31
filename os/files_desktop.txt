@@ -595,6 +595,7 @@ user/machines/MachinesEnvironment.fs
 user/home/DesktopHome.fs
 user/home/ComponentApp.fs
 user/home/Home.fs
+user/demo/DemoV3.fs
 drivers/graphics/amd/vega_native.fs
 drivers/graphics/amd/navi22_native.fs
 os/user_cpu.fs

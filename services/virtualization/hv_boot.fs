@@ -221,7 +221,11 @@ let private fwFileSel (file: int64) = int (file &&& 0xFFFFL)
 // or the order in which network workers register. Other launches stay local.
 let hvBootNetForward guestCount : (int * NdForward) option =
     let file = hvFwcfgFile "opt/fsc/hv/egress"
-    if file = 0L then None
+    if file = 0L then
+        if guestCount > 0 && fwcfgFind "opt/fsc/hv/egress-any" <> 0 then
+            putS "[NET] VM egress-any NAT enabled (DNS 10.0.2.3)\n"
+            Some (0, { Address = 0; Port = 0; Dns = 0x0A000203 })
+        else None
     else
         let grant =
             if fwFileSize file <> 12L then None
@@ -445,10 +449,11 @@ let private fwNameEquals (name: int[]) (text: string) =
 // including one added later, is refused instead of silently granting something.
 let private fwApplianceFilesOnly () =
     let allowed =
-        [| "opt/fsc/home"; "opt/fsc/home-linux"; "opt/fsc/home-appliance"
+        [| "opt/fsc/home"; "opt/fsc/home-linux"; "opt/fsc/home-appliance"; "opt/fsc/home-network"
            "opt/fsc/hv/linux-kind"; "opt/fsc/hv/component-id"; "opt/fsc/hv/boots"
            "opt/fsc/hv/smp"; "opt/fsc/hv/ram-mib"; "opt/fsc/hv/kernel"
-           "opt/fsc/hv/initrd"; "opt/fsc/hv/cmdline"; "opt/fsc/hv/disk"; "opt/fsc/hv/virgl" |]
+           "opt/fsc/hv/initrd"; "opt/fsc/hv/cmdline"; "opt/fsc/hv/disk"; "opt/fsc/hv/virgl"
+           "opt/fsc/hv/egress-any" |]
     fwcfgSel 0x19
     let count = fwcfgBE 4
     let name = Array.zeroCreate<int> 56

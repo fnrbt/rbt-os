@@ -1627,8 +1627,15 @@ let private vmStartBackendSized (vm: KPtr) (slot: int) (devId: int) (irq: int) (
     else
         let mutable ring = 0
         let mutable up = 0
+        let targetCpu =
+            if rtOnlineCpus >= 5 then
+                if name = "hv-gpu" then 4
+                elif name = "hv-block" then 4
+                elif name = "hv-vsock" then 0
+                else 0
+            else 0
         let identity =
-            spawnWithEndpointWiring name 0 (heapSize heapBytes) 0L<bytes> (fun worker ->
+            spawnWithEndpointWiring name targetCpu (heapSize heapBytes) 0L<bytes> (fun worker ->
                 let struct (down, back) = vmWorkerChannels worker
                 ring <- down
                 up <- back
@@ -1718,7 +1725,7 @@ let private vmAddVirglGpu (vm: KPtr) (grant: HvGpu.WorkerPort) : bool =
     // The heap is two semispaces, so 320 MiB leaves 160 MiB usable. That must hold
     // up to 96 MiB of live persistent data plus request and reply bytes, staging,
     // IPC and room for the GC; the 128 MiB from a 256 MiB heap is too tight.
-    elif not (vmStartBackendSized vm 3 16 10 2 3L "hv-gpu" 335544320L<bytes> wire
+    elif not (vmStartBackendSized vm 3 16 10 2 3L "hv-gpu" 1073741824L<bytes> wire
                 (fun (r, up, (port: HvGpu.WorkerPort)) ->
                     hvGpuProc r up 3 gpuNoPort 0L<sendendpoint> 0L<sendendpoint> 0 0 false (Some port))) then false
     else
@@ -2332,8 +2339,11 @@ let private wlBind (spec: HvVsockSpec) =
         spinUnlockK (wlGate ())
 
 // wlGate held. True for every mapping unless the launch is dedicated.
+// Accelerated Waydroid multi-window (WLB_IMAGES <> 0) admits multiple rootless
+// Android app toplevels simultaneously until wlEnd stops the launch.
 let private wlAdmits root sid (surface: uint32) (generation: int64) =
     if kRd32 root WLB_STOP_RING = 0 then true
+    elif kRd32 root WLB_IMAGES <> 0 then kRd32 root WLB_PIN <> wlStopped
     else
         let pin = kRd32 root WLB_PIN
         pin = wlUnpinned ||
@@ -2438,9 +2448,8 @@ let hvWaylandBridgePushInput id scalar =
     spinLockK (wlGate ())
     let struct (root, ctl) = wlLookup id false false
     if id <> 0L && ctl <> kptrNull then
-        if scalar >>> 24 = 0x06 && kRd32 root WLB_STOP_RING <> 0 then
-            // Closing the window of a dedicated launch does not need the
-            // guest's consent, nor room behind its queued input.
+        if scalar >>> 24 = 0x06 && kRd32 root WLB_STOP_RING <> 0 && kRd32 root WLB_IMAGES = 0 then
+            // Closing the window of a dedicated single-window launch ends it immediately.
             wlReset root ctl
         else
             let n = kRd32 root WLB_TICKET
@@ -2512,6 +2521,25 @@ let private wlSelect root sid surface generation =
             found <- free
         spinUnlockK (wlGate ())
     found
+
+// Allocate or look up a bridge window ID for one rootless accelerated Wayland surface.
+let private wlRegisterImageWindow root sid surface generation w h =
+    let ctl = wlSelect root sid surface generation
+    let mutable id = 0L
+    if not (kIsNull ctl) then
+        spinLockK (wlGate ())
+        if kRd32 root WLB_IMAGES <> 0 && wlAdmits root sid surface generation then
+            if kRd64 ctl WLB_ID = 0L then
+                kWr32 ctl WLB_WIDTH w
+                kWr32 ctl WLB_HEIGHT h
+                rtWatchChanged wlWindows
+                kWr64 ctl WLB_ID (rtWatchGeneration wlWindows)
+            else
+                kWr32 ctl WLB_WIDTH w
+                kWr32 ctl WLB_HEIGHT h
+            id <- kRd64 ctl WLB_ID
+        spinUnlockK (wlGate ())
+    id
 
 // Pin the one mapping that an accelerated root shows, or find it again. Returns its
 // window ID, or 0 for another mapping, another size, or a launch that has ended.
@@ -2754,21 +2782,69 @@ type private HvExportLane =
       mutable ExportTurn: int // round trips since the worker last served input and control
       mutable ExportOpen: bool }
 
-// The one window of an accelerated appliance, which this worker shows itself. It is
-// separate from HvScopedWindow, which leads to the portal. This never does.
+// Lock-free cross-proc scalars for in-guest DemoV3 orchestration & perf telemetry (RC.md safe).
+let mutable demoV3HomeReady = 0
+let mutable demoV3AndroidFrames = 0
+let mutable demoV3AndroidWinCount = 0
+let mutable demoV3AndroidRevoke = 0
+let mutable demoV3Win0X = 0
+let mutable demoV3Win0Y = 0
+let mutable demoV3Win0W = 0
+let mutable demoV3Win0H = 0
+let mutable demoV3Win1X = 0
+let mutable demoV3Win1Y = 0
+let mutable demoV3Win1W = 0
+let mutable demoV3Win1H = 0
+let mutable demoV3LastWinX = 0
+let mutable demoV3LastWinY = 0
+let mutable demoV3LastWinW = 0
+let mutable demoV3LastWinH = 0
+let mutable demoV3PresentUsSum = 0L
+let mutable demoV3PresentCount = 0
+let mutable demoV3MaxPresentUs = 0L
+let mutable demoV3FirstFrameUs = 0L
+
+[<Literal>]
+let private hvImageMaxSlots = 6
+
+type private HvImageSlot =
+    { mutable InUse: bool
+      mutable WlSid: int
+      mutable WlSurf: uint32
+      mutable WlGen: int64
+      mutable AppId: string
+      mutable CompSid: int
+      mutable Serial: int
+      mutable Configured: bool
+      mutable WinX: int
+      mutable WinY: int
+      mutable Width: int
+      mutable Height: int
+      mutable Frames: int
+      mutable WinId: int64
+      mutable LastLeaseEpoch: uint32
+      mutable LastLease: uint32
+      mutable StaleSkips: int }
+
+// Rootless multi-window presenter for an accelerated Waydroid appliance.
+// Uses a WindowFactory GpuPort so each rootless `waydroid.<pkg>` top-level
+// floats in its own native RBT-OS Spine window with zero-copy VirGL presentation!
 type private HvImageView =
     { ImageLane: HvExportLane
       ImageRoot: KPtr
       ImageApp: string
       mutable ImagePort: GpuPort // gpuNoPort once spent
-      mutable ImageSurface: RawSurface.Client option
-      mutable ImageId: int64 // the pinned window, or 0 before there is one
+      mutable ImageGpu: GpuClient option
+      mutable ImageEvents: Event
+      ImageSlots: HvImageSlot[]
+      mutable NextPlacement: int
+      mutable TotalFrames: int
+      mutable FirstFrameUs: int64
+      mutable LastFpsLogUs: int64
+      mutable LastFpsLogFrames: int
       mutable ImageBacklog: bool // Wayland input was left unread to serve the rest
       mutable ShmReported: bool
-      mutable ImagesOver: bool // final
-      mutable LastRenderEpoch: uint32
-      mutable LastRenderSeq: uint32
-      mutable StaleSkips: int }
+      mutable ImagesOver: bool } // final
 
 type private HvVsockService =
     { Store: LinuxCompartments.Store
@@ -2850,12 +2926,12 @@ let private hvExportImage = 2 // the only reply with a buffer attached
 let private hvExportStale = 3 // rendered earlier than minRenderSeq: skip without GPU present
 let private hvExportWait = 4000L<ms>
 // Well-formed refusals that a guest may cause before its route closes.
-let private hvExportRefusalLimit = 16
+let private hvExportRefusalLimit = 4096
 // Wayland bytes taken at a time from an accelerated guest. A commit costs a round
 // trip to the GPU worker, and input and VM control must be served in between. One
 // frame can still hold many commits, so a guest that exceeds this limit in one read
 // loses its route.
-let private hvImageReadBytes = 1024
+let private hvImageReadBytes = 16384
 let private hvExportTurnLimit = 64
 
 let private hvPutU32 (value: uint32) =
@@ -2949,6 +3025,52 @@ let private hvExportCall (lane: HvExportLane) (resource: uint32) (w: int) (h: in
         if not sound then hvExportFail lane
     struct (generation, image, epoch, renderSeq, isStale)
 
+let private hvImageMakeSlot () : HvImageSlot =
+    { InUse = false; WlSid = -1; WlSurf = 0u; WlGen = 0L; AppId = ""
+      CompSid = -1; Serial = -1; Configured = false
+      WinX = 0; WinY = 0; Width = 0; Height = 0; Frames = 0; WinId = 0L
+      LastLeaseEpoch = 0u; LastLease = 0u; StaleSkips = 0 }
+
+let private isRootlessWaydroidApp (appId: string) : bool =
+    appId.Length > 9 &&
+    appId.[0] = 'w' && appId.[1] = 'a' && appId.[2] = 'y' && appId.[3] = 'd' &&
+    appId.[4] = 'r' && appId.[5] = 'o' && appId.[6] = 'i' && appId.[7] = 'd' &&
+    appId.[8] = '.'
+
+let private hvImageTitleForApp (appId: string) : string =
+    if appId = "waydroid.com.android.calculator2" then "Calculator"
+    elif appId = "waydroid.com.android.settings" then "Settings"
+    elif appId = "waydroid.net.minetest.minetest" then "Luanti 3D"
+    elif appId = "waydroid.app.organicmaps" || appId = "waydroid.app.organicmaps.web" then "Organic Maps"
+    elif appId = "waydroid.org.supertuxkart.stk" then "SuperTuxKart"
+    elif appId = "waydroid.org.videolan.vlc" then "VLC Player"
+    elif appId = "waydroid.org.schabi.newpipe" then "NewPipe"
+    elif appId = "waydroid.com.aurora.store" then "Aurora Store"
+    elif appId = "waydroid.org.rbt.gles3d" then "OpenGL ES 3D"
+    elif appId = "waydroid.org.lineageos.jelly" then "Browser"
+    elif appId.Length > 9 then
+        let mutable lastDot = 8
+        for i = 9 to appId.Length - 1 do
+            if appId.[i] = '.' then lastDot <- i
+        let start = lastDot + 1
+        let len = min 28 (appId.Length - start)
+        if len > 0 then appId.Substring(start, len) else "Android App"
+    else "Android App"
+
+let private hvImageSyncTelemetry (view: HvImageView) : unit =
+    let mutable cnt = 0
+    demoV3Win0W <- 0; demoV3Win0H <- 0
+    demoV3Win1W <- 0; demoV3Win1H <- 0
+    for i = 0 to view.ImageSlots.Length - 1 do
+        let sl = view.ImageSlots.[i]
+        if sl.InUse && sl.CompSid >= 0 then
+            if cnt = 0 then
+                demoV3Win0X <- sl.WinX; demoV3Win0Y <- sl.WinY; demoV3Win0W <- sl.Width; demoV3Win0H <- sl.Height
+            elif cnt = 1 then
+                demoV3Win1X <- sl.WinX; demoV3Win1Y <- sl.WinY; demoV3Win1W <- sl.Width; demoV3Win1H <- sl.Height
+            cnt <- cnt + 1
+    demoV3AndroidWinCount <- cnt
+
 // None if the spec has no image route, or one whose halves do not belong to one live
 // process. A refused route and its window port are closed here.
 let private hvImageViewOpen (spec: HvVsockSpec) : HvImageView option =
@@ -2961,18 +3083,50 @@ let private hvImageViewOpen (spec: HvVsockSpec) : HvImageView option =
             { ExportSend = exports; ExportReceive = images; ExportPeer = peer
               ExportLast = 0; ExportRefusals = 0; ExportTurn = 0; ExportOpen = true }
         if peer > 0 && hvExportPaired lane && gpuPortAvailable spec.ScopedWindow then
+            demoV3AndroidFrames <- 0
+            demoV3AndroidWinCount <- 0
+            demoV3AndroidRevoke <- 0
+            demoV3PresentUsSum <- 0L
+            demoV3PresentCount <- 0
+            demoV3MaxPresentUs <- 0L
+            demoV3FirstFrameUs <- 0L
             Some
                 { ImageLane = lane; ImageRoot = spec.WaylandBridge; ImageApp = spec.Presentation
-                  ImagePort = spec.ScopedWindow; ImageSurface = None; ImageId = 0L
-                  ImageBacklog = false; ShmReported = false; ImagesOver = false
-                  LastRenderEpoch = 0u; LastRenderSeq = 0u; StaleSkips = 0 }
+                  ImagePort = spec.ScopedWindow; ImageGpu = None; ImageEvents = Never
+                  ImageSlots = Array.init hvImageMaxSlots (fun _ -> hvImageMakeSlot ())
+                  NextPlacement = 0; TotalFrames = 0; FirstFrameUs = 0L
+                  LastFpsLogUs = 0L; LastFpsLogFrames = 0
+                  ImageBacklog = false; ShmReported = false; ImagesOver = false }
         else
             hvExportFail lane
             gpuClosePort spec.ScopedWindow
             None
 
-// End the launch: ask for the VM to stop, then close the route and the window, or its
-// unspent port. Each goes once.
+let private hvImageClearSlot (view: HvImageView) (idx: int) : unit =
+    let sl = view.ImageSlots.[idx]
+    if sl.InUse then
+        match view.ImageGpu with
+        | Some gpu when sl.CompSid >= 0 && gpuClientAvailable gpu ->
+            gpuDestroyWindow gpu sl.CompSid |> ignore
+        | _ -> ()
+        sl.InUse <- false
+        sl.WlSid <- -1
+        sl.WlSurf <- 0u
+        sl.WlGen <- 0L
+        sl.AppId <- ""
+        sl.CompSid <- -1
+        sl.Serial <- -1
+        sl.Configured <- false
+        sl.Width <- 0
+        sl.Height <- 0
+        sl.Frames <- 0
+        sl.WinId <- 0L
+        sl.LastLeaseEpoch <- 0u
+        sl.LastLease <- 0u
+        sl.StaleSkips <- 0
+        hvImageSyncTelemetry view
+
+// End the launch: ask for the VM to stop, then close the route and all rootless windows.
 let private hvImageViewClose (view: HvImageView) : unit =
     if not view.ImagesOver then
         view.ImagesOver <- true
@@ -2984,89 +3138,313 @@ let private hvImageViewClose (view: HvImageView) : unit =
         let port = view.ImagePort
         view.ImagePort <- gpuNoPort
         gpuClosePort port
-        match view.ImageSurface with
+        for i = 0 to view.ImageSlots.Length - 1 do
+            hvImageClearSlot view i
+        match view.ImageGpu with
         | None -> ()
-        | Some surface ->
-            view.ImageSurface <- None
-            RawSurface.retire surface
+        | Some gpu ->
+            view.ImageGpu <- None
+            view.ImageEvents <- Never
+            gpuClose gpu
             putS "[WAYLAND-WIN] closed\n"
 
-// The surface of the pinned window. The first call spends the port; there is no second.
-let private hvImageSurface (view: HvImageView) (id: int64) w h : RawSurface.Client option =
-    if id = 0L then None
-    elif view.ImageId <> 0L then (if view.ImageId = id then view.ImageSurface else None)
-    else
-        let port = view.ImagePort
-        view.ImagePort <- gpuNoPort
-        view.ImageId <- id
-        view.ImageSurface <- RawSurface.openClient port w h
-        if view.ImageSurface.IsNone then putS "[WAYLAND-WIN] FAIL openClient\n"
-        view.ImageSurface
+let private hvImageEnsureGpu (view: HvImageView) : GpuClient option =
+    match view.ImageGpu with
+    | Some gpu when gpuClientAvailable gpu -> Some gpu
+    | Some _ -> None
+    | None ->
+        if not (gpuPortAvailable view.ImagePort) then None
+        else
+            let port = view.ImagePort
+            view.ImagePort <- gpuNoPort
+            let gpu = gpuOpen port
+            if gpuClientAvailable gpu then
+                view.ImageGpu <- Some gpu
+                view.ImageEvents <- gpuFrameEvents gpu
+                Some gpu
+            else
+                putS "[WAYLAND-WIN] FAIL gpuOpen\n"
+                None
 
-// Show one committed image. True for a surface that is not the selected one, without
-// using its image: its client keeps its protocol. For the selected one, true only once
-// the compositor has accepted this very image. Anything else ends the launch.
-// This runs inside a protocol request, so hvVsockCheckImages does the teardown later.
+let private hvImageFindSlotByWayland (view: HvImageView) (sid: int) (surface: uint32) (generation: int64) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < view.ImageSlots.Length do
+        let sl = view.ImageSlots.[i]
+        if sl.InUse && sl.WlSid = sid && sl.WlSurf = surface && sl.WlGen = generation then found <- i
+        i <- i + 1
+    found
+
+let private hvImageFindSlotByCompSid (view: HvImageView) (compSid: int) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < view.ImageSlots.Length do
+        let sl = view.ImageSlots.[i]
+        if sl.InUse && sl.CompSid = compSid then found <- i
+        i <- i + 1
+    found
+
+let private hvImageHandleOneEvent (view: HvImageView) (gpu: GpuClient) (length: int) : unit =
+    let msg = gpuClientReadEvent gpu length
+    if msg > 0 then
+        let p = msgPayloadK msg
+        if length >= 12 then
+            let evSid = kRd32 p 8<bytes>
+            let idx = hvImageFindSlotByCompSid view evSid
+            if idx >= 0 then
+                let sl = view.ImageSlots.[idx]
+                if length = COMP_EV_CONFIGURE_SIZE && compMsgOk p COMP_EV_CONFIGURE_HDR = 1 then
+                    let q = kStruct<CompEvConfigure> p
+                    if q.Serial >= 0 && q.Serial >= sl.Serial then
+                        sl.Serial <- q.Serial
+                        sl.Configured <- (q.W = sl.Width && q.H = sl.Height)
+                elif length = COMP_EV_CLOSE_SIZE && compMsgOk p COMP_EV_CLOSE_HDR = 1 then
+                    if sl.WinId <> 0L then hvWaylandBridgePushInput sl.WinId 0x06000000
+                    hvImageClearSlot view idx
+                elif length = COMP_EV_FOCUS_SIZE && compMsgOk p COMP_EV_FOCUS_HDR = 1 then
+                    let q = kStruct<CompEvFocus> p
+                    if sl.WinId <> 0L && (q.In = 0 || q.In = 1) then
+                        hvWaylandBridgePushInput sl.WinId (0x05000000 ||| q.In)
+                elif length = COMP_EV_KEY_SIZE && compMsgOk p COMP_EV_KEY_HDR = 1 then
+                    let q = kStruct<CompEvKey> p
+                    if sl.WinId <> 0L && q.Code > 0 && q.Code <= 0xFFFF && q.Value >= 0 && q.Value <= 2 then
+                        hvWaylandBridgePushInput sl.WinId (0x01000000 ||| (q.Value <<< 16) ||| q.Code)
+                elif length = COMP_EV_POINTER_SIZE && compMsgOk p COMP_EV_POINTER_HDR = 1 then
+                    let q = kStruct<CompEvPointer> p
+                    if sl.WinId <> 0L then
+                        let x = max 0 (min (sl.Width - 1) (q.X >>> 8))
+                        let y = max 0 (min (sl.Height - 1) (q.Y >>> 8))
+                        hvWaylandBridgePushInput sl.WinId (0x02000000 ||| (y <<< 12) ||| x)
+                elif length = COMP_EV_BUTTON_SIZE && compMsgOk p COMP_EV_BUTTON_HDR = 1 then
+                    let q = kStruct<CompEvButton> p
+                    if sl.WinId <> 0L && q.Code >= 0x110 && q.Code <= 0x114 && (q.Value = 0 || q.Value = 1) then
+                        hvWaylandBridgePushInput sl.WinId (0x03000000 ||| (q.Value <<< 16) ||| q.Code)
+                elif length = COMP_EV_AXIS_SIZE && compMsgOk p COMP_EV_AXIS_HDR = 1 then
+                    let q = kStruct<CompEvAxis> p
+                    if sl.WinId <> 0L then
+                        let dy = int (max (-2048L) (min 2047L (-(int64 q.Wheel)))) &&& 0xFFF
+                        hvWaylandBridgePushInput sl.WinId (0x04000000 ||| dy)
+        msgRelease msg
+
+let private hvImagePickPlacement (view: HvImageView) (appId: string) (w: int) (h: int) : struct (int * int) =
+    // Place rootless Android Spine windows cleanly with full clearance for:
+    //   - Top Prism panel (~48px)
+    //   - Spine detached vertical left titlebar tab (~34px + 6px gap)
+    // Stagger Calculator and Settings so multiple floating Spine windows remain visible!
+    let rawX, rawY =
+        if appId = "waydroid.org.supertuxkart.stk" || appId = "waydroid.net.minetest.minetest" then
+            72, 84
+        elif appId = "waydroid.app.organicmaps.web" || appId = "waydroid.app.organicmaps" then
+            max 72 (1248 - w), 136
+        elif appId = "waydroid.org.videolan.vlc" || appId = "waydroid.org.schabi.newpipe" || appId = "waydroid.com.aurora.store" then
+            max 72 ((1280 - w) / 2), 112
+        else
+            let n = view.NextPlacement
+            view.NextPlacement <- (n + 1) &&& 3
+            match n with
+            | 0 -> 72, 84
+            | 1 -> max 72 (1248 - w), 136
+            | 2 -> max 72 ((1280 - w) / 2), 112
+            | _ -> 120, 140
+    let x = max 64 (min (1268 - w) rawX)
+    let y = max 68 (min (788 - h) rawY)
+    struct (x, y)
+
+let private hvImageOpenSlot (view: HvImageView) (sid: int) (surface: uint32) (generation: int64) (appId: string) (w: int) (h: int) : int =
+    match hvImageEnsureGpu view with
+    | None -> -1
+    | Some gpu ->
+        // Reuse free slot (or reclaim same appId if it remapped)
+        let mutable freeIdx = -1
+        for i = 0 to view.ImageSlots.Length - 1 do
+            let sl = view.ImageSlots.[i]
+            if sl.InUse && sl.AppId = appId && (sl.WlSid <> sid || sl.WlSurf <> surface || sl.WlGen <> generation) then
+                hvImageClearSlot view i
+            if freeIdx < 0 && not view.ImageSlots.[i].InUse then freeIdx <- i
+        if freeIdx < 0 then -1
+        else
+            let struct (x, y) = hvImagePickPlacement view appId w h
+            let factory = windowFactory gpu
+            let compSid = factory.Create(w, h, COMP_F_OPAQUE ||| COMP_F_DECORATED, x, y)
+            if compSid < 0 then
+                putS "[WAYLAND-WIN] FAIL factory.Create\n"
+                -1
+            else
+                let sl = view.ImageSlots.[freeIdx]
+                sl.InUse <- true
+                sl.WlSid <- sid
+                sl.WlSurf <- surface
+                sl.WlGen <- generation
+                sl.AppId <- appId
+                sl.CompSid <- compSid
+                sl.Serial <- -1
+                sl.Configured <- false
+                sl.WinX <- x
+                sl.WinY <- y
+                sl.Width <- w
+                sl.LastLeaseEpoch <- 0u
+                sl.LastLease <- 0u
+                sl.StaleSkips <- 0
+                sl.Height <- h
+                sl.Frames <- 0
+                sl.WinId <- wlRegisterImageWindow view.ImageRoot sid surface generation w h
+                // Wait for COMP_EV_CONFIGURE on this CompSid
+                let deadline = deadlineInMs 5000L<ms>
+                let mutable steps = 0
+                while not sl.Configured && steps < 128 && not (deadlinePassed deadline) && gpuClientAvailable gpu do
+                    let n = syncUntil view.ImageEvents deadline
+                    if n = NOT_READY || n = ENDPOINT_CLOSED then steps <- 128
+                    else hvImageHandleOneEvent view gpu n
+                    steps <- steps + 1
+                if not sl.Configured then
+                    hvImageClearSlot view freeIdx
+                    putS "[WAYLAND-WIN] FAIL configure\n"
+                    -1
+                else
+                    let title = hvImageTitleForApp appId
+                    let tlen = min 32 title.Length
+                    if tlen > 0 then
+                        titleWindow gpu compSid tlen (fun i -> int title.[i] &&& 0xFF) |> ignore
+                    demoV3LastWinX <- x; demoV3LastWinY <- y; demoV3LastWinW <- w; demoV3LastWinH <- h
+                    hvImageSyncTelemetry view
+                    putcLineAcquire ()
+                    putS "[WAYLAND-WIN] rootless open app="; putS appId
+                    putS " title="; putS title
+                    putS " pos="; putd x; putS ","; putd y
+                    putS " size="; putd w; putS "x"; putd h
+                    nl ()
+                    putcLineRelease ()
+                    freeIdx
+
+let mutable private hvSkipLogs = 0
+let mutable private hvAppIdLogs = 0
+
+// Show one committed image in a rootless Android Spine window.
+// Ignores non-app surfaces (like calibration "Waydroid" or empty app_id).
 let private hvImagePresent (view: HvImageView) (sid: int) (surface: uint32) (generation: int64) (appId: string)
                            (buffer: Wayland.DmaBuffer) : bool =
-    let root = view.ImageRoot
-    let struct (pinned, _, _) = wlPinnedWindow root
-    let selected =
-        spinLockK (wlGate ())
-        let admitted = wlAdmits root sid surface generation
-        spinUnlockK (wlGate ())
-        admitted
-    if appId.Length = 0 || appId <> view.ImageApp || (pinned > 0L && not selected) then true
-    elif view.ImagesOver || pinned < 0L || not selected then false
+    if hvAppIdLogs < 16 then
+        hvAppIdLogs <- hvAppIdLogs + 1
+        putcLineAcquire ()
+        putS "[WAYLAND-WIN] commit app_id="; putS (if appId.Length > 0 then appId else "<empty>")
+        putS " res="; hvPutU32 buffer.Resource
+        putS " size="; putd buffer.Width; putS "x"; putd buffer.Height
+        nl ()
+        putcLineRelease ()
+    if not (isRootlessWaydroidApp appId) then true
+    elif view.ImagesOver then false
     else
         let w = buffer.Width
         let h = buffer.Height
         let mutable accepted = false
         let mutable skipped = false
-        // Generation 0 would turn the request into a query.
+        let t0 = nowUs ()
         if w > 0 && w <= wlBridgeMaxW && h > 0 && h <= wlBridgeMaxH && buffer.Generation <> 0u then
+            let preIdx = hvImageFindSlotByWayland view sid surface generation
+            let minEpoch, minRenderSeq =
+                if preIdx >= 0 && view.ImageSlots.[preIdx].Width = w && view.ImageSlots.[preIdx].Height = h then
+                    view.ImageSlots.[preIdx].LastLeaseEpoch, view.ImageSlots.[preIdx].LastLease
+                else 0u, 0u
             let struct (_, image, epoch, renderSeq, isStale) =
-                hvExportCall view.ImageLane buffer.Resource w h buffer.Fourcc buffer.Generation view.LastRenderEpoch view.LastRenderSeq
+                hvExportCall view.ImageLane buffer.Resource w h buffer.Fourcc buffer.Generation minEpoch minRenderSeq
             if isStale then
-                view.StaleSkips <- view.StaleSkips + 1
+                if preIdx >= 0 then view.ImageSlots.[preIdx].StaleSkips <- view.ImageSlots.[preIdx].StaleSkips + 1
                 skipped <- hvExportPaired view.ImageLane
-            elif image > 0 then
-                let transaction = view.ImageLane.ExportLast
-                if epoch <> 0u && renderSeq <> 0u && view.LastRenderEpoch = epoch && renderSeq < view.LastRenderSeq then
-                    // Stale swapchain buffer rendered earlier than the latest presented frame:
-                    // keep the newer frame on screen instead of jumping backwards in time.
-                    view.StaleSkips <- view.StaleSkips + 1
-                    skipped <- hvExportPaired view.ImageLane
-                else
-                    match hvImageSurface view (wlPinImage root sid surface generation w h) w h with
-                    | None -> ()
-                    | Some client ->
-                        // Opening the window takes time, and either side may have gone.
-                        let struct (current, _, _) = wlPinnedWindow root
-                        accepted <- current = view.ImageId && hvExportPaired view.ImageLane &&
-                                    vgpuImageFits image w h && RawSurface.presentImage client image
-                bufRelease image
-                if accepted then
-                    if epoch <> 0u && renderSeq <> 0u then
-                        view.LastRenderEpoch <- epoch
-                        view.LastRenderSeq <- renderSeq
+            elif image <= 0 then
+                // Unrendered or detached transition buffer in multi-window mode: skip without killing VM.
+                skipped <- hvExportPaired view.ImageLane
+                if hvSkipLogs < 12 then
+                    hvSkipLogs <- hvSkipLogs + 1
                     putcLineAcquire ()
-                    putS "[WAYLAND-WIN] image accepted seq="; putd transaction
-                    putS " resource="; hvPutU32 buffer.Resource
-                    putS " generation="; hvPutU32 buffer.Generation
-                    putS " rseq="; hvPutU32 renderSeq
+                    putS "[WAYLAND-WIN] skip unrendered app="; putS appId
+                    putS " res="; hvPutU32 buffer.Resource
                     putS " size="; putd w; putS "x"; putd h
                     nl ()
                     putcLineRelease ()
+            else
+                let mutable idx = hvImageFindSlotByWayland view sid surface generation
+                if idx >= 0 && (view.ImageSlots.[idx].Width <> w || view.ImageSlots.[idx].Height <> h) then
+                    hvImageClearSlot view idx
+                    idx <- -1
+                if idx < 0 then
+                    idx <- hvImageOpenSlot view sid surface generation appId w h
+                if idx >= 0 then
+                    match view.ImageGpu with
+                    | Some gpu when gpuClientAvailable gpu ->
+                        let sl = view.ImageSlots.[idx]
+                        if epoch <> 0u && renderSeq <> 0u && sl.LastLeaseEpoch = epoch && renderSeq < sl.LastLease then
+                            // Stale swapchain buffer rendered earlier than the latest presented frame:
+                            // keep the newer frame on screen instead of jumping backwards in time.
+                            sl.StaleSkips <- sl.StaleSkips + 1
+                            skipped <- true
+                        elif sl.Configured && hvExportPaired view.ImageLane && vgpuImageFits image w h then
+                            accepted <- (gpuPresentFrame gpu sl.CompSid sl.Serial image (w * 4) true = 1)
+                            if accepted then
+                                if epoch <> 0u && renderSeq <> 0u then
+                                    sl.LastLeaseEpoch <- epoch
+                                    sl.LastLease <- renderSeq
+                                sl.Frames <- sl.Frames + 1
+                                view.TotalFrames <- view.TotalFrames + 1
+                                demoV3AndroidFrames <- view.TotalFrames
+                                demoV3LastWinX <- sl.WinX; demoV3LastWinY <- sl.WinY
+                                demoV3LastWinW <- sl.Width; demoV3LastWinH <- sl.Height
+                                let now = int64 (nowUs ())
+                                let dt = now - int64 t0
+                                demoV3PresentUsSum <- demoV3PresentUsSum + dt
+                                demoV3PresentCount <- demoV3PresentCount + 1
+                                if dt > demoV3MaxPresentUs then demoV3MaxPresentUs <- dt
+                                if view.FirstFrameUs = 0L then
+                                    view.FirstFrameUs <- now
+                                    view.LastFpsLogUs <- now
+                                    demoV3FirstFrameUs <- now
+                                if sl.Frames <= 2 || view.TotalFrames % 60 = 0 then
+                                    let winDtUs = max 1L (now - view.LastFpsLogUs)
+                                    let fps10 = if view.TotalFrames > view.LastFpsLogFrames then (int64 (view.TotalFrames - view.LastFpsLogFrames) * 10000000L) / winDtUs else 0L
+                                    if view.TotalFrames % 60 = 0 then
+                                        view.LastFpsLogUs <- now
+                                        view.LastFpsLogFrames <- view.TotalFrames
+                                    putcLineAcquire ()
+                                    putS "[WAYLAND-WIN] rootless frame app="; putS appId
+                                    putS " total="; putd view.TotalFrames
+                                    putS " size="; putd w; putS "x"; putd h
+                                    putS " present-us="; putd (int dt)
+                                    if fps10 > 0L then
+                                        putS " fps="; putd (int (fps10 / 10L)); putS "."; putd (int (fps10 % 10L))
+                                    if sl.StaleSkips > 0 then
+                                        putS " stale-skips="; putd sl.StaleSkips
+                                    nl ()
+                                    putcLineRelease ()
+                    | _ -> ()
+                bufRelease image
         if skipped then true
-        else
-            if not accepted then
-                putS "[WAYLAND-WIN] FAIL export\n"
-                hvExportClose view.ImageLane
-                spinLockK (wlGate ())
-                wlEnd root
-                spinUnlockK (wlGate ())
-            accepted
+        elif not accepted then
+            putS "[WAYLAND-WIN] FAIL export\n"
+            hvExportClose view.ImageLane
+            spinLockK (wlGate ())
+            wlEnd view.ImageRoot
+            spinUnlockK (wlGate ())
+            false
+        else true
+
+let private hvImageRetireMissing (view: HvImageView) (sid: int) (srv: Wayland.WaylandServer option) : unit =
+    for i = 0 to view.ImageSlots.Length - 1 do
+        let sl = view.ImageSlots.[i]
+        if sl.InUse && sl.WlSid = sid then
+            let mutable live = false
+            match srv with
+            | None -> ()
+            | Some server ->
+                let mutable j = 0
+                while j < server.Surfaces.Length && not live do
+                    let s = server.Surfaces.[j]
+                    live <- s.InUse && s.SurfaceId = sl.WlSurf && s.ToplevelId <> 0u &&
+                            (match s.RawFrame with Some r -> r.Generation = sl.WlGen | None -> false)
+                    j <- j + 1
+            if not live then
+                putcLineAcquire ()
+                putS "[WAYLAND-WIN] rootless retired app="; putS sl.AppId; nl ()
+                putcLineRelease ()
+                hvImageClearSlot view i
 
 let private hvImageBackend (view: HvImageView) (sid: int) : Wayland.DmaBackend =
     let query resource w h fourcc =
@@ -3074,19 +3452,21 @@ let private hvImageBackend (view: HvImageView) (sid: int) : Wayland.DmaBackend =
         generation
     { Query = query; Present = hvImagePresent view sid }
 
-// At most one input word per turn of the worker's loop, which also delivers at least
-// one per turn. A closed or lost window ends the launch, whatever input is queued.
+// Drain up to 16 compositor events per turn across all rootless Android Spine windows.
 let private hvImagePoll (svc: HvVsockService) : unit =
     match svc.ImageView with
     | Some view when not view.ImagesOver ->
-        match view.ImageSurface with
+        match view.ImageGpu with
         | None -> ()
-        | Some surface ->
-            let input = RawSurface.tryPoll surface
-            match input.Scalar with
-            | 0 -> ()
-            | -1 -> hvWaylandBridgePushInput view.ImageId 0x06000000
-            | word -> hvWaylandBridgePushInput view.ImageId word
+        | Some gpu ->
+            let mutable count = 0
+            let mutable more = true
+            while more && count < 16 && gpuClientAvailable gpu do
+                let n = trySync view.ImageEvents
+                if n = NOT_READY || n = ENDPOINT_CLOSED then more <- false
+                else
+                    hvImageHandleOneEvent view gpu n
+                    count <- count + 1
     | _ -> ()
 
 let private hvImageBeginTurn (svc: HvVsockService) : unit =
@@ -3129,7 +3509,7 @@ let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
             let client = PasteWire.connect port
             // One transaction per stream, over a client that lasts until reset.
             Some ((fun () -> LinuxPaste.openStream client), (fun () -> Paste.close client))
-    let waylands = Array.zeroCreate<HvWayland.Session option> HvVsock.maxStreams
+    let waylands = Array.create HvVsock.maxStreams (None: HvWayland.Session option)
     let outBufs = Array.zeroCreate<HvVsockStreamOut> HvVsock.maxStreams
     for i = 0 to HvVsock.maxStreams - 1 do
         outBufs.[i] <- { Buf = Array.zeroCreate<byte> 0; Off = 0; Len = 0 }
@@ -3179,15 +3559,16 @@ let private hvVsockEnsureWaylandStream (svc: HvVsockService) (sid: int) : HvWayl
             HvVsock.createRwl1Session svc.WlMarking HvVsock.RWL1_DEFAULT_MAX_POOLS
                 (8UL * 1024UL * 1024UL) (24UL * 1024UL * 1024UL) true 262144
         rwl1.OnCommit <- fun ev ->
-            putcLineAcquire ()
-            putS "[HV-VSOCK] rwl1 commit seq="; putd ev.CommitSeq
-            putS " label="; putS ev.Marking.Label
-            putS " ssd="; putd (if ev.Marking.ForceSsd then 1 else 0)
-            putS " pools="; putd ev.ActivePools
-            putS " poolBytes="; putd (int ev.TotalPoolBytes)
-            putS " commits="; putd ev.SurfaceCommits
-            nl ()
-            putcLineRelease ()
+            if ev.CommitSeq <= 6 || ev.CommitSeq % 120 = 0 then
+                putcLineAcquire ()
+                putS "[HV-VSOCK] rwl1 commit seq="; putd ev.CommitSeq
+                putS " label="; putS ev.Marking.Label
+                putS " ssd="; putd (if ev.Marking.ForceSsd then 1 else 0)
+                putS " pools="; putd ev.ActivePools
+                putS " poolBytes="; putd (int ev.TotalPoolBytes)
+                putS " commits="; putd ev.SurfaceCommits
+                nl ()
+                putcLineRelease ()
         let srv =
             match svc.ImageView with
             | Some view -> HvWayland.createDmaServer rwl1 (hvImageBackend view sid)
@@ -3256,6 +3637,7 @@ let private wlRefuseOthers root sid (srv: Wayland.WaylandServer) =
 let private hvVsockResetWaylandStream (svc: HvVsockService) (sid: int) : unit =
     svc.Waylands.[sid] <- None
     wlRetireMissing svc.WaylandBridge sid None
+    Option.iter (fun view -> hvImageRetireMissing view sid None) svc.ImageView
     if svc.ActiveWlStream = sid then
         svc.ActiveWlStream <- -1
         svc.ActiveWlSurf <- 0u
@@ -3335,6 +3717,7 @@ let private hvVsockFeedWayland (mux: HvVsock.VsockMux) (svc: HvVsockService) (si
     | Ok () ->
         hvVsockFlushWaylandOut mux svc session sid
         wlRetireMissing svc.WaylandBridge sid (Some session.Protocol)
+        Option.iter (fun view -> hvImageRetireMissing view sid (Some session.Protocol)) svc.ImageView
         let commits = Wayland.drainCommittedFrames session.Protocol
         for ci = 0 to commits.Length - 1 do
             let cf = commits.[ci]
@@ -3491,22 +3874,24 @@ let private hvVsockEndImages (mux: HvVsock.VsockMux) (svc: HvVsockService) : uni
         HvVsock.resetAll mux
     | _ -> ()
 
-// False once an accelerated launch is over; always true for any other. The loss of its
-// pinned mapping, its window or its GPU worker ends it, also while it is idle.
+// False once an accelerated launch is over; always true for any other.
 let private hvVsockCheckImages (mux: HvVsock.VsockMux) (svc: HvVsockService) : bool =
     match svc.ImageView with
     | None -> true
     | Some view when view.ImagesOver -> false
     | Some view ->
-        let struct (current, _, _) = wlPinnedWindow view.ImageRoot
-        if current = view.ImageId && hvExportPaired view.ImageLane &&
-           trySync (hvExportBroken view.ImageLane) = NOT_READY then true
+        let gpuOk = match view.ImageGpu with None -> true | Some g -> gpuClientAvailable g
+        let alive =
+            demoV3AndroidRevoke = 0 &&
+            gpuOk &&
+            hvExportPaired view.ImageLane &&
+            trySync (hvExportBroken view.ImageLane) = NOT_READY
+        if alive then true
         else
             hvVsockEndImages mux svc
             false
 
-// Wakes the vsock worker, with the word for a work batch, for input or a loss. The
-// epoch is read before the check, so a change after the check still wakes.
+// Wakes the vsock worker, with the word for a work batch, for input or a loss.
 let private hvVsockImageWatch (mux: HvVsock.VsockMux) (svc: HvVsockService) : Event =
     let windows = rtWatchGeneration wlWindows
     if not (hvVsockCheckImages mux svc) then Never
@@ -3515,8 +3900,8 @@ let private hvVsockImageWatch (mux: HvVsock.VsockMux) (svc: HvVsockService) : Ev
         | None -> Never
         | Some view ->
             let input =
-                match view.ImageSurface with
-                | Some surface -> RawSurface.inputReady surface
+                match view.ImageGpu with
+                | Some _ -> Readable view.ImageEvents
                 | None -> Never
             let lost = Choose (hvExportBroken view.ImageLane, WatchChanged (rtWatchSet wlWindows, windows))
             Wrap (Choose (lost, input), fun _ -> 0)
@@ -6341,7 +6726,7 @@ let private vmVirglGrantsAllowed (boot: HvBootInput) (disk: HvDiskPort option) (
                 (display: HvFbDisplay option) (edu: EduGrant option) (sound: HvSoundPort option)
                 (control: VmControl option) (agent: (HvAgentGrant * VmServer option) option)
                 (vsock: HvVsockSpec option) (fs: HvFsSpec option) : bool =
-    Option.isSome control && not (ndPortValid network) && not (gpuPortAvailable graphics) &&
+    Option.isSome control && (not (ndPortValid network) || fwcfgFind "opt/fsc/hv/egress-any" <> 0) && not (gpuPortAvailable graphics) &&
     Option.isNone display && Option.isNone edu && Option.isNone sound && Option.isNone agent && Option.isNone fs &&
     (match vsock with
      | None -> Option.isNone disk && boot.PresentationId.Length = 0

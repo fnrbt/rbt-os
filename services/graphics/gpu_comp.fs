@@ -5352,8 +5352,8 @@ let private gpuHostedProc (outer: GpuPort) (ports: GpuServerPort[]) w h decorate
 
 let gpuNestedProc outer ports w h themeName = gpuHostedProc outer ports w h true None None themeName None false None |> ignore
 
-let gpuDesktopProc outer w h themeName shell =
-    gpuHostedProc outer (Array.create gpuSurfMax gpuEmptyServerPort) w h true (Some shell) None themeName None false None
+let gpuDesktopProc outer w h uiFonts themeName shell =
+    gpuHostedProc outer (Array.create gpuSurfMax gpuEmptyServerPort) w h true (Some shell) uiFonts themeName None false None
 
 // The same desktop, but the physical output composes its application window.
 // `uiFonts` draw the window frames; None means the embedded Noto.

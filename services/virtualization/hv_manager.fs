@@ -54,7 +54,7 @@ let private virglGrants (boot: HvBootInput) (spec: LinuxSpec) (disk: HvDiskPort 
     let struct (window, paste) = gpuSplitPaste graphics
     let windowed = gpuPortAvailable window
     boot.Virgl && hvVirglAdmits boot && spec.Kind = ComponentLinux && spec.Id = boot.ComponentId &&
-    not (ndPortValid network) && Option.isNone agent && Option.isNone paste &&
+    (not (ndPortValid network) || fwcfgFind "opt/fsc/hv/egress-any" <> 0) && Option.isNone agent && Option.isNone paste &&
     windowed = Option.isSome disk && windowed = (boot.PresentationId.Length <> 0)
 
 // One bridge per worker lifetime (including guest resets). Only System Linux

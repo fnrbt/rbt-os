@@ -388,7 +388,8 @@ let private applianceInstall (boot: HvBootInput) (first, second, cowBase) (netwo
     boot.LinuxKind = ComponentLinux && hvLinuxTransport boot && boot.MaxBoots = 1 && boot.Repeats = 1 &&
     boot.GpuMode = 0 && not boot.Agent && not boot.LinuxX11 && not boot.RingProbe && not boot.ConsoleSync &&
     hvBootInputSize boot.Media = 0<bytes> && not (hvHasTestPayload boot.Media) &&
-    (first > 0 || (boot.Virgl && first = -1)) && second = -1 && cowBase = -1 && network.Length = 0
+    (first > 0 || (boot.Virgl && first = -1)) && second = -1 && cowBase = -1 &&
+    (network.Length = 0 || fwcfgFind "opt/fsc/hv/egress-any" <> 0)
 
 /// Owns the boot's media and any worker port from here on, even if it refuses them.
 let linux (input: HvBootInput option) labels scan network =
@@ -800,7 +801,8 @@ type HomeAppliance =
 /// no network, and never started.
 let homeAppliance (installation: Linux option) : HomeAppliance option =
     match installation with
-    | Some spec when spec.Boot.HomeAppliance && not spec.ApplianceUsed && spec.Network.Length = 0 &&
+    | Some spec when spec.Boot.HomeAppliance && not spec.ApplianceUsed &&
+                     (spec.Network.Length = 0 || fwcfgFind "opt/fsc/hv/egress-any" <> 0) &&
                      hvVirglAdmits spec.Boot ->
         match spec.Provision with
         | Installed disks when (disks.First.IsSome || spec.Boot.Virgl) && disks.Second.IsNone ->

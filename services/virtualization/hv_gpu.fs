@@ -4,9 +4,10 @@ module HvGpu
 // virtio-gpu 2D: guest backing and queue data are accessed through the current
 // NPT, and only handle-owned presentation buffers cross to the compositor.
 let private vgMaxDim = 4096
-let private vgResourceCount = 64
+let private vgResourceCount = 1024
 let private vgResourceBytes = 48<bytes>
-let private vgHostLimit = 96 * 1048576<bytes>
+let private vgHostLimit = 512 * 1048576<bytes>
+let private vgStatePages = (2 * BQ_SIZE * 1<bytes> + vgResourceCount * vgResourceBytes + 4095<bytes>) / 4096<bytes>
 let private vgMaxEntries = vgMaxDim * vgMaxDim * 4 / 4096
 let private vgMaxRequest = 32<bytes> + vgMaxEntries * 16<bytes>
 let private vgEdidResponse = 1056<bytes>
@@ -279,11 +280,7 @@ let private vgSubmitVirgl (s: VgState) (q: KPtr) (len: int<bytes>) =
         if reqLen < HvGpuVirgl.VIRTIO_GPU_HDR_SIZE || reqLen > int vgMaxRequest then
             vgInvalidParam, 24<bytes>
         else
-            let req = Array.zeroCreate<byte> reqLen
-            let mutable i = 0
-            while i < reqLen do
-                req.[i] <- byte (kRd8 q (i * 1<bytes>) &&& 0xFF)
-                i <- i + 1
+            let req = Rt.bytesCopyOut q (reqLen * 1<bytes>)
             let bq = s.Ctrl
             // Lent for this call only. Backing serves both transfer directions,
             // so attaching it needs both rights.
@@ -1244,11 +1241,11 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
         match worker with
         | Some binding -> vgWorkerGrantOk binding port kbdEv tabEv width height
         | None -> true
-    let page = pageAllocK ()
+    let page = pageAllocContiguousK vgStatePages
     let stage = pageAllocContiguousK vgStagePages
     let writes = pageAllocK ()
     if not granted || kIsNull page || kIsNull stage || kIsNull writes then
-        vgFreePages page 1
+        vgFreePages page vgStatePages
         vgFreePages stage vgStagePages
         vgFreePages writes 1
         match worker with
@@ -1262,7 +1259,7 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
         | None -> ()
         vioBackendSend up slot VIO_CODE_FAILED
     else
-        kZero page 4096<bytes>
+        kZero page (vgStatePages * 4096<bytes>)
         let bootW = vgModeAxis width
         let bootH = vgModeAxis height
         let s =
@@ -1409,5 +1406,5 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
         vgRevokeWorker s
         vgFreePages writes 1
         vgFreePages stage vgStagePages
-        vgFreePages page 1
+        vgFreePages page vgStatePages
         vioBackendSend up slot (if connected then VIO_CODE_GONE else VIO_CODE_FAILED)

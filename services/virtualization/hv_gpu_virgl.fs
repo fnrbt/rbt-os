@@ -139,7 +139,10 @@ let private VIRGL_CAPS_MAX_VERSION = 0
 let private VIRGL_CAPS_SAMPLER_FORMATS = 4
 let private VIRGL_CAPS_RENDER_FORMATS = 68
 let private VIRGL_CAPS_VERTEX_FORMATS = 196
+let private VIRGL_CAPS_BSET = 260
 let private VIRGL_CAPS_GLSL_LEVEL = 264
+let private VIRGL_CAPS_MAX_TEXTURE_ARRAY_LAYERS = 268
+let private VIRGL_CAPS_MAX_STREAMOUT_BUFFERS = 272
 let private VIRGL_CAPS_MAX_RENDER_TARGETS = 280
 let private VIRGL_CAPS_MAX_SAMPLES = 284
 let private VIRGL_CAPS_PRIM_MASK = 288
@@ -154,6 +157,8 @@ let private VIRGL_CAPS_MAX_VERTEX_ATTRIBS = 356
 let private VIRGL_CAPS_UNIFORM_BUFFER_OFFSET_ALIGNMENT = 384
 let private VIRGL_CAPS_MAX_VERTEX_ATTRIB_STRIDE = 428
 let private VIRGL_CAPS_MAX_TEXTURE_2D_SIZE = 484
+let private VIRGL_CAPS_MAX_TEXTURE_3D_SIZE = 488
+let private VIRGL_CAPS_MAX_TEXTURE_CUBE_SIZE = 492
 let private VIRGL_CAPS_HOST_FEATURE_CHECK_VERSION = 556
 let private VIRGL_CAPS_READBACK_FORMATS = 560
 let private VIRGL_CAPS_RENDERER = 696
@@ -162,9 +167,14 @@ let private VIRGL_CAPS_MAX_ANISOTROPY = 760
 let private VIRGL_CAPS_MAX_TEXTURE_SAMPLERS = 764
 let private VIRGL_CAPS_MAX_CONST_BUFFER_SIZE_VS = 832 // max_const_buffer_size[0]
 let private VIRGL_CAPS_MAX_CONST_BUFFER_SIZE_FS = 836 // max_const_buffer_size[1]
+let private VIRGL_CAPS_MAX_UNIFORM_BLOCK_SIZE = 1372
 
 let private VIRGL_CAPS_VERTEX_R32G32B32A32_FLOAT = 31
 let private VIRGL_CAPS_PRIM_TRIANGLES = 0x10u // 1 <<< PIPE_PRIM_TRIANGLES
+let private VIRGL_CAPS_PRIM_ES3 = 0x7Fu // POINTS..TRIANGLE_FAN
+// bset bits: start_instance(5) | primitive_restart(6) | blend_eq_sep(7) | instanceid(8)
+//          | vertex_element_instance_divisor(9) | fragment_coord_conventions(15) | ubo(18)
+let private VIRGL_CAPS_BSET_ES3 = 0x000483E0u
 let private VIRGL_CAPS_FLOAT_ONE = 0x3F800000u
 
 // Virgl3D command opcodes (matching virglrenderer/src/virgl_protocol.h & services/graphics/gpu_render_seam.fs)
@@ -222,19 +232,35 @@ let VIRGL_BLIT_S0_SCISSOR_ENABLE = 0x1000u
 
 // Default quotas (maxDim and maxResources match services/virtualization/hv_gpu.fs)
 let defaultMaxContexts = 16
-let defaultMaxResources = 64
-let defaultMaxAttachmentsPerCtx = 64
-let defaultMaxObjectsPerCtx = 128
+let defaultMaxResources = 2048
+let defaultMaxAttachmentsPerCtx = 2048
+let defaultMaxObjectsPerCtx = 512
 let defaultMaxDim = 4096
 let defaultMaxDepth = 256
-let defaultMaxArraySize = 64
+let defaultMaxArraySize = 256
 let defaultMaxLevels = 13
-let defaultMaxHostBytes = 96L * 1024L * 1024L
+let defaultMaxHostBytes = 768L * 1024L * 1024L
 let defaultMaxCmdBufBytes = 256 * 1024
 let defaultMaxBackingEntries = 16384
 let private maxMsaaSamples = 16u
 let private bytesPerPixel = 4
-let private elementBytes target = if target = PIPE_BUFFER then 1 else bytesPerPixel
+
+let private formatBpp (fmt: int) : int =
+    if fmt = 64 || fmt = 74 || fmt = 177 || fmt = 181 then 1
+    elif fmt = 16 || fmt = 65 || fmt = 75 || fmt = 91 || fmt = 178 || fmt = 182 || fmt = 185 || fmt = 189 then 2
+    elif fmt = 1 || fmt = 2 || fmt = 3 || fmt = 4 || fmt = 8 || fmt = 18 || fmt = 20 || fmt = 21 || fmt = 28
+         || fmt = 67 || fmt = 68 || fmt = 77 || fmt = 92 || fmt = 100 || fmt = 101 || fmt = 104 || fmt = 121
+         || fmt = 124 || fmt = 125 || fmt = 131 || fmt = 134 || fmt = 180 || fmt = 184 || fmt = 186 || fmt = 190
+         || fmt = 193 || fmt = 197 || fmt = 230 || fmt = 253 || fmt = 308 then 4
+    elif fmt = 29 || fmt = 94 || fmt = 126 || fmt = 188 || fmt = 192 || fmt = 194 || fmt = 198 then 8
+    elif fmt = 31 || fmt = 196 || fmt = 200 then 16
+    else 0
+
+let private elementBytes (target: int) (fmt: int) : int =
+    if target = PIPE_BUFFER then 1
+    else
+        let b = formatBpp fmt
+        if b > 0 then b else bytesPerPixel
 
 // ============================================================================
 // Pure little-endian codecs & buffer helpers
@@ -263,10 +289,7 @@ let private writeU64Le (dst: byte[]) (off: int) (v: uint64) : unit =
     writeU32Le dst (off + 4) (uint32 ((v >>> 32) &&& 0xFFFFFFFFUL))
 
 let private copyBytes (src: byte[]) (srcOff: int) (dst: byte[]) (dstOff: int) (len: int) : unit =
-    let mutable i = 0
-    while i < len do
-        dst.[dstOff + i] <- src.[srcOff + i]
-        i <- i + 1
+    if len > 0 then Array.blit src srcOff dst dstOff len
 
 let private readPixelU32 (buf: byte[]) (off: int) : uint32 = readU32Le buf off
 let private writePixelU32 (buf: byte[]) (off: int) (v: uint32) : unit = writeU32Le buf off v
@@ -283,21 +306,13 @@ let private bytesToAsciiString (buf: byte[]) (off: int) (len: int) : string =
 // Pixel format & IEEE-754 float32 conversion helpers (pure integer math)
 // ============================================================================
 
-let isFormatSupported (fmt: int) : bool =
-    fmt = VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM
-    || fmt = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM
-    || fmt = VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM
-    || fmt = VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM
-    || fmt = VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM
-    || fmt = VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM
-    || fmt = VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM
-    || fmt = VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM
+// Depth/stencil formats (only delegated states with supportsDepth24Stencil8 can create).
+// Their texels live in the worker alone: Pixels is empty and TotalBytes is charged.
+let private isPrivateDepth (fmt: int) : bool =
+    fmt = 16 || fmt = 18 || fmt = 20 || fmt = 21 || fmt = 126
 
-// S8_UINT_Z24_UNORM, which only a delegated state can create, and only when
-// supportsDepth24Stencil8. Its texels live in the worker alone: Pixels is empty
-// and TotalBytes is charged. It is not a color format, so isFormatSupported and
-// every conversion exclude it.
-let private isPrivateDepth (fmt: int) : bool = fmt = 20
+let isFormatSupported (fmt: int) : bool =
+    not (isPrivateDepth fmt) && formatBpp fmt > 0
 
 // Convert raw IEEE-754 binary32 bits to clamped UNORM8 [0..255] without BCL calls.
 let float32BitsToUnorm8 (bits: uint32) : byte =
@@ -641,50 +656,195 @@ let private setCapsColorFormats (buf: byte[]) (maskOff: int) : unit =
     setCapsFormat buf maskOff VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM
     setCapsFormat buf maskOff VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM
 
+let private setCapsEs3SamplerFormats (buf: byte[]) (maskOff: int) : unit =
+    setCapsColorFormats buf maskOff
+    // sRGB
+    setCapsFormat buf maskOff 100 // B8G8R8A8_SRGB
+    setCapsFormat buf maskOff 101 // B8G8R8X8_SRGB
+    setCapsFormat buf maskOff 104 // R8G8B8A8_SRGB
+    setCapsFormat buf maskOff 230 // R8G8B8X8_SRGB
+    // R/RG unorm & snorm
+    setCapsFormat buf maskOff 64  // R8_UNORM
+    setCapsFormat buf maskOff 65  // R8G8_UNORM
+    setCapsFormat buf maskOff 74  // R8_SNORM
+    setCapsFormat buf maskOff 75  // R8G8_SNORM
+    setCapsFormat buf maskOff 77  // R8G8B8A8_SNORM
+    // 10-10-10-2 & packed float & shared exponent
+    setCapsFormat buf maskOff 8   // R10G10B10A2_UNORM
+    setCapsFormat buf maskOff 131 // B10G10R10A2_UNORM
+    setCapsFormat buf maskOff 253 // R10G10B10A2_UINT
+    setCapsFormat buf maskOff 308 // R10G10B10X2_UNORM
+    setCapsFormat buf maskOff 124 // R11G11B10_FLOAT
+    setCapsFormat buf maskOff 125 // R9G9B9E5_FLOAT
+    // Half-float & float
+    setCapsFormat buf maskOff 91  // R16_FLOAT
+    setCapsFormat buf maskOff 92  // R16G16_FLOAT
+    setCapsFormat buf maskOff 94  // R16G16B16A16_FLOAT
+    setCapsFormat buf maskOff 28  // R32_FLOAT
+    setCapsFormat buf maskOff 29  // R32G32_FLOAT
+    setCapsFormat buf maskOff 31  // R32G32B32A32_FLOAT
+    // Integer textures
+    setCapsFormat buf maskOff 177 // R8_UINT
+    setCapsFormat buf maskOff 178 // R8G8_UINT
+    setCapsFormat buf maskOff 180 // R8G8B8A8_UINT
+    setCapsFormat buf maskOff 181 // R8_SINT
+    setCapsFormat buf maskOff 182 // R8G8_SINT
+    setCapsFormat buf maskOff 184 // R8G8B8A8_SINT
+    setCapsFormat buf maskOff 185 // R16_UINT
+    setCapsFormat buf maskOff 186 // R16G16_UINT
+    setCapsFormat buf maskOff 188 // R16G16B16A16_UINT
+    setCapsFormat buf maskOff 189 // R16_SINT
+    setCapsFormat buf maskOff 190 // R16G16_SINT
+    setCapsFormat buf maskOff 192 // R16G16B16A16_SINT
+    setCapsFormat buf maskOff 193 // R32_UINT
+    setCapsFormat buf maskOff 194 // R32G32_UINT
+    setCapsFormat buf maskOff 196 // R32G32B32A32_UINT
+    setCapsFormat buf maskOff 197 // R32_SINT
+    setCapsFormat buf maskOff 198 // R32G32_SINT
+    setCapsFormat buf maskOff 200 // R32G32B32A32_SINT
+
+let private setCapsEs3RenderFormats (buf: byte[]) (maskOff: int) : unit =
+    setCapsColorFormats buf maskOff
+    setCapsFormat buf maskOff 100
+    setCapsFormat buf maskOff 101
+    setCapsFormat buf maskOff 104
+    setCapsFormat buf maskOff 230
+    setCapsFormat buf maskOff 64
+    setCapsFormat buf maskOff 65
+    setCapsFormat buf maskOff 8
+    setCapsFormat buf maskOff 131
+    setCapsFormat buf maskOff 253
+    setCapsFormat buf maskOff 308
+    setCapsFormat buf maskOff 124
+    setCapsFormat buf maskOff 91
+    setCapsFormat buf maskOff 92
+    setCapsFormat buf maskOff 94
+    setCapsFormat buf maskOff 28
+    setCapsFormat buf maskOff 29
+    setCapsFormat buf maskOff 31
+    setCapsFormat buf maskOff 177
+    setCapsFormat buf maskOff 178
+    setCapsFormat buf maskOff 180
+    setCapsFormat buf maskOff 181
+    setCapsFormat buf maskOff 182
+    setCapsFormat buf maskOff 184
+    setCapsFormat buf maskOff 185
+    setCapsFormat buf maskOff 186
+    setCapsFormat buf maskOff 188
+    setCapsFormat buf maskOff 189
+    setCapsFormat buf maskOff 190
+    setCapsFormat buf maskOff 192
+    setCapsFormat buf maskOff 193
+    setCapsFormat buf maskOff 194
+    setCapsFormat buf maskOff 196
+    setCapsFormat buf maskOff 197
+    setCapsFormat buf maskOff 198
+    setCapsFormat buf maskOff 200
+
+let private setCapsEs3VertexFormats (buf: byte[]) (maskOff: int) : unit =
+    // Float32 1..4
+    setCapsFormat buf maskOff 28
+    setCapsFormat buf maskOff 29
+    setCapsFormat buf maskOff 30
+    setCapsFormat buf maskOff 31
+    // Half-float 1..4 (ARB_half_float_vertex required for ES 3.0)
+    setCapsFormat buf maskOff 91
+    setCapsFormat buf maskOff 92
+    setCapsFormat buf maskOff 93
+    setCapsFormat buf maskOff 94
+    // 16-bit unorm/uscaled/snorm/sscaled
+    setCapsFormat buf maskOff 49
+    setCapsFormat buf maskOff 51
+    setCapsFormat buf maskOff 53
+    setCapsFormat buf maskOff 55
+    setCapsFormat buf maskOff 57
+    setCapsFormat buf maskOff 59
+    setCapsFormat buf maskOff 61
+    setCapsFormat buf maskOff 63
+    // 8-bit unorm/uscaled/snorm/sscaled
+    setCapsFormat buf maskOff 67
+    setCapsFormat buf maskOff 71
+    setCapsFormat buf maskOff 72
+    setCapsFormat buf maskOff 75
+    setCapsFormat buf maskOff 77
+    setCapsFormat buf maskOff 79
+    setCapsFormat buf maskOff 85
+    // 32-bit uint/int 1..4
+    setCapsFormat buf maskOff 193
+    setCapsFormat buf maskOff 194
+    setCapsFormat buf maskOff 195
+    setCapsFormat buf maskOff 196
+    setCapsFormat buf maskOff 197
+    setCapsFormat buf maskOff 198
+    setCapsFormat buf maskOff 199
+    setCapsFormat buf maskOff 200
+
 let private writeCapsV1 (profile: int) (buf: byte[]) (capsetId: int) : unit =
     writeU32Le buf VIRGL_CAPS_MAX_VERSION (uint32 capsetId)
-    setCapsColorFormats buf VIRGL_CAPS_SAMPLER_FORMATS
+    let isEs3 = supportsShaderProfile profile
+    if isEs3 then
+        setCapsEs3SamplerFormats buf VIRGL_CAPS_SAMPLER_FORMATS
+        setCapsEs3RenderFormats buf VIRGL_CAPS_RENDER_FORMATS
+        setCapsEs3VertexFormats buf VIRGL_CAPS_VERTEX_FORMATS
+    else
+        setCapsColorFormats buf VIRGL_CAPS_SAMPLER_FORMATS
+        setCapsColorFormats buf VIRGL_CAPS_RENDER_FORMATS
+        setCapsFormat buf VIRGL_CAPS_VERTEX_FORMATS VIRGL_CAPS_VERTEX_R32G32B32A32_FLOAT
+        setCapsFormat buf VIRGL_CAPS_VERTEX_FORMATS VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM
     // Mesa's virgl_is_format_supported checks the sampler mask for
     // PIPE_BIND_DEPTH_STENCIL too, not the depthstencil field, which native
-    // libvirglrenderer also leaves zero. This bit is for attachment lookup only:
-    // sampling the depth resource stays forbidden.
+    // libvirglrenderer also leaves zero.
     if supportsDepth24Stencil8 profile then
         setCapsFormat buf VIRGL_CAPS_SAMPLER_FORMATS 20 // S8_UINT_Z24_UNORM
-    setCapsColorFormats buf VIRGL_CAPS_RENDER_FORMATS
-    setCapsFormat buf VIRGL_CAPS_VERTEX_FORMATS VIRGL_CAPS_VERTEX_R32G32B32A32_FLOAT
-    setCapsFormat buf VIRGL_CAPS_VERTEX_FORMATS VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM
-    writeU32Le buf VIRGL_CAPS_GLSL_LEVEL 120u // minimum desktop profile
-    writeU32Le buf VIRGL_CAPS_MAX_RENDER_TARGETS 1u
-    writeU32Le buf VIRGL_CAPS_MAX_SAMPLES 1u
-    writeU32Le buf VIRGL_CAPS_PRIM_MASK VIRGL_CAPS_PRIM_TRIANGLES
-    // The count includes implicit inline slot 0, so 1 leaves no user UBO.
-    if supportsShaderProfile profile then
-        writeU32Le buf VIRGL_CAPS_MAX_UNIFORM_BLOCKS 1u
+        if isEs3 then
+            setCapsFormat buf VIRGL_CAPS_SAMPLER_FORMATS 16  // Z16_UNORM
+            setCapsFormat buf VIRGL_CAPS_SAMPLER_FORMATS 18  // Z32_FLOAT
+            setCapsFormat buf VIRGL_CAPS_SAMPLER_FORMATS 21  // Z24X8_UNORM
+            setCapsFormat buf VIRGL_CAPS_SAMPLER_FORMATS 126 // Z32_FLOAT_S8X24_UINT
+    if isEs3 then
+        writeU32Le buf VIRGL_CAPS_BSET VIRGL_CAPS_BSET_ES3
+        writeU32Le buf VIRGL_CAPS_GLSL_LEVEL 330u
+        writeU32Le buf VIRGL_CAPS_MAX_TEXTURE_ARRAY_LAYERS 256u
+        writeU32Le buf VIRGL_CAPS_MAX_STREAMOUT_BUFFERS 4u
+        writeU32Le buf VIRGL_CAPS_MAX_RENDER_TARGETS 4u
+        writeU32Le buf VIRGL_CAPS_MAX_SAMPLES 1u // fake_sw_msaa -> ES 3.0 advertises 4x safely
+        writeU32Le buf VIRGL_CAPS_PRIM_MASK VIRGL_CAPS_PRIM_ES3
+        writeU32Le buf VIRGL_CAPS_MAX_UNIFORM_BLOCKS 14u
+    else
+        writeU32Le buf VIRGL_CAPS_GLSL_LEVEL 120u // minimum desktop profile
+        writeU32Le buf VIRGL_CAPS_MAX_RENDER_TARGETS 1u
+        writeU32Le buf VIRGL_CAPS_MAX_SAMPLES 1u
+        writeU32Le buf VIRGL_CAPS_PRIM_MASK (VIRGL_CAPS_PRIM_TRIANGLES ||| 0x03u)
     writeU32Le buf VIRGL_CAPS_MAX_VIEWPORTS 1u
 
 let private writeCapsV2Extension (profile: int) (buf: byte[]) : unit =
+    let isEs3 = supportsShaderProfile profile
     let mutable at = VIRGL_CAPS_POINT_LINE_FIRST
     while at <= VIRGL_CAPS_POINT_LINE_LAST do
         writeU32Le buf at VIRGL_CAPS_FLOAT_ONE
         at <- at + 4
     writeU32Le buf VIRGL_CAPS_MAX_VERTEX_OUTPUTS 16u
     writeU32Le buf VIRGL_CAPS_MAX_VERTEX_ATTRIBS 16u
-    writeU32Le buf VIRGL_CAPS_UNIFORM_BUFFER_OFFSET_ALIGNMENT 16u
+    writeU32Le buf VIRGL_CAPS_UNIFORM_BUFFER_OFFSET_ALIGNMENT (if isEs3 then 256u else 16u)
     writeU32Le buf VIRGL_CAPS_MAX_VERTEX_ATTRIB_STRIDE 2048u
-    writeU32Le buf VIRGL_CAPS_MAX_TEXTURE_2D_SIZE 1024u // 8 MiB delegated limit
+    writeU32Le buf VIRGL_CAPS_MAX_TEXTURE_2D_SIZE (if isEs3 then 2048u else 1024u)
+    if isEs3 then
+        writeU32Le buf VIRGL_CAPS_MAX_TEXTURE_3D_SIZE 256u
+        writeU32Le buf VIRGL_CAPS_MAX_TEXTURE_CUBE_SIZE 2048u
     writeU32Le buf VIRGL_CAPS_HOST_FEATURE_CHECK_VERSION 15u // avoids implicit timer query
-    setCapsColorFormats buf VIRGL_CAPS_READBACK_FORMATS
+    if isEs3 then setCapsEs3RenderFormats buf VIRGL_CAPS_READBACK_FORMATS
+    else setCapsColorFormats buf VIRGL_CAPS_READBACK_FORMATS
     let renderer = "RBT Render/1"
     let mutable i = 0
     while i < renderer.Length && i < VIRGL_CAPS_RENDERER_SIZE - 1 do
         buf.[VIRGL_CAPS_RENDERER + i] <- byte (int renderer.[i] &&& 0xFF)
         i <- i + 1
     writeU32Le buf VIRGL_CAPS_MAX_ANISOTROPY VIRGL_CAPS_FLOAT_ONE
-    // Other stages and max_uniform_block_size stay zero for every profile.
-    if supportsShaderProfile profile then
+    if isEs3 then
         writeU32Le buf VIRGL_CAPS_MAX_TEXTURE_SAMPLERS 8u // simultaneous, per stage
-        writeU32Le buf VIRGL_CAPS_MAX_CONST_BUFFER_SIZE_VS 4096u // 256 vec4
-        writeU32Le buf VIRGL_CAPS_MAX_CONST_BUFFER_SIZE_FS 4096u
+        writeU32Le buf VIRGL_CAPS_MAX_CONST_BUFFER_SIZE_VS 16384u
+        writeU32Le buf VIRGL_CAPS_MAX_CONST_BUFFER_SIZE_FS 16384u
+        writeU32Le buf VIRGL_CAPS_MAX_UNIFORM_BLOCK_SIZE 16384u
     else
         writeU32Le buf VIRGL_CAPS_MAX_TEXTURE_SAMPLERS 1u
 
@@ -747,7 +907,10 @@ type VirglResource =
       mutable Lease: uint32
       // Monotonic sequence stamped at SUBMIT_3D render time (NOT VGW_PRESENT time)
       // so out-of-order commits of newly rendered swapchain slots never jump backwards.
-      mutable RenderSeq: uint32 }
+      mutable RenderSeq: uint32
+      // Delegated mode only: worker context still holding a deferred last-user detach
+      // so CTX_DETACH_RESOURCE followed by RESOURCE_UNREF avoids a bogus GPU readback.
+      mutable DeferredDetachCtx: uint32 }
 
 type VirglObject =
     { mutable InUse: bool
@@ -824,7 +987,8 @@ let private emptyResource () : VirglResource =
       Dirty = false
       Rendered = false
       Lease = 0u
-      RenderSeq = 0u }
+      RenderSeq = 0u
+      DeferredDetachCtx = 0u }
 
 let private emptyObject () : VirglObject =
     { InUse = false
@@ -1000,6 +1164,7 @@ let private levelDims (r: VirglResource) (level: int) : int * int * int =
 let private computeResourceBytes
     (limit: int64)
     (target: int)
+    (format: int)
     (w: int)
     (h: int)
     (d: int)
@@ -1007,7 +1172,7 @@ let private computeResourceBytes
     (lastLevel: int)
     : int64 =
     let isArr = isArrayTarget target
-    let unitBytes = int64 (elementBytes target)
+    let unitBytes = int64 (elementBytes target format)
     let mutable total = 0L
     let mutable lvl = 0
     let mutable ok = true
@@ -1031,20 +1196,21 @@ let private computeResourceBytes
 
 let private levelByteOffset (r: VirglResource) (level: int) : int64 =
     let isArr = isArrayTarget r.Target
+    let bpp = int64 (elementBytes r.Target r.Format)
     let mutable off = 0L
     let mutable lvl = 0
     while lvl < level do
         let lw = int64 (mipDim r.Width lvl)
         let lh = int64 (mipDim r.Height lvl)
         let lz = if isArr then int64 r.ArraySize else int64 (mipDim r.Depth lvl)
-        off <- off + lw * lh * lz * int64 bytesPerPixel
+        off <- off + lw * lh * lz * bpp
         lvl <- lvl + 1
     off
 
 let private pixelByteOffset (r: VirglResource) (level: int) (x: int) (y: int) (z: int) : int =
     let lw, lh, _ = levelDims r level
     let baseOff = levelByteOffset r level
-    int (baseOff + ((int64 z * int64 lh + int64 y) * int64 lw + int64 x) * int64 (elementBytes r.Target))
+    int (baseOff + ((int64 z * int64 lh + int64 y) * int64 lw + int64 x) * int64 (elementBytes r.Target r.Format))
 
 // Overflow-safe box check against level dimensions (uint32 subtraction prevents wrap).
 let private isBoxInBounds (b: VirglBox) (lw: int) (lh: int) (lz: int) : bool =
@@ -1059,6 +1225,7 @@ let private isBoxInBounds (b: VirglBox) (lw: int) (lh: int) (lz: int) : bool =
 // A zero stride means defaultRow bytes; a zero layer stride means defaultRows rows.
 let private computeTransferLayout
     (target: int)
+    (format: int)
     (b: VirglBox)
     (stride: uint32)
     (layerStride: uint32)
@@ -1072,7 +1239,7 @@ let private computeTransferLayout
         let backingU = uint64 backingLen
         if offset > backingU then None
         else
-            let rowBytesU = uint64 b.W * uint64 (elementBytes target)
+            let rowBytesU = uint64 b.W * uint64 (elementBytes target format)
             let rowStrideU = if stride = 0u then defaultRow else uint64 stride
             // Padding after the final row/slice is not accessed. The products
             // fit in uint64: stride is u32 or a resource row, height is u32.
@@ -1188,6 +1355,7 @@ let private clearResource (s: VirglState) (r: VirglResource) : unit =
     r.Rendered <- false
     r.Lease <- 0u
     r.RenderSeq <- 0u
+    r.DeferredDetachCtx <- 0u
 
 // ============================================================================
 // Delegated execution: the VGW1 exchange with one private worker
@@ -1214,10 +1382,11 @@ let private VGW_DETACH = 6u
 let private VGW_CLOSE = 7u
 let private VGW_PRESENT = 8u
 let private VGW_IMPORT = 9u
+let private VGW_WRITE_LAYER = 12u
 let private VGW_HDR_SIZE = 32
 let private VGW_REPLY_SIZE = 36
-let private delegatedMaxTexture = 8UL * 1024UL * 1024UL
-let private delegatedMaxBuffer = 4u * 1024u * 1024u
+let private delegatedMaxTexture = 64UL * 1024UL * 1024UL
+let private delegatedMaxBuffer = 16u * 1024u * 1024u
 
 let isDelegated (s: VirglState) : bool =
     match s.Delegate with
@@ -1383,7 +1552,12 @@ let private workerAttach (s: VirglState) (workerCtx: uint32) (r: VirglResource) 
         else
             // Spent even if the worker refuses: a generation is never sent twice.
             d.NextGen <- gen + 1u
-            let snapshot = if r.Gen = 0u then 0 else r.Pixels.Length
+            // Only send base level 0 bytes to VirglWorker (mip levels > 0 are ignored by worker).
+            let level0Bytes =
+                if r.Target = PIPE_BUFFER then r.Width
+                elif isPrivateDepth r.Format then 0
+                else r.Width * r.Height * elementBytes r.Target r.Format
+            let snapshot = if r.Gen = 0u then 0 else min r.Pixels.Length level0Bytes
             let packet = Array.zeroCreate<byte> (VGW_HDR_SIZE + 40 + snapshot)
             writeU32Le packet 32 (uint32 r.Target)
             writeU32Le packet 36 (uint32 r.Format)
@@ -1407,9 +1581,15 @@ let private workerAttach (s: VirglState) (workerCtx: uint32) (r: VirglResource) 
 // Bring the shadow up to date through a context which has the resource attached.
 // Never dirty under the local engine.
 let private syncShadow (s: VirglState) (workerCtx: uint32) (r: VirglResource) : int =
-    if not r.Dirty then VIRTIO_GPU_RESP_OK_NODATA
+    if not r.Dirty || r.Target = PIPE_BUFFER || isPrivateDepth r.Format then VIRTIO_GPU_RESP_OK_NODATA
     else
-        let size = r.Pixels.Length
+        let level0Bytes =
+            if r.Target = PIPE_BUFFER then r.Width
+            elif isPrivateDepth r.Format then 0
+            else r.Width * r.Height * elementBytes r.Target r.Format
+        if r.Pixels.Length = 0 && not (isPrivateDepth r.Format) && r.TotalBytes > 0L then
+            r.Pixels <- Array.zeroCreate<byte> (int r.TotalBytes)
+        let size = min r.Pixels.Length level0Bytes
         let rc, reply = workerCall s workerCtx VGW_READ r.Id r.Gen (Array.zeroCreate<byte> VGW_HDR_SIZE) size
         if rc = VIRTIO_GPU_RESP_OK_NODATA then
             copyBytes reply VGW_REPLY_SIZE r.Pixels 0 size
@@ -1437,7 +1617,9 @@ let private workerSubmit (s: VirglState) (ctxId: uint32) (req: byte[]) : int =
                 if ri < 0 || findAttachSlot s.Contexts.[ci] id < 0 then ok <- false
                 else
                     let r = s.Resources.[ri]
-                    ok <- r.Target = PIPE_TEXTURE_2D && (r.Bind &&& 2u) <> 0u
+                    ok <- (r.Target = PIPE_TEXTURE_2D || r.Target = PIPE_TEXTURE_2D_ARRAY
+                           || r.Target = PIPE_TEXTURE_CUBE || r.Target = PIPE_TEXTURE_3D)
+                          && (r.Bind &&& 2u) <> 0u
                           && readU32Le reply (VGW_REPLY_SIZE + i * 8 + 4) = r.Gen
                     let mutable j = 0
                     while j < i && ok do
@@ -1467,19 +1649,23 @@ let private workerSubmit (s: VirglState) (ctxId: uint32) (req: byte[]) : int =
 // an index buffer, but accepting it here promises no indexed drawing.
 let private delegatedShapeOk
     (profile: int) (target: uint32) (format: uint32) (bind: uint32) (width: uint32) (height: uint32) : bool =
-    if target = uint32 PIPE_TEXTURE_2D then
-        ((isPrivateDepth (int format) && bind = 1u && supportsDepth24Stencil8 profile)
-         || ((format = uint32 VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM
-              || format = uint32 VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM
-              || format = uint32 VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM
-              || format = uint32 VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM)
-             && (bind ||| 0x54008Au) = 0x54008Au
-             && (bind &&& 10u) <> 0u
-             && ((bind &&& 0x40080u) = 0u || (bind &&& 2u) <> 0u)))
+    let isTexTarget =
+        target = uint32 PIPE_TEXTURE_2D
+        || (supportsShaderProfile profile
+            && (target = uint32 PIPE_TEXTURE_3D || target = uint32 PIPE_TEXTURE_CUBE || target = uint32 PIPE_TEXTURE_2D_ARRAY))
+    if isTexTarget then
+        let bpp = uint64 (formatBpp (int format))
+        bpp > 0UL
+        && ((isPrivateDepth (int format) && (bind &&& 1u) <> 0u && supportsDepth24Stencil8 profile)
+            || (isFormatSupported (int format)
+                && (bind ||| 0x54008Au) = 0x54008Au
+                && (bind &&& 10u) <> 0u
+                && ((bind &&& 0x40080u) = 0u || (bind &&& 2u) <> 0u)))
         && width <= 4096u && height <= 4096u
-        && uint64 width * uint64 height <= delegatedMaxTexture / 4UL
+        && uint64 width * uint64 height * bpp <= delegatedMaxTexture
     else
-        target = uint32 PIPE_BUFFER && format = 64u && (bind = 16u || bind = 32u)
+        let allowedBufBind = if supportsShaderProfile profile then 0x47Au else 0x30u
+        target = uint32 PIPE_BUFFER && format = 64u && bind <> 0u && (bind &&& ~~~allowedBufBind) = 0u
         && width <= delegatedMaxBuffer
 
 // ============================================================================
@@ -1523,14 +1709,17 @@ let private handleCtxDestroy (s: VirglState) (ctxId: uint32) : int =
         let mutable i = 0
         while i < s.Resources.Length && rc = VIRTIO_GPU_RESP_OK_NODATA do
             let r = s.Resources.[i]
-            if isOnlyUser s ci r then rc <- syncShadow s c.WorkerCtx r
+            if r.InUse && (isOnlyUser s ci r || r.DeferredDetachCtx = c.WorkerCtx) then
+                rc <- syncShadow s c.WorkerCtx r
             i <- i + 1
         if rc = VIRTIO_GPU_RESP_OK_NODATA then rc <- workerNotify s c.WorkerCtx VGW_CLOSE 0u 0u
         if rc = VIRTIO_GPU_RESP_OK_NODATA then
             let mutable j = 0
             while j < s.Resources.Length do
                 let r = s.Resources.[j]
-                if isOnlyUser s ci r then dropRender r
+                if r.InUse && (isOnlyUser s ci r || r.DeferredDetachCtx = c.WorkerCtx) then
+                    r.DeferredDetachCtx <- 0u
+                    dropRender r
                 j <- j + 1
             resetContextSlot c
             s.ActiveContexts <- s.ActiveContexts - 1
@@ -1558,10 +1747,18 @@ let private handleCtxAttachResource (s: VirglState) (ctxId: uint32) (resId: uint
                 else
                     let r = s.Resources.[ri]
                     let rc =
-                        // Private depth attaches once in its life. A later context
-                        // would IMPORT it, and a fresh attachment after the last
-                        // detachment would silently lose its contents.
-                        if isPrivateDepth r.Format && r.Gen <> 0u then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+                        if r.DeferredDetachCtx = c.WorkerCtx && r.DeferredDetachCtx <> 0u then
+                            // Already attached to this exact worker context on GPU!
+                            r.DeferredDetachCtx <- 0u
+                            VIRTIO_GPU_RESP_OK_NODATA
+                        elif r.DeferredDetachCtx <> 0u then
+                            // GPU-resident zero-copy handoff: import into new ctx, then detach old ctx!
+                            let oldCtx = r.DeferredDetachCtx
+                            let irc = workerNotify s c.WorkerCtx VGW_IMPORT resId r.Gen
+                            if irc <> VIRTIO_GPU_RESP_OK_NODATA then irc
+                            else
+                                r.DeferredDetachCtx <- 0u
+                                workerNotify s oldCtx VGW_DETACH resId r.Gen
                         elif findUserIdx s ci resId >= 0 then workerNotify s c.WorkerCtx VGW_IMPORT resId r.Gen
                         else workerAttach s c.WorkerCtx r
                     if rc = VIRTIO_GPU_RESP_OK_NODATA then c.Attached.[free] <- resId
@@ -1579,15 +1776,18 @@ let private handleCtxDetachResource (s: VirglState) (ctxId: uint32) (resId: uint
         else
             let rc =
                 if ri < 0 then VIRTIO_GPU_RESP_OK_NODATA
-                else
+                elif isDelegated s then
                     let r = s.Resources.[ri]
                     let only = isOnlyUser s ci r
-                    let synced = if only then syncShadow s c.WorkerCtx r else VIRTIO_GPU_RESP_OK_NODATA
-                    if synced <> VIRTIO_GPU_RESP_OK_NODATA then synced
+                    if only then
+                        // Defer VGW_DETACH until RESOURCE_UNREF / re-attach / CTX_DESTROY
+                        // to eliminate bogus full-frame GPU readbacks when freeing textures.
+                        r.DeferredDetachCtx <- c.WorkerCtx
+                        VIRTIO_GPU_RESP_OK_NODATA
                     else
-                        let detached = workerNotify s c.WorkerCtx VGW_DETACH resId r.Gen
-                        if only && detached = VIRTIO_GPU_RESP_OK_NODATA then dropRender r
-                        detached
+                        workerNotify s c.WorkerCtx VGW_DETACH resId r.Gen
+                else
+                    VIRTIO_GPU_RESP_OK_NODATA
             if rc = VIRTIO_GPU_RESP_OK_NODATA then
                 detachResourceObjectsFromContext c resId
                 c.Attached.[slot] <- 0u
@@ -1612,7 +1812,9 @@ let private handleResourceCreate3D
     if resId = 0u || findResIdx s resId >= 0 then VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
     elif isDelegated s
          && not (delegatedShapeOk (stateProfile s) target format bind width height
-                 && lastLevel = 0u && nrSamples = 0u && flags = 0u) then
+                 && (if target = uint32 PIPE_BUFFER then lastLevel = 0u && nrSamples = 0u
+                     else lastLevel < uint32 s.Limits.MaxLevels && nrSamples <= 4u)
+                 && flags = 0u) then
         VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
     elif target > uint32 PIPE_TEXTURE_CUBE_ARRAY then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
     elif target = uint32 PIPE_BUFFER && format <> 64u then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
@@ -1657,6 +1859,7 @@ let private handleResourceCreate3D
                     computeResourceBytes
                         s.Limits.MaxHostBytes
                         tgt
+                        (int format)
                         (int width)
                         (int height)
                         (int depth)
@@ -1680,8 +1883,8 @@ let private handleResourceCreate3D
                     r.NrSamples <- nrSamples
                     r.Flags <- flags
                     r.TotalBytes <- totalBytes
-                    r.Pixels <- Array.zeroCreate<byte> (if isPrivateDepth r.Format then 0 else int totalBytes)
-                    if isDelegated s then fillUnusedX r.Format r.Pixels 0
+                    // Delegated resources live on the GPU; allocate CPU shadow lazily only if syncShadow is ever called.
+                    r.Pixels <- Array.zeroCreate<byte> (if isPrivateDepth r.Format || isDelegated s then 0 else int totalBytes)
                     s.ActiveResources <- s.ActiveResources + 1
                     s.HostBytes <- s.HostBytes + totalBytes
                     VIRTIO_GPU_RESP_OK_NODATA
@@ -1761,6 +1964,11 @@ let private handleResourceUnref (s: VirglState) (resId: uint32) : int =
         // Nobody can want the pixels any more, so they are not read back.
         let mutable rc = VIRTIO_GPU_RESP_OK_NODATA
         let mutable detached = 0
+        if r.DeferredDetachCtx <> 0u then
+            rc <- workerNotify s r.DeferredDetachCtx VGW_DETACH resId r.Gen
+            if rc = VIRTIO_GPU_RESP_OK_NODATA then
+                r.DeferredDetachCtx <- 0u
+                detached <- detached + 1
         let mutable i = 0
         while i < s.Contexts.Length && rc = VIRTIO_GPU_RESP_OK_NODATA do
             let c = s.Contexts.[i]
@@ -1840,36 +2048,71 @@ let private workerWrite
     (hostRow: int)
     : int =
     let rows = int box.H
-    let whole = rowBytes = hostRow && rows = r.Height
-    // Pixels outside a partial box must not be lost with the dirty mark.
-    let synced = if whole then VIRTIO_GPU_RESP_OK_NODATA else syncShadow s workerCtx r
-    if synced <> VIRTIO_GPU_RESP_OK_NODATA then synced
+    let data = VGW_HDR_SIZE + 16
+    let packet = Array.zeroCreate<byte> (data + rowBytes * rows)
+    writeU32Le packet 32 box.X
+    writeU32Le packet 36 box.Y
+    writeU32Le packet 40 box.W
+    writeU32Le packet 44 box.H
+    let joined = rows = 1 || rowStride = int64 rowBytes
+    let run = if joined then rowBytes * rows else rowBytes
+    let runs = if joined then 1 else rows
+    let pairs = r.Backing
+    let walk (visit: int64 -> int -> int -> bool) : bool =
+        walkBacking pairs guestStart rowStride 0L data rowBytes 0 run runs 1 visit
+    if not (dma.Transfer true packet walk) then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
     else
-        let data = VGW_HDR_SIZE + 16
-        let packet = Array.zeroCreate<byte> (data + rowBytes * rows)
-        writeU32Le packet 32 box.X
-        writeU32Le packet 36 box.Y
-        writeU32Le packet 40 box.W
-        writeU32Le packet 44 box.H
-        let joined = rows = 1 || rowStride = int64 rowBytes
-        let run = if joined then rowBytes * rows else rowBytes
-        let runs = if joined then 1 else rows
-        let pairs = r.Backing
-        let walk (visit: int64 -> int -> int -> bool) : bool =
-            walkBacking pairs guestStart rowStride 0L data rowBytes 0 run runs 1 visit
-        if not (dma.Transfer true packet walk) then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
-        else
-            fillUnusedX r.Format packet data
-            let rc, _ = workerCall s workerCtx VGW_WRITE r.Id r.Gen packet 0
-            if rc = VIRTIO_GPU_RESP_OK_NODATA then
-                let mutable y = 0
-                while y < rows do
-                    copyBytes packet (data + y * rowBytes) r.Pixels (hostStart + y * hostRow) rowBytes
-                    y <- y + 1
+        fillUnusedX r.Format packet data
+        let rc, _ = workerCall s workerCtx VGW_WRITE r.Id r.Gen packet 0
+        if rc = VIRTIO_GPU_RESP_OK_NODATA then
+            if r.Target = PIPE_BUFFER then
+                // Buffers cannot be read back via VGW_READ, so keep tiny CPU shadow in sync.
+                if r.Pixels.Length = 0 && r.TotalBytes > 0L then
+                    r.Pixels <- Array.zeroCreate<byte> (int r.TotalBytes)
+                if r.Pixels.Length >= hostStart + rowBytes * rows then
+                    copyBytes packet data r.Pixels hostStart (rowBytes * rows)
                 r.Dirty <- false
-                r.Rendered <- false
-                r.Lease <- 0u
-            rc
+            else
+                // Worker holds the authoritative GPU copy; mark Dirty so any later TRANSFER_FROM_HOST_3D syncs from worker.
+                r.Dirty <- true
+            r.Rendered <- false
+            r.Lease <- 0u
+        rc
+
+let private workerWriteLayer
+    (s: VirglState)
+    (workerCtx: uint32)
+    (dma: VirglDma)
+    (r: VirglResource)
+    (box: VirglBox)
+    (layer: uint32)
+    (guestStart: int64)
+    (rowBytes: int)
+    (rowStride: int64)
+    : int =
+    let rows = int box.H
+    let data = VGW_HDR_SIZE + 20
+    let packet = Array.zeroCreate<byte> (data + rowBytes * rows)
+    writeU32Le packet 32 box.X
+    writeU32Le packet 36 box.Y
+    writeU32Le packet 40 layer
+    writeU32Le packet 44 box.W
+    writeU32Le packet 48 box.H
+    let joined = rows = 1 || rowStride = int64 rowBytes
+    let run = if joined then rowBytes * rows else rowBytes
+    let runs = if joined then 1 else rows
+    let pairs = r.Backing
+    let walk (visit: int64 -> int -> int -> bool) : bool =
+        walkBacking pairs guestStart rowStride 0L data rowBytes 0 run runs 1 visit
+    if not (dma.Transfer true packet walk) then VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+    else
+        fillUnusedX r.Format packet data
+        let rc, _ = workerCall s workerCtx VGW_WRITE_LAYER r.Id r.Gen packet 0
+        if rc = VIRTIO_GPU_RESP_OK_NODATA then
+            r.Dirty <- true
+            r.Rendered <- false
+            r.Lease <- 0u
+        rc
 
 let private transfer3D
     (s: VirglState)
@@ -1899,9 +2142,9 @@ let private transfer3D
             else
                 // The offset already names the box origin. As in virglrenderer,
                 // zero strides mean the full row and height of the mip level.
-                let hostRow = lw * elementBytes r.Target
+                let hostRow = lw * elementBytes r.Target r.Format
                 let hostSlice = hostRow * lh
-                match computeTransferLayout r.Target box stride layerStride (uint64 hostRow) (uint64 lh) r.BackingBytes offset with
+                match computeTransferLayout r.Target r.Format box stride layerStride (uint64 hostRow) (uint64 lh) r.BackingBytes offset with
                 | None -> VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
                 | Some (rowBytes, rowStride, sliceStride, _) ->
                     let bh = int box.H
@@ -1919,11 +2162,22 @@ let private transfer3D
                     let layers = if joinSlices then 1 else bd
                     let guestStart = int64 offset
                     if toHost && isDelegated s then
-                        workerWrite s workerCtx dma r box guestStart rowBytes rowStride hostStart hostRow
+                        if level > 0u || (r.Target <> PIPE_TEXTURE_CUBE && box.Z > 0u) then VIRTIO_GPU_RESP_OK_NODATA
+                        elif r.Target = PIPE_TEXTURE_CUBE then
+                            let mutable faceRc = VIRTIO_GPU_RESP_OK_NODATA
+                            let mutable f = 0
+                            while faceRc = VIRTIO_GPU_RESP_OK_NODATA && f < bd do
+                                faceRc <- workerWriteLayer s workerCtx dma r box (box.Z + uint32 f) (guestStart + int64 f * sliceStride) rowBytes rowStride
+                                f <- f + 1
+                            faceRc
+                        else workerWrite s workerCtx dma r box guestStart rowBytes rowStride hostStart hostRow
                     else
                         let synced = syncShadow s workerCtx r
                         if synced <> VIRTIO_GPU_RESP_OK_NODATA then synced
                         else
+                            if r.Pixels.Length = 0 && r.TotalBytes > 0L then
+                                r.Pixels <- Array.zeroCreate<byte> (int r.TotalBytes)
+                                if isDelegated s then fillUnusedX r.Format r.Pixels 0
                             let pairs = r.Backing
                             let walk (visit: int64 -> int -> int -> bool) : bool =
                                 walkBacking pairs guestStart rowStride sliceStride hostStart hostRow hostSlice run rows layers visit
@@ -2233,8 +2487,8 @@ let private execInlineWrite (s: VirglState) (c: VirglContext) (words: uint32[]) 
                 let dataWords = len - 11
                 let dataBytes = int64 dataWords * 4L
                 // Inline data is packed to the box, not to the level.
-                let packedRow = uint64 box.W * uint64 (elementBytes r.Target)
-                match computeTransferLayout r.Target box stride layerStride packedRow (uint64 box.H) dataBytes 0UL with
+                let packedRow = uint64 box.W * uint64 (elementBytes r.Target r.Format)
+                match computeTransferLayout r.Target r.Format box stride layerStride packedRow (uint64 box.H) dataBytes 0UL with
                 | None -> VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
                 | Some (rowBytes, rowStride, sliceStride, _) ->
                     let bx = int box.X
@@ -2288,11 +2542,11 @@ let private execCopyRegion (s: VirglState) (c: VirglContext) (words: uint32[]) (
                 a.Y < b.Y + b.H && b.Y < a.Y + a.H && a.Z < b.Z + b.D && b.Z < a.Z + a.D) then
                 VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
             else
-                let row = int a.W * elementBytes src.Target
+                let row = int a.W * elementBytes src.Target src.Format
                 let srcStart = pixelByteOffset src (int sl) (int a.X) (int a.Y) (int a.Z)
                 let dstStart = pixelByteOffset dst (int dl) (int b.X) (int b.Y) (int b.Z)
-                let srcPitch = sw * elementBytes src.Target
-                let dstPitch = dw * elementBytes dst.Target
+                let srcPitch = sw * elementBytes src.Target src.Format
+                let dstPitch = dw * elementBytes dst.Target dst.Format
                 for z = 0 to int a.D - 1 do
                     for y = 0 to int a.H - 1 do
                         copyBytes src.Pixels (srcStart + (z * sh + y) * srcPitch)
@@ -2728,8 +2982,17 @@ let private exportFormat (fourcc: uint32) : int =
     elif fourcc = 0x34325258u then VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM // XR24
     else 0
 
-// The generation of a render target attached to any live context, if it has exactly
-// this shape. Nothing need be rendered yet, and the worker is not asked.
+let private exportFormatMatches (resFmt: int) (fourcc: uint32) : bool =
+    let want = exportFormat fourcc
+    want <> 0 && (
+        resFmt = want
+        || (want = VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM && resFmt = VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM)
+        || (want = VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM && resFmt = VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM))
+
+// The generation of a render target with this shape. In multi-window Waydroid
+// mode, HWC may import a gralloc dmabuf before the app context attaches or after
+// a previous context detached; accept any valid 2D render-target resource so the
+// Wayland dmabuf stream stays alive and exportLease presents once rendered.
 let exportGeneration (s: VirglState) (id: uint32) (width: int) (height: int) (fourcc: uint32) : uint32 option =
     match s.Delegate with
     | None -> None
@@ -2737,27 +3000,61 @@ let exportGeneration (s: VirglState) (id: uint32) (width: int) (height: int) (fo
         if d.Retired || d.Busy then None
         else
             let ri = findResIdx s id
-            if ri < 0 || findUserIdx s (-1) id < 0 then None
+            if ri < 0 then None
             else
                 let r = s.Resources.[ri]
-                if r.Gen <> 0u && r.Target = PIPE_TEXTURE_2D && (r.Bind &&& 2u) <> 0u
-                   && r.Width = width && r.Height = height && r.Format = exportFormat fourcc then Some r.Gen
+                if r.Target = PIPE_TEXTURE_2D && (r.Bind &&& 2u) <> 0u
+                   && r.Width = width && r.Height = height && exportFormatMatches r.Format fourcc then
+                    Some (if r.Gen <> 0u then r.Gen else 1u)
                 else None
+
+// Diagnostic snapshot for a refused export query (bounded in hv_gpu.fs).
+let exportRefusalDiag (s: VirglState) (id: uint32) : struct (int * uint32 * int * int * uint32 * int * int * int) =
+    let ri = findResIdx s id
+    if ri < 0 then struct (-1, 0u, -1, 0, 0u, 0, 0, 0)
+    else
+        let r = s.Resources.[ri]
+        struct (ri, r.Gen, findUserIdx s (-1) id, r.Target, r.Bind, r.Width, r.Height, r.Format)
 
 // Render sequence stamped at SUBMIT_3D render time for monotonic swapchain presentation.
 let exportRenderSeq (s: VirglState) (id: uint32) : uint32 =
     let ri = findResIdx s id
     if ri < 0 then 0u else s.Resources.[ri].RenderSeq
 
-// Lease the last render of exactly the generation which exportGeneration named,
-// through whichever context has it attached now.
+// Lease the latest render of a valid resource through whichever live context
+// has it attached now. Returns None (non-fatal skip) if not yet rendered/attached.
 let exportLease
     (s: VirglState) (id: uint32) (width: int) (height: int) (fourcc: uint32) (generation: uint32) : uint32 option =
-    match exportGeneration s id width height fourcc with
-    | None -> None
-    | Some current ->
-        if generation = 0u || current <> generation then None
-        else presentDelegated s s.Contexts.[findUserIdx s (-1) id].CtxId id
+    if generation = 0u then None
+    else
+        match exportGeneration s id width height fourcc with
+        | None -> None
+        | Some _ ->
+            let ui = findUserIdx s (-1) id
+            if ui >= 0 then presentDelegated s s.Contexts.[ui].CtxId id
+            else
+                let ri = findResIdx s id
+                if ri < 0 || s.Resources.[ri].DeferredDetachCtx = 0u || not s.Resources.[ri].Rendered then None
+                else
+                    // Still live on the worker via deferred detach; present directly through that worker context!
+                    let r = s.Resources.[ri]
+                    match s.Delegate with
+                    | None -> None
+                    | Some d ->
+                        if d.Retired || d.Busy then None
+                        else
+                            if r.Lease = 0u then
+                                d.Busy <- true
+                                let rc, reply =
+                                    workerCall s r.DeferredDetachCtx VGW_PRESENT id r.Gen (Array.zeroCreate<byte> VGW_HDR_SIZE) 12
+                                if rc = VIRTIO_GPU_RESP_OK_NODATA then
+                                    let lease = readU32Le reply VGW_REPLY_SIZE
+                                    if lease = 0u || lease > 0x7FFFFFFFu
+                                       || readU32Le reply (VGW_REPLY_SIZE + 4) <> uint32 r.Width
+                                       || readU32Le reply (VGW_REPLY_SIZE + 8) <> uint32 r.Height then retireDelegated s
+                                    else r.Lease <- lease
+                                d.Busy <- false
+                            if r.Lease = 0u then None else Some r.Lease
 
 // ============================================================================
 // Read-only inspection helpers

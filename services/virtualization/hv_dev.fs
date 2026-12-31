@@ -608,10 +608,27 @@ let vUartRx (vm: KPtr) (b: int) : int =
         vUartUpdateIrq vm
         1
 
+// Lock-free Android guest phase signal observed from guest console (V3PHASE=N).
+let mutable hvDemoV3Phase = 0
+
 // Guest console output: whole lines go to our log as "[G<id>] ...".
 let hvConsoleLineFlush (vm: KPtr) =
     let n = int (kRd64 vm ((VM_LINELEN) * 1<bytes>))
     if n > 0 then
+        // Scan for "V3PHASE=<digit>" (8 bytes: V 3 P H A S E =)
+        let mutable scan = 0
+        while scan + 8 < n do
+            if kRd8 vm ((VM_LINE + scan) * 1<bytes>) = 86 &&
+               kRd8 vm ((VM_LINE + scan + 1) * 1<bytes>) = 51 &&
+               kRd8 vm ((VM_LINE + scan + 2) * 1<bytes>) = 80 &&
+               kRd8 vm ((VM_LINE + scan + 3) * 1<bytes>) = 72 &&
+               kRd8 vm ((VM_LINE + scan + 4) * 1<bytes>) = 65 &&
+               kRd8 vm ((VM_LINE + scan + 5) * 1<bytes>) = 83 &&
+               kRd8 vm ((VM_LINE + scan + 6) * 1<bytes>) = 69 &&
+               kRd8 vm ((VM_LINE + scan + 7) * 1<bytes>) = 61 then
+                let d = kRd8 vm ((VM_LINE + scan + 8) * 1<bytes>) - 48
+                if d >= 0 && d <= 9 then hvDemoV3Phase <- d
+            scan <- scan + 1
         // putc already publishes a complete host line under the console lock.
         putc 91
         putc 71

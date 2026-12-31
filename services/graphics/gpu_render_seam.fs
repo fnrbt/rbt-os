@@ -64,9 +64,10 @@ let RENDER_MAX_BUFFER_BYTES = 262144
 let RENDER_MAX_SUBMIT_BYTES = 65504 // 65536 - 32 byte VirtIO-GPU SUBMIT_3D header (16376 dwords)
 let RENDER_MAX_USER3D_RESOURCES = 16
 // All descriptors of one submission under renderGrantContext. At most
-// RENDER_MAX_USER3D_RESOURCES of them may be anything but persistent textures.
-let RENDER_MAX_SCOPED_USER3D_RESOURCES = 24
-let RENDER_MAX_OBJECTS_PER_SUBMIT = 128
+// RENDER_MAX_USER3D_RESOURCES of them may be anything but persistent textures
+// or already-leased geometry buffers.
+let RENDER_MAX_SCOPED_USER3D_RESOURCES = 128
+let RENDER_MAX_OBJECTS_PER_SUBMIT = 256
 
 // Gpu/1 submit3d has its own bounds. The desktop path keeps the smaller
 // RENDER_MAX_* limits above.
@@ -81,15 +82,15 @@ let RENDER_SCENE_HEADER = 2048
 let RENDER_SCENE_MAX_BYTES = 8 * 1024 * 1024
 
 // Persistent GPU-only attachments, per granted client.
-let RENDER_CACHE_SLOTS = 64
-let RENDER_CACHE_MAX_BYTES = 256 * 1024 * 1024
+let RENDER_CACHE_SLOTS = 1024
+let RENDER_CACHE_MAX_BYTES = 512 * 1024 * 1024
 
 // Immutable geometry leases, whose bytes are counted in whole pages: the limits of
 // one granted client, and those that the PAL enforces over all of them.
-let RENDER_LEASE_CLIENT_SLOTS = 8
-let RENDER_LEASE_CLIENT_BYTES = 12 * 1024 * 1024
-let RENDER_LEASE_SLOTS = 64
-let RENDER_LEASE_MAX_BYTES = 16 * 1024 * 1024
+let RENDER_LEASE_CLIENT_SLOTS = 144
+let RENDER_LEASE_CLIENT_BYTES = 48 * 1024 * 1024
+let RENDER_LEASE_SLOTS = 160
+let RENDER_LEASE_MAX_BYTES = 64 * 1024 * 1024
 
 // Real VirGL3D context command opcodes (virgl_protocol.h).
 let VIRGL_CCMD_NOP = 0
@@ -602,9 +603,13 @@ let renderIsPersistentTexture (r: RenderUser3dResource) : bool =
     (r.Target = RENDER_TARGET_TEX2D || r.Target = RENDER_TARGET_CUBE) && renderCacheKey r <> 0
 
 // Whether a planned descriptor takes one of the client's transient slots. A scoped
-// persistent texture has no backing, upload or fence to track, and its own quotas.
+// persistent texture or an already-uploaded geometry lease has no backing, upload or
+// fence to track, and its own quotas.
+let renderIsPresentLease (r: RenderUser3dResource) : bool =
+    r.Target = RENDER_TARGET_BUFFER && renderCacheKey r <> 0 && r.UploadBytes = 0
+
 let renderNeedsHandle (table: RenderTable) (client: int) (r: RenderUser3dResource) : bool =
-    not (renderIsPersistentTexture r && renderIsScoped table client)
+    not ((renderIsPersistentTexture r || renderIsPresentLease r) && renderIsScoped table client)
 
 // Slot holding a key, or -1. Key 0 finds a free slot.
 let private renderCacheFind (cache: RenderCacheSlot[]) (key: int) =
@@ -1518,7 +1523,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
 // not depend on state that this stream did not set.
 // ============================================================================
 
-let RENDER_REPLAY_INDEX = 256 // a power of two, over RENDER_MAX_OBJECTS_PER_SUBMIT
+let RENDER_REPLAY_INDEX = 512 // a power of two, over RENDER_MAX_OBJECTS_PER_SUBMIT
 let RENDER_REPLAY_SLOTS = 32  // vertex, uniform, sampler and sampler view slots
 
 // State bits. 1 <<< objType is a bound blend, rasterizer, DSA or vertex layout,

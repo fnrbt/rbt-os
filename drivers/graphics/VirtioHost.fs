@@ -10,11 +10,13 @@ let mutable private vgpuDevice : MmioBase = mmioOf 0L
 let mutable private vgpuNotify : MmioBase = mmioOf 0L
 let mutable private vgpuNotifyMul = 0
 let private vgpuQI = 4
-let private vgpuCmdBufPages = 20<pages>   // 64 KiB request buffer + 4 KiB each: response, lock, retained images, contexts
+let private vgpuCmdBufPages = 23<pages>   // 64 KiB request buffer + 4 KiB each: response, lock, retained images, contexts + 12 KiB cache tables
 let private vgpuCmdRespOff = 65536<bytes>
 let private vgpuLockOff = 69632<bytes>
 let private vgpuExportOff = 73728<bytes>  // never part of a DMA descriptor
 let private vgpuContextOff = 77824<bytes> // nor is this
+let private vgpuCacheOff = 81920<bytes>   // 1024 * 8 bytes (2 pages)
+let private vgpuCacheContextOff = 90112<bytes> // 1024 * 4 bytes (1 page)
 let mutable private vgpuCmdBuf : KPtr = kptrNull
 let mutable private vgpuControlLive = false
 let mutable private vgpuVirgl = false
@@ -81,11 +83,19 @@ let private vgpuLockWatch () = kAdd vgpuCmdBuf (vgpuLockOff + 8<bytes>)
 
 let private vgpuLock () =
     if not (kIsNull vgpuCmdBuf) then
-        let watch = vgpuLockWatch ()
-        let mutable epoch = kRd64 watch 8<bytes>
-        while not (vgpuTryLock ()) do
-            syncUntil (WatchChanged(watch, epoch)) deadlineNever |> ignore
-            epoch <- kRd64 watch 8<bytes>
+        let mutable got = vgpuTryLock ()
+        if not got && getMyPid () <> 0 then
+            let mutable spin = 0
+            while not got && spin < 8 do
+                spinUs 25L<us>
+                got <- vgpuTryLock ()
+                spin <- spin + 1
+        if not got then
+            let watch = vgpuLockWatch ()
+            let mutable epoch = kRd64 watch 8<bytes>
+            while not (vgpuTryLock ()) do
+                syncUntil (WatchChanged(watch, epoch)) deadlineNever |> ignore
+                epoch <- kRd64 watch 8<bytes>
 
 let private vgpuUnlock () =
     if not (kIsNull vgpuCmdBuf) then
@@ -314,28 +324,69 @@ let private vgpuWaitBoot respLen =
         status <- vgpuPoll respLen
     status
 
+let mutable private profVhostCmds = 0
+let mutable private profVhostFnc = 0
+let mutable private profVhostNdg = 0
+let mutable private profVhostWaitUs = 0L
+let mutable private profVhostSub3dN = 0
+let mutable private profVhostSub3dUs = 0L
+let mutable private profVhostLockUs = 0L
+let mutable private profVhostUpUs = 0L
+let mutable private profVhostSubmitUs = 0L
+
 let private vgpuWait respLen =
     if vgpuCommandWake = 0<irqwait> || getMyPid () = 0 then vgpuWaitBoot respLen
     else
+        let wt0 = nowUs ()
+        let isFenced = (kRd32 vgpuCmdBuf 4<bytes> &&& 1) <> 0
+        profVhostCmds <- profVhostCmds + 1
+        if isFenced then profVhostFnc <- profVhostFnc + 1
         let mutable status = vgpuPoll respLen
+        // Fast spin-poll before parking in syncUntil:
+        // - Unfenced ctrl commands (CREATE_3D, ATTACH, BIND, UPLOAD, UNBIND, UNREF) complete
+        //   in ~5-20 us on QEMU's ctrl thread; tight cpuPause avoids a 25 us floor per cmd.
+        // - Fenced SUBMIT_3D polls up to ~960 us with progressive kicks to catch GPU completions
+        //   without paying ~1.0-1.3 ms of scheduler/timer wakeup latency.
+        if status < 0 then
+            if isFenced && vgpuUsesVirgl () then
+                let mutable spin = 0
+                while status < 0 && spin < 24 do
+                    spinUs 40L<us>
+                    status <- vgpuPoll respLen
+                    if status < 0 && (spin = 4 || spin = 8 || spin = 13 || spin = 19) then
+                        if (kRd16 (vqGetK vgpuQI vqfUsedBase) 0<bytes> &&& 1) = 0 then
+                            vqNotifyModernM vgpuCommon vgpuNotify vgpuNotifyMul 0
+                            profVhostNdg <- profVhostNdg + 1
+                    spin <- spin + 1
+            else
+                let mutable p = 0
+                while status < 0 && p < 400 do
+                    cpuPause ()
+                    status <- vgpuPoll respLen
+                    p <- p + 1
+                let mutable spin = 0
+                while status < 0 && spin < 20 do
+                    spinUs 5L<us>
+                    status <- vgpuPoll respLen
+                    spin <- spin + 1
         // QEMU's VirGL backend polls GL fences only on a queue notification or
-        // a 10 ms timer, which would cost each serial command about 11 ms. Ring
-        // again after 1 ms and 2 ms more. The avail index is unchanged, so the
-        // device finds no new request; it only checks its fences.
-        let mutable nudges =
-            if status < 0 && vgpuUsesVirgl () && kRd32 vgpuCmdBuf 4<bytes> = 1 then 2 else 0
-        let mutable nudgeAt = if nudges > 0 then deadlineInMs 1L<ms> else deadlineNever
+        // a 10 ms timer. Progressive microsecond nudges collect remaining completions.
+        let mutable nudgeDelayUs =
+            if status < 0 && vgpuUsesVirgl () && (kRd32 vgpuCmdBuf 4<bytes> &&& 1) <> 0 then 250L<us> else 0L<us>
+        let mutable nudgeAt = if nudgeDelayUs > 0L<us> then deadlineInUs nudgeDelayUs else deadlineNever
         while status < 0 do
             syncUntil (WaitIrq vgpuCommandWake) (deadlineEarliest nudgeAt vgpuExpires) |> ignore
             status <- vgpuPoll respLen
             if status < 0 && deadlinePassed nudgeAt then
                 // Respect VIRTQ_USED_F_NO_NOTIFY (split used flags, bit 0). The GPU
                 // negotiates only low bits 0x19 and VERSION_1, never EVENT_IDX, so
-                // this flag is authoritative. A suppressed nudge is still spent.
+                // this flag is authoritative.
                 if (kRd16 (vqGetK vgpuQI vqfUsedBase) 0<bytes> &&& 1) = 0 then
                     vqNotifyModernM vgpuCommon vgpuNotify vgpuNotifyMul 0
-                nudges <- nudges - 1
-                nudgeAt <- if nudges > 0 then deadlineInMs 2L<ms> else deadlineNever
+                    profVhostNdg <- profVhostNdg + 1
+                nudgeDelayUs <- min 2000L<us> (nudgeDelayUs * 2L)
+                nudgeAt <- deadlineInUs nudgeDelayUs
+        profVhostWaitUs <- profVhostWaitUs + int64 (nowUs () - wt0)
         status
 
 let private vgpuCmd reqLen respLen =
@@ -734,13 +785,11 @@ let private vgpuCopyGrant upload buf start staging (bytes: int<bytes>) =
         pos <- pos + count
 
 // Host textures behind persistent Gpu/1 attachments, and the immutable vertex and
-// index buffers behind geometry leases. The seam that maps keys to them dies with
-// its proc, so record each device ID in raw memory as well, in the page of retained
-// images below, after its 32 records. Every change happens under vgpuLock.
+// index buffers behind geometry leases. Stored in dedicated pages at vgpuCacheOff.
+// Every change happens under vgpuLock.
 //   record: 0 device ID (0 = free, -1 = release failed, never reuse the record),
 //           4 owner (-1 = expired, not yet released)
-let private vgpuCacheOff = vgpuExportOff + 2112<bytes> // 64 + 32 * 64
-let private vgpuCacheSlots = 248                       // to the end of the page
+let private vgpuCacheSlots = 1024
 
 let private vgpuCacheRec i = kAdd vgpuCmdBuf (vgpuCacheOff + i * 8<bytes>)
 
@@ -781,7 +830,7 @@ let mutable private vgpuContextCount = 0   // records that are not free
 
 let private vgpuContextRec i = kAdd vgpuCmdBuf (vgpuContextOff + i * 16<bytes>)
 let private vgpuCacheContext i =
-    kAdd vgpuCmdBuf (vgpuContextOff + V.contextSlots * 16<bytes> + i * 4<bytes>)
+    kAdd vgpuCmdBuf (vgpuCacheContextOff + i * 4<bytes>)
 
 // Does this client still own the live context it names?
 let private vgpuContextValid (conn: RenderClientTable) =
@@ -825,7 +874,7 @@ let private vgpuContextOpen (conn: RenderClientTable) id =
 //   record: 0 device ID (0 = none, -1 = release failed: its pages stay allocated),
 //           4 bytes, 8 bind mask, 16 backing, 24 context serial (i64)
 // The record owns the pages from the resource's creation until its confirmed unref.
-let private vgpuBufferOff = vgpuContextOff + V.contextSlots * 16<bytes> + vgpuCacheSlots * 4<bytes>
+let private vgpuBufferOff = vgpuContextOff + V.contextSlots * 16<bytes>
 let private vgpuBufferTotal = 16 * 1024 * 1024 // DMA bytes, over all contexts
 
 let private vgpuBufferRec context = kAdd vgpuCmdBuf (vgpuBufferOff + (context - V.firstContext) * 32<bytes>)
@@ -1557,11 +1606,13 @@ let private vgpuSubmitUser3dForUnlocked
                                 if source >= 0 && renderBeginUpload seam client upReq = RENDER_OK then
                                     let ptr = kAdd backing (sliceOff.[idx] * 1<bytes>)
                                     vgpuCopyGrant true uploadBuf source ptr (r.UploadBytes * 1<bytes>)
+                                    let ut0 = nowUs ()
                                     success <-
                                         if r.Target = RENDER_TARGET_CUBE then
                                             r.Height = r.Width && r.UploadBytes = r.ByteSize &&
                                             vgpu3dUploadCube contextId deviceIds.[idx] r.Width r.UploadBytes
                                         else vgpu3dTransferBox V.upload contextId deviceIds.[idx] r.Target r.Width r.Height r.UploadBytes
+                                    profVhostUpUs <- profVhostUpUs + int64 (nowUs () - ut0)
                                     renderEndUpload seam client handles.[idx] |> ignore
                                     if success && idx = leaseBacked then
                                         success <- vgpuDetachBacking deviceIds.[idx]
@@ -1582,7 +1633,9 @@ let private vgpuSubmitUser3dForUnlocked
                                         if retained && clear.Length + stream.Length <= RENDER_MAX_SUBMIT_BYTES / 4 then
                                             stream <- vgpuPrepend clear stream
                                         else cleared <- vgpu3dSubmit contextId clear
+                                let st0 = nowUs ()
                                 submitted <- cleared && vgpu3dSubmitStream contextId stream
+                                profVhostSubmitUs <- profVhostSubmitUs + int64 (nowUs () - st0)
                                 success <- submitted
                             elif op = V.readback && idx = readbackResIdx && submitted && not copied then
                                 let rb = resources.[idx]
@@ -1654,9 +1707,29 @@ let vgpuSubmitUser3dFor
     (readbackBuf: int)
     (readbackResIdx: int)
     : int =
+    let t0 = nowUs ()
     vgpuLock ()
+    let t1 = nowUs ()
     let rc = vgpuSubmitUser3dForUnlocked seam client resources words uploadBuf readbackBuf readbackResIdx -1 0
     vgpuExportReapLocked ()
+    let t2 = nowUs ()
+    profVhostSub3dN <- profVhostSub3dN + 1
+    profVhostLockUs <- profVhostLockUs + int64 (t1 - t0)
+    profVhostSub3dUs <- profVhostSub3dUs + int64 (t2 - t1)
+    if profVhostSub3dN >= 240 then
+        putS "[PROF-VHOST] sub3d="; putd profVhostSub3dN
+        putS " lock_ms="; putd (int (profVhostLockUs / 1000L))
+        putS " body_ms="; putd (int (profVhostSub3dUs / 1000L))
+        putS " wait_ms="; putd (int (profVhostWaitUs / 1000L))
+        putS " up_ms="; putd (int (profVhostUpUs / 1000L))
+        putS " sub_ms="; putd (int (profVhostSubmitUs / 1000L))
+        putS " cmds="; putd profVhostCmds
+        putS " fnc="; putd profVhostFnc
+        putS " ndg="; putd profVhostNdg
+        nl ()
+        profVhostSub3dN <- 0; profVhostLockUs <- 0L; profVhostSub3dUs <- 0L
+        profVhostWaitUs <- 0L; profVhostUpUs <- 0L; profVhostSubmitUs <- 0L
+        profVhostCmds <- 0; profVhostFnc <- 0; profVhostNdg <- 0
     vgpuUnlock ()
     rc
 
@@ -2124,7 +2197,7 @@ let private vgpuBackendInit () : int =
     else
     kZero (kAdd vgpuCmdBuf vgpuLockOff) 64<bytes>
     kZero (vgpuExportWatch ()) vgpuExportWatchMax
-    kZero (kAdd vgpuCmdBuf vgpuContextOff) 4096<bytes>
+    kZero (kAdd vgpuCmdBuf vgpuContextOff) (4 * 4096<bytes>)
     let mutable cfg = regStruct<VirtioCommonCfg> vgpuCommon
     cfg.deviceStatus <- 0uy
     let bdf = bdfOf bus dev func

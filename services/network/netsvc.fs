@@ -29,7 +29,7 @@ let mutable netRxBad = 0
 // native TCP client's range (49152..65000). State belongs only to this proc;
 // the driver receives the same buffer grant after the headers are rewritten.
 let private natBase = 40000
-let private natCount = 64
+let private natCount = 256
 [<PerProc>]
 let private natGuest : int[] = Array.zeroCreate natCount
 [<PerProc>]
@@ -115,7 +115,8 @@ let private natOnIpv4 (nd: int) (h: int) (f: KPtr) (proto: int) (src: int) (dst:
         let dport = netRd16 (kAdd u 2<bytes>)
         match ndRouting.[nd] with
         | NdForwardGuest grant when src = ndVmHostIp ndSubnet.[nd] + 1 && sport <> 0 &&
-              ((proto = 6 && dst = grant.Address && dport = grant.Port) ||
+              ((grant.Address = 0 && grant.Port = 0 && dport <> 0) ||
+               (proto = 6 && dst = grant.Address && dport = grant.Port) ||
                (proto = 17 && grant.Dns <> 0 && dst = grant.Dns && dport = 53)) ->
             let r = netRoute dst
             let uplink = int (r >>> 32)
