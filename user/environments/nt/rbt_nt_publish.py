@@ -8,7 +8,10 @@ import os
 import subprocess
 import sys
 
-import pefile
+try:
+    import pefile
+except ModuleNotFoundError:
+    pefile = None
 
 CANONICAL = "rbt_nt.dll"
 START = "rbt_env_start"
@@ -16,6 +19,29 @@ PREFIX = "rbt_nt_"
 RESERVED = {CANONICAL, "rbt_nt.lib", "client.dll", "client.lib", "unused.lib"}  # Ours or Builder's.
 MINGW = "x86_64-w64-mingw32-"
 REFERENCES = {"ntdll.dll": "dll/ntdll/ntdll.dll", "kernel32.dll": "dll/win32/kernel32/kernel32.dll"}
+# Code-free RO Media Foundation facades backed zero-copy by Wave M6 VideoCodec/1 inside rbt_nt.dll.
+MEDIA_FOUNDATION_FACADES = {
+    "mfplat.dll": [
+        "MFStartup", "MFShutdown", "MFCreateAttributes", "MFCreateMediaType",
+        "MFCreateSample", "MFCreateMemoryBuffer", "MFCreateAlignedMemoryBuffer",
+        "MFCreate2DMediaBuffer", "MFCreateDXGISurfaceBuffer", "MFCreateDXGIDeviceManager",
+        "MFTEnumEx", "MFTEnum", "MFCreateAsyncResult", "MFCreateEventQueue",
+        "MFGetStrideForBitmapInfoHeader", "MFCalculateImageSize",
+        "MFLockPlatform", "MFUnlockPlatform", "MFCreateMediaBufferWrapper",
+        "MFAllocateWorkQueue", "MFUnlockWorkQueue",
+    ],
+    "mf.dll": [
+        "MFCreateMediaSession", "MFCreateSourceResolver", "MFCreateTopology",
+        "MFCreateTopologyNode", "MFCreateAudioRendererActivate", "MFCreateVideoRendererActivate",
+        "MFGetService", "MFEnumDeviceSources", "MFCreatePresentationClock",
+        "MFCreateSystemTimeSource", "MFCreateTranscodeProfile", "MFCreateTranscodeTopology",
+    ],
+    "mfreadwrite.dll": [
+        "MFCreateSourceReaderFromURL", "MFCreateSourceReaderFromByteStream",
+        "MFCreateSourceReaderFromMediaSource", "MFCreateSinkWriterFromURL",
+        "MFCreateSinkWriterFromMediaSink",
+    ],
+}
 EXPORT, IMPORT, TLS, BOUND_IMPORT, DELAY_IMPORT, CLR = 0, 1, 9, 11, 13, 14
 CODE = 0x20000020  # IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE
 WRITE = 0x80000000

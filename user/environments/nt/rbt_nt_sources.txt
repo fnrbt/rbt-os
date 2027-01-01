@@ -99,3 +99,4 @@ user/environments/nt/providers/Shlwapi.fs
 user/environments/nt/providers/Usp10.fs
 user/environments/nt/providers/Wave3dFill.fs
 user/environments/nt/providers/NtRing3RetireFill.fs
+user/environments/nt/providers/NtMfPlat.fs

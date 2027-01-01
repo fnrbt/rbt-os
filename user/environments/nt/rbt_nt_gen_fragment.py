@@ -12,6 +12,8 @@ from pathlib import Path
 import sys
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from rbt_nt_publish import MEDIA_FOUNDATION_FACADES
 BASE_FRAG = HERE / "rbt_nt_fragment"
 OUT_FRAG = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (HERE / "rbt_nt_fragment/generated")
 OUT_FRAG.mkdir(parents=True, exist_ok=True)
@@ -298,6 +300,12 @@ for dll, syms in closure_facades.items():
         add_row(dll, s, f"rbt_nt_{s}")
         if dll == "kernel32.dll":
             add_row("kernelbase.dll", s, f"rbt_nt_{s}")
+
+# 4. Media Foundation code-free RO facades (mfplat.dll, mf.dll, mfreadwrite.dll)
+#    backed zero-copy by Wave M6 VideoCodec/1 (Intel VDBOX + AMD VCN)
+for dll, syms in MEDIA_FOUNDATION_FACADES.items():
+    for s in syms:
+        add_row(dll, s, f"rbt_nt_{s}")
 
 (OUT_FRAG / "exports.tsv").write_text(
     "".join(f"{d}\t{p}\t{i}\t{k}\t{o}\n" for d, p, i, k, o in rows),

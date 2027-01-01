@@ -380,7 +380,7 @@ let private d3dQueryInterface (self: int64) (riid: int64) (ppv: int64) : int =
                        | KindDevice -> guidEquals riid IID_ID3D11Device
                        | KindContext -> guidEquals riid IID_ID3D11DeviceContext
                        | KindBuffer -> guidEquals riid IID_ID3D11Buffer || guidEquals riid IID_ID3D11Resource
-                       | KindTexture2D -> guidEquals riid IID_ID3D11Texture2D || guidEquals riid IID_ID3D11Resource
+                       | KindTexture2D -> guidEquals riid IID_ID3D11Texture2D || guidEquals riid IID_ID3D11Resource || guidEquals riid IID_IDXGISurface
                        | KindSRV -> guidEquals riid IID_ID3D11ShaderResourceView || guidEquals riid IID_ID3D11View
                        | KindRTV -> guidEquals riid IID_ID3D11RenderTargetView || guidEquals riid IID_ID3D11View
                        | KindDSV -> guidEquals riid IID_ID3D11DepthStencilView || guidEquals riid IID_ID3D11View
@@ -2006,3 +2006,36 @@ let fsiGetTex2DBufAddr (texPtr: int64) : int64 * int * int * int =
     match tryGetSlot texPtr with
     | Some { Obj = ObjTexture2D t } -> (EnvironmentBuffers.addr t.Buf, t.Width, t.Height, t.RowPitch)
     | _ -> (0L, 0, 0, 0)
+
+/// Wrap an externally-backed zero-copy off-heap BufRef (e.g. VideoCodec/1 NV12/P010 surface)
+/// into a real ID3D11Texture2D with zero CPU pixel copies.
+let createZeroCopyVideoTexture2D (devObj: int64) (w: int) (h: int) (fmt: int) (rowPitch: int) (buf: BufRef) : int64 =
+    ensureD3dVtables ()
+    let resId = nextResId
+    nextResId <- nextResId + 1
+    let texState : Texture2DState = {
+        ResId = resId
+        DevicePtr = devObj
+        Width = w
+        Height = h
+        MipLevels = 1
+        ArraySize = 1
+        Format = fmt
+        SampleCount = 1
+        SampleQuality = 0
+        Usage = D3D11_USAGE_DEFAULT
+        BindFlags = 0x08
+        CpuAccessFlags = 0
+        MiscFlags = 0
+        RowPitch = rowPitch
+        Buf = buf
+        Mapped = false
+    }
+    recordCmd (RCmdCreateTexture (resId, w, h, fmt))
+    allocD3dObj vtblTexture2D KindTexture2D (ObjTexture2D texState)
+
+/// Inspect a live ID3D11Texture2D's zero-copy off-heap BufRef and geometry for IMFDXGIBuffer interop.
+let tryGetTexture2DInfo (texObj: int64) : (BufRef * int * int * int * int) option =
+    match tryGetSlot texObj with
+    | Some { Obj = ObjTexture2D t } -> Some (t.Buf, t.Width, t.Height, t.Format, t.RowPitch)
+    | _ -> None
