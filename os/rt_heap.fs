@@ -59,9 +59,23 @@ let rtManagedCall heap entry input =
     let result = Raw.callRaw3 entry heap.Record input 0L
     if Raw.rd64 (heap.Context - 168L) <> 0L then None else Some result
 
-// osimg has already relocated the actor's private code, runtime and function
-// table. Only the host adapter sees this directory, never the actor heap.
-type ActorInstance = private { Window: ManagedWindow; Entry: int64 }
+// osimg has already relocated static actors' private code, runtime and function
+// tables; dynamically loaded Pure-PIC v4 driver actors are served by the
+// non-special driver-loader process via an explicit off-heap broker page
+// registered at boot slot 0x148L.
+let rtDynBrokerBootOff = 0x148L
+let rtDynBrokerOpOpen = 1L
+let rtDynBrokerOpClose = 2L
+let rtDynBrokerStateIdle = 0L
+let rtDynBrokerStatePending = 1L
+let rtDynBrokerStateReply = 2L
+let rtDynBrokerStateOffline = 3L
+
+type private ActorBacking =
+    | StaticActor of ManagedWindow
+    | DynamicActor of instanceId: int * recordSlot: int64 * contextSlot: int64
+
+type ActorInstance = private { Backing: ActorBacking; Entry: int64 }
 
 let private rtActorSemispace = 524288
 
@@ -80,6 +94,50 @@ let private rtActorFind (id: int) : int64 =
 // The word before the literals holds their size.
 let private rtActorLiteralSize (literals: int64) : int = int (Raw.rd64 (literals - 8L))
 
+let private rtDynBrokerCall (op: int64) (arg: int64) : struct (bool * int * int64 * int64 * int64) =
+    let b = rtBootRd rtDynBrokerBootOff
+    if b = 0L || int (selfPid ()) = 0 then struct (false, 0, 0L, 0L, 0L)
+    else
+        let bk = kptrOf b
+        // Sleep at 0% CPU until driver-loader publishes ready (1) or offline (2).
+        let readyDeadline = deadlineInMs 15000L<ms>
+        while kRd64 bk 88<bytes> = 0L && not (deadlinePassed readyDeadline) do
+            syncUntil Never (deadlineInMs 2L<ms>) |> ignore
+        if kRd64 bk 88<bytes> <> 1L then
+            struct (false, 0, 0L, 0L, 0L)
+        else
+            // Sleepable acquire on +0 (never hold spinDepth across syncUntil).
+            while kXchg64 bk 0<bytes> 1L <> 0L do
+                syncUntil Never (deadlineInMs 1L<ms>) |> ignore
+            let st0 = kRd64 bk 8<bytes>
+            if st0 = rtDynBrokerStateOffline then
+                kWr64 bk 0<bytes> 0L
+                struct (false, 0, 0L, 0L, 0L)
+            else
+                kWr64 bk 16<bytes> op
+                kWr64 bk 24<bytes> arg
+                kWr64 bk 80<bytes> (int64 (selfPid ()))
+                dmaWmb ()
+                kWr64 bk 8<bytes> rtDynBrokerStatePending
+                let deadline = deadlineInMs 15000L<ms>
+                while kRd64 bk 8<bytes> = rtDynBrokerStatePending && not (deadlinePassed deadline) do
+                    syncUntil Never (deadlineInMs 1L<ms>) |> ignore
+                let st = kRd64 bk 8<bytes>
+                let result =
+                    if st = rtDynBrokerStateReply then
+                        let ok = kRd64 bk 32<bytes> = 1L
+                        let instId = int (kRd64 bk 40<bytes>)
+                        let entry = kRd64 bk 48<bytes>
+                        let record = kRd64 bk 56<bytes>
+                        let ctx = kRd64 bk 64<bytes>
+                        kWr64 bk 8<bytes> rtDynBrokerStateIdle
+                        struct (ok, instId, entry, record, ctx)
+                    else
+                        if st = rtDynBrokerStatePending then kWr64 bk 8<bytes> rtDynBrokerStateIdle
+                        struct (false, 0, 0L, 0L, 0L)
+                kWr64 bk 0<bytes> 0L
+                result
+
 /// The most pages that one open instance of an actor with a custom semispace
 /// can hold, page tables included. 0 if the image has no such actor.
 let rtActorPageCostSized (id: int) (semispace: int) : int =
@@ -96,32 +154,50 @@ let rtActorPageCost (id: int) : int = rtActorPageCostSized id rtActorSemispace
 /// Open a separately compiled actor with an explicit semispace size (e.g.
 /// 16-64 KiB for small protocol/HID actors instead of the 512 KiB default).
 let rtActorOpenSized (id: int) (semispace: int) =
-    let p = rtActorFind id
-    if p = 0L || semispace < 4096 then None
+    if semispace < 4096 then None
     else
-        let init = Raw.rd64 (p + 8L)
-        let entry = Raw.rd64 (p + 16L)
-        let literals = Raw.rd64 (p + 24L)
-        // Both symbols belong to the same PE image. Offsets, not absolute
-        // addresses, fit the initializer ABI even when UEFI rebases it.
-        match rtManagedOpenSized semispace init (int (literals - init)) (rtActorLiteralSize literals) [| 0 |] with
-        | Some heap when rtManagedRoot heap 0 <> 0L ->
-            Some { Window = heap; Entry = entry }
-        | Some heap ->
-            rtManagedClose heap
-            None
-        | None -> None
+        let p = rtActorFind id
+        if p <> 0L then
+            let init = Raw.rd64 (p + 8L)
+            let entry = Raw.rd64 (p + 16L)
+            let literals = Raw.rd64 (p + 24L)
+            // Both symbols belong to the same PE image. Offsets, not absolute
+            // addresses, fit the initializer ABI even when UEFI rebases it.
+            match rtManagedOpenSized semispace init (int (literals - init)) (rtActorLiteralSize literals) [| 0 |] with
+            | Some heap when rtManagedRoot heap 0 <> 0L ->
+                Some { Backing = StaticActor heap; Entry = entry }
+            | Some heap ->
+                rtManagedClose heap
+                None
+            | None -> None
+        else
+            let struct (ok, instId, entry, record, ctx) = rtDynBrokerCall rtDynBrokerOpOpen (int64 id)
+            if ok && entry <> 0L && record <> 0L && ctx <> 0L then
+                Some { Backing = DynamicActor (instId, record, ctx); Entry = entry }
+            else None
 
 let rtActorOpen (id: int) = rtActorOpenSized id rtActorSemispace
 
-let rtActorCall instance word = rtManagedCall instance.Window instance.Entry word
-let rtActorClose instance = rtManagedClose instance.Window
+let rtActorCall (instance: ActorInstance) (word: int64) =
+    match instance.Backing with
+    | StaticActor w -> rtManagedCall w instance.Entry word
+    | DynamicActor (_, record, ctx) ->
+        let result = Raw.callRaw3 instance.Entry record word 0L
+        if Raw.rd64 (ctx - 168L) <> 0L then None else Some result
+
+let rtActorClose (instance: ActorInstance) =
+    match instance.Backing with
+    | StaticActor w -> rtManagedClose w
+    | DynamicActor (instId, _, _) ->
+        rtDynBrokerCall rtDynBrokerOpClose (int64 instId) |> ignore
 
 // A permanently bound device can have callers on different moving heaps.
 // Its lock must cover invocation. Publish only stable entry, record and
 // context addresses, never the managed ActorInstance or a closure pointer.
-let rtActorToken instance =
-    struct (instance.Entry, instance.Window.Record, instance.Window.Context)
+let rtActorToken (instance: ActorInstance) =
+    match instance.Backing with
+    | StaticActor w -> struct (instance.Entry, w.Record, w.Context)
+    | DynamicActor (_, record, ctx) -> struct (instance.Entry, record, ctx)
 
 let rtActorInvoke entry record context input =
     if Raw.rd64 (context - 168L) <> 0L then 0L
@@ -156,6 +232,7 @@ let rtDynWindowOpen (semispace: int) (permReserve: int) (cleaners: int) (roots: 
         Some { DBase = win; DRecord = record; DContext = ctx; DRoots = rootsBase; DHeapBase = hb; DPermStart = permStart; DPermCap = int64 permAligned }
 
 let rtDynWindowContext (w: DynHeapWindow) = w.DContext
+let rtDynWindowRecord (w: DynHeapWindow) = w.DRecord
 let rtDynWindowRoots (w: DynHeapWindow) = w.DRoots
 let rtDynWindowHeapBase (w: DynHeapWindow) = w.DHeapBase
 let rtDynWindowPermStart (w: DynHeapWindow) = w.DPermStart

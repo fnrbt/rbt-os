@@ -35,6 +35,9 @@ type MemDesc = { Type: int; Phys: PAddr; Pages: int64; Attr: int64 }
 // image base/size, +0x90/+0x98 boot heap window (its last 1 MiB is the boot stack).
 let rtBootPage () : int64 = Raw.ctxRead64 -120
 let rtBootRd (off: int64) : int64 = let bi = rtBootPage () in if bi = 0L then 0L else Raw.rd64 (bi + off)
+let rtBootWr (off: int64) (v: int64) : unit =
+    let bi = rtBootPage ()
+    if bi <> 0L then Raw.wr64 (bi + off) v
 let rtBootStackBytes = 1048576L
 let rtGopOk () : bool =
     let bi = rtBootPage ()

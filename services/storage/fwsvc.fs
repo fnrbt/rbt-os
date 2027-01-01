@@ -169,13 +169,25 @@ let fwWantSet (s: KPtr) (p: KPtr) (start: int) (len: int) =
         i <- i + 1
     kWr64 s (S_WLEN * 1<bytes>) (int64 len)
 
-let fwWantFirmware (s: KPtr) =
-    let name = "firmware"
+let fwWantDir (s: KPtr) (name: string) =
     let mutable i = 0
     while i < name.Length do
         kWr8 s ((S_WANT + i) * 1<bytes>) (int name.[i])
         i <- i + 1
     kWr64 s (S_WLEN * 1<bytes>) (int64 name.Length)
+
+let fwWantFirmware (s: KPtr) = fwWantDir s "firmware"
+
+let private fwStartsWithDrivers (p: KPtr) (n: int) =
+    n > 8 &&
+    fwLower (kRd8 p 0<bytes>) = 100 && // d
+    fwLower (kRd8 p 1<bytes>) = 114 && // r
+    fwLower (kRd8 p 2<bytes>) = 105 && // i
+    fwLower (kRd8 p 3<bytes>) = 118 && // v
+    fwLower (kRd8 p 4<bytes>) = 101 && // e
+    fwLower (kRd8 p 5<bytes>) = 114 && // r
+    fwLower (kRd8 p 6<bytes>) = 115 && // s
+    kRd8 p 7<bytes> = 47               // /
 
 // Resolve a name starting from the firmware directory already found in FC.
 let fwResolve (v: KPtr) (fc: KPtr) (s: KPtr) (p: KPtr) (n: int) deadline =
@@ -234,10 +246,13 @@ let private fwMountMore (vt: KPtr) grants : int =
     kWr64 vt 0<bytes> (int64 mounted)
     mounted - start
 
-// Has the volume a firmware/ directory?
-let fwVolHasDir (v: KPtr) (fc: KPtr) (s: KPtr) deadline =
-    fwWantFirmware s
+// Has the volume a named root directory (firmware/ or drivers/)?
+let fwVolHasRootDir (v: KPtr) (fc: KPtr) (s: KPtr) (dirName: string) deadline =
+    fwWantDir s dirName
     fwDirLookup v fc s (fvGet v FV_ROOT) deadline = 1 && (fcGet fc FC_FATTR &&& 0x10) <> 0
+
+let fwVolHasDir (v: KPtr) (fc: KPtr) (s: KPtr) deadline =
+    fwVolHasRootDir v fc s "firmware" deadline
 
 // Read the found file into a new buf. Returns buf or a negative status.
 let fwReadFile (v: KPtr) (fc: KPtr) =
@@ -301,17 +316,24 @@ let fwReadFile (v: KPtr) (fc: KPtr) =
                 bufSetLen buf size
                 buf
 
-// Look a name up on all volumes. Returns buf (>0) or a negative status.
+// Look a name up on all volumes. Paths beginning with "drivers/" resolve under
+// ESP:/drivers/<subpath>; all other paths resolve under ESP:/firmware/<path>.
+// Per-client allowlists in fwServeOne enforce strict namespace attenuation.
+// Returns buf (>0) or a negative status.
 let fwFind (vt: KPtr) (s: KPtr) (p: KPtr) (n: int) deadline =
+    let isDrv = fwStartsWithDrivers p n
+    let rootDir = if isDrv then "drivers" else "firmware"
+    let subP = if isDrv then kAdd p 8<bytes> else p
+    let subN = if isDrv then n - 8 else n
     let cnt = int (kRd64 vt 0<bytes>)
     let mutable r = FW_ENOESP
     let mutable i = 0
     while i < cnt && r < 0 && not (deadlinePassed deadline) do
         let v = kRdPtr vt ((16 + i * 16) * 1<bytes>)
         let fc = kRdPtr vt ((24 + i * 16) * 1<bytes>)
-        if fwVolHasDir v fc s deadline then
+        if fwVolHasRootDir v fc s rootDir deadline then
             if r = FW_ENOESP then r <- FW_ENOENT
-            if fwResolve v fc s p n deadline = 1 then r <- fwReadFile v fc
+            if fwResolve v fc s subP subN deadline = 1 then r <- fwReadFile v fc
         i <- i + 1
     r
 

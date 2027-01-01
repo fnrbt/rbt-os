@@ -1251,6 +1251,32 @@ let openHeapAt (semispaceBytes: int) (permReserveBytes: int) (stubsBytes: byte[]
 let openHeap (semispaceBytes: int) (permReserveBytes: int) (stubsBytes: byte[]) (runtimeBytes: byte[]) : DynHeap option =
     openHeapAt semispaceBytes permReserveBytes stubsBytes runtimeBytes 0L
 
+/// Open a fresh Pure-PIC v4 DynHeap directly from already-sealed shared `CodeImage`s
+/// for `stubs` and `runtime` (zero `.text`/`.rodata` copying across instances).
+let openHeapFromImages (semispaceBytes: int) (permReserveBytes: int) (stubsImg: CodeImage) (runtimeImg: CodeImage) : DynHeap option =
+    let permAligned = int (align64 (int64 (max 4096 permReserveBytes)) 8L)
+    openHeapPurePic semispaceBytes permAligned stubsImg runtimeImg 0L
+
+let codeImageRefs (img: CodeImage) : int = img.Refs
+let codeImageTextLen (img: CodeImage) : int = img.TextLen
+let codeImageRoLen (img: CodeImage) : int = img.RoLen
+let codeImageGotCount (img: CodeImage) : int = img.GotCount
+let codeImageBackingId (img: CodeImage) : int64 =
+#if RBO_HOST
+    int64 img.Fd
+#else
+    img.TextRoAddr
+#endif
+
+let heapRecordSlot (h: DynHeap) : int64 =
+#if RBO_HOST
+    h.Record
+#else
+    rtDynWindowRecord h.Window
+#endif
+
+let heapContextSlot (h: DynHeap) : int64 = h.Context
+
 /// Instantiate a shared immutable Pure-PIC `CodeImage` into `h` (optionally at virtual address hint `hintVa`).
 /// `.text` is mapped strictly `R-X` and `.rodata` strictly `R--` (zero writes to `.text`/`.rodata`);
 /// a per-instance private `.got` is populated and sealed `R--` (RELRO) before execution.

@@ -692,6 +692,9 @@ let pageDynCodeBase = 0x190000000000L
 let private pageDynCodeSlots = 256
 let private pageDynCodeSlotSpan = 0x1000000L
 let private pageDynCodeEnd = pageDynCodeBase + int64 pageDynCodeSlots * pageDynCodeSlotSpan
+// Free-slot bitmap for pageDynCodeBase (256 slots = 4 x 64-bit words in raw memory),
+// pre-allocated on BSP in pageHeapInit so all CPUs and processes share the same table.
+let mutable private pageDynSlotMap = kptrNull
 // Every supervisor mapping change (identity, WC, stack guard) asks here first.
 // One that is let into the inactive sparse window keeps it inactive for good,
 // even if the change then fails: the caller may use a firmware mapping instead.
@@ -933,6 +936,17 @@ let pageHeapInit (pool: PagePool) =
         for i in 0 .. 1 do
             let index = int (pageHeapBase >>> 39) + i
             kWr64 pml4 (index * 8<bytes>) (int64 (paddrOfKva heaps) + int64 i * pageSizeL ||| 3L)
+        // Likewise replace any firmware huge-page identity mapping at PML4[50]
+        // (pageDynCodeBase) with a fresh zeroed PDPT and shared slot bitmap before
+        // APs or private address spaces copy the kernel PML4 root.
+        let dynPdpt = pagePoolAllocK pool 1<pages> 1<pages>
+        if dynPdpt = kptrNull then kernelPanic "[PAGE] no dyn code PDPT"
+        kZero dynPdpt (pageSize * 1<bytes>)
+        kWr64 pml4 (int (pageDynCodeBase >>> 39) * 8<bytes>) (int64 (paddrOfKva dynPdpt) ||| 3L)
+        let dynSlotMap = pagePoolAllocK pool 1<pages> 1<pages>
+        if dynSlotMap = kptrNull then kernelPanic "[PAGE] no dyn slot map"
+        kZero dynSlotMap (pageSize * 1<bytes>)
+        pageDynSlotMap <- dynSlotMap
         pageWpRestore wp
         pageTlbFlushAll ()
         pageKernelMapEpoch <- pageKernelMapEpoch + 1L
@@ -1728,8 +1742,6 @@ let pageMapWcEarly (baseAddr: PAddr) (size: int64<bytes>) : KPtr =
         if ok then kvaOfPaddr baseAddr else kptrNull
 
 // ---- Hardware PTE sealing & Pure-PIC shared .text/.rodata mapping (dyn_rbo) ----
-// Free-slot bitmap for pageDynCodeBase (256 slots = 4 x 64-bit words in raw memory).
-let mutable private pageDynSlotMap = kptrNull
 
 let private pageNxBit () : int64 =
     if ArchHw.isArm64 then 0L
@@ -1765,14 +1777,20 @@ let private pageMapKernel4kLocked (va: int64) (pa: int64) (flags: int64) : bool 
     let pdpt = pageTableEnsureK (kAdd root (int ((va >>> 39) &&& 511L) * 8<bytes>))
     if pdpt = kptrNull then false
     else
-        let pd = pageTableEnsureK (kAdd pdpt (int ((va >>> 30) &&& 511L) * 8<bytes>))
-        if pd = kptrNull then false
+        let e3 = kAdd pdpt (int ((va >>> 30) &&& 511L) * 8<bytes>)
+        if (kRd64 e3 0<bytes> &&& 0x81L) = 0x81L then false
         else
-            let pt = pageTableEnsureK (kAdd pd (int ((va >>> 21) &&& 511L) * 8<bytes>))
-            if pt = kptrNull then false
+            let pd = pageTableEnsureK e3
+            if pd = kptrNull then false
             else
-                kWr64 pt (int ((va >>> 12) &&& 511L) * 8<bytes>) ((pa &&& 0x000FFFFFFFFFF000L) ||| flags)
-                true
+                let e2 = kAdd pd (int ((va >>> 21) &&& 511L) * 8<bytes>)
+                if (kRd64 e2 0<bytes> &&& 0x81L) = 0x81L then false
+                else
+                    let pt = pageTableEnsureK e2
+                    if pt = kptrNull then false
+                    else
+                        kWr64 pt (int ((va >>> 12) &&& 511L) * 8<bytes>) ((pa &&& 0x000FFFFFFFFFF000L) ||| flags)
+                        true
 
 /// Map a Pure-PIC v4 `.rbo` instance into a fresh kernel virtual slot in `pageDynCodeBase`:
 ///   - `[va, va + roOff)`              -> shared `textRoPhys` (`R-X`: P=1, RW=0, NX=0)
