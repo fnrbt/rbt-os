@@ -38,6 +38,12 @@ let PageSize = 4096
 let PageSize64 = 4096L
 
 [<Literal>]
+let HugePageSize = 2097152
+
+[<Literal>]
+let HugePageSize64 = 2097152L
+
+[<Literal>]
 let RightRead = 1
 
 [<Literal>]
@@ -218,6 +224,9 @@ type PressureLevel =
     | Moderate
     | Critical
     | ReclaimTarget of int64
+    | Relieved
+    | SoftShrink
+    | UrgentShrink
 
 type MemoryPressureEvent = {
     BudgetId: int64
@@ -354,6 +363,27 @@ let private nextBudgetId (budget: MemBudgetCap) : int64 =
     budget.NextIdRef.[0] <- id + 1L
     id
 
+/// Charge `bytes` against `budget` and all ancestor budgets, strictly enforcing
+/// `MaxBytes` at every level in the hierarchy.
+let chargeBudget (budget: MemBudgetCap) (bytes: int64) : MemResult<unit> =
+    if bytes < 0L then Err InvalidArg
+    elif bytes = 0L then
+        if isBudgetLive budget then Ok () else Err Revoked
+    else
+        match checkBudgetChain budget bytes with
+        | Err e -> Err e
+        | Ok () ->
+            chargeBudgetChain budget bytes
+            Ok ()
+
+/// Credit `bytes` back to `budget` and all ancestor budgets (clamped at 0).
+let creditBudget (budget: MemBudgetCap) (bytes: int64) : MemResult<unit> =
+    if bytes < 0L then Err InvalidArg
+    elif not (isBudgetLive budget) then Err Revoked
+    else
+        if bytes > 0L then creditBudgetChain budget bytes
+        Ok ()
+
 /// Emit a generic MemoryPressure notification to this budget's subscribers and
 /// recursively to all live child budgets in the hierarchy.
 let rec notifyPressure (budget: MemBudgetCap) (level: PressureLevel) : unit =
@@ -361,13 +391,13 @@ let rec notifyPressure (budget: MemBudgetCap) (level: PressureLevel) : unit =
         let reclaim =
             match level with
             | ReclaimTarget n -> if n > 0L then n else 0L
-            | Critical ->
+            | Critical | UrgentShrink ->
                 let over = budget.CurrentBytes - budget.MinBytes
                 if over > 0L then over else 0L
-            | Moderate ->
+            | Moderate | SoftShrink ->
                 let over = budget.CurrentBytes - budget.MinBytes
                 if over > 0L then over / 2L else 0L
-            | Normal -> 0L
+            | Normal | Relieved -> 0L
         let ev : MemoryPressureEvent = {
             BudgetId = budget.Id
             Level = level
@@ -910,9 +940,9 @@ let guestMockFrames (cap: MemRegionCap) : MemResult<byte[][]> =
 
 let pressureLevelToWire (level: PressureLevel) : int =
     match level with
-    | Normal -> 0
-    | Moderate -> 1
-    | Critical -> 2
+    | Normal | Relieved -> 0
+    | Moderate | SoftShrink -> 1
+    | Critical | UrgentShrink -> 2
     | ReclaimTarget _ -> 3
 
 let memErrorToWireStatus (e: MemError) : int =

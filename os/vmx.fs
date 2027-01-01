@@ -619,6 +619,97 @@ let hvNptUnmap4K (vendor: int) (root: KPtr) (gpa: int64) : PAddr =
                             kWr64 pteAddr 0<bytes> 0L
                             paddrOf (old &&& 0x000FFFFFFFFFF000L)
 
+// Unmap one whole 2 MiB guest-physical hugepage leaf without splitting.
+// Returns the 2 MiB-aligned host physical address, or 0 if not mapped as a 2 MiB leaf.
+let hvNptUnmap2M (_vendor: int) (root: KPtr) (gpa: int64) : PAddr =
+    if kIsNull root || gpa < 0L || gpa >= (1L <<< 48) || (gpa &&& 0x1FFFFFL) <> 0L then paddrOf 0L
+    else
+        let pml4e = kRd64 root (int ((gpa >>> 39) &&& 511L) * 8<bytes>)
+        if (pml4e &&& 7L) = 0L then paddrOf 0L
+        else
+            let pdpt = kvaOfPaddr (paddrOf (pml4e &&& 0x000FFFFFFFFFF000L))
+            let pdpte = kRd64 pdpt (int ((gpa >>> 30) &&& 511L) * 8<bytes>)
+            if (pdpte &&& 7L) = 0L || (pdpte &&& 0x80L) <> 0L then paddrOf 0L
+            else
+                let pd = kvaOfPaddr (paddrOf (pdpte &&& 0x000FFFFFFFFFF000L))
+                let pdEntry = kAdd pd (int ((gpa >>> 21) &&& 511L) * 8<bytes>)
+                let pde = kRd64 pdEntry 0<bytes>
+                if (pde &&& 7L) = 0L || (pde &&& 0x80L) = 0L then paddrOf 0L
+                else
+                    kWr64 pdEntry 0<bytes> 0L
+                    paddrOf (pde &&& 0x000FFFFFFFE00000L)
+
+// True iff the 2 MiB PDE slot covering `gpa` is completely unmapped.
+let hvNptIsUnmapped2M (root: KPtr) (gpa: int64) : bool =
+    if kIsNull root || gpa < 0L || gpa >= (1L <<< 48) then false
+    else
+        let pml4e = kRd64 root (int ((gpa >>> 39) &&& 511L) * 8<bytes>)
+        if (pml4e &&& 7L) = 0L then true
+        else
+            let pdpt = kvaOfPaddr (paddrOf (pml4e &&& 0x000FFFFFFFFFF000L))
+            let pdpte = kRd64 pdpt (int ((gpa >>> 30) &&& 511L) * 8<bytes>)
+            if (pdpte &&& 7L) = 0L then true
+            elif (pdpte &&& 0x80L) <> 0L then false
+            else
+                let pd = kvaOfPaddr (paddrOf (pdpte &&& 0x000FFFFFFFFFF000L))
+                let pde = kRd64 pd (int ((gpa >>> 21) &&& 511L) * 8<bytes>)
+                (pde &&& 7L) = 0L
+
+// If the 2 MiB slot for `gpa` is a 4 KiB PT whose 512 PTEs are all empty,
+// clear the PDE and free the PT page so the slot returns to an unmapped 2 MiB hole.
+let hvNptPruneEmptyPt (root: KPtr) (gpa: int64) : bool =
+    if kIsNull root || gpa < 0L || gpa >= (1L <<< 48) then false
+    else
+        let pml4e = kRd64 root (int ((gpa >>> 39) &&& 511L) * 8<bytes>)
+        if (pml4e &&& 7L) = 0L then false
+        else
+            let pdpt = kvaOfPaddr (paddrOf (pml4e &&& 0x000FFFFFFFFFF000L))
+            let pdpte = kRd64 pdpt (int ((gpa >>> 30) &&& 511L) * 8<bytes>)
+            if (pdpte &&& 7L) = 0L || (pdpte &&& 0x80L) <> 0L then false
+            else
+                let pd = kvaOfPaddr (paddrOf (pdpte &&& 0x000FFFFFFFFFF000L))
+                let pdEntry = kAdd pd (int ((gpa >>> 21) &&& 511L) * 8<bytes>)
+                let pde = kRd64 pdEntry 0<bytes>
+                if (pde &&& 7L) = 0L || (pde &&& 0x80L) <> 0L then false
+                else
+                    let pt = kvaOfPaddr (paddrOf (pde &&& 0x000FFFFFFFFFF000L))
+                    let mutable i = 0
+                    let mutable anyPresent = false
+                    while i < 512 && not anyPresent do
+                        if (kRd64 pt (i * 8<bytes>) &&& 7L) <> 0L then anyPresent <- true
+                        i <- i + 1
+                    if anyPresent then false
+                    else
+                        kWr64 pdEntry 0<bytes> 0L
+                        pageFreeK pt
+                        true
+
+// Release host physical RAM backing one 2 MiB guest RAM slot during VM teardown.
+// Handles unmapped holes (reclaimed by balloon/virtio-mem), intact 2 MiB leaves,
+// and 2 MiB slots previously split into 4 KiB pages without double-free or leak.
+let hvNptReleaseGuestChunk (root: KPtr) (gpa: int64) : unit =
+    if not (kIsNull root) && gpa >= 0L && gpa < (1L <<< 48) then
+        let pml4e = kRd64 root (int ((gpa >>> 39) &&& 511L) * 8<bytes>)
+        if (pml4e &&& 7L) <> 0L then
+            let pdpt = kvaOfPaddr (paddrOf (pml4e &&& 0x000FFFFFFFFFF000L))
+            let pdpte = kRd64 pdpt (int ((gpa >>> 30) &&& 511L) * 8<bytes>)
+            if (pdpte &&& 7L) <> 0L && (pdpte &&& 0x80L) = 0L then
+                let pd = kvaOfPaddr (paddrOf (pdpte &&& 0x000FFFFFFFFFF000L))
+                let pde = kRd64 pd (int ((gpa >>> 21) &&& 511L) * 8<bytes>)
+                if (pde &&& 7L) <> 0L then
+                    if (pde &&& 0x80L) <> 0L then
+                        pageFreeGuestRamP (paddrOf (pde &&& 0x000FFFFFFFE00000L))
+                    else
+                        let pt = kvaOfPaddr (paddrOf (pde &&& 0x000FFFFFFFFFF000L))
+                        let mutable i = 0
+                        while i < 512 do
+                            let pte = kRd64 pt (i * 8<bytes>)
+                            if (pte &&& 7L) <> 0L then
+                                let pa = pte &&& 0x000FFFFFFFFFF000L
+                                if not (pageTryFreeK (kvaOfPaddr (paddrOf pa))) then
+                                    pageFreeGuestRamP (paddrOf (pa &&& ~~~0x1FFFFFL))
+                            i <- i + 1
+
 // ============================================================================
 // vCPU allocation
 // ============================================================================

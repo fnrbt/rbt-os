@@ -361,35 +361,144 @@ let irqRevoke (irq: IrqInjectCap) : unit =
 
 type VmSpaceReclaimCap = {
     Budget: MemBudgetCap
+    RamBytes: int64<bytes>
     RevNode: RevocationNode
     ReclaimPagesFn: int64<guestpa> -> int -> HvCapResult<int64>
     RestorePagesFn: int64<guestpa> -> int -> HvCapResult<int64>
+    ReclaimHugepageFn: int64<guestpa> -> HvCapResult<int64>
+    RestoreHugepageFn: int64<guestpa> -> HvCapResult<int64>
     mutable ReclaimedBytes: int64
+    mutable ReclaimedHugepages: int
+    mutable Reclaimed4KPages: int
+    mutable RestoredHugepages: int
 }
 
 let reclaimIsLive (cap: VmSpaceReclaimCap) : bool =
     isNodeLive cap.RevNode && isBudgetLive cap.Budget
 
+let reclaimRevoke (cap: VmSpaceReclaimCap) : unit =
+    revokeNode cap.RevNode
+
+let private reclaimCheckRange (cap: VmSpaceReclaimCap) (gpaStart: int64<guestpa>) (lenBytes: int64) : bool =
+    let start = int64 gpaStart
+    let ram = int64 cap.RamBytes
+    start >= 0L && lenBytes > 0L &&
+    (start &&& (PageSize64 - 1L)) = 0L && (lenBytes &&& (PageSize64 - 1L)) = 0L &&
+    start <= ram && lenBytes <= ram - start
+
 let reclaimGuestPages (cap: VmSpaceReclaimCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
     if not (reclaimIsLive cap) then Err Revoked
     elif pageCount <= 0 || (int64 gpaStart &&& (PageSize64 - 1L)) <> 0L then Err InvalidArg
     else
-        match cap.ReclaimPagesFn gpaStart pageCount with
-        | Err e -> Err e
-        | Ok bytesReclaimed ->
-            cap.ReclaimedBytes <- cap.ReclaimedBytes + bytesReclaimed
-            Ok bytesReclaimed
+        let lenBytes = int64 pageCount * PageSize64
+        if not (reclaimCheckRange cap gpaStart lenBytes) then Err OutOfBounds
+        else
+            match cap.ReclaimPagesFn gpaStart pageCount with
+            | Err e -> Err e
+            | Ok bytesReclaimed ->
+                cap.ReclaimedBytes <- cap.ReclaimedBytes + bytesReclaimed
+                cap.Reclaimed4KPages <- cap.Reclaimed4KPages + int (bytesReclaimed / PageSize64)
+                Ok bytesReclaimed
 
 let restoreGuestPages (cap: VmSpaceReclaimCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
     if not (reclaimIsLive cap) then Err Revoked
     elif pageCount <= 0 || (int64 gpaStart &&& (PageSize64 - 1L)) <> 0L then Err InvalidArg
     else
-        match cap.RestorePagesFn gpaStart pageCount with
-        | Err e -> Err e
-        | Ok bytesRestored ->
-            let next = cap.ReclaimedBytes - bytesRestored
-            cap.ReclaimedBytes <- if next < 0L then 0L else next
-            Ok bytesRestored
+        let lenBytes = int64 pageCount * PageSize64
+        if not (reclaimCheckRange cap gpaStart lenBytes) then Err OutOfBounds
+        else
+            match cap.RestorePagesFn gpaStart pageCount with
+            | Err e -> Err e
+            | Ok bytesRestored ->
+                let next = cap.ReclaimedBytes - bytesRestored
+                cap.ReclaimedBytes <- if next < 0L then 0L else next
+                Ok bytesRestored
+
+/// Reclaim a page-aligned guest physical range `[gpaStart, gpaStart + lengthBytes)`,
+/// recognizing whole 2 MiB-aligned hugepages and reclaiming them intact via
+/// `ReclaimHugepageFn` (without fragmenting hugepages!) while handling leading
+/// and trailing 4 KiB subranges via `ReclaimPagesFn`.
+let reclaimGuestRange (cap: VmSpaceReclaimCap) (gpaStart: int64<guestpa>) (lengthBytes: int64) : HvCapResult<int64> =
+    if not (reclaimIsLive cap) then Err Revoked
+    elif lengthBytes <= 0L || (int64 gpaStart &&& (PageSize64 - 1L)) <> 0L || (lengthBytes &&& (PageSize64 - 1L)) <> 0L then
+        Err InvalidArg
+    elif not (reclaimCheckRange cap gpaStart lengthBytes) then
+        Err OutOfBounds
+    else
+        let mutable cur = int64 gpaStart
+        let endGpa = cur + lengthBytes
+        let mutable totalReclaimed = 0L
+        let mutable err : HvCapError option = None
+        while cur < endGpa && err.IsNone do
+            let rem = endGpa - cur
+            if (cur &&& (HugePageSize64 - 1L)) = 0L && rem >= HugePageSize64 then
+                match cap.ReclaimHugepageFn (guestPA cur) with
+                | Ok got ->
+                    if got = HugePageSize64 then
+                        cap.ReclaimedHugepages <- cap.ReclaimedHugepages + 1
+                    elif got > 0L then
+                        cap.Reclaimed4KPages <- cap.Reclaimed4KPages + int (got / PageSize64)
+                    cap.ReclaimedBytes <- cap.ReclaimedBytes + got
+                    totalReclaimed <- totalReclaimed + got
+                    cur <- cur + HugePageSize64
+                | Err e -> err <- Some e
+            else
+                let next2M = (cur + HugePageSize64) &&& ~~~(HugePageSize64 - 1L)
+                let stopAt = if next2M < endGpa then next2M else endGpa
+                let chunkBytes = stopAt - cur
+                let pages = int (chunkBytes / PageSize64)
+                match cap.ReclaimPagesFn (guestPA cur) pages with
+                | Ok got ->
+                    cap.ReclaimedBytes <- cap.ReclaimedBytes + got
+                    cap.Reclaimed4KPages <- cap.Reclaimed4KPages + int (got / PageSize64)
+                    totalReclaimed <- totalReclaimed + got
+                    cur <- stopAt
+                | Err e -> err <- Some e
+        match err with
+        | Some e -> Err e
+        | None -> Ok totalReclaimed
+
+/// Restore/plug a page-aligned guest physical range `[gpaStart, gpaStart + lengthBytes)`,
+/// using whole 2 MiB hugepages where aligned and 4 KiB pages for unaligned edges.
+/// Strictly enforces `MemBudgetCap.MaxBytes` via the backend's budget check.
+let restoreGuestRange (cap: VmSpaceReclaimCap) (gpaStart: int64<guestpa>) (lengthBytes: int64) : HvCapResult<int64> =
+    if not (reclaimIsLive cap) then Err Revoked
+    elif lengthBytes <= 0L || (int64 gpaStart &&& (PageSize64 - 1L)) <> 0L || (lengthBytes &&& (PageSize64 - 1L)) <> 0L then
+        Err InvalidArg
+    elif not (reclaimCheckRange cap gpaStart lengthBytes) then
+        Err OutOfBounds
+    else
+        let mutable cur = int64 gpaStart
+        let endGpa = cur + lengthBytes
+        let mutable totalRestored = 0L
+        let mutable err : HvCapError option = None
+        while cur < endGpa && err.IsNone do
+            let rem = endGpa - cur
+            if (cur &&& (HugePageSize64 - 1L)) = 0L && rem >= HugePageSize64 then
+                match cap.RestoreHugepageFn (guestPA cur) with
+                | Ok got ->
+                    if got = HugePageSize64 then
+                        cap.RestoredHugepages <- cap.RestoredHugepages + 1
+                    let next = cap.ReclaimedBytes - got
+                    cap.ReclaimedBytes <- if next < 0L then 0L else next
+                    totalRestored <- totalRestored + got
+                    cur <- cur + HugePageSize64
+                | Err e -> err <- Some e
+            else
+                let next2M = (cur + HugePageSize64) &&& ~~~(HugePageSize64 - 1L)
+                let stopAt = if next2M < endGpa then next2M else endGpa
+                let chunkBytes = stopAt - cur
+                let pages = int (chunkBytes / PageSize64)
+                match cap.RestorePagesFn (guestPA cur) pages with
+                | Ok got ->
+                    let next = cap.ReclaimedBytes - got
+                    cap.ReclaimedBytes <- if next < 0L then 0L else next
+                    totalRestored <- totalRestored + got
+                    cur <- stopAt
+                | Err e -> err <- Some e
+        match err with
+        | Some e -> Err e
+        | None -> Ok totalRestored
 
 // ============================================================================
 // VmSpaceCap — capability owning guest physical space + MemBudgetCap
@@ -410,6 +519,8 @@ type VmSpaceBackend = {
     RaiseIrq: int -> unit
     ReclaimPages: MemBudgetCap -> int64<guestpa> -> int -> HvCapResult<int64>
     RestorePages: MemBudgetCap -> int64<guestpa> -> int -> HvCapResult<int64>
+    ReclaimHugepage: MemBudgetCap -> int64<guestpa> -> HvCapResult<int64>
+    RestoreHugepage: MemBudgetCap -> int64<guestpa> -> HvCapResult<int64>
 }
 
 type VmSpaceCap = {
@@ -548,10 +659,16 @@ let attenuateReclaim (space: VmSpaceCap) (budget: MemBudgetCap) : HvCapResult<Vm
         | MemResult.Ok childRev ->
             Ok {
                 Budget = budget
+                RamBytes = space.Backend.RamBytes
                 RevNode = childRev
                 ReclaimPagesFn = space.Backend.ReclaimPages budget
                 RestorePagesFn = space.Backend.RestorePages budget
+                ReclaimHugepageFn = space.Backend.ReclaimHugepage budget
+                RestoreHugepageFn = space.Backend.RestoreHugepage budget
                 ReclaimedBytes = 0L
+                ReclaimedHugepages = 0
+                Reclaimed4KPages = 0
+                RestoredHugepages = 0
             }
 
 // ============================================================================
@@ -791,98 +908,243 @@ type MockMappedPage = {
 
 type MockVmSpaceHost = {
     Ram: byte[]
+    PageResident: bool[]
     ShmPages: ResizeArray<MockMappedPage>
     IrqCounts: int[]
     mutable ReclaimedPages: int
     mutable RestoredPages: int
+    mutable ReclaimedHugepages: int
+    mutable Reclaimed4KPages: int
+    mutable RestoredHugepages: int
+    AccountBudget: bool
 }
+
+let private buildMockVmSpace
+    (vmId: int)
+    (ramBytes: int)
+    (initialResidentBytes: int)
+    (accountBudget: bool)
+    (budget: MemBudgetCap)
+    : HvCapResult<VmSpaceCap * MockVmSpaceHost> =
+    if ramBytes <= 0 || (ramBytes &&& (PageSize - 1)) <> 0 ||
+       initialResidentBytes < 0 || initialResidentBytes > ramBytes ||
+       (initialResidentBytes &&& (PageSize - 1)) <> 0 then
+        Err InvalidArg
+    else
+        let charged =
+            if accountBudget && initialResidentBytes > 0 then
+                match chargeBudget budget (int64 initialResidentBytes) with
+                | MemResult.Ok () -> Ok ()
+                | MemResult.Err e -> Err (mapMemError e)
+            else Ok ()
+        match charged with
+        | Err e -> Err e
+        | Ok () ->
+            let totalPages = ramBytes / PageSize
+            let initPages = initialResidentBytes / PageSize
+            let resident = Array.init totalPages (fun i -> i < initPages)
+            let host : MockVmSpaceHost = {
+                Ram = Array.zeroCreate<byte> ramBytes
+                PageResident = resident
+                ShmPages = ResizeArray<MockMappedPage>()
+                IrqCounts = Array.zeroCreate<int> 256
+                ReclaimedPages = 0
+                RestoredPages = 0
+                ReclaimedHugepages = 0
+                Reclaimed4KPages = 0
+                RestoredHugepages = 0
+                AccountBudget = accountBudget
+            }
+            let dmaOps : DmaOps = {
+                ReadBytes = fun gpa dst dstOff len ->
+                    let start = int (int64 gpa)
+                    if start < 0 || start > host.Ram.Length - len then Err OutOfBounds
+                    else
+                        let mutable i = 0
+                        while i < len do
+                            dst.[dstOff + i] <- host.Ram.[start + i]
+                            i <- i + 1
+                        Ok ()
+                WriteBytes = fun gpa src srcOff len ->
+                    let start = int (int64 gpa)
+                    if start < 0 || start > host.Ram.Length - len then Err OutOfBounds
+                    else
+                        let mutable i = 0
+                        while i < len do
+                            host.Ram.[start + i] <- src.[srcOff + i]
+                            i <- i + 1
+                        Ok ()
+            }
+            let mapShm (baseGpa: int64<guestpa>) (region: MemRegionCap) : HvCapResult<unit> =
+                match MemRegionCap.guestMockFrames region with
+                | MemResult.Err e -> Err (mapMemError e)
+                | MemResult.Ok frames ->
+                    let mutable i = 0
+                    while i < frames.Length do
+                        let pageGpa = guestPA (int64 baseGpa + int64 i * PageSize64)
+                        host.ShmPages.Add { Gpa = pageGpa; Frame = frames.[i] }
+                        i <- i + 1
+                    Ok ()
+            let unmapShm (baseGpa: int64<guestpa>) (len: int64<bytes>) : unit =
+                let lo = int64 baseGpa
+                let hi = lo + int64 len
+                let mutable i = host.ShmPages.Count - 1
+                while i >= 0 do
+                    let g = int64 host.ShmPages.[i].Gpa
+                    if g >= lo && g < hi then host.ShmPages.RemoveAt i
+                    i <- i - 1
+            let raiseIrq (vec: int) =
+                if vec >= 0 && vec < host.IrqCounts.Length then
+                    host.IrqCounts.[vec] <- host.IrqCounts.[vec] + 1
+            let reclaimPages (b: MemBudgetCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
+                let bytesTotal = int64 pageCount * PageSize64
+                let start = int64 gpaStart
+                if start < 0L || pageCount <= 0 || start > int64 ramBytes || bytesTotal > int64 ramBytes - start then
+                    Err OutOfBounds
+                else
+                    let firstPage = int (start / PageSize64)
+                    let mutable newlyReclaimed = 0
+                    let mutable p = 0
+                    while p < pageCount do
+                        let pgIdx = firstPage + p
+                        if host.PageResident.[pgIdx] then
+                            host.PageResident.[pgIdx] <- false
+                            let baseOff = pgIdx * PageSize
+                            let mutable i = 0
+                            while i < PageSize do
+                                host.Ram.[baseOff + i] <- 0uy
+                                i <- i + 1
+                            newlyReclaimed <- newlyReclaimed + 1
+                        p <- p + 1
+                    let newlyBytes = int64 newlyReclaimed * PageSize64
+                    if accountBudget && newlyBytes > 0L then
+                        creditBudget b newlyBytes |> ignore
+                    host.ReclaimedPages <- host.ReclaimedPages + newlyReclaimed
+                    host.Reclaimed4KPages <- host.Reclaimed4KPages + newlyReclaimed
+                    Ok newlyBytes
+            let reclaimHugepage (b: MemBudgetCap) (gpaStart: int64<guestpa>) : HvCapResult<int64> =
+                let start = int64 gpaStart
+                if start < 0L || (start &&& (HugePageSize64 - 1L)) <> 0L || start > int64 ramBytes || HugePageSize64 > int64 ramBytes - start then
+                    Err OutOfBounds
+                else
+                    let firstPage = int (start / PageSize64)
+                    let pagesPer2M = HugePageSize / PageSize
+                    let mutable allResident = true
+                    let mutable p = 0
+                    while p < pagesPer2M && allResident do
+                        if not host.PageResident.[firstPage + p] then allResident <- false
+                        p <- p + 1
+                    if allResident then
+                        let mutable i = 0
+                        while i < pagesPer2M do
+                            host.PageResident.[firstPage + i] <- false
+                            i <- i + 1
+                        let baseOff = int start
+                        let mutable o = 0
+                        while o < HugePageSize do
+                            host.Ram.[baseOff + o] <- 0uy
+                            o <- o + 1
+                        if accountBudget then
+                            creditBudget b HugePageSize64 |> ignore
+                        host.ReclaimedPages <- host.ReclaimedPages + pagesPer2M
+                        host.ReclaimedHugepages <- host.ReclaimedHugepages + 1
+                        Ok HugePageSize64
+                    else
+                        reclaimPages b gpaStart pagesPer2M
+            let restorePages (b: MemBudgetCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
+                let bytesTotal = int64 pageCount * PageSize64
+                let start = int64 gpaStart
+                if start < 0L || pageCount <= 0 || start > int64 ramBytes || bytesTotal > int64 ramBytes - start then
+                    Err OutOfBounds
+                else
+                    let firstPage = int (start / PageSize64)
+                    let mutable newlyNeeded = 0
+                    let mutable p = 0
+                    while p < pageCount do
+                        if not host.PageResident.[firstPage + p] then newlyNeeded <- newlyNeeded + 1
+                        p <- p + 1
+                    let neededBytes = int64 newlyNeeded * PageSize64
+                    let chargeOk =
+                        if accountBudget && neededBytes > 0L then
+                            match chargeBudget b neededBytes with
+                            | MemResult.Ok () -> Ok ()
+                            | MemResult.Err e -> Err (mapMemError e)
+                        else Ok ()
+                    match chargeOk with
+                    | Err e -> Err e
+                    | Ok () ->
+                        let mutable i = 0
+                        while i < pageCount do
+                            host.PageResident.[firstPage + i] <- true
+                            i <- i + 1
+                        host.RestoredPages <- host.RestoredPages + newlyNeeded
+                        Ok neededBytes
+            let restoreHugepage (b: MemBudgetCap) (gpaStart: int64<guestpa>) : HvCapResult<int64> =
+                let start = int64 gpaStart
+                if start < 0L || (start &&& (HugePageSize64 - 1L)) <> 0L || start > int64 ramBytes || HugePageSize64 > int64 ramBytes - start then
+                    Err OutOfBounds
+                else
+                    let firstPage = int (start / PageSize64)
+                    let pagesPer2M = HugePageSize / PageSize
+                    let mutable newlyNeeded = 0
+                    let mutable p = 0
+                    while p < pagesPer2M do
+                        if not host.PageResident.[firstPage + p] then newlyNeeded <- newlyNeeded + 1
+                        p <- p + 1
+                    let neededBytes = int64 newlyNeeded * PageSize64
+                    let chargeOk =
+                        if accountBudget && neededBytes > 0L then
+                            match chargeBudget b neededBytes with
+                            | MemResult.Ok () -> Ok ()
+                            | MemResult.Err e -> Err (mapMemError e)
+                        else Ok ()
+                    match chargeOk with
+                    | Err e -> Err e
+                    | Ok () ->
+                        let mutable i = 0
+                        while i < pagesPer2M do
+                            host.PageResident.[firstPage + i] <- true
+                            i <- i + 1
+                        host.RestoredPages <- host.RestoredPages + newlyNeeded
+                        if newlyNeeded = pagesPer2M then
+                            host.RestoredHugepages <- host.RestoredHugepages + 1
+                        Ok neededBytes
+            let backend : VmSpaceBackend = {
+                RamBytes = int64 ramBytes * 1L<bytes>
+                DmaOps = dmaOps
+                MapShmPages = mapShm
+                UnmapShmPages = unmapShm
+                RaiseIrq = raiseIrq
+                ReclaimPages = reclaimPages
+                RestorePages = restorePages
+                ReclaimHugepage = reclaimHugepage
+                RestoreHugepage = restoreHugepage
+            }
+            match createVmSpace vmId budget backend with
+            | Err e ->
+                if accountBudget && initialResidentBytes > 0 then
+                    creditBudget budget (int64 initialResidentBytes) |> ignore
+                Err e
+            | Ok space -> Ok (space, host)
 
 let createMockVmSpace
     (vmId: int)
     (ramBytes: int)
     (budget: MemBudgetCap)
     : HvCapResult<VmSpaceCap * MockVmSpaceHost> =
-    if ramBytes <= 0 || (ramBytes &&& (PageSize - 1)) <> 0 then Err InvalidArg
-    else
-        let host : MockVmSpaceHost = {
-            Ram = Array.zeroCreate<byte> ramBytes
-            ShmPages = ResizeArray<MockMappedPage>()
-            IrqCounts = Array.zeroCreate<int> 256
-            ReclaimedPages = 0
-            RestoredPages = 0
-        }
-        let dmaOps : DmaOps = {
-            ReadBytes = fun gpa dst dstOff len ->
-                let start = int (int64 gpa)
-                if start < 0 || start > host.Ram.Length - len then Err OutOfBounds
-                else
-                    let mutable i = 0
-                    while i < len do
-                        dst.[dstOff + i] <- host.Ram.[start + i]
-                        i <- i + 1
-                    Ok ()
-            WriteBytes = fun gpa src srcOff len ->
-                let start = int (int64 gpa)
-                if start < 0 || start > host.Ram.Length - len then Err OutOfBounds
-                else
-                    let mutable i = 0
-                    while i < len do
-                        host.Ram.[start + i] <- src.[srcOff + i]
-                        i <- i + 1
-                    Ok ()
-        }
-        let mapShm (baseGpa: int64<guestpa>) (region: MemRegionCap) : HvCapResult<unit> =
-            match MemRegionCap.guestMockFrames region with
-            | MemResult.Err e -> Err (mapMemError e)
-            | MemResult.Ok frames ->
-                let mutable i = 0
-                while i < frames.Length do
-                    let pageGpa = guestPA (int64 baseGpa + int64 i * PageSize64)
-                    host.ShmPages.Add { Gpa = pageGpa; Frame = frames.[i] }
-                    i <- i + 1
-                Ok ()
-        let unmapShm (baseGpa: int64<guestpa>) (len: int64<bytes>) : unit =
-            let lo = int64 baseGpa
-            let hi = lo + int64 len
-            let mutable i = host.ShmPages.Count - 1
-            while i >= 0 do
-                let g = int64 host.ShmPages.[i].Gpa
-                if g >= lo && g < hi then host.ShmPages.RemoveAt i
-                i <- i - 1
-        let raiseIrq (vec: int) =
-            if vec >= 0 && vec < host.IrqCounts.Length then
-                host.IrqCounts.[vec] <- host.IrqCounts.[vec] + 1
-        let reclaimPages (_b: MemBudgetCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
-            let bytesTotal = int64 pageCount * PageSize64
-            let start = int64 gpaStart
-            if start < 0L || start + bytesTotal > int64 ramBytes then Err OutOfBounds
-            else
-                // Zero reclaimed guest pages (security scrub) and track reclaimed pages.
-                let mutable i = 0
-                while i < int bytesTotal do
-                    host.Ram.[int start + i] <- 0uy
-                    i <- i + 1
-                host.ReclaimedPages <- host.ReclaimedPages + pageCount
-                Ok bytesTotal
-        let restorePages (_b: MemBudgetCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
-            let bytesTotal = int64 pageCount * PageSize64
-            let start = int64 gpaStart
-            if start < 0L || start + bytesTotal > int64 ramBytes then Err OutOfBounds
-            else
-                host.RestoredPages <- host.RestoredPages + pageCount
-                Ok bytesTotal
-        let backend : VmSpaceBackend = {
-            RamBytes = int64 ramBytes * 1L<bytes>
-            DmaOps = dmaOps
-            MapShmPages = mapShm
-            UnmapShmPages = unmapShm
-            RaiseIrq = raiseIrq
-            ReclaimPages = reclaimPages
-            RestorePages = restorePages
-        }
-        match createVmSpace vmId budget backend with
-        | Err e -> Err e
-        | Ok space -> Ok (space, host)
+    buildMockVmSpace vmId ramBytes ramBytes false budget
+
+/// Create a budget-accounted elastic mock VmSpace where `initialResidentBytes`
+/// is charged to `budget` upfront, every reclaim credits `budget.CurrentBytes`
+/// (with 2 MiB hugepage vs 4 KiB tracking and zero double-crediting), and every
+/// restore/plug enforces `budget.MaxBytes` across the budget tree.
+let createElasticMockVmSpace
+    (vmId: int)
+    (ramBytes: int)
+    (initialResidentBytes: int)
+    (budget: MemBudgetCap)
+    : HvCapResult<VmSpaceCap * MockVmSpaceHost> =
+    buildMockVmSpace vmId ramBytes initialResidentBytes true budget
 
 /// Read bytes from a mapped SHM page in a MockVmSpaceHost (for test verification).
 let mockShmReadByte (host: MockVmSpaceHost) (gpa: int64<guestpa>) : byte option =
@@ -987,30 +1249,71 @@ let createKernelVmSpace (vm: KPtr) (slotForIrq: int) (budget: MemBudgetCap) : Hv
     let raiseIrq (vec: int) =
         if hvMsixEnabled vm slotForIrq then hvMsiRaise vm slotForIrq vec
         else pciSetIntx vm slotForIrq true
-    let reclaimPages (_b: MemBudgetCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
+    let reclaimPages (b: MemBudgetCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
         let mutable i = 0
         let mutable reclaimed = 0L
+        let mutable lastGuestChunkBase = -1L
         while i < pageCount do
             let g = int64 gpaStart + int64 i * PageSize64
             let old = hvNptUnmap4K vendor root g
             if int64 old <> 0L then
-                pageFreeK (kvaOfPaddr old)
+                if not (pageTryFreeK (kvaOfPaddr old)) then
+                    lastGuestChunkBase <- int64 old &&& ~~~0x1FFFFFL
+                    if hvNptPruneEmptyPt root g then
+                        pageFreeGuestRamP (paddrOf lastGuestChunkBase)
                 reclaimed <- reclaimed + PageSize64
             i <- i + 1
+        if reclaimed > 0L then creditBudget b reclaimed |> ignore
         Ok reclaimed
-    let restorePages (_b: MemBudgetCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
-        let mutable i = 0
-        let mutable ok = true
-        while i < pageCount && ok do
-            let p = pageAllocK ()
-            if kIsNull p then ok <- false
+    let reclaimHugepage (b: MemBudgetCap) (gpaStart: int64<guestpa>) : HvCapResult<int64> =
+        let g = int64 gpaStart
+        let old2M = hvNptUnmap2M vendor root g
+        if int64 old2M <> 0L then
+            pageFreeGuestRamP old2M
+            creditBudget b HugePageSize64 |> ignore
+            Ok HugePageSize64
+        else
+            reclaimPages b gpaStart 512
+    let restorePages (b: MemBudgetCap) (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
+        let wantBytes = int64 pageCount * PageSize64
+        match chargeBudget b wantBytes with
+        | MemResult.Err e -> Err (mapMemError e)
+        | MemResult.Ok () ->
+            let mutable i = 0
+            let mutable ok = true
+            while i < pageCount && ok do
+                let p = pageAllocK ()
+                if kIsNull p then ok <- false
+                else
+                    kZero p pageBytes
+                    if hvNptMap4K vendor root (int64 gpaStart + int64 i * PageSize64) (paddrOfKva p) <> 1 then
+                        pageFreeK p
+                        ok <- false
+                    else i <- i + 1
+            if ok then Ok wantBytes
             else
-                kZero p pageBytes
-                if hvNptMap4K vendor root (int64 gpaStart + int64 i * PageSize64) (paddrOfKva p) <> 1 then
-                    pageFreeK p
-                    ok <- false
-                else i <- i + 1
-        if ok then Ok (int64 pageCount * PageSize64) else Err BackingError
+                let mutable j = 0
+                while j < i do
+                    let old = hvNptUnmap4K vendor root (int64 gpaStart + int64 j * PageSize64)
+                    if int64 old <> 0L then pageFreeK (kvaOfPaddr old)
+                    j <- j + 1
+                creditBudget b wantBytes |> ignore
+                Err BackingError
+    let restoreHugepage (b: MemBudgetCap) (gpaStart: int64<guestpa>) : HvCapResult<int64> =
+        match chargeBudget b HugePageSize64 with
+        | MemResult.Err e -> Err (mapMemError e)
+        | MemResult.Ok () ->
+            let chunk = pageAllocGuestRamP ()
+            if int64 chunk = 0L then
+                creditBudget b HugePageSize64 |> ignore
+                Err BackingError
+            else
+                kZero (kvaOfPaddr chunk) 0x200000<bytes>
+                if hvNptMap2M vendor root (int64 gpaStart) chunk <> 1 then
+                    pageFreeGuestRamP chunk
+                    creditBudget b HugePageSize64 |> ignore
+                    Err BackingError
+                else Ok HugePageSize64
     let backend : VmSpaceBackend = {
         RamBytes = ramSize * 1L<bytes>
         DmaOps = dmaOps
@@ -1019,8 +1322,104 @@ let createKernelVmSpace (vm: KPtr) (slotForIrq: int) (budget: MemBudgetCap) : Hv
         RaiseIrq = raiseIrq
         ReclaimPages = reclaimPages
         RestorePages = restorePages
+        ReclaimHugepage = reclaimHugepage
+        RestoreHugepage = restoreHugepage
     }
     createVmSpace vmId budget backend
+
+/// Create a standalone Ring-0 VmSpaceReclaimCap on a worker's own private heap,
+/// strictly bounded to `[0, ramBytes)` and backed by real `hvNptUnmap2M` (whole
+/// 2 MiB hugepage reclaim) and `hvNptUnmap4K` (4 KiB fallback).
+let createKernelReclaimCap
+    (vendor: int)
+    (nptRoot: PAddr)
+    (ramBytes: int64)
+    (budget: MemBudgetCap)
+    : HvCapResult<VmSpaceReclaimCap> =
+    if not (isBudgetLive budget) then Err Revoked
+    elif int64 nptRoot <= 0L || ramBytes <= 0L || (ramBytes &&& (PageSize64 - 1L)) <> 0L then Err InvalidArg
+    else
+        let root = kvaOfPaddr nptRoot
+        match deriveRevocationChild budget.RevNode with
+        | MemResult.Err e -> Err (mapMemError e)
+        | MemResult.Ok childRev ->
+            let reclaim4K (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
+                let mutable i = 0
+                let mutable reclaimed = 0L
+                while i < pageCount do
+                    let g = int64 gpaStart + int64 i * PageSize64
+                    let old = hvNptUnmap4K vendor root g
+                    if int64 old <> 0L then
+                        if not (pageTryFreeK (kvaOfPaddr old)) then
+                            let chunkBase = int64 old &&& ~~~0x1FFFFFL
+                            if hvNptPruneEmptyPt root g then
+                                pageFreeGuestRamP (paddrOf chunkBase)
+                        reclaimed <- reclaimed + PageSize64
+                    i <- i + 1
+                if reclaimed > 0L then creditBudget budget reclaimed |> ignore
+                Ok reclaimed
+            let reclaim2M (gpaStart: int64<guestpa>) : HvCapResult<int64> =
+                let g = int64 gpaStart
+                let old2M = hvNptUnmap2M vendor root g
+                if int64 old2M <> 0L then
+                    pageFreeGuestRamP old2M
+                    creditBudget budget HugePageSize64 |> ignore
+                    Ok HugePageSize64
+                else
+                    reclaim4K gpaStart 512
+            let restore4K (gpaStart: int64<guestpa>) (pageCount: int) : HvCapResult<int64> =
+                let wantBytes = int64 pageCount * PageSize64
+                match chargeBudget budget wantBytes with
+                | MemResult.Err e -> Err (mapMemError e)
+                | MemResult.Ok () ->
+                    let mutable i = 0
+                    let mutable ok = true
+                    while i < pageCount && ok do
+                        let p = pageAllocK ()
+                        if kIsNull p then ok <- false
+                        else
+                            kZero p pageBytes
+                            if hvNptMap4K vendor root (int64 gpaStart + int64 i * PageSize64) (paddrOfKva p) <> 1 then
+                                pageFreeK p
+                                ok <- false
+                            else i <- i + 1
+                    if ok then Ok wantBytes
+                    else
+                        let mutable j = 0
+                        while j < i do
+                            let old = hvNptUnmap4K vendor root (int64 gpaStart + int64 j * PageSize64)
+                            if int64 old <> 0L then pageFreeK (kvaOfPaddr old)
+                            j <- j + 1
+                        creditBudget budget wantBytes |> ignore
+                        Err BackingError
+            let restore2M (gpaStart: int64<guestpa>) : HvCapResult<int64> =
+                match chargeBudget budget HugePageSize64 with
+                | MemResult.Err e -> Err (mapMemError e)
+                | MemResult.Ok () ->
+                    let chunk = pageAllocGuestRamP ()
+                    if int64 chunk = 0L then
+                        creditBudget budget HugePageSize64 |> ignore
+                        Err BackingError
+                    else
+                        kZero (kvaOfPaddr chunk) 0x200000<bytes>
+                        if hvNptMap2M vendor root (int64 gpaStart) chunk <> 1 then
+                            pageFreeGuestRamP chunk
+                            creditBudget budget HugePageSize64 |> ignore
+                            Err BackingError
+                        else Ok HugePageSize64
+            Ok {
+                Budget = budget
+                RamBytes = ramBytes * 1L<bytes>
+                RevNode = childRev
+                ReclaimPagesFn = reclaim4K
+                RestorePagesFn = restore4K
+                ReclaimHugepageFn = reclaim2M
+                RestoreHugepageFn = restore2M
+                ReclaimedBytes = 0L
+                ReclaimedHugepages = 0
+                Reclaimed4KPages = 0
+                RestoredHugepages = 0
+            }
 #endif
 
 // ============================================================================
@@ -1029,6 +1428,8 @@ let createKernelVmSpace (vm: KPtr) (slotForIrq: int) (budget: MemBudgetCap) : Hv
 
 type PciDeviceKind =
     | VirtioRng of EntropyCap
+    | VirtioBalloon
+    | VirtioMem
     | VirtioConsole
     | VirtioBlock
     | VirtioNet
