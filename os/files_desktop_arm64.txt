@@ -678,5 +678,6 @@ os/native_desktop.fs
 os/boot_ext_desktop.fs
 os/native_guest.fs
 user/demo/DemoV3.fs
+user/demo/EdgeDemo.fs
 os/arch/arm64/virtio_input_host.fs
 os/kernel.fs

@@ -319,4 +319,5 @@ drivers/network/brcmfmac_os.fs
 os/boot_ext_minimal.fs
 os/native_guest.fs
 user/demo/DemoV3.fs
+user/demo/edge_demo_stub.fs
 os/kernel.fs
