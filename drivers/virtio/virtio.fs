@@ -406,3 +406,150 @@ let vqNotifyModernM (common: MmioBase) (notify: MmioBase) (notifyMul: int) (queu
     cfg.queueSelect <- int16 queueIdx
     regWr16 (vqSelectedNotifyM common notify notifyMul) 0<regoff> queueIdx
 
+// ============================================================================
+// VirtIO 1.2 modern PCI discovery, 64-bit feature negotiation, SHM, & chains
+// ============================================================================
+// Shared across x86_64 and ARM64 (both use ArchPci ECAM / Pci / Dev).
+
+/// Decode a VirtIO 1.2 device ID from PCI vendor/device/subsystem IDs.
+/// Supports both modern (0x1040 + dev_id) and transitional (0x1000..0x103F via subsys)
+/// devices that expose modern VirtIO 1.2 PCI capabilities. Returns -1 if not VirtIO.
+let virtioPciDeviceId (vendor: int) (device: int) (subsysDevice: int) : int =
+    if vendor <> 0x1AF4 then -1
+    elif device >= 0x1040 && device <= 0x107F then device - 0x1040
+    elif device >= 0x1000 && device <= 0x103F && subsysDevice > 0 then subsysDevice
+    else -1
+
+/// Free a single descriptor or chained scatter-gather list starting at `head`.
+let vqFreeChainQ (qi: int) (head: int) : unit =
+    let size = vqGetI qi vqfSize
+    let descBase = vqGetK qi vqfDescBase
+    let mutable cur = head
+    let mutable left = size
+    let mutable more = cur >= 0 && cur < size
+    while more && left > 0 do
+        if vqDescInFlight qi cur then
+            let flags = kRd16 descBase (vqDescOff cur + 12<bytes>) &&& 0xFFFF
+            let next = kRd16 descBase (vqDescNextOff cur) &&& 0xFFFF
+            vqFreeDescQ qi cur
+            if (flags &&& 1) <> 0 && next < size then
+                cur <- next
+                left <- left - 1
+            else
+                more <- false
+        else
+            more <- false
+
+/// Advertised byte length of the VirtIO PCI capability of type `cfgType` on `bdf` (0 if absent).
+let virtioPciFindCapLen (bdf: Bdf) (cfgType: int) : int =
+    let status = pciRd16 bdf 0x06<regoff>
+    if (status &&& 0x10) = 0 then 0
+    else
+        let mutable ptr = pciRd8 bdf 0x34<regoff> &&& 0xFC
+        let mutable result = 0
+        let mutable safety = 48
+        while ptr <> 0 && result = 0 && safety > 0 do
+            let capId = pciRd8 bdf (ptr * 1<regoff>)
+            if capId = 0x09 then
+                let ct = pciRd8 bdf ((ptr + 3) * 1<regoff>)
+                let capLen = pciRd8 bdf ((ptr + 2) * 1<regoff>)
+                if ct = cfgType && capLen >= 16 then
+                    result <- pciRd32 bdf ((ptr + 12) * 1<regoff>)
+            ptr <- pciRd8 bdf ((ptr + 1) * 1<regoff>) &&& 0xFC
+            safety <- safety - 1
+        result
+
+/// Map a VirtIO 1.2 shared-memory region capability (cfg_type = 8, virtio_pci_cap64)
+/// matching `shmId` on `bdf`. Returns (mmioOf 0L, 0L<bytes>) when absent or unmappable.
+let virtioPciFindShmM (bdf: Bdf) (shmId: int) : struct (MmioBase * int64<bytes>) =
+    let status = pciRd16 bdf 0x06<regoff>
+    if (status &&& 0x10) = 0 then struct (mmioOf 0L, 0L<bytes>)
+    else
+        let mutable ptr = pciRd8 bdf 0x34<regoff> &&& 0xFC
+        let mutable foundBase = mmioOf 0L
+        let mutable foundLen = 0L<bytes>
+        let mutable safety = 48
+        while ptr <> 0 && foundBase = mmioOf 0L && safety > 0 do
+            let capId = pciRd8 bdf (ptr * 1<regoff>)
+            if capId = 0x09 then
+                let ct = pciRd8 bdf ((ptr + 3) * 1<regoff>)
+                let capLen = pciRd8 bdf ((ptr + 2) * 1<regoff>)
+                let id = pciRd8 bdf ((ptr + 5) * 1<regoff>)
+                if ct = 8 && capLen >= 24 && id = shmId then
+                    let barIdx = pciRd8 bdf ((ptr + 4) * 1<regoff>)
+                    let offLo = u32ToI64 (pciRd32 bdf ((ptr + 8) * 1<regoff>))
+                    let lenLo = u32ToI64 (pciRd32 bdf ((ptr + 12) * 1<regoff>))
+                    let offHi = u32ToI64 (pciRd32 bdf ((ptr + 16) * 1<regoff>))
+                    let lenHi = u32ToI64 (pciRd32 bdf ((ptr + 20) * 1<regoff>))
+                    let offset = offLo ||| (offHi <<< 32)
+                    let length = lenLo ||| (lenHi <<< 32)
+                    let bar = pciBarOf bdf barIdx
+                    if barIdx < 6 && barIsMem bar && length > 0L then
+                        let barBase = int64 (barPhys bar)
+                        let barSz = int64 (barBytes bar)
+                        if barBase > 0L && offset >= 0L && offset + length <= barSz then
+                            let mapCap = if length > 16777216L then 16777216L else length
+                            let start = paddrOf (barBase + offset)
+                            if pageMapIdentityRangeWbP start (int mapCap) <> 0 then
+                                foundBase <- mmioOf (int64 (kvaOfPaddr start))
+                                foundLen <- mapCap * 1L<bytes>
+            ptr <- pciRd8 bdf ((ptr + 1) * 1<regoff>) &&& 0xFC
+            safety <- safety - 1
+        struct (foundBase, foundLen)
+
+let virtioModernResetM (common: MmioBase) : bool =
+    let mutable cfg = regStruct<VirtioCommonCfg> common
+    cfg.deviceStatus <- 0uy
+    let mutable spins = 100000
+    while cfg.deviceStatus <> 0uy && spins > 0 do
+        spins <- spins - 1
+    cfg.deviceStatus = 0uy
+
+let virtioModernNegotiate64M (common: MmioBase) (driverFeatures: uint64) : struct (bool * uint64) =
+    if not (virtioModernResetM common) then struct (false, 0UL)
+    else
+        let mutable cfg = regStruct<VirtioCommonCfg> common
+        cfg.deviceStatus <- 1uy  // ACKNOWLEDGE
+        cfg.deviceStatus <- 3uy  // DRIVER
+        cfg.deviceFeatureSelect <- 0
+        let devLo = uint64 (uint32 cfg.deviceFeature)
+        cfg.deviceFeatureSelect <- 1
+        let devHi = uint64 (uint32 cfg.deviceFeature)
+        let devFeat = devLo ||| (devHi <<< 32)
+        // Always require VIRTIO_F_VERSION_1 (bit 32) for modern VirtIO 1.2 PCI.
+        let want = driverFeatures ||| (1UL <<< 32)
+        let accepted = devFeat &&& want
+        if (accepted &&& (1UL <<< 32)) = 0UL then
+            cfg.deviceStatus <- 0x83uy // FAILED
+            struct (false, 0UL)
+        else
+            cfg.driverFeatureSelect <- 0
+            cfg.driverFeature <- int (uint32 (accepted &&& 0xFFFFFFFFUL))
+            cfg.driverFeatureSelect <- 1
+            cfg.driverFeature <- int (uint32 (accepted >>> 32))
+            cfg.deviceStatus <- 11uy // ACKNOWLEDGE | DRIVER | FEATURES_OK
+            let ok = (cfg.deviceStatus &&& 0xC8uy) = 8uy
+            if not ok then
+                cfg.deviceStatus <- 0x83uy // FAILED
+                struct (false, 0UL)
+            else
+                struct (true, accepted)
+
+let virtioModernSetDriverOkM (common: MmioBase) : unit =
+    let mutable cfg = regStruct<VirtioCommonCfg> common
+    dmaWmb ()
+    cfg.deviceStatus <- 15uy // ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK
+
+let virtioModernFailM (common: MmioBase) : unit =
+    let mutable cfg = regStruct<VirtioCommonCfg> common
+    cfg.deviceStatus <- 0x83uy
+
+let virtioModernNumQueuesM (common: MmioBase) : int =
+    let cfg = regStruct<VirtioCommonCfg> common
+    int cfg.numQueues &&& 0xFFFF
+
+let virtioModernConfigGenM (common: MmioBase) : byte =
+    let cfg = regStruct<VirtioCommonCfg> common
+    cfg.configGeneration
+
+
