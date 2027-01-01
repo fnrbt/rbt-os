@@ -1279,6 +1279,7 @@ let receiveNtb16 (state: NcmState) (buf: byte[]) : NcmResult<byte[][]> =
             state.Stats.MalformedNtbs <- state.Stats.MalformedNtbs + 1L
             NcmErr e
 
+#if !ACTOR_STANDALONE
 // ============================================================================
 // Zero-Copy Off-Heap OwnedBuf + NetDev Pipeline (Core Memory Model Showcase)
 // ============================================================================
@@ -1432,3 +1433,4 @@ let ncmFrameToNetBuf (rxSlice: OwnedBuf.OwnedBuf) : OwnedBuf.OwnedBuf option =
             OwnedBuf.wr32 netBuf (ndOffData * 1<bytes>) ndHeadroom
             if OwnedBuf.copyBetween netBuf (ndHeadroom * 1<bytes>) rxSlice 0<bytes> len then Some netBuf
             else None
+#endif

@@ -211,8 +211,8 @@ EFI_FLAGS = ("--kernel", "--entry", "main", "--define", "ADDR64", "--define", "R
 # Selecting the adapter in any image selects its separately compiled actor.
 # Only value protocols appear in both source lists. Never add the kernel
 # prelude (raw intrinsics) or the adapter to the actor's compiler invocation.
-ACTOR_FLAGS = ("--kernel", "--entry", "main")
-DYNAMIC_ACTOR_FLAGS = ("--kernel", "--dynamic-rbo", "--entry", "main")
+ACTOR_FLAGS = ("--kernel", "--entry", "main", "--define", "ACTOR_STANDALONE")
+DYNAMIC_ACTOR_FLAGS = ("--kernel", "--dynamic-rbo", "--entry", "main", "--define", "ACTOR_STANDALONE")
 # The language engine comes from the published Rbt.Lang NuGet package. This is its
 # only pin: IME_PROJECT gets the version from here. Change both values together.
 IME_VERSION = "0.1.1"

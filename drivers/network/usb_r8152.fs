@@ -1397,6 +1397,7 @@ let receiveBatch (state: R8152State) (stripFcs: bool) (buf: byte[]) : R8152Resul
             state.Stats.RxDrops <- state.Stats.RxDrops + 1L
             R8152Err e
 
+#if !ACTOR_STANDALONE
 // ============================================================================
 // Zero-Copy Off-Heap OwnedBuf + NetDev Pipeline (Core Memory Model Showcase)
 // ============================================================================
@@ -1519,3 +1520,4 @@ let r8152FrameToNetBuf (rxSlice: OwnedBuf.OwnedBuf) : OwnedBuf.OwnedBuf option =
             OwnedBuf.wr32 netBuf (ndOffData * 1<bytes>) ndHeadroom
             if OwnedBuf.copyBetween netBuf (ndHeadroom * 1<bytes>) rxSlice 0<bytes> len then Some netBuf
             else None
+#endif
