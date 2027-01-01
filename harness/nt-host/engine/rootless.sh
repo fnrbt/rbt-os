@@ -88,6 +88,31 @@ sed -f - "$ntuser/windc.c" > windc.c.new <<'SED'
             DeltaY = OrigY - dc->ptlDCOrig.y;\
             dc->ptlDCOrig.x = OrigX;\
             dc->ptlDCOrig.y = OrigY;
+905,914c\
+      if (Dce->hDC == hDc)\
+      {\
+         if (Dce->DCXFlags & DCX_INDESTROY)\
+            Ret = NULL;\
+         else\
+            Ret = Dce->hwndCurrent ? Dce->hwndCurrent : IntGetDesktopWindow();\
+         return Ret;\
+      }\
+  }\
+  if (hDc && GreIsHandleValid(hDc))\
+  {\
+      PDC pdc = DC_LockDc(hDc);\
+      if (pdc)\
+      {\
+          if (pdc->dctype != DCTYPE_MEMORY)\
+              Ret = IntGetDesktopWindow();\
+          DC_UnlockDc(pdc);\
+      }\
+      else\
+      {\
+          Ret = IntGetDesktopWindow();\
+      }\
+  }\
+  return Ret;
 SED
 
 sed -f - "$ntuser/winpos.c" > winpos.c.new <<'SED'
