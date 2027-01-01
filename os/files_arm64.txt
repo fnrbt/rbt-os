@@ -35,8 +35,8 @@ drivers/virtio/virtio.fs
 os/ipc_scalar.fs
 os/ipc.fs
 os/rbo.fs
-os/rt_heap.fs
 os/proc.fs
+os/rt_heap.fs
 os/log_crash.fs
 os/addr_k.fs
 os/owned_buf.fs
@@ -68,8 +68,6 @@ services/power/acpi_svc.fs
 drivers/input/touchscreen.fs
 services/input/input.fs
 services/network/netdev.fs
-drivers/network/usb_cdc_ncm.fs
-drivers/network/usb_r8152.fs
 drivers/graphics/gpu_out.fs
 drivers/graphics/intel/intel_scanout.fs
 drivers/graphics/gpu_drv.fs
@@ -131,6 +129,7 @@ lib/graphics/gfx.fs
 services/graphics/gpu_capture.fs
 os/managed_link.fs
 os/dyn_rbo.fs
+os/driver_loader.fs
 ../rbt-compiler/stdlib/Collections.fs
 ../rbt-compiler/stdlib/Math.fs
 ../rbt-compiler/stdlib/Trig.fs
@@ -290,7 +289,6 @@ services/network/wlan.fs
 services/network/wpa.fs
 drivers/network/iwl.fs
 drivers/network/mt7922.fs
-drivers/network/rtw88.fs
 drivers/network/rtw88_os.fs
 drivers/network/rtw89.fs
 drivers/network/brcmfmac.fs

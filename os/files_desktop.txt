@@ -43,8 +43,8 @@ drivers/virtio/virtio.fs
 os/ipc_scalar.fs
 os/ipc.fs
 os/rbo.fs
-os/rt_heap.fs
 os/proc.fs
+os/rt_heap.fs
 os/log_crash.fs
 services/logging/log_reader.fs
 user/dinah/dinah_logs.fs
@@ -85,8 +85,6 @@ drivers/input/touchscreen.fs
 services/input/input.fs
 # NIC <-> stack interface, ring messages only (track N2)
 services/network/netdev.fs
-drivers/network/usb_cdc_ncm.fs
-drivers/network/usb_r8152.fs
 drivers/graphics/gpu_out.fs
 drivers/graphics/intel/intel_scanout.fs
 drivers/graphics/gpu_drv.fs
@@ -162,6 +160,7 @@ services/graphics/ScreenCaptureSvc.fs
 ../rbt-composit/src/ScenePolicy.fs
 os/managed_link.fs
 os/dyn_rbo.fs
+os/driver_loader.fs
 services/graphics/composit_image.fs
 lib/protocols/SceneClient.fs
 lib/protocols/LeaseClient.fs
@@ -652,7 +651,6 @@ services/network/wlan.fs
 services/network/wpa.fs
 drivers/network/iwl.fs
 drivers/network/mt7922.fs
-drivers/network/rtw88.fs
 drivers/network/rtw88_os.fs
 drivers/network/rtw89.fs
 drivers/network/brcmfmac.fs

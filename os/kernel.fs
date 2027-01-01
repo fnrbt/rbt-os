@@ -526,7 +526,7 @@ logPrintPrevious 12   // last lines of the previous boot (e.g. its panic), on sc
 #if !NETWORK_PROBE || FIRMWARE_PROBE
 type private FirmwareBoot =
     { Bluetooth: FwPort[]; Graphics: FwPort; IntelWifi: FwPort; MediaTekWifi: FwPort; RealtekWifi: FwPort; BroadcomWifi: FwPort
-      FontHome: FwPort; FontApps: FwPort
+      FontHome: FwPort; FontApps: FwPort; DriverLoader: FwPort
       Test: (FwPort * FwPort) option; Storage: SendEndpoint; UsbStorage: SendEndpoint[] }
 
 // Each consumer has its own endpoint and filename policy.
@@ -539,6 +539,7 @@ let private wireFirmware bluetoothCount withGraphics =
     let struct (brcm, brcmService) = fwLink ()
     let struct (fontHome, fontHomeService) = fwLink ()
     let struct (fontApps, fontAppsService) = fwLink ()
+    let struct (driverLoader, driverLoaderService) = fwLink ()
     let test =
         if fwcfgFind "opt/fsc/fw-selftest" <> 0 then
             let struct (primary, first) = fwLink ()
@@ -563,6 +564,7 @@ let private wireFirmware bluetoothCount withGraphics =
                yield brcmService, [| "brcm/brcmfmac43602-pcie.bin" |]
                yield fontHomeService, [| "fonts.rbtf"; "prism.rbta"; "sumi.rbta"; "solstice.rbta" |]
                yield fontAppsService, [| "fonts.rbtf" |]
+               yield driverLoaderService, DriverLoader.driverStoreAllowList
                match test with
                | Some (_, _, first, second) ->
                    let names = fwSelfTestNames ()
@@ -572,7 +574,7 @@ let private wireFirmware bluetoothCount withGraphics =
     { Bluetooth = Array.map (fun struct (client, _) -> client) bluetooth
       Graphics = match gpu with Some (struct (client, _)) -> client | None -> fwNoPort
       IntelWifi = iwl; MediaTekWifi = mt; RealtekWifi = rtw; BroadcomWifi = brcm
-      FontHome = fontHome; FontApps = fontApps
+      FontHome = fontHome; FontApps = fontApps; DriverLoader = driverLoader
       Test = Option.map (fun (primary, peer, _, _) -> primary, peer) test
       Storage = storage; UsbStorage = usbStorage }
 
@@ -651,6 +653,46 @@ let private hdaTest = fwcfgFind "opt/fsc/hdatest" <> 0
 let private audioTestGates =
     BootExt.audioTestGates (hdaTest && Option.isSome hdaController && uacTestIndex >= 0 && fwcfgFind "opt/fsc/audio-sync" <> 0)
 let private firmware = wireFirmware usbControllers.Length true
+
+// --- Non-special on-demand Pure-PIC v4 driver-loader service ---
+let private driverInventory : DriverLoader.HardwareInventory =
+    let pciList : DriverLoader.PciDeviceFact list =
+        [ for i = 0 to pciCount () - 1 do
+              let c = pciClassOf i
+              yield
+                  ({ Bus = pciBusOf i
+                     Dev = pciDevOf i
+                     Fn = pciFnOf i
+                     Vendor = uint16 (pciVendorOf i)
+                     Device = uint16 (pciDeviceOf i)
+                     ClassCode = byte ((c >>> 16) &&& 0xFF)
+                     SubClass = byte ((c >>> 8) &&& 0xFF)
+                     ProgIf = byte (c &&& 0xFF) } : DriverLoader.PciDeviceFact) ]
+    let usbList : DriverLoader.UsbDeviceFact list =
+        if usbControllers.Length > 0 then
+            [ ({ Vendor = 0us; Product = 0us; ClassCode = 0x03uy; SubClass = 0x01uy; Protocol = 0x01uy } : DriverLoader.UsbDeviceFact) ]
+        else []
+    let acpiHids =
+        if acpiRsdp <> acpiNone then [ "PNP0C0C"; "PNP0C0D"; "PNP0C0E" ]
+        else []
+    let platforms =
+        if ArchHw.isArm64 then [ "arm64" ] else [ "x64"; "ps2" ]
+    { DriverLoader.PciDevices = pciList
+      DriverLoader.UsbDevices = usbList
+      DriverLoader.AcpiHids = acpiHids
+      DriverLoader.Platforms = platforms }
+
+let private driverBroker =
+    let p = pageAllocK ()
+    if not (kIsNull p) then
+        kZero p pageBytes
+        rtBootWr rtDynBrokerBootOff (int64 p)
+    p
+
+let private driverLoaderId =
+    DriverLoader.startService firmware.DriverLoader driverInventory driverBroker 0L<recvendpoint> 0L<sendendpoint>
+if driverLoaderId = 0L<procidentity> then
+    putS "[DRV-LOAD] warning: driver-loader spawn failed\n"
 
 // Off unless fw_cfg grants players. Only the first controller can publish gamepads.
 let private gamepadWiring =
@@ -1465,6 +1507,7 @@ else
 #if NETWORK_PROBE && FIRMWARE_PROBE
 do
     let firmware = wireFirmware 0 false
+    fwClosePort firmware.DriverLoader
     for ep in firmware.UsbStorage do endpointCloseSend ep |> ignore
     let started = storageInitOutWired false 0 0L<sendendpoint> firmware.Storage
     startFirmwareTest started firmware.Test
