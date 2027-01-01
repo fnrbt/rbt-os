@@ -84,9 +84,9 @@ let workerBudget (kind: UsbWorkerKind) : UsbWorkerBudget =
     | VideoUvcWorker ->
         { HeapBytes = Uvc.uvcHeapBytes; StackBytes = Uvc.uvcStackBytes; Name = "uvc" }
     | NetCdcNcmWorker ->
-        { HeapBytes = UsbCdcNcm.ncmWorkerHeapBytes; StackBytes = UsbCdcNcm.ncmWorkerStackBytes; Name = "usb-cdc-ncm" }
+        { HeapBytes = 196608L<bytes>; StackBytes = 24576L<bytes>; Name = "usb-cdc-ncm" }
     | NetR8152Worker ->
-        { HeapBytes = UsbR8152.r8152WorkerHeapBytes; StackBytes = UsbR8152.r8152WorkerStackBytes; Name = "usb-r8152" }
+        { HeapBytes = 196608L<bytes>; StackBytes = 24576L<bytes>; Name = "usb-r8152" }
     | MassStorageWorker ->
         { HeapBytes = 131072L<bytes>; StackBytes = 24576L<bytes>; Name = "usb-msc" }
     | BluetoothHciWorker ->

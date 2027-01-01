@@ -105,6 +105,9 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
         kernelPanic "GPU endpoint wiring"
     { Guest0 = guestA; Guest1 = guestB; Linux = linux; Console = console }
 
+let gpuStartWithOverlay (_overlayFactory: 'T option) (_desktopArt: FrozenBuf[]) (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guestGrant guest0 guest1 mixed presentation (startWorker: int -> Render.Port[]) (readScene: unit -> byte[]) renderEnv appFile (extra: GpuServerPort[]) uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont (themeName: string) =
+    gpuStart inputs consoleOutput capture audioPort firmware guestGrant guest0 guest1 mixed presentation startWorker readScene renderEnv appFile extra uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont themeName
+
 let gpuPanicFlush () =
     if gpuReady = 1 && gpuBackend = 1 then
         vgpuPanicPresent ()

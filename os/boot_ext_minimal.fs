@@ -171,3 +171,5 @@ let bufRegionTestBoot () : unit = ()
 let facetLabBoot () : unit = ()
 let appProbeBoot () : unit = ()
 let boxProbeBoot () : unit = ()
+let readBootDesktopArt () : FrozenBuf[] = [||]
+let makeRootlessPrismOverlay (_args: obj) : obj option = None
