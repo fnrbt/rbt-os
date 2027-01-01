@@ -18,6 +18,8 @@
     <Compile Include="HdaWire.fs" />
     <Compile Include="NvmeWire.fs" />
     <Compile Include="VnetWire.fs" />
+    <Compile Include="Rtw88Wire.fs" />
+    <Compile Include="UsbNicWire.fs" />
     <Compile Include="VirtioGpuWire.fs" />
     <Compile Include="IntelDisplayWire.fs" />
     <Compile Include="AmdDisplayWire.fs" />
@@ -39,6 +41,7 @@
     <Protocol Include="Environment.protocol.fs" />
     <Protocol Include="PackageRead.protocol.fs" />
     <Protocol Include="Device.protocol.fs" />
+    <Protocol Include="DriverLoader.protocol.fs" />
     <Protocol Include="ScopedBlock.protocol.fs" />
     <Protocol Include="Cpu.protocol.fs" />
     <Protocol Include="UsbEpPipe.protocol.fs" />

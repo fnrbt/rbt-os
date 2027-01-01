@@ -41,9 +41,9 @@ let USB_DESC_ENDPOINT = 5
 let USB_CLASS_HID = 3
 let USB_CLASS_MSC = 8
 let private USB_CLASS_HUB = 9
-let USB_CLASS_COMM = int UsbCdcNcm.CDC_COMM_CLASS
-let USB_SUBCLASS_NCM = int UsbCdcNcm.CDC_SUBCLASS_NCM
-let USB_PROTO_NCM = 0
+let USB_CLASS_COMM = UsbNicWire.cdcCommClass
+let USB_SUBCLASS_NCM = UsbNicWire.cdcSubclassNcm
+let USB_PROTO_NCM = UsbNicWire.cdcProtoNcm
 let USB_NET_NONE = 0
 let USB_NET_CDC_NCM = 1
 let USB_NET_R8152 = 2
@@ -371,8 +371,7 @@ type private Controller = {
     mutable rootSettle: struct (Deadline * bool)[]
     mutable rootFailCount: int[]
     netKind: int[]
-    netNcm: UsbCdcNcm.NcmState option[]
-    netR8152: UsbR8152.R8152State option[]
+    netActor: ActorInstance option[]
 }
 
 let private controller bdf bar classes input gamepads keyboard mouse mscRequests mscResults mscChanges controlRequests controlResults qualifyStale intxRoute =
@@ -444,8 +443,7 @@ let private controller bdf bar classes input gamepads keyboard mouse mscRequests
       xhciDescBuf = kptrNull
       xhciDescOwned = None
       netKind = Array.zeroCreate (xhciSlotLimit + 1)
-      netNcm = Array.create (xhciSlotLimit + 1) None
-      netR8152 = Array.create (xhciSlotLimit + 1) None }
+      netActor = Array.create (xhciSlotLimit + 1) None }
 
 // One permanent, non-DMA page per host. Readers only see complete packed
 // rows, never descriptor buffers, device serial numbers or owner-heap data.
@@ -1881,8 +1879,11 @@ let private xhciFreeSlot (hc: Controller) slot =
         OwnedBuf.markBoundary ()
     hc.hubInitPending.[slot] <- false
     hc.netKind.[slot] <- USB_NET_NONE
-    hc.netNcm.[slot] <- None
-    hc.netR8152.[slot] <- None
+    match hc.netActor.[slot] with
+    | Some inst ->
+        rtActorClose inst
+        hc.netActor.[slot] <- None
+    | None -> ()
     kZero (xhciDevicePtr hc slot) 64<bytes>
 
 // xHCI 1.2 §6.2.2: route string encodes up to 5 hub tiers (4 bits each), ports >= 1.
@@ -3268,64 +3269,88 @@ let private xhciBindGamepad (hc: Controller) slot cfg (cfgLen: int<bytes>) confi
                 CC_SUCCESS
 
 let xhciClassifyNetDevice (vid: int) (pid: int) (ifCls: int) (ifSub: int) (ifProto: int) : int =
-    if vid = int UsbR8152.VENDOR_REALTEK &&
-       (pid = int UsbR8152.PID_RTL8152 || pid = int UsbR8152.PID_RTL8153 || pid = int UsbR8152.PID_RTL8156) then
+    if vid = UsbNicWire.vendorRealtek &&
+       (pid = UsbNicWire.pidRtl8152 || pid = UsbNicWire.pidRtl8153 || pid = UsbNicWire.pidRtl8156) then
         USB_NET_R8152
     elif ifCls = USB_CLASS_COMM && ifSub = USB_SUBCLASS_NCM && ifProto = USB_PROTO_NCM then
         USB_NET_CDC_NCM
     else USB_NET_NONE
 
-let private xhciCopyCfgBytes (cfg: KPtr) (len: int) : byte[] =
-    let n = max 0 (min 4080 len)
-    let out = Array.zeroCreate<byte> n
-    let mutable i = 0
-    while i < n do
-        out.[i] <- byte (kRd8 cfg (i * 1<bytes>) &&& 0xFF)
-        i <- i + 1
-    out
-
-let private xhciInitCdcNcmSlot (hc: Controller) (slot: int) (desc: UsbCdcNcm.NcmDescriptors) (mac: byte[]) (ntbParams: UsbCdcNcm.NtbParameters) =
-    match UsbCdcNcm.createState desc mac ntbParams with
-    | UsbCdcNcm.NcmOk st ->
-        hc.netKind.[slot] <- USB_NET_CDC_NCM
-        hc.netNcm.[slot] <- Some st
-        true
-    | UsbCdcNcm.NcmErr _ -> false
-
-let private xhciInitR8152Slot (hc: Controller) (slot: int) (tcr0: uint32) (mac: byte[]) =
-    match UsbR8152.identifyChip tcr0 with
-    | UsbR8152.R8152Ok chip ->
-        match UsbR8152.createState chip mac with
-        | UsbR8152.R8152Ok st ->
-            hc.netKind.[slot] <- USB_NET_R8152
-            hc.netR8152.[slot] <- Some st
-            true
-        | UsbR8152.R8152Err _ -> false
-    | UsbR8152.R8152Err _ -> false
+let private usbNicCall (actor: ActorInstance) (op: int) (payload: int64) : int64 =
+    match rtActorCall actor (UsbNicWire.message op payload) with
+    | Some reply when UsbNicWire.operation reply = op -> UsbNicWire.body reply
+    | _ -> 0L
 
 let private xhciProbeNetDevice (hc: Controller) (slot: int) (vid: int) (pid: int) (cfg: KPtr) (cfgLen: int<bytes>) : int =
     if slot <= 0 || slot > xhciSlotLimit then USB_NET_NONE
-    elif xhciClassifyNetDevice vid pid 0 0 0 = USB_NET_R8152 then
-        hc.netKind.[slot] <- USB_NET_R8152
-        putS "[USB] RTL8152/8153/8156 Ethernet detected slot="
-        putd slot
-        putS " pid=0x"
-        outHex (int64 pid)
-        nl ()
-        USB_NET_R8152
     else
-        match UsbCdcNcm.parseConfigurationDescriptor (xhciCopyCfgBytes cfg (int cfgLen)) with
-        | UsbCdcNcm.NcmOk desc ->
-            hc.netKind.[slot] <- USB_NET_CDC_NCM
-            putS "[USB] CDC-NCM Ethernet detected slot="
-            putd slot
-            putS " comm="
-            putd (int desc.ControlInterface.Number)
-            putS " data="
-            putd (int desc.DataInterface.Number)
-            nl ()
-            USB_NET_CDC_NCM
-        | UsbCdcNcm.NcmErr _ -> USB_NET_NONE
+        let r8152 = xhciClassifyNetDevice vid pid 0 0 0 = USB_NET_R8152
+        // Only open the on-demand Pure-PIC driver-usb-nic.rbo (actor 17) when a matching
+        // Realtek USB Ethernet or CDC-NCM interface descriptor is present.
+        let hasCdcNcm () =
+            let n = max 0 (min 4080 (int cfgLen))
+            let mutable pos = 0
+            let mutable found = false
+            while pos + 2 <= n && not found do
+                let bLen = kRd8 cfg (pos * 1<bytes>)
+                let bType = kRd8 cfg ((pos + 1) * 1<bytes>)
+                if bLen < 2 || pos + bLen > n then pos <- n
+                else
+                    if bType = USB_DESC_INTERFACE && bLen >= 9 then
+                        let cls = kRd8 cfg ((pos + 5) * 1<bytes>)
+                        let sub = kRd8 cfg ((pos + 6) * 1<bytes>)
+                        let proto = kRd8 cfg ((pos + 7) * 1<bytes>)
+                        if cls = USB_CLASS_COMM && sub = USB_SUBCLASS_NCM && proto = USB_PROTO_NCM then
+                            found <- true
+                    pos <- pos + bLen
+            found
+        if not r8152 && not (hasCdcNcm ()) then USB_NET_NONE
+        else
+            match rtActorOpen 17 with
+            | None ->
+                putS "[USB] USB NIC driver actor unavailable\n"
+                USB_NET_NONE
+            | Some actor ->
+                if r8152 then
+                    let kind = int (usbNicCall actor UsbNicWire.opClassify (UsbNicWire.classifyPayload vid pid 0 0 0))
+                    if kind = UsbNicWire.kindR8152 then
+                        hc.netKind.[slot] <- USB_NET_R8152
+                        hc.netActor.[slot] <- Some actor
+                        putS "[USB] RTL8152/8153/8156 Ethernet ready via driver-usb-nic.rbo slot="
+                        putd slot
+                        putS " pid=0x"
+                        outHex (int64 pid)
+                        nl ()
+                        USB_NET_R8152
+                    else
+                        rtActorClose actor
+                        USB_NET_NONE
+                else
+                    let total = max 0 (min 4080 (int cfgLen))
+                    let mutable ok = usbNicCall actor UsbNicWire.opNcmDescBegin (int64 total) = 1L
+                    let mutable pos = 0
+                    while ok && pos < total do
+                        let take = min 4 (total - pos)
+                        let mutable word = int64 take <<< 32
+                        for i = 0 to take - 1 do
+                            word <- word ||| (int64 (kRd8 cfg ((pos + i) * 1<bytes>) &&& 0xFF) <<< (i * 8))
+                        ok <- usbNicCall actor UsbNicWire.opNcmDescWord word = 1L
+                        pos <- pos + take
+                    let reply = if ok then usbNicCall actor UsbNicWire.opNcmDescFinish 0L else 0L
+                    if UsbNicWire.ncmOk reply then
+                        hc.netKind.[slot] <- USB_NET_CDC_NCM
+                        hc.netActor.[slot] <- Some actor
+                        putS "[USB] CDC-NCM Ethernet ready via driver-usb-nic.rbo slot="
+                        putd slot
+                        putS " comm="
+                        putd (UsbNicWire.ncmCommIf reply)
+                        putS " data="
+                        putd (UsbNicWire.ncmDataIf reply)
+                        nl ()
+                        USB_NET_CDC_NCM
+                    else
+                        rtActorClose actor
+                        USB_NET_NONE
 
 // The built-in interfaces of a configuration, in descriptor order. One without
 // the endpoints it needs is left out, as is one that claims an interface number
