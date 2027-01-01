@@ -99,6 +99,32 @@ let FUSE_RELEASEDIR = 29u
 let FUSE_FSYNCDIR = 30u
 [<Literal>]
 let FUSE_CREATE = 35u
+[<Literal>]
+let FUSE_SETUPMAPPING = 48u
+[<Literal>]
+let FUSE_REMOVEMAPPING = 49u
+
+[<Literal>]
+let VIRTIO_FS_SHMCAP_ID_CACHE = 0uy
+
+[<Literal>]
+let VIRTIO_FS_PCI_CLASS = 0x018000
+
+[<Literal>]
+let VIRTIO_FS_QUEUE_MAX = 64
+
+let FUSE_SETUPMAPPING_FLAG_WRITE = 1UL <<< 0
+let FUSE_SETUPMAPPING_FLAG_READ = 1UL <<< 1
+let FUSE_MAP_ALIGNMENT = 1u <<< 26
+
+[<Literal>]
+let private FUSE_SETUPMAPPING_IN_SIZE = 40
+[<Literal>]
+let private FUSE_REMOVEMAPPING_IN_SIZE = 4
+[<Literal>]
+let private FUSE_REMOVEMAPPING_ONE_SIZE = 16
+[<Literal>]
+let private FUSE_REMOVEMAPPING_MAX_ENTRY = 256u
 
 // Standard negated Linux errnos
 [<Literal>]
@@ -251,6 +277,29 @@ type private Backend =
     | ScopeBackend of VfsScope.Grant
     | ClosureBackend of ClosureDir[] * ClosureFile[]
 
+#if !RBO_HOST
+/// Resolves a mount-relative file path to an underlying MemRegionCap
+/// (e.g., FrozenBuf / MemRegionCap backing a read-only file in VfsScope).
+type DaxFileResolver = string -> MemRegionCap.MemRegionCap option
+
+type DaxMappingEntry = {
+    MOffset: int64
+    Length: int64
+    Fh: uint64
+    NodeId: uint64
+    Path: string
+    SliceCap: MemRegionCap.MemRegionCap
+    mutable Active: bool
+}
+
+type DaxState = {
+    Window: HvCaps.ShmWindowCap
+    ResolveFileRegion: DaxFileResolver
+    Mappings: ResizeArray<DaxMappingEntry>
+    mutable Revoked: bool
+}
+#endif
+
 type Mount = private {
     Backend: Backend
     Nodes: NodeSlot[]
@@ -261,6 +310,9 @@ type Mount = private {
     mutable Initialized: bool
     mutable NegotiatedMinor: uint32
     mutable MaxWrite: uint32
+#if !RBO_HOST
+    mutable Dax: DaxState option
+#endif
 }
 
 // ============================================================================
@@ -563,6 +615,9 @@ let private makeEmptyMount (backend: Backend) : Mount =
         Initialized = false
         NegotiatedMinor = FUSE_KERNEL_MINOR_VERSION
         MaxWrite = uint32 maxIoBytes
+#if !RBO_HOST
+        Dax = None
+#endif
     }
 
 /// Create a FUSE mount backed by a live VfsScope.Grant.
@@ -1032,18 +1087,27 @@ let private encodeStatfsOut (mount: Mount) : byte[] =
     writeU32LE buf 48 (uint32 bsize)
     buf
 
-let private encodeInitOut (negotiatedMinor: uint32) (maxReadAhead: uint32) (maxWrite: uint32) : byte[] =
+let private encodeInitOut (negotiatedMinor: uint32) (maxReadAhead: uint32) (maxWrite: uint32) (hasDax: bool) : byte[] =
     let buf = Array.zeroCreate<byte> FUSE_INIT_OUT_SIZE
     writeU32LE buf 0 FUSE_KERNEL_VERSION
     writeU32LE buf 4 negotiatedMinor
     writeU32LE buf 8 maxReadAhead
-    writeU32LE buf 12 0u // flags
+    writeU32LE buf 12 (if hasDax then FUSE_MAP_ALIGNMENT else 0u) // flags
     writeU16LE buf 16 16u // max_background
     writeU16LE buf 18 12u // congestion_threshold
     writeU32LE buf 20 maxWrite
     writeU32LE buf 24 1u // time_gran
     writeU16LE buf 28 16u // max_pages (16 * 4K = 64K)
+    if hasDax then writeU16LE buf 30 12u // map_alignment = log2(4096)
     buf
+
+let private mountHasDax (mount: Mount) : bool =
+#if !RBO_HOST
+    mount.Dax.IsSome
+#else
+    ignore mount
+    false
+#endif
 
 // ============================================================================
 // Opcode handlers
@@ -1056,10 +1120,11 @@ let private handleInit (mount: Mount) (req: byte[]) (reqLen: int) (unique: uint6
         let clientMajor = readU32LE req FUSE_IN_HEADER_SIZE
         let clientMinor = readU32LE req (FUSE_IN_HEADER_SIZE + 4)
         let clientMaxReadAhead = readU32LE req (FUSE_IN_HEADER_SIZE + 8)
+        let hasDax = mountHasDax mount
         if clientMajor < FUSE_KERNEL_VERSION then
             encodeError unique EINVAL
         elif clientMajor > FUSE_KERNEL_VERSION then
-            encodeOkPayload unique (encodeInitOut FUSE_KERNEL_MINOR_VERSION (uint32 maxIoBytes) (uint32 maxIoBytes))
+            encodeOkPayload unique (encodeInitOut FUSE_KERNEL_MINOR_VERSION (uint32 maxIoBytes) (uint32 maxIoBytes) hasDax)
         else
             let negMinor = if clientMinor < FUSE_KERNEL_MINOR_VERSION then clientMinor else FUSE_KERNEL_MINOR_VERSION
             let maxRa = if clientMaxReadAhead < uint32 maxIoBytes then clientMaxReadAhead else uint32 maxIoBytes
@@ -1067,7 +1132,7 @@ let private handleInit (mount: Mount) (req: byte[]) (reqLen: int) (unique: uint6
             mount.Initialized <- true
             mount.NegotiatedMinor <- negMinor
             mount.MaxWrite <- maxWr
-            encodeOkPayload unique (encodeInitOut negMinor maxRa maxWr)
+            encodeOkPayload unique (encodeInitOut negMinor maxRa maxWr hasDax)
 
 let private handleForget (mount: Mount) (req: byte[]) (reqLen: int) (nodeId: uint64) : unit =
     if nodeId <> FUSE_ROOT_ID && reqLen >= FUSE_IN_HEADER_SIZE + FUSE_FORGET_IN_SIZE then
@@ -1522,6 +1587,290 @@ let private handleStatfs (mount: Mount) (hdr: FuseInHeader) : byte[] =
     | Error e -> encodeError hdr.Unique e
     | Ok () -> encodeOkPayload hdr.Unique (encodeStatfsOut mount)
 
+#if !RBO_HOST
+// ============================================================================
+// Zero-Copy virtio-fs DAX Window (FUSE_SETUPMAPPING / FUSE_REMOVEMAPPING)
+//
+// Maps read-only file ranges (MemRegionCap slices attenuated strictly to
+// Read | MapGuest) directly into the guest's ShmWindowCap (shmid=0 PCI BAR4).
+// Revoking the VfsScope lease OR ShmWindowCap atomically unmaps ALL active
+// DAX mappings with 0 stale EPT entries and 0 leaked references.
+// ============================================================================
+
+let private clearDaxMappings (mount: Mount) (markRevoked: bool) : unit =
+    match mount.Dax with
+    | None -> ()
+    | Some dax ->
+        if markRevoked then dax.Revoked <- true
+        let mutable i = dax.Mappings.Count - 1
+        while i >= 0 do
+            let entry = dax.Mappings.[i]
+            if entry.Active then
+                entry.Active <- false
+                HvCaps.shmUnmap dax.Window entry.MOffset |> ignore
+                MemRegionCap.revoke entry.SliceCap |> ignore
+                MemRegionCap.release entry.SliceCap
+            i <- i - 1
+        dax.Mappings.Clear ()
+
+/// Atomically unmap all active DAX mappings on this mount, revoking and
+/// releasing every derived SliceCap reference idempotently.
+let unmapAllDaxMappings (mount: Mount) : unit =
+    clearDaxMappings mount true
+
+/// Number of currently active DAX window mappings on this mount.
+let daxActiveMappingCount (mount: Mount) : int =
+    match mount.Dax with
+    | None -> 0
+    | Some dax ->
+        let mutable n = 0
+        let mutable i = 0
+        while i < dax.Mappings.Count do
+            if dax.Mappings.[i].Active then n <- n + 1
+            i <- i + 1
+        n
+
+/// Total mapped bytes across active DAX window mappings on this mount.
+let daxMappedBytes (mount: Mount) : int64 =
+    match mount.Dax with
+    | None -> 0L
+    | Some dax ->
+        let mutable total = 0L
+        let mutable i = 0
+        while i < dax.Mappings.Count do
+            if dax.Mappings.[i].Active then total <- total + dax.Mappings.[i].Length
+            i <- i + 1
+        total
+
+/// Attach a ShmWindowCap (shmid=0 DAX window) and file->MemRegionCap resolver
+/// to a Mount. Automatically registers atomic revocation hooks on both the
+/// VfsScope.Grant (if ScopeBackend) and the ShmWindowCap revocation node.
+let attachDaxWindow
+    (mount: Mount)
+    (shmWin: HvCaps.ShmWindowCap)
+    (resolveFileRegion: DaxFileResolver)
+    : HvCaps.HvCapResult<unit> =
+    if not (HvCaps.shmWindowIsLive shmWin) then HvCaps.Err HvCaps.Revoked
+    else
+        match checkLive mount with
+        | Error _ -> HvCaps.Err HvCaps.Revoked
+        | Ok () ->
+            unmapAllDaxMappings mount
+            let dax : DaxState = {
+                Window = shmWin
+                ResolveFileRegion = resolveFileRegion
+                Mappings = ResizeArray<DaxMappingEntry>()
+                Revoked = false
+            }
+            mount.Dax <- Some dax
+            match MemRegionCap.registerRevocationHook shmWin.RevNode (fun () -> unmapAllDaxMappings mount) with
+            | MemRegionCap.MemResult.Err e ->
+                mount.Dax <- None
+                HvCaps.Err (HvCaps.mapMemError e)
+            | MemRegionCap.MemResult.Ok () ->
+                match mount.Backend with
+                | ScopeBackend grant ->
+                    match VfsScope.registerRevokeHook grant (fun () -> unmapAllDaxMappings mount) with
+                    | VfsScope.Ok () -> HvCaps.Ok ()
+                    | VfsScope.Err _ ->
+                        unmapAllDaxMappings mount
+                        HvCaps.Err HvCaps.Revoked
+                | ClosureBackend _ -> HvCaps.Ok ()
+
+/// Create a VfsScope-backed FUSE mount with an attached ShmWindowCap DAX window.
+let createVfsScopeMountWithDax
+    (grant: VfsScope.Grant)
+    (shmWin: HvCaps.ShmWindowCap)
+    (resolveFileRegion: DaxFileResolver)
+    : HvCaps.HvCapResult<Mount> =
+    let m = createVfsScopeMount grant
+    match attachDaxWindow m shmWin resolveFileRegion with
+    | HvCaps.Ok () -> HvCaps.Ok m
+    | HvCaps.Err e -> HvCaps.Err e
+
+/// Create an immutable ClosureRoMount with an attached ShmWindowCap DAX window.
+let createClosureRoMountWithDax
+    (entries: ClosureEntry[])
+    (shmWin: HvCaps.ShmWindowCap)
+    (resolveFileRegion: DaxFileResolver)
+    : HvCaps.HvCapResult<Mount> =
+    match tryCreateClosureRoMount entries with
+    | None -> HvCaps.Err HvCaps.InvalidArg
+    | Some m ->
+        match attachDaxWindow m shmWin resolveFileRegion with
+        | HvCaps.Ok () -> HvCaps.Ok m
+        | HvCaps.Err e -> HvCaps.Err e
+
+let private handleSetupMapping (mount: Mount) (req: byte[]) (reqLen: int) (hdr: FuseInHeader) : byte[] =
+    match checkLive mount with
+    | Error e ->
+        unmapAllDaxMappings mount
+        encodeError hdr.Unique e
+    | Ok () ->
+        match mount.Dax with
+        | None -> encodeError hdr.Unique ENOSYS
+        | Some dax when dax.Revoked || not (HvCaps.shmWindowIsLive dax.Window) ->
+            unmapAllDaxMappings mount
+            encodeError hdr.Unique ESTALE
+        | Some dax ->
+            if reqLen < FUSE_IN_HEADER_SIZE + FUSE_SETUPMAPPING_IN_SIZE then
+                encodeError hdr.Unique EINVAL
+            else
+                let fh = readU64LE req FUSE_IN_HEADER_SIZE
+                let foffset = readU64LE req (FUSE_IN_HEADER_SIZE + 8)
+                let len = readU64LE req (FUSE_IN_HEADER_SIZE + 16)
+                let flags = readU64LE req (FUSE_IN_HEADER_SIZE + 24)
+                let moffset = readU64LE req (FUSE_IN_HEADER_SIZE + 32)
+                let knownFlags = FUSE_SETUPMAPPING_FLAG_READ ||| FUSE_SETUPMAPPING_FLAG_WRITE
+                if (flags &&& ~~~knownFlags) <> 0UL || (flags &&& FUSE_SETUPMAPPING_FLAG_READ) = 0UL then
+                    encodeError hdr.Unique EINVAL
+                elif (flags &&& FUSE_SETUPMAPPING_FLAG_WRITE) <> 0UL then
+                    // Zero-copy DAX window exposes strictly read-only MemRegionCap slices.
+                    encodeError hdr.Unique (if isReadOnly mount then EROFS else EACCES)
+                elif len = 0UL
+                     || foffset > 0x7FFFFFFFFFFFFFFFUL
+                     || len > 0x7FFFFFFFFFFFFFFFUL
+                     || moffset > 0x7FFFFFFFFFFFFFFFUL
+                     || hasOverflowU64Add foffset len
+                     || hasOverflowU64Add moffset len
+                     || (foffset &&& 0xFFFUL) <> 0UL
+                     || (len &&& 0xFFFUL) <> 0UL
+                     || (moffset &&& 0xFFFUL) <> 0UL then
+                    encodeError hdr.Unique EINVAL
+                else
+                    let hIdx = findHandleSlot mount fh
+                    if hIdx < 0 || mount.Handles.[hIdx].IsDir then
+                        encodeError hdr.Unique EBADF
+                    elif hdr.NodeId <> 0UL && mount.Handles.[hIdx].NodeId <> hdr.NodeId then
+                        encodeError hdr.Unique EBADF
+                    else
+                        let nIdx = findNodeSlotById mount mount.Handles.[hIdx].NodeId
+                        if nIdx < 0 then
+                            encodeError hdr.Unique ESTALE
+                        else
+                            let path = mount.Nodes.[nIdx].Path
+                            match dax.ResolveFileRegion path with
+                            | None -> encodeError hdr.Unique EACCES
+                            | Some baseRegion ->
+                                if not (MemRegionCap.isLive baseRegion) then
+                                    encodeError hdr.Unique ESTALE
+                                elif not baseRegion.Rights.Read || not baseRegion.Rights.MapGuest then
+                                    encodeError hdr.Unique EACCES
+                                else
+                                    match MemRegionCap.slice baseRegion (int64 foffset) (int64 len) with
+                                    | MemRegionCap.MemResult.Err MemRegionCap.OutOfBounds ->
+                                        encodeError hdr.Unique EINVAL
+                                    | MemRegionCap.MemResult.Err MemRegionCap.Revoked ->
+                                        encodeError hdr.Unique ESTALE
+                                    | MemRegionCap.MemResult.Err _ ->
+                                        encodeError hdr.Unique EACCES
+                                    | MemRegionCap.MemResult.Ok sliced ->
+                                        let roRes = MemRegionCap.attenuateRights sliced MemRegionCap.rightsGuestMapRo
+                                        MemRegionCap.release sliced
+                                        match roRes with
+                                        | MemRegionCap.MemResult.Err MemRegionCap.Revoked ->
+                                            encodeError hdr.Unique ESTALE
+                                        | MemRegionCap.MemResult.Err _ ->
+                                            encodeError hdr.Unique EACCES
+                                        | MemRegionCap.MemResult.Ok roSlice ->
+                                            match HvCaps.shmMap dax.Window (int64 moffset) roSlice with
+                                            | HvCaps.Err HvCaps.OutOfBounds ->
+                                                MemRegionCap.release roSlice
+                                                encodeError hdr.Unique EINVAL
+                                            | HvCaps.Err HvCaps.Overlap ->
+                                                MemRegionCap.release roSlice
+                                                encodeError hdr.Unique EEXIST
+                                            | HvCaps.Err HvCaps.Revoked ->
+                                                MemRegionCap.release roSlice
+                                                encodeError hdr.Unique ESTALE
+                                            | HvCaps.Err _ ->
+                                                MemRegionCap.release roSlice
+                                                encodeError hdr.Unique EACCES
+                                            | HvCaps.Ok _ ->
+                                                let entry : DaxMappingEntry = {
+                                                    MOffset = int64 moffset
+                                                    Length = int64 len
+                                                    Fh = fh
+                                                    NodeId = mount.Handles.[hIdx].NodeId
+                                                    Path = path
+                                                    SliceCap = roSlice
+                                                    Active = true
+                                                }
+                                                dax.Mappings.Add entry
+                                                encodeOkEmpty hdr.Unique
+
+let private handleRemoveMapping (mount: Mount) (req: byte[]) (reqLen: int) (hdr: FuseInHeader) : byte[] =
+    match checkLive mount with
+    | Error e ->
+        unmapAllDaxMappings mount
+        encodeError hdr.Unique e
+    | Ok () ->
+        match mount.Dax with
+        | None -> encodeError hdr.Unique ENOSYS
+        | Some dax when dax.Revoked || not (HvCaps.shmWindowIsLive dax.Window) ->
+            unmapAllDaxMappings mount
+            encodeError hdr.Unique ESTALE
+        | Some dax ->
+            if reqLen < FUSE_IN_HEADER_SIZE + FUSE_REMOVEMAPPING_IN_SIZE then
+                encodeError hdr.Unique EINVAL
+            else
+                let count = readU32LE req FUSE_IN_HEADER_SIZE
+                if count = 0u || count > FUSE_REMOVEMAPPING_MAX_ENTRY then
+                    encodeError hdr.Unique EINVAL
+                elif int64 (FUSE_IN_HEADER_SIZE + FUSE_REMOVEMAPPING_IN_SIZE) + int64 count * int64 FUSE_REMOVEMAPPING_ONE_SIZE > int64 reqLen then
+                    encodeError hdr.Unique EINVAL
+                else
+                    // Validate all requested unmap descriptors atomically before mutating.
+                    let matchedIndices = Array.zeroCreate<int> (int count)
+                    let mutable allValid = true
+                    let mutable k = 0
+                    while k < int count && allValid do
+                        let baseOff = FUSE_IN_HEADER_SIZE + FUSE_REMOVEMAPPING_IN_SIZE + k * FUSE_REMOVEMAPPING_ONE_SIZE
+                        let moffset = readU64LE req baseOff
+                        let len = readU64LE req (baseOff + 8)
+                        if len = 0UL || moffset > 0x7FFFFFFFFFFFFFFFUL || len > 0x7FFFFFFFFFFFFFFFUL || hasOverflowU64Add moffset len then
+                            allValid <- false
+                        else
+                            let mOff64 = int64 moffset
+                            let len64 = int64 len
+                            let mutable found = -1
+                            let mutable i = 0
+                            while i < dax.Mappings.Count && found < 0 do
+                                let e = dax.Mappings.[i]
+                                if e.Active && e.MOffset = mOff64 && e.Length = len64 then
+                                    found <- i
+                                i <- i + 1
+                            if found < 0 then allValid <- false
+                            else
+                                // Reject duplicate reference to the same active slot inside one batch.
+                                let mutable dup = false
+                                let mutable prev = 0
+                                while prev < k && not dup do
+                                    if matchedIndices.[prev] = found then dup <- true
+                                    prev <- prev + 1
+                                if dup then allValid <- false
+                                else matchedIndices.[k] <- found
+                        k <- k + 1
+                    if not allValid then
+                        encodeError hdr.Unique EINVAL
+                    else
+                        let mutable j = 0
+                        while j < matchedIndices.Length do
+                            let entry = dax.Mappings.[matchedIndices.[j]]
+                            if entry.Active then
+                                entry.Active <- false
+                                HvCaps.shmUnmap dax.Window entry.MOffset |> ignore
+                                MemRegionCap.revoke entry.SliceCap |> ignore
+                                MemRegionCap.release entry.SliceCap
+                            j <- j + 1
+                        // Compact inactive entries cleanly.
+                        let mutable c = dax.Mappings.Count - 1
+                        while c >= 0 do
+                            if not dax.Mappings.[c].Active then dax.Mappings.RemoveAt c
+                            c <- c - 1
+                        encodeOkEmpty hdr.Unique
+#endif
+
 // ============================================================================
 // Top-level request dispatcher
 // ============================================================================
@@ -1535,6 +1884,11 @@ let dispatch (mount: Mount) (req: byte[]) : byte[] option =
         match tryDecodeInHeader req with
         | None -> Some (encodeError 0UL EINVAL)
         | Some hdr ->
+#if !RBO_HOST
+            match checkLive mount with
+            | Error _ -> unmapAllDaxMappings mount
+            | Ok () -> ()
+#endif
             if hdr.Opcode = FUSE_FORGET then
                 if int64 hdr.Len >= int64 FUSE_IN_HEADER_SIZE
                    && int64 hdr.Len <= int64 req.Length
@@ -1566,6 +1920,113 @@ let dispatch (mount: Mount) (req: byte[]) : byte[] option =
                     | FUSE_RELEASEDIR -> handleRelease mount req reqLen hdr true
                     | FUSE_FLUSH | FUSE_FSYNC | FUSE_FSYNCDIR -> handleFlush mount req reqLen hdr
                     | FUSE_STATFS -> handleStatfs mount hdr
+#if !RBO_HOST
+                    | FUSE_SETUPMAPPING -> handleSetupMapping mount req reqLen hdr
+                    | FUSE_REMOVEMAPPING -> handleRemoveMapping mount req reqLen hdr
+#endif
                     | _ -> encodeError hdr.Unique ENOSYS
                 Some reply
+
+#if !RBO_HOST
+// ============================================================================
+// OASIS VirtIO 1.2 PCI Transport Adapter for virtio-fs (+ DAX SHM BAR4)
+// ============================================================================
+
+let private readFsConfigWord (cfg: byte[]) (offset: int) (size: int) : uint64 =
+    if offset < 0 || size <= 0 || offset + size > cfg.Length then 0UL
+    else
+        let mutable out = 0UL
+        let mutable i = 0
+        while i < size do
+            out <- out ||| (uint64 cfg.[offset + i] <<< (i * 8))
+            i <- i + 1
+        out
+
+let private handleVirtqChain (mount: Mount) (dma: HvCaps.DmaViewCap) (chain: HvVirtioPci.VirtqChain) : HvVirtioPci.VirtioDeviceResponse =
+    if not (HvCaps.dmaIsLive dma) then HvVirtioPci.DeviceFailed "virtio-fs dma view revoked"
+    else
+        let mutable inTotal = 0L
+        for buf in chain.Buffers do
+            if not buf.Writable then inTotal <- inTotal + int64 buf.Len
+        if inTotal < int64 FUSE_IN_HEADER_SIZE || inTotal > int64 maxRequestBytes then
+            HvVirtioPci.DeviceFailed "virtio-fs invalid request size"
+        else
+            let req = Array.zeroCreate<byte> (int inTotal)
+            let mutable pos = 0
+            let mutable readErr : HvCaps.HvCapError option = None
+            for buf in chain.Buffers do
+                if not buf.Writable && readErr.IsNone && buf.Len > 0u then
+                    match HvCaps.dmaRead dma buf.Gpa req pos (int buf.Len) with
+                    | HvCaps.Ok () -> pos <- pos + int buf.Len
+                    | HvCaps.Err e -> readErr <- Some e
+            match readErr with
+            | Some _ -> HvVirtioPci.DeviceFailed "virtio-fs dma read failed"
+            | None ->
+                match dispatch mount req with
+                | None -> HvVirtioPci.UsedBytes 0u
+                | Some resp ->
+                    let mutable written = 0
+                    let mutable writeErr : HvCaps.HvCapError option = None
+                    for buf in chain.Buffers do
+                        if buf.Writable && written < resp.Length && writeErr.IsNone && buf.Len > 0u then
+                            let rem = resp.Length - written
+                            let chunk = if buf.Len < uint32 rem then int buf.Len else rem
+                            match HvCaps.dmaWrite dma buf.Gpa resp written chunk with
+                            | HvCaps.Ok () -> written <- written + chunk
+                            | HvCaps.Err e -> writeErr <- Some e
+                    match writeErr with
+                    | Some _ -> HvVirtioPci.DeviceFailed "virtio-fs dma write failed"
+                    | None -> HvVirtioPci.UsedBytes (uint32 written)
+
+/// Construct an OASIS VirtIO 1.2 PCI VirtioDeviceSpec for virtio-fs (Device ID 26,
+/// PCI 0x105A), optionally advertising the DAX cache SHM BAR4/BAR5 (shmid=0).
+let createPciDeviceSpec
+    (tag: string)
+    (mount: Mount)
+    (shmWindow: HvCaps.ShmWindowCap option)
+    : HvCaps.HvCapResult<HvVirtioPci.VirtioDeviceSpec> =
+    match tryEncodeFsConfig tag 1u with
+    | None -> HvCaps.Err HvCaps.InvalidArg
+    | Some cfg ->
+        let shmRegions : HvVirtioPci.VirtioShmRegionSpec[] =
+            match shmWindow with
+            | Some win -> [| { ShmId = VIRTIO_FS_SHMCAP_ID_CACHE; Offset = 0L; Length = int64 win.MaxBytes } |]
+            | None -> [||]
+        HvCaps.Ok {
+            VirtioDeviceId = VIRTIO_ID_FS
+            PciClassCode = VIRTIO_FS_PCI_CLASS
+            DeviceFeatures = HvVirtioPci.VIRTIO_F_VERSION_1
+            QueueSizes = [| VIRTIO_FS_QUEUE_MAX; VIRTIO_FS_QUEUE_MAX |]
+            ConfigSpaceSize = VIRTIO_FS_CONFIG_LEN
+            ShmRegions = shmRegions
+            Handle = fun req ->
+                match req with
+                | HvVirtioPci.Reset ->
+                    clearDaxMappings mount false
+                    HvVirtioPci.Ack
+                | HvVirtioPci.FeaturesNegotiated _ -> HvVirtioPci.Ack
+                | HvVirtioPci.ConfigRead (off, size) -> HvVirtioPci.ConfigValue (readFsConfigWord cfg off size)
+                | HvVirtioPci.ConfigWrite _ -> HvVirtioPci.Ack
+                | HvVirtioPci.QueueNotify (qIdx, chain, dma, _) when qIdx = 0 || qIdx = 1 ->
+                    handleVirtqChain mount dma chain
+                | HvVirtioPci.QueueNotify _ -> HvVirtioPci.DeviceFailed "invalid virtio-fs queue"
+                | HvVirtioPci.ShmMapRequest _ | HvVirtioPci.ShmUnmapRequest _ ->
+                    HvVirtioPci.DeviceFailed "virtio-fs DAX mappings use FUSE_SETUPMAPPING/FUSE_REMOVEMAPPING"
+        }
+
+/// Attach a virtio-fs Mount onto a PciSlotCap (advertising BAR4/BAR5 SHM cap64
+/// shmid=0 automatically when slotCap.ShmWindow is present).
+let attachToPciSlot
+    (tag: string)
+    (mount: Mount)
+    (slotCap: HvCaps.PciSlotCap)
+    (vectorIrqs: HvCaps.IrqInjectCap[])
+    (bar0Base: int64)
+    : HvCaps.HvCapResult<HvVirtioPci.VirtioPciTransport> =
+    if not (HvCaps.pciSlotIsLive slotCap) then HvCaps.Err HvCaps.Revoked
+    else
+        match createPciDeviceSpec tag mount slotCap.ShmWindow with
+        | HvCaps.Err e -> HvCaps.Err e
+        | HvCaps.Ok spec -> HvVirtioPci.createTransport spec slotCap vectorIrqs bar0Base
+#endif
 
