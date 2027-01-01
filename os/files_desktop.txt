@@ -172,6 +172,7 @@ lib/protocols/FrameClient.fs
 ../rbt-compiler/stdlib/Trig.fs
 ../rbt-compiler/stdlib/Text.fs
 ../rbt-compiler/stdlib/Calendar.fs
+services/env/EnvInterposers.fs
 ../rbt-renderer/Types.fs
 ../rbt-image/src/Types.fs
 ../rbt-image/src/Codecs/Core.fs
@@ -585,6 +586,8 @@ services/logging/log_export.fs
 user/apps/LogsApp.fs
 user/apps/NetworkApp.fs
 user/home/SystemUpdates.fs
+user/apps/SettingsSumi.fs
+user/apps/SettingsApp.fs
 user/home/OsPanel.fs
 user/apps/EditorRender.fs
 user/apps/DevelopmentApp.fs
