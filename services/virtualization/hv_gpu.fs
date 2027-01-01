@@ -157,6 +157,31 @@ let private vgFormatOk f = f = 1 || f = 2 || f = 3 || f = 4 || f = 67 || f = 68 
 
 let hvGpuVirglFeature = HvGpuVirgl.VIRTIO_GPU_F_VIRGL
 
+/// Capability-gated VirtIO 1.2 GPU feature bits (`VIRTIO_GPU_F_RESOURCE_UUID |
+/// VIRTIO_GPU_F_RESOURCE_BLOB | VIRTIO_GPU_F_CONTEXT_INIT`, plus `VIRTIO_GPU_F_VIRGL`
+/// strictly when permitted by `gpuCap.AllowedCapsets.AllowVirgl`).
+let hvGpuModernFeatures (gpuCap: HvGpuVenus.GpuCap) : uint64 =
+    HvGpuVenus.gpuCapFeatureBits gpuCap
+
+/// Attach a capability-governed VirtIO 1.2 GPU (`CONTEXT_INIT` + `RESOURCE_BLOB`
+/// + PCI SHM `cap64` BAR + Venus `capset=4` + `cross-domain` `capset=5`) to a
+/// `PciSlotCap` with optional MSI-X vector IRQs and `CompositorCap`.
+let hvGpuAttachModernPciSlot
+    (gpuCap: HvGpuVenus.GpuCap)
+    (compositor: CompositorCap.CompositorCap option)
+    (virglState: HvGpuVirgl.VirglState option)
+    (venusHook: HvGpuVenus.VenusSubmitHook option)
+    (slotCap: HvCaps.PciSlotCap)
+    (vectorIrqs: HvCaps.IrqInjectCap[])
+    (bar0Base: int64)
+    : HvCaps.HvCapResult<HvGpuVenus.VirtioGpuState * HvVirtioPci.VirtioPciTransport> =
+    match HvGpuVenus.createGpuState gpuCap compositor virglState venusHook with
+    | HvCaps.Err e -> HvCaps.Err e
+    | HvCaps.Ok gpuState ->
+        match HvGpuVenus.attachVirtioGpuToSlot gpuState slotCap vectorIrqs bar0Base with
+        | HvCaps.Err e -> HvCaps.Err e
+        | HvCaps.Ok transport -> HvCaps.Ok (gpuState, transport)
+
 let private vgHeadless (s: VgState) = s.Binding.IsSome
 
 // The only call of revoke once the state exists. The engine and every cleanup
