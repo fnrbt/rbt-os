@@ -205,6 +205,24 @@ type DirectRenderSession =
 
 let openDirectSession (ctrl: GpuDriverControl) (label: string) (requireVirgl: bool) : DirectRenderSession option =
     let cap = ctrl.AllocContext(label, 4096)
+#if ARM64
+    let metalOpt = if PvgMetal.isReady () then PvgMetal.createDevice () else None
+    match metalOpt with
+    | Some pvgDev ->
+        try
+            let session =
+                new Service.Session(
+                    pvgDev,
+                    Option.None,
+                    decodeDxbc = DirectDxbc.decode,
+                    decodeSpirV = DirectSpirV.decode,
+                    maxLiveBytes = maxLiveBytes)
+            Some { Session = session; Virgl = None; Cap = cap; Backend = 3; Closed = false }
+        with _ ->
+            ctrl.RevokeContext cap
+            None
+    | None ->
+#endif
     let virglOpt = if vgpuIsVirglReady () then createDirectVirglDevice () else None
     match virglOpt with
     | Some vh ->

@@ -243,6 +243,8 @@ hwEnableInterrupts ()
 // physical-timer re-arms; keep ARM64 on the tick-exact cooperative yield-idle loop
 // so ClockPage, VirtIO-Input polling, and Win64 timers stay sub-millisecond responsive.
 putS "[RBT] ARM64 cooperative yield-idle enabled\n"
+if PvgMetal.init () then
+    PvgMetal.runLiveProof () |> ignore
 #else
 procEnableHaltIdle ()
 putS "[RBT] tickless LAPIC HLT idle enabled\n"
