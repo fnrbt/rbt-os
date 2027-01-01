@@ -3730,6 +3730,53 @@ let private runWithPkgCore
                                                             chanWaitMasks.[idx] <- int rsi
                                                             threadFutexDeadlines.[idx] <- 0L
                                                             0L
+                                                elif rax = 0x63L then
+                                                    // DirectInProcess NtPal SysEnvMemory (0x63): op=1 alloc, op=2 free, op=3 protect
+                                                    if rdi = 1L || rdi = 4L then
+                                                        let pages = int ((rdx + 4095L) / 4096L)
+                                                        if pages <= 0 || pages > heapArenaPages then 0L
+                                                        else
+                                                            let va = allocHeap pages ReadWrite
+                                                            if va < 0L then 0L else va
+                                                    elif rdi = 2L then
+                                                        let pages = int ((rdx + 4095L) / 4096L)
+                                                        if rsi = 0L || pages <= 0 then 0L
+                                                        else freeHeap rsi pages
+                                                    elif rdi = 3L then
+                                                        0L
+                                                    else errInval
+                                                elif rax = 0x64L || rax = 0x65L || rax = 0x66L then
+                                                    // Native SMP Ring-3 syscalls (0x64 Futex, 0x65 ThreadCtl incl. SetGsBase, 0x66 ExceptionCtl)
+                                                    match UserProcess.dispatchSmpSyscall sb (Some th) rax rdi rsi rdx r10 r8 r9 with
+                                                    | Some ret -> ret
+                                                    | None -> errNoSys
+                                                elif rax >= 0L && rax <= 0x01FFL then
+                                                    // Ring-0 Raw x64 Windows NT `syscall` broker (ZERO ntoskrnl.exe, ZERO win32k.sys, ZERO 0x70!)
+                                                    if rax = 0x0046L || rax = 0x0034L then 0L // NtYieldExecution / NtDelayExecution
+                                                    elif rax = 0x002CL || rax = 0x0053L then  // NtTerminateProcess / NtTerminateThread
+                                                        guestExited <- true
+                                                        exitCode <- rdx
+                                                        0L
+                                                    elif rax = 0x005AL && r10 <> 0L then      // NtQuerySystemTime(outPtr in r10)
+                                                        let ft = 133500000000000000L + int64 (nowUs ()) * 10L
+                                                        let b = Array.zeroCreate<byte> 8
+                                                        putI64LE b 0 ft
+                                                        match writeGuest sb r10 b 0 8 with
+                                                        | Ok () -> 0L
+                                                        | Error _ -> -1073741819L
+                                                    elif rax = 0x0031L && r10 <> 0L then      // NtQueryPerformanceCounter(outPtr in r10, freq in rdx)
+                                                        let qpc = int64 (nowUs ()) * 10L
+                                                        let b = Array.zeroCreate<byte> 8
+                                                        putI64LE b 0 qpc
+                                                        match writeGuest sb r10 b 0 8 with
+                                                        | Ok () ->
+                                                            if rdx <> 0L then
+                                                                putI64LE b 0 10000000L
+                                                                writeGuest sb rdx b 0 8 |> ignore
+                                                            0L
+                                                        | Error _ -> -1073741819L
+                                                    elif rax = 0x000FL then 0L // NtClose
+                                                    else -1073741790L // STATUS_ACCESS_DENIED (fail-closed)
                                                 else
                                                     errNoSys
 

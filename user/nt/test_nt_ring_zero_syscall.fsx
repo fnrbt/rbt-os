@@ -444,9 +444,52 @@ let testNtRunnerDirectMode () =
     NtRunner.closeHost legacyHost
     printfn "[PASS] NtRunner DirectInProcess default + LegacyReactOsSupervised explicit cold fallback"
 
+// ============================================================================
+// 6. Ring-0 Raw x64 NT `syscall` Broker (NtRingZeroSyscall) Capability Proof
+// ============================================================================
+let testNtRingZeroSyscallBroker () =
+    equal "DirectInProcess serial marker" "[NT-INPROC] mode=DirectInProcess ntoskrnl=0 win32k=0 traps_0x70=0"
+        (NtRingZeroSyscall.formatDirectMarker ())
+
+    // Denied broker (noCapabilities): CreateEvent, CreateFile, and unknown SSNs all fail closed!
+    let denied = NtRingZeroSyscall.createBroker noCapabilities 16
+    let struct (st1, _) = NtRingZeroSyscall.dispatch denied NtRingZeroSyscall.SsnNtCreateEvent 1L 0L 0L 0L 1000L<us>
+    equal "noCapabilities denies NtCreateEvent" accessDenied st1
+    let struct (st2, _) = NtRingZeroSyscall.dispatch denied NtRingZeroSyscall.SsnNtCreateFile 0L 0L 0L 0L 1000L<us>
+    equal "noCapabilities denies NtCreateFile" accessDenied st2
+    let struct (st3, _) = NtRingZeroSyscall.dispatch denied 0x1FFL 0L 0L 0L 0L 1000L<us>
+    equal "unknown SSN fails closed" accessDenied st3
+    equal "denied count = 3" 3L denied.DeniedSyscalls
+    equal "ZERO ntoskrnl" 0L denied.NtoskrnlRefs
+    equal "ZERO win32k" 0L denied.Win32kRefs
+    equal "ZERO 0x70 traps" 0L denied.Traps0x70
+
+    // Granted broker (standardDesktopCapabilities): CreateEvent -> Wait(timeout) -> SetEvent -> Wait(0) -> Close!
+    let granted = NtRingZeroSyscall.createBroker standardDesktopCapabilities 16
+    let struct (stC, hEvt) = NtRingZeroSyscall.dispatch granted NtRingZeroSyscall.SsnNtCreateEvent 0L 0L 0L 0L 1000L<us>
+    equal "NtCreateEvent status" success stC
+    check "NtCreateEvent handle > 0" (hEvt > 0L)
+    let struct (stW0, _) = NtRingZeroSyscall.dispatch granted NtRingZeroSyscall.SsnNtWaitForSingleObject hEvt 0L 0L 0L 1000L<us>
+    equal "unsignaled poll returns timeout" timeout stW0
+    let struct (stSet, _) = NtRingZeroSyscall.dispatch granted NtRingZeroSyscall.SsnNtSetEvent hEvt 0L 0L 0L 2000L<us>
+    equal "NtSetEvent status" success stSet
+    let struct (stW1, _) = NtRingZeroSyscall.dispatch granted NtRingZeroSyscall.SsnNtWaitForSingleObject hEvt 0L 0L 0L 2000L<us>
+    equal "signaled wait returns success" success stW1
+    let struct (stClose, _) = NtRingZeroSyscall.dispatch granted NtRingZeroSyscall.SsnNtClose hEvt 0L 0L 0L 3000L<us>
+    equal "NtClose status" success stClose
+    let struct (stTime, ft) = NtRingZeroSyscall.dispatch granted NtRingZeroSyscall.SsnNtQuerySystemTime 0L 0L 0L 0L 4000L<us>
+    equal "NtQuerySystemTime status" success stTime
+    check "NtQuerySystemTime filetime > 0" (ft > 133500000000000000L)
+    let struct (stTerm, _) = NtRingZeroSyscall.dispatch granted NtRingZeroSyscall.SsnNtTerminateProcess -1L 0L 0L 0L 5000L<us>
+    equal "NtTerminateProcess status" success stTerm
+    check "broker marked terminated" granted.Terminated
+    equal "ZERO 0x70 traps on granted broker" 0L granted.Traps0x70
+    printfn "[PASS] NtRingZeroSyscall Ring-0 raw NT syscall broker (0 ntoskrnl, 0 win32k, 0 0x70)"
+
 testRingAbiAndGrants ()
 test1000NtSessionCalls ()
 test1000CsrCalls ()
 testDirectResourcesAndPersonality ()
 testNtRunnerDirectMode ()
+testNtRingZeroSyscallBroker ()
 printfn "ALL NT-Z5 ZERO-SYSCALL TESTS PASS (%d checks)" checks

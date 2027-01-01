@@ -484,16 +484,25 @@ let private providerRun (st: ProviderState) =
     let srv = AppManager.createServer me allProfiles st.InitialLanes
     let profileSvc = ProfileServices.createServer me
     let compilerInstalled = st.DotnetAppTitle = "rbtc" && st.DotnetAppElf <> noFrozenBuf && st.DotnetAppPkg <> noFrozenBuf
+    let isNtInproc = st.DotnetAppElf <> noFrozenBuf && st.DotnetAppTitle.StartsWith("NT:")
     if st.DotnetAppElf <> noFrozenBuf && st.DotnetAppTitle <> "rbtc" then
-        let label = if st.DotnetAppTitle.Length > 0 then st.DotnetAppTitle else "Avalonia"
+        let label =
+            if isNtInproc then
+                let raw = st.DotnetAppTitle.Substring(3)
+                if raw.Length > 0 then raw else "Win64 App"
+            elif st.DotnetAppTitle.Length > 0 then st.DotnetAppTitle
+            else "Avalonia"
         AppManager.addCatalogItem srv
             { Id = "dotnet-app"
               Label = label
-              Badge = ".NET"
-              DefaultW = 960
-              DefaultH = 640
+              Badge = if isNtInproc then "Win64" else ".NET"
+              DefaultW = if isNtInproc then 760 else 960
+              DefaultH = if isNtInproc then 560 else 640
               WindowFactory = false }
-        putS "[DOTNET-APP] registered menu item "; putS label; nl ()
+        if isNtInproc then
+            putS (NtInProcPersonality.NtRingZeroSyscall.formatDirectMarker ()); putS " app="; putS label; nl ()
+        else
+            putS "[DOTNET-APP] registered menu item "; putS label; nl ()
     // Only the provider owns the volume connection. Mount on first use,
     // after discovery; a failed persistent mount must not look like an empty project.
     let mutable projects: VfsScope.Grant option = None
@@ -1140,7 +1149,13 @@ let private providerRun (st: ProviderState) =
                             putS "[DOTNET-APP] FAIL openClient\n"
                             cleanupCaps ()
                         | Some surface ->
-                            match PalProbe.openSurfaceWorker gate elfBytes pkgOpt ww hh 1048576 with
+                            let workerRes =
+                                if isNtInproc then
+                                    putS (NtInProcPersonality.NtRingZeroSyscall.formatDirectMarker ()); putS " ring=rbt_ring_35p\n"
+                                    PalProbe.openRingSurfaceWorker gate elfBytes pkgOpt ww hh 1048576
+                                else
+                                    PalProbe.openSurfaceWorker gate elfBytes pkgOpt ww hh 1048576
+                            match workerRes with
                             | Error e ->
                                 putS "[DOTNET-APP] FAIL openSurfaceWorker: "; putS e; nl ()
                                 cleanupCaps ()

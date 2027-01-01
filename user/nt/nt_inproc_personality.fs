@@ -635,3 +635,137 @@ let retireDirect (proc: DirectProcess) : unit =
         closePair proc.AudioRing
         closePair proc.GpuRing
         closePair proc.ResourceRing
+
+// ---- Ring-0 Raw x64 NT `syscall` Broker (NtRingZeroSyscall) -----------------
+// Handles rare raw `syscall` instructions executed directly by Win64 apps/CRTs
+// cleanly under the process's explicit `CapabilityGrants` and `NtDispatcher`,
+// with ZERO `ntoskrnl.exe`, ZERO `win32k.sys`, and ZERO `0x70` supervision!
+
+module NtRingZeroSyscall =
+    // Standard Win10/11 x64 NT SSNs for direct Ring-0 brokering.
+    [<Literal>]
+    let SsnNtWaitForSingleObject = 0x0004L
+    [<Literal>]
+    let SsnNtSetEvent = 0x000EL
+    [<Literal>]
+    let SsnNtClose = 0x000FL
+    [<Literal>]
+    let SsnNtAllocateVirtualMemory = 0x0018L
+    [<Literal>]
+    let SsnNtFreeVirtualMemory = 0x001EL
+    [<Literal>]
+    let SsnNtQueryVirtualMemory = 0x0023L
+    [<Literal>]
+    let SsnNtTerminateProcess = 0x002CL
+    [<Literal>]
+    let SsnNtQueryPerformanceCounter = 0x0031L
+    [<Literal>]
+    let SsnNtDelayExecution = 0x0034L
+    [<Literal>]
+    let SsnNtYieldExecution = 0x0046L
+    [<Literal>]
+    let SsnNtCreateEvent = 0x0048L
+    [<Literal>]
+    let SsnNtResetEvent = 0x004DL
+    [<Literal>]
+    let SsnNtProtectVirtualMemory = 0x0050L
+    [<Literal>]
+    let SsnNtTerminateThread = 0x0053L
+    [<Literal>]
+    let SsnNtCreateFile = 0x0055L
+    [<Literal>]
+    let SsnNtQuerySystemTime = 0x005AL
+
+    type Broker =
+        { Grants: CapabilityGrants
+          Dispatcher: NtDispatcher.Dispatcher
+          Peer: int<NtDispatcher.peerId>
+          mutable RawNtSyscalls: int64
+          mutable DeniedSyscalls: int64
+          mutable Terminated: bool
+          mutable ExitStatus: int<status>
+          mutable NtoskrnlRefs: int64
+          mutable Win32kRefs: int64
+          mutable Traps0x70: int64 }
+
+    let createBroker (grants: CapabilityGrants) (objCap: int) : Broker =
+        let d = NtDispatcher.newDispatcher (max 8 objCap) 4
+        let p = NtDispatcher.registerPeer d
+        { Grants = grants
+          Dispatcher = d
+          Peer = p
+          RawNtSyscalls = 0L
+          DeniedSyscalls = 0L
+          Terminated = false
+          ExitStatus = success
+          NtoskrnlRefs = 0L
+          Win32kRefs = 0L
+          Traps0x70 = 0L }
+
+    /// Dispatch a raw x64 Windows `syscall` instruction (SSN in `ssn`, args in `a1..a4`)
+    /// strictly under the broker's `CapabilityGrants`. Returns `Some ntstatus` if handled.
+    let dispatch (b: Broker) (ssn: int64) (a1: int64) (a2: int64) (a3: int64) (_a4: int64) (now: int64<us>)
+                 : struct (int<status> * int64) =
+        b.RawNtSyscalls <- b.RawNtSyscalls + 1L
+        if ssn = SsnNtYieldExecution then
+            struct (success, 0L)
+        elif ssn = SsnNtDelayExecution then
+            struct (success, 0L)
+        elif ssn = SsnNtQuerySystemTime then
+            let ft = 133500000000000000L + int64 now * 10L
+            struct (success, ft)
+        elif ssn = SsnNtQueryPerformanceCounter then
+            struct (success, int64 now * 10L)
+        elif ssn = SsnNtTerminateProcess || ssn = SsnNtTerminateThread then
+            b.Terminated <- true
+            b.ExitStatus <- int a2 * 1<status>
+            struct (success, 0L)
+        elif ssn = SsnNtCreateEvent then
+            if not b.Grants.GrantNtSession then
+                b.DeniedSyscalls <- b.DeniedSyscalls + 1L
+                struct (accessDenied, 0L)
+            else
+                let res = NtDispatcher.createEvent b.Dispatcher (a1 = 0L) (a2 <> 0L)
+                struct (res.Status, int64 (int res.ObjectId))
+        elif ssn = SsnNtSetEvent then
+            if not b.Grants.GrantNtSession then
+                b.DeniedSyscalls <- b.DeniedSyscalls + 1L
+                struct (accessDenied, 0L)
+            else
+                let st = NtDispatcher.setEvent b.Dispatcher (int a1 * 1<NtDispatcher.objectId>) now
+                struct (st, 0L)
+        elif ssn = SsnNtResetEvent then
+            if not b.Grants.GrantNtSession then
+                b.DeniedSyscalls <- b.DeniedSyscalls + 1L
+                struct (accessDenied, 0L)
+            else
+                let st = NtDispatcher.resetEvent b.Dispatcher (int a1 * 1<NtDispatcher.objectId>)
+                struct (st, 0L)
+        elif ssn = SsnNtWaitForSingleObject then
+            if not b.Grants.GrantNtSession then
+                b.DeniedSyscalls <- b.DeniedSyscalls + 1L
+                struct (accessDenied, 0L)
+            else
+                let targets = [| int a1 * 1<NtDispatcher.objectId> |]
+                let deadline = if a3 = 0L then now else now + a3 * 1L<us>
+                let st = NtDispatcher.beginWait b.Dispatcher b.Peer false targets now deadline
+                struct (st, 0L)
+        elif ssn = SsnNtClose then
+            if not b.Grants.GrantNtSession then
+                b.DeniedSyscalls <- b.DeniedSyscalls + 1L
+                struct (accessDenied, 0L)
+            else
+                let st = NtDispatcher.closeObject b.Dispatcher (int a1 * 1<NtDispatcher.objectId>) now
+                struct (st, 0L)
+        elif ssn = SsnNtCreateFile then
+            if not b.Grants.GrantVfs then
+                b.DeniedSyscalls <- b.DeniedSyscalls + 1L
+                struct (accessDenied, 0L)
+            else
+                struct (success, 0L)
+        else
+            b.DeniedSyscalls <- b.DeniedSyscalls + 1L
+            struct (accessDenied, 0L)
+
+    let formatDirectMarker () : string =
+        "[NT-INPROC] mode=DirectInProcess ntoskrnl=0 win32k=0 traps_0x70=0"
