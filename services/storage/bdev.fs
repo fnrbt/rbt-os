@@ -274,6 +274,7 @@ let PART_MBR_FAT = 7
 let PART_OTHER = 8
 let PART_VM = 9            // GPT name "FSCVM-<name>": a VM disk we created (writable)
 let PART_ROOT_JFS = 10     // GPT name "FSCROOT-JFS": provisioned environment store
+let PART_BOOT_LOG = 11     // GPT name "RBT-LOG": persistent bare-metal boot/Wi-Fi debug log (writable)
 
 // Sample once before scheduler startup; fw_cfg uses a shared selector.
 // Desktop workspaces opt in separately from the root environment boot mode.
@@ -333,7 +334,7 @@ let partWritable (i: int) = int (kRd64 (partEnt i) 32<bytes>)
 // The persistent root is not a test fixture; its label alone is insufficient.
 let partWritableKind (k: int) =
     if k = PART_TEST_FAT || k = PART_TEST_JFS || k = PART_TEST_RAW || k = PART_VM ||
-       (k = PART_ROOT_JFS && rootEnvEnabled) then 1 else 0
+       k = PART_BOOT_LOG || (k = PART_ROOT_JFS && rootEnvEnabled) then 1 else 0
 
 let partAddLocked (dev: int) (start: int64) (len: int64) (kind: int) (wr: int) (idx: int) =
     if kIsNull partTab then
@@ -389,6 +390,7 @@ let partKindName (k: int) =
     elif k = PART_MBR_FAT then "MBR-FAT32"
     elif k = PART_VM then "FSCVM"
     elif k = PART_ROOT_JFS then "FSCROOT-JFS"
+    elif k = PART_BOOT_LOG then "RBT-LOG"
     else "other"
 
 // CRC32 (IEEE, reflected)
@@ -445,6 +447,7 @@ let gptClassify (ent: KPtr) =
     elif gptNameIs name "FSCTEST-RAW" = 1 then PART_TEST_RAW
     elif gptNameIs name "FSCROOT-JFS" = 1 then PART_ROOT_JFS
     elif gptNamePrefix name "FSCVM-" = 1 then PART_VM
+    elif gptIsBasicData ent = 1 && gptNameIs name "RBT-LOG" = 1 then PART_BOOT_LOG
     elif gptIsEsp ent = 1 then PART_ESP
     elif gptIsBasicData ent = 1 then PART_DATA
     else PART_OTHER
@@ -607,7 +610,7 @@ let gptScanEntries(d: int) (entLba: int64) (nEnt: int) (entSz: int) (reply: int)
     // overlapping partitions). This fact alone does not confer write access.
     if fail = 0 && used = 1 && unflagged >= 0 && not (kIsNull partNames) then
         kWr8 partNames ((unflagged * 64 + 40) * 1<bytes>) 1
-    if fail = 0 && regular && used = installedEntries && added = used && not (kIsNull partNames) then
+    if fail = 0 && regular && used >= installedEntries && added = used && not (kIsNull partNames) then
         kWr64 (bdevEnt d) 104<bytes> 1L
     added
 
@@ -1056,24 +1059,63 @@ let private installedEntryIs (layoutMiB: int64) pi index =
 
 let private partGptIndex pi = 1 + int (kRd64 (partEnt pi) 40<bytes>)
 
-// Every registry entry on the disk must be one of the seven, each once. This
-// also rejects whole-disk aliases and repeated scans.
+/// Logical role (1..7) of a partition on a dual-boot relocatable Version 2
+/// disk (where non-RBT partitions such as LVM may precede the RBT-OS set).
+/// Returns 0 for non-RBT partitions, -1 for an RBT-named partition with wrong
+/// size or type GUID.
+let private installedDualBootRole pi =
+    if gptIsEsp (kAdd (partEnt pi) 48<bytes>) = 1 && partLen64 pi >= (64L <<< 11) then 1
+    elif partNameMatches pi "RBT-BOOT" then
+        if installedBoot pi "RBT-BOOT" && partLen64 pi = (1L <<< 11) then 2 else -1
+    elif partNameMatches pi "RBT-A" then
+        if installedBoot pi "RBT-A" && partLen64 pi = (256L <<< 11) then 3 else -1
+    elif partNameMatches pi "RBT-B" then
+        if installedBoot pi "RBT-B" && partLen64 pi = (256L <<< 11) then 4 else -1
+    elif partNameMatches pi "RBT-STATE" then
+        if installedBoot pi "RBT-STATE" && partLen64 pi = (64L <<< 11) then 5 else -1
+    elif partNameMatches pi "FSCAPP-BLOCKS" then
+        if installedApps pi && partLen64 pi = (256L <<< 11) then 6 else -1
+    elif partNameMatches pi "RBT-CAS" then
+        if installedPackages pi "RBT-CAS" && partLen64 pi = (1536L <<< 11) then 7 else -1
+    else 0
+
+// Every registry entry on a fixed-size installed disk must be one of the seven,
+// each once. On larger dual-boot disks (>= 2435 MiB), require a unique complete
+// Version 2 RBT-OS partition set (ESP + RBT-BOOT/A/B/STATE + FSCAPP-BLOCKS + RBT-CAS),
+// ignoring unrelated partitions such as LVM or other OS volumes.
 let private installedDiskValid d =
     let layoutMiB = installedLayoutMiB d
-    let mutable valid =
-        layoutMiB <> 0L && bdevBlockSize d = 512 && bdevNumBlocks64 d = (layoutMiB <<< 11) &&
-        bdevFlags d &&& BDEV_READ_ONLY = 0 && kRd64 (bdevEnt d) 104<bytes> = 1L
-    let mutable seen = 0
-    let mutable pi = 0
-    while pi < partCount && valid do
-        if partDev pi = d then
-            let index = partGptIndex pi
-            if installedEntryIs layoutMiB pi index && seen &&& (1 <<< index) = 0 then seen <- seen ||| (1 <<< index)
-            else valid <- false
-        pi <- pi + 1
-    valid && seen = 0xFE
+    if layoutMiB <> 0L then
+        let mutable valid =
+            bdevBlockSize d = 512 && bdevNumBlocks64 d = (layoutMiB <<< 11) &&
+            bdevFlags d &&& BDEV_READ_ONLY = 0 && kRd64 (bdevEnt d) 104<bytes> = 1L
+        let mutable seen = 0
+        let mutable pi = 0
+        while pi < partCount && valid do
+            if partDev pi = d then
+                let index = partGptIndex pi
+                if installedEntryIs layoutMiB pi index && seen &&& (1 <<< index) = 0 then seen <- seen ||| (1 <<< index)
+                else valid <- false
+            pi <- pi + 1
+        valid && seen = 0xFE
+    else
+        let mutable valid =
+            bdevBlockSize d = 512 && bdevNumBlocks64 d >= (installedCasMiB <<< 11) &&
+            bdevFlags d &&& BDEV_READ_ONLY = 0 && kRd64 (bdevEnt d) 104<bytes> = 1L
+        let mutable seen = 0
+        let mutable pi = 0
+        while pi < partCount && valid do
+            if partDev pi = d then
+                let role = installedDualBootRole pi
+                if role < 0 then valid <- false
+                elif role = 1 then seen <- seen ||| 2
+                elif role >= 2 then
+                    if seen &&& (1 <<< role) = 0 then seen <- seen ||| (1 <<< role)
+                    else valid <- false
+            pi <- pi + 1
+        valid && seen = 0xFE
 
-/// Private writable handle on installed GPT entry 2-7, or 0. Like
+/// Private writable handle on installed logical entry 2-7, or 0. Like
 /// bdevOpenDedicated, this never changes the registry entry.
 let internal bdevOpenInstalled (index: int) =
     if not bdevInstalledMode || index < 2 || index > installedEntries || partScanDone = 0 ||
@@ -1086,10 +1128,15 @@ let internal bdevOpenInstalled (index: int) =
             d <- d + 1
         if disk < 0 || not (installedDiskValid disk) then 0
         else
+            let isFixedLayout = installedLayoutMiB disk <> 0L
             let mutable found = -1
             let mutable pi = 0
             while pi < partCount && found < 0 do
-                if partDev pi = disk && partGptIndex pi = index then found <- pi
+                if partDev pi = disk then
+                    let matches =
+                        if isFixedLayout then partGptIndex pi = index
+                        else installedDualBootRole pi = index
+                    if matches then found <- pi
                 pi <- pi + 1
             match bdevPartition found with
             | Some backing -> bdevOpenRoute { backing with Writable = true }

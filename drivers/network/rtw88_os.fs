@@ -128,18 +128,30 @@ let private rtw88SetChannel (os: Rtw88OsState) (ch: int) : bool =
 let private rtw88Boot (os: Rtw88OsState) : bool =
     let idRes = rtwCall os.Actor Rtw88Wire.opIdentify (Rtw88Wire.pciIdPayload Rtw88Wire.vendorRealtek Rtw88Wire.deviceRtl8822be)
     if (idRes &&& 0xFFL) <> int64 rtw88TxQueues then
-        rtw88Tag (); putS "actor refused chip identity\n"
+        rtw88Tag (); putS "actor refused chip identity res="; putxL idRes; nl ()
         false
     elif rtwCall os.Actor Rtw88Wire.opPlanRings (Rtw88Wire.ringBudgetPayload rtw88DmaPages rtw88TxQueues rtw88TxSlots rtw88RxSlots) <> 1L then
         rtw88Tag (); putS "actor refused DMA ring plan\n"
         false
     else
         let bar = os.Ports.Radio.Bar
+        let preSys = regRd16 bar regSysFuncEn
+        let preAps = regRd32 bar regApsFsmco
+        let preCr = regRd16 bar regCr
+        let preHisr0 = regRd32 bar regHisr0
+        rtw88Tag ()
+        putS "hw pre-init bar2="; putxL (int64 bar)
+        putS " dma="; putxL (int64 os.PoolBusBase)
+        putS " sys="; putx16 preSys
+        putS " aps="; putx32 preAps
+        putS " cr="; putx16 preCr
+        putS " hisr0="; putx32 preHisr0
+        nl ()
         regWr32 bar regBeDesa (int os.PoolBusBase)
         regWr32 bar regMgmtDesa (int (os.PoolBusBase + 0x1000UL))
         regWr32 bar regRxDesa (int (os.PoolBusBase + 0x2000UL))
-        regWr32 bar regApsFsmco (regRd32 bar regApsFsmco ||| 0x00010000)
-        regWr16 bar regSysFuncEn (regRd16 bar regSysFuncEn ||| 0x000C)
+        regWr32 bar regApsFsmco (preAps ||| 0x00010000)
+        regWr16 bar regSysFuncEn (preSys ||| 0x000C)
         // Default locally-administered MAC validated via actor
         let macLo = 0x884CE002
         let macHi = 0xBE22
@@ -156,6 +168,7 @@ let private rtw88Boot (os: Rtw88OsState) : bool =
             os.MacBytes.[4] <- byte macHi
             os.MacBytes.[5] <- byte (macHi >>> 8)
             let fwCli = fwClientOpen os.Ports.Firmware
+            rtw88Tag (); putS "loading firmware rtw88/rtw8822b_fw.bin...\n"
             let fwh = fwLoad fwCli "rtw88/rtw8822b_fw.bin" 120000000
             if fwh <= 0 then
                 rtw88Tag (); putS "firmware load failed err="; putd fwh; nl ()
@@ -163,8 +176,17 @@ let private rtw88Boot (os: Rtw88OsState) : bool =
             else
                 let fwLen = bufLen fwh
                 let fwSrc = bufAddrPtr fwh
+                let sig16 = if fwLen >= 8 then kRd16 fwSrc 0<bytes> else 0
+                let ver = if fwLen >= 8 then kRd8 fwSrc 4<bytes> else 0
+                let sub = if fwLen >= 8 then kRd8 fwSrc 6<bytes> else 0
                 let fwOk = verifyFirmwareWithActor os.Actor fwSrc fwLen
                 bufRelease fwh
+                rtw88Tag ()
+                putS "firmware bytes="; putd fwLen
+                putS " sig="; putx16 sig16
+                putS " ver="; putd ver; putc 46; putd sub
+                putS " verify="; putS (if fwOk then "OK" else "FAIL")
+                nl ()
                 if not fwOk then
                     rtw88Tag (); putS "firmware header/checksum rejected by actor\n"
                     false
@@ -175,6 +197,18 @@ let private rtw88Boot (os: Rtw88OsState) : bool =
                     rtw88SetChannel os 1 |> ignore
                     regWr32 bar regHimr0 0x20000005
                     regWr32 bar regHimr1 0x00000000
+                    let postSys = regRd16 bar regSysFuncEn
+                    let postAps = regRd32 bar regApsFsmco
+                    let postCr = regRd16 bar regCr
+                    let postHimr0 = regRd32 bar regHimr0
+                    let postMacLo = regRd32 bar regMacId
+                    rtw88Tag ()
+                    putS "hw post-init sys="; putx16 postSys
+                    putS " aps="; putx32 postAps
+                    putS " cr="; putx16 postCr
+                    putS " himr0="; putx32 postHimr0
+                    putS " maclo="; putx32 postMacLo
+                    nl ()
                     true
 
 let private rtw88Service (os: Rtw88OsState) =
@@ -202,6 +236,7 @@ let private stepScan (os: Rtw88OsState) =
         let total = total2 + total5
         if os.ScanIdx >= total then
             os.Scanning <- false
+            rtw88Tag (); putS "scan complete cookie="; putd os.ScanCookie; putS " channels="; putd total; nl ()
             wfDrvEvent os.Ports.Events wfkScanDone os.ScanCookie 0
         else
             let ch =
@@ -229,6 +264,7 @@ let private onWlanCmd (os: Rtw88OsState) (h: int) =
             let t = wfTailAddr h
             for i in 0 .. m.ssidLen - 1 do
                 os.ScanSsid.[i] <- byte (kRd8 t (i * 1<bytes>))
+            rtw88Tag (); putS "scan start cookie="; putd m.cookie; putS " bands="; putd os.ScanBands; putS " passive="; putd m.passive; nl ()
             wfDrvDone os.Ports.Events m.cookie k 0 0
         bufRelease h
     elif k = wfkScanAbort then
@@ -243,6 +279,7 @@ let private onWlanCmd (os: Rtw88OsState) (h: int) =
         os.BssidHi <- j.bssidHi
         writeMacRegs os.Ports.Radio.Bar regBssid j.bssidLo j.bssidHi
         let st = if rtw88SetChannel os j.chan then 0 else 22
+        rtw88Tag (); putS "join bssid="; putMac j.bssidLo j.bssidHi; putS " ch="; putd j.chan; putS " st="; putd st; nl ()
         wfDrvDone os.Ports.Events j.cookie k st 0
         bufRelease h
     elif k = wfkTxMgmt then
@@ -261,6 +298,7 @@ let private onWlanCmd (os: Rtw88OsState) (h: int) =
         let m = kStruct<WfAssoc> b
         os.Assoc <- m.assoc <> 0
         regWr32 os.Ports.Radio.Bar regH2cBox0 (if os.Assoc then 0x00000101 else 0x00000001)
+        rtw88Tag (); putS "assoc="; putd (if os.Assoc then 1 else 0); nl ()
         wfDrvDone os.Ports.Events m.cookie k 0 0
         bufRelease h
     elif k = wfkSetKey then
@@ -286,6 +324,7 @@ let private onWlanCmd (os: Rtw88OsState) (h: int) =
     elif k = wfkPort then
         let c = kStruct<WfCookie> b
         os.Port <- c.arg
+        rtw88Tag (); putS "port="; putd os.Port; nl ()
         if os.NdEvt <> 0 then wfLinkChange os.Notices c.arg
         wfDrvDone os.Ports.Events c.cookie k 0 0
         bufRelease h
@@ -365,7 +404,14 @@ let private rtw88Serve (os: Rtw88OsState) =
 /// Kernel driver proc entry point for Realtek RTL8822BE (10ec:b822).
 let rtw88Main (ports: WfDriverPorts) =
     bufCapStrict ()
-    if wfBindIrq ports then
+    rtw88Tag (); putS "probe bdf="; putx32 ports.Radio.Bdf; putS " bar2="; putxL (int64 ports.Radio.Bar); nl ()
+    if not (wfBindIrq ports) then
+        rtw88Tag (); putS "FAIL wfBindIrq\n"
+        fwClosePort ports.Firmware
+        ndClosePort ports.Network
+        wfUnbind ports.Radio
+    else
+        rtw88Tag (); putS "IRQ bound irq="; putd (int ports.Radio.Irq); nl ()
         match rtActorOpen 16 with
         | None ->
             rtw88Tag (); putS "driver-rtw88.rbo actor unavailable\n"

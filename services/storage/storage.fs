@@ -1214,9 +1214,74 @@ let private storagePublishFirmware (tx: SendEndpoint) =
     addKind PART_RAW_FAT
     bdevReadGrantsSend grants tx count |> ignore
 
+// Persistent bare-metal boot + Wi-Fi debug log sink on raw GPT partition "RBT-LOG".
+// Sector 0 holds selector.efi's breadcrumb ("RBTLOG01\n..."); sectors 1..N hold
+// the live kernel log stream flushed incrementally and durably via bdevFlush.
+let private bootLogSinkProc (pi: int) =
+    bufCapStrict ()
+    let h = bdevOpen pi
+    if h <> 0 then
+        let bs = hBs h
+        let totalSecs = hBlocks64 h
+        let maxDataSecs = totalSecs - 1L
+        if bs = 512 && maxDataSecs >= 16L then
+            let chunkBytes = 65536
+            let dma = bdevBufAlloc chunkBytes
+            if dma <> 0 then
+                let maxBytes = min (maxDataSecs * 512L) 4193792L
+                let ptr = bufAddrPtr dma
+                let mutable flushed = 0L
+                let flushRange () =
+                    let stop0 = logRingPos
+                    let stop = min stop0 maxBytes
+                    if stop > flushed && logRingBase <> kptrNull && logRingSize > 0 then
+                        let oldest = max 0L (stop0 - int64 logRingSize)
+                        let mutable startPos = if flushed < oldest then oldest else flushed
+                        // Align down to sector boundary so partial trailing sectors overwrite cleanly.
+                        startPos <- (startPos / 512L) * 512L
+                        let mutable ok = true
+                        while ok && startPos < stop do
+                            let take = int (min (int64 chunkBytes) (stop - startPos))
+                            let nSecs = (take + 511) / 512
+                            let padBytes = nSecs * 512 - take
+                            let mutable i = 0
+                            while i < take do
+                                let ringIdx = int ((startPos + int64 i) &&& int64 (logRingSize - 1))
+                                kWr8 ptr (i * 1<bytes>) (kRd8 logRingBase (ringIdx * 1<bytes>))
+                                i <- i + 1
+                            if padBytes > 0 then
+                                kZero (kAdd ptr (take * 1<bytes>)) (padBytes * 1<bytes>)
+                            let lba = 1L + (startPos / 512L)
+                            if bdevIo64 h BDEV_WRITE lba nSecs dma 0 = 0 then
+                                startPos <- startPos + int64 take
+                            else ok <- false
+                        if ok then
+                            bdevFlush h |> ignore
+                            flushed <- stop
+                putS "[BOOTLOG] active on RBT-LOG pi="
+                putd pi
+                putS " sectors="
+                putd (int totalSecs)
+                nl ()
+                flushRange ()
+                while flushed < maxBytes do
+                    if logRingPos = flushed then
+                        syncUntil (Proc.logChangeEvent flushed) (deadlineInMs 1000L<ms>) |> ignore
+                    else
+                        syncUntil Never (deadlineInMs 250L<ms>) |> ignore
+                    flushRange ()
+                bdevBufFree dma
+        bdevClose h
+
+let private startBootLogSink () =
+    let pi = partFind PART_BOOT_LOG 0
+    if pi >= 0 && partWritable pi = 1 then
+        Rt.spawnWith "bootlog-sink" 0 (heapSize 262144L<bytes>) 32768L<bytes> pi bootLogSinkProc |> ignore
+
 let storageMain (out: int, nvmes: DmaBuf[], ahcis: DmaBuf[], isolation: bool, triple: bool, durable: bool, scan: SendEndpoint, firmware: SendEndpoint) =
     storageScanAll ()
     partPublishScan ()
+    startBootLogSink ()
     if firmware <> 0L<sendendpoint> then storagePublishFirmware firmware
     if scan <> 0L<sendendpoint> then
         // The boot composer owns the receive right. Do not publish before

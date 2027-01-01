@@ -200,20 +200,49 @@ static const struct { uint16_t disk_mib; Partition partitions[PARTITIONS]; } geo
 static BootServices *bs;
 static BlockIo *disk;
 static uint32_t media_id;
-static uint64_t disk_sectors;      // Set with layout, from the parent disk's exact size.
-static const Partition *layout = geometries[0].partitions; // The ESP is the same in all.
+static uint64_t disk_sectors;      // Set from the parent disk's exact size.
+static const Partition *layout = geometries[0].partitions; // Used when fixed_layout != 0.
+static int fixed_layout = 0;       // 1 for exact 723/963/2435 MiB single-OS disks; 0 for relocatable dual-boot.
+static uint32_t esp_part_num;      // 1-based GPT partition number of the ESP we came from.
+static uint64_t esp_start_lba;
+static uint64_t esp_size_lba;
+static uint64_t boot_lba;          // Start LBA of RBT-BOOT.
+static uint64_t slot_lba[2];       // Start LBAs of RBT-A and RBT-B.
+static uint64_t slot_sectors[2];   // Sector lengths of RBT-A and RBT-B.
+static uint64_t log_lba;           // Optional RBT-LOG partition start LBA (sector 0 breadcrumb).
+static int has_log_part = 0;
 static uint8_t *scratch;           // Page aligned; every small transfer goes through it.
 static uint8_t *esp_path;          // Firmware-owned path of the ESP we came from.
 static uint8_t esp_guid[16];       // From that path's hard-drive node.
 static uint8_t parent_path[PAGE] __attribute__((aligned(8)));
 static uint8_t current[SECTOR];    // Newest durable boot record.
 static uint8_t next[SECTOR];
+static uint8_t boot_log_sec[SECTOR];
+static size_t boot_log_len = 0;
+
+static void boot_log_append(char c) {
+    if (boot_log_len == 0) {
+        const char *hdr = "RBTLOG01\n";
+        while (*hdr && boot_log_len < SECTOR) boot_log_sec[boot_log_len++] = (uint8_t)*hdr++;
+    }
+    if (c != '\r' && boot_log_len < SECTOR)
+        boot_log_sec[boot_log_len++] = (uint8_t)c;
+}
+
+static void boot_log_flush(void) {
+    if (!has_log_part || !disk || !scratch || boot_log_len == 0) return;
+    memset(scratch, 0, SECTOR);
+    memcpy(scratch, boot_log_sec, boot_log_len);
+    if (!disk->WriteBlocks(disk, media_id, log_lba, SECTOR, scratch))
+        disk->FlushBlocks(disk);
+}
 
 // ---- COM1 diagnostics ----
 
 static int serial_ok = 1;
 
 static void put_char(char c) {
+    boot_log_append(c);
     enum { COM1 = 0x3f8 };
     if (!serial_ok) return;
     for (uint32_t tries = 0; tries < 100000; tries++) {
@@ -249,6 +278,7 @@ static int fail(const char *s) {
     text("RBT-SELECTOR: FAIL ");
     text(s);
     text("\r\n");
+    boot_log_flush();
     return 0;
 }
 
@@ -303,12 +333,13 @@ static int find_disk(Handle esp) {
         return fail("ESP device path malformed");
 
     const uint8_t *hd = esp_path + last;
-    if (last == 0 || at - last != 42 || hd[0] != 4 || hd[1] != 1 ||
-        get(hd + 4, 4) != 1 ||
-        get(hd + 8, 8) != (uint64_t)layout[0].start * MIB_SECTORS ||
-        get(hd + 16, 8) != (uint64_t)(layout[0].end - layout[0].start) * MIB_SECTORS ||
-        hd[40] != 2 || hd[41] != 2)
-        return fail("not loaded from the expected GPT ESP");
+    if (last == 0 || at - last != 42 || hd[0] != 4 || hd[1] != 1 || hd[40] != 2 || hd[41] != 2)
+        return fail("not loaded from a GPT ESP");
+    esp_part_num = (uint32_t)get(hd + 4, 4);
+    esp_start_lba = get(hd + 8, 8);
+    esp_size_lba = get(hd + 16, 8);
+    if (esp_part_num < 1 || esp_part_num > ENTRY_COUNT || esp_size_lba == 0)
+        return fail("not loaded from a valid GPT ESP");
     memcpy(esp_guid, hd + 24, 16);
 
     static const uint8_t end_node[4] = {0x7f, 0xff, 4, 0};
@@ -323,16 +354,36 @@ static int find_disk(Handle esp) {
         return fail("parent disk has no Block IO");
 
     const BlockIoMedia *media = disk->Media;
+    if (!media->MediaPresent || media->LogicalPartition || media->BlockSize != SECTOR ||
+        media->LastBlock < 2 + ENTRY_SECTORS + 34 || media->IoAlign > PAGE ||
+        (media->IoAlign & (media->IoAlign - 1)))
+        return fail("parent disk geometry");
+
+    fixed_layout = 0;
+    disk_sectors = 0;
     for (size_t i = 0; i < sizeof geometries / sizeof geometries[0]; i++) {
         uint64_t sectors = (uint64_t)geometries[i].disk_mib * MIB_SECTORS;
         if (media->LastBlock != sectors - 1) continue;
+        if (esp_part_num != 1 ||
+            esp_start_lba != (uint64_t)geometries[i].partitions[0].start * MIB_SECTORS ||
+            esp_size_lba !=
+                (uint64_t)(geometries[i].partitions[0].end - geometries[i].partitions[0].start) *
+                    MIB_SECTORS)
+            return fail("not loaded from the expected GPT ESP");
         disk_sectors = sectors;
         layout = geometries[i].partitions;
+        fixed_layout = 1;
+        boot_lba = (uint64_t)layout[1].start * MIB_SECTORS;
+        slot_lba[0] = (uint64_t)layout[2].start * MIB_SECTORS;
+        slot_sectors[0] = (uint64_t)(layout[2].end - layout[2].start) * MIB_SECTORS;
+        slot_lba[1] = (uint64_t)layout[3].start * MIB_SECTORS;
+        slot_sectors[1] = (uint64_t)(layout[3].end - layout[3].start) * MIB_SECTORS;
     }
-    if (!media->MediaPresent || media->LogicalPartition || media->BlockSize != SECTOR ||
-        !disk_sectors || media->IoAlign > PAGE ||
-        (media->IoAlign & (media->IoAlign - 1)))
-        return fail("parent disk geometry");
+    if (!fixed_layout) {
+        disk_sectors = media->LastBlock + 1;
+        if (esp_start_lba > disk_sectors || esp_size_lba > disk_sectors - esp_start_lba)
+            return fail("ESP geometry exceeds disk");
+    }
     media_id = media->MediaId;
     return 1;
 }
@@ -357,12 +408,9 @@ static int check_gpt(void) {
     if (bs->CalculateCrc32(header, 92, &actual) || actual != expected)
         return fail("GPT header CRC");
 
-    // The layout is in ascending order, so its outer bounds put every extent in the usable range.
     uint64_t first = get(header + 40, 8), last = get(header + 48, 8);
     if (get(header + 24, 8) != 1 || get(header + 32, 8) != disk_sectors - 1 ||
-        first < 2 + ENTRY_SECTORS || first > (uint64_t)layout[0].start * MIB_SECTORS ||
-        last < (uint64_t)layout[PARTITIONS - 1].end * MIB_SECTORS - 1 ||
-        last > disk_sectors - 2 - ENTRY_SECTORS ||
+        first < 2 + ENTRY_SECTORS || last > disk_sectors - 2 - ENTRY_SECTORS || first > last ||
         is_zero(header + 56, 16) || get(header + 72, 8) != 2 ||
         get(header + 80, 4) != ENTRY_COUNT || get(header + 84, 4) != ENTRY_SIZE)
         return fail("GPT header geometry");
@@ -370,26 +418,88 @@ static int check_gpt(void) {
         actual != get(header + 88, 4))
         return fail("GPT entries CRC");
 
+    if (fixed_layout) {
+        if (first > (uint64_t)layout[0].start * MIB_SECTORS ||
+            last < (uint64_t)layout[PARTITIONS - 1].end * MIB_SECTORS - 1)
+            return fail("GPT header geometry");
+        for (int i = 0; i < ENTRY_COUNT; i++) {
+            const uint8_t *entry = entries + i * ENTRY_SIZE;
+            if (i >= PARTITIONS) {
+                if (!is_zero(entry, 16)) return fail("unexpected GPT partition");
+                continue;
+            }
+            // The fixed extents are disjoint, so matching them also excludes overlap.
+            if (get(entry + 32, 8) != (uint64_t)layout[i].start * MIB_SECTORS ||
+                get(entry + 40, 8) != (uint64_t)layout[i].end * MIB_SECTORS - 1)
+                return fail("GPT partition geometry");
+            if (is_zero(entry, 16) || (layout[i].type && memcmp(entry, layout[i].type, 16)))
+                return fail("GPT partition type");
+            if (layout[i].label && !label_is(entry + 56, layout[i].label))
+                return fail("GPT partition label");
+            if (is_zero(entry + 16, 16)) return fail("GPT partition GUID");
+            for (int j = 0; j < i; j++)
+                if (!memcmp(entry + 16, entries + j * ENTRY_SIZE + 16, 16))
+                    return fail("duplicate GPT partition GUID");
+        }
+        if (memcmp(entries + 16, esp_guid, 16)) return fail("ESP GUID differs from boot path");
+        return 1;
+    }
+
+    // Relocatable dual-boot mode: discover RBT-BOOT, RBT-A, RBT-B by GPT type & label
+    // anywhere on our parent disk while verifying bounds, unique GUIDs, and non-overlap
+    // across all active partitions (e.g. coexisting with LVM or other OS partitions).
+    int found_esp = 0, found_boot = 0, found_a = 0, found_b = 0;
     for (int i = 0; i < ENTRY_COUNT; i++) {
         const uint8_t *entry = entries + i * ENTRY_SIZE;
-        if (i >= PARTITIONS) {
-            if (!is_zero(entry, 16)) return fail("unexpected GPT partition");
-            continue;
-        }
-        // The fixed extents are disjoint, so matching them also excludes overlap.
-        if (get(entry + 32, 8) != (uint64_t)layout[i].start * MIB_SECTORS ||
-            get(entry + 40, 8) != (uint64_t)layout[i].end * MIB_SECTORS - 1)
-            return fail("GPT partition geometry");
-        if (is_zero(entry, 16) || (layout[i].type && memcmp(entry, layout[i].type, 16)))
-            return fail("GPT partition type");
-        if (layout[i].label && !label_is(entry + 56, layout[i].label))
-            return fail("GPT partition label");
+        if (is_zero(entry, 16)) continue;
+        uint64_t p_first = get(entry + 32, 8), p_last = get(entry + 40, 8);
+        if (p_first < first || p_last > last || p_first > p_last)
+            return fail("GPT partition bounds");
         if (is_zero(entry + 16, 16)) return fail("GPT partition GUID");
-        for (int j = 0; j < i; j++)
-            if (!memcmp(entry + 16, entries + j * ENTRY_SIZE + 16, 16))
+        for (int j = 0; j < i; j++) {
+            const uint8_t *other = entries + j * ENTRY_SIZE;
+            if (is_zero(other, 16)) continue;
+            if (!memcmp(entry + 16, other + 16, 16))
                 return fail("duplicate GPT partition GUID");
+            uint64_t o_first = get(other + 32, 8), o_last = get(other + 40, 8);
+            if (!(p_last < o_first || p_first > o_last))
+                return fail("overlapping GPT partitions");
+        }
+        uint64_t p_size = p_last - p_first + 1;
+        if ((uint32_t)(i + 1) == esp_part_num) {
+            if (memcmp(entry, esp_type, 16) || memcmp(entry + 16, esp_guid, 16) ||
+                p_first != esp_start_lba || p_size != esp_size_lba)
+                return fail("ESP entry differs from boot path");
+            found_esp = 1;
+        }
+        if (!memcmp(entry, data_type, 16)) {
+            if (label_is(entry + 56, "RBT-BOOT")) {
+                if (found_boot || p_size < 16) return fail("invalid RBT-BOOT partition");
+                boot_lba = p_first;
+                found_boot = 1;
+            } else if (label_is(entry + 56, "RBT-A")) {
+                if (found_a || p_size < MIB_SECTORS) return fail("invalid RBT-A partition");
+                slot_lba[0] = p_first;
+                slot_sectors[0] = p_size;
+                found_a = 1;
+            } else if (label_is(entry + 56, "RBT-B")) {
+                if (found_b || p_size < MIB_SECTORS) return fail("invalid RBT-B partition");
+                slot_lba[1] = p_first;
+                slot_sectors[1] = p_size;
+                found_b = 1;
+            } else if (label_is(entry + 56, "RBT-LOG")) {
+                if (!has_log_part && p_size >= 16) {
+                    log_lba = p_first;
+                    has_log_part = 1;
+                }
+            }
+        }
     }
-    if (memcmp(entries + 16, esp_guid, 16)) return fail("ESP GUID differs from boot path");
+    if (!found_esp) return fail("ESP entry missing");
+    if (!found_boot) return fail("RBT-BOOT partition missing");
+    if (!found_a || !found_b) return fail("RBT-A/RBT-B partition missing");
+    line_hex("relocatable boot_lba=", boot_lba);
+    if (has_log_part) line_hex("relocatable log_lba=", log_lba);
     return 1;
 }
 
@@ -436,7 +546,7 @@ static int record_valid(uint8_t *r, unsigned sector) {
 // Leaves relative sectors 0..8 in scratch and returns the newest valid record.
 // Torn bytes in one copy are tolerated; an I/O error is not.
 static uint8_t *read_newest(void) {
-    if (!read_sectors((uint64_t)layout[1].start * MIB_SECTORS, 9, scratch)) return NULL;
+    if (!read_sectors(boot_lba, 9, scratch)) return NULL;
     uint8_t *odd = scratch, *even = scratch + 8 * SECTOR;
     int odd_ok = record_valid(odd, 0), even_ok = record_valid(even, 8);
     if (!odd_ok) line("record sector 0 invalid");
@@ -465,7 +575,7 @@ static int commit_next(void) {
 
     memcpy(scratch, next, SECTOR);
     Status status = disk->WriteBlocks(
-        disk, media_id, (uint64_t)layout[1].start * MIB_SECTORS + sector, SECTOR, scratch);
+        disk, media_id, boot_lba + sector, SECTOR, scratch);
     if (!status) status = disk->FlushBlocks(disk);
     if (status) {
         line_hex("boot record write status=", status);
@@ -488,6 +598,11 @@ static int commit_next(void) {
 static void launch(Handle self, unsigned slot) {
     const uint8_t *descriptor = slot_of(current, slot);
     uint64_t length = get(descriptor + SLOT_LENGTH, 8);
+    uint64_t need_sectors = (length + SECTOR - 1) / SECTOR;
+    if (need_sectors > slot_sectors[slot]) {
+        fail("image exceeds slot partition");
+        return;
+    }
     uint64_t pages = (length + PAGE - 1) / PAGE, address = 0;
     line_hex(slot ? "loading slot B generation=" : "loading slot A generation=",
              get(descriptor, 8));
@@ -500,8 +615,7 @@ static void launch(Handle self, unsigned slot) {
     // Whole sectors fit in the page-rounded buffer; only `length` bytes are used.
     uint8_t *source = (uint8_t *)(uintptr_t)address;
     Handle child = NULL;
-    int verified = read_sectors((uint64_t)layout[2 + slot].start * MIB_SECTORS,
-                                (length + SECTOR - 1) / SECTOR, source);
+    int verified = read_sectors(slot_lba[slot], need_sectors, source);
     if (verified) {
         uint8_t digest[32];
         rbt_sha256(source, length, digest);
@@ -518,8 +632,10 @@ static void launch(Handle self, unsigned slot) {
     }
 
     line(slot ? "starting slot B" : "starting slot A");
+    boot_log_flush();
     status = bs->StartImage(child, NULL, NULL);
     line_hex("image returned status=", status);
+    boot_log_flush();
 }
 
 static Status run(Handle self) {

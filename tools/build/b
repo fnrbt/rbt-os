@@ -285,7 +285,7 @@ DYNAMIC_DRIVER_SPECS = {
     "driver-ps2":           (5,  262144, False, "platform:ps2"),
     "driver-usb-hid":       (6,  262144, False, "usbclass:03:01"),
     "driver-touchpad":      (7,  262144, False, "acpi:ELAN0000,acpi:SYNA0000,acpi:PNP0C50"),
-    "driver-intel-display": (8,  524288, False, "pci:8086:46a6,pci:8086:9a49,pci:8086:3e9b,pci:8086:5916,pci:8086:a7a0,pci:8086:7d55"),
+    "driver-intel-display": (8,  524288, False, "pci:8086:46a6,pci:8086:9a49,pci:8086:3e98,pci:8086:3e9b,pci:8086:5916,pci:8086:a7a0,pci:8086:7d55"),
     "driver-amd-display":   (9,  524288, False, "pci:1002:73df,pci:1002:1638,pci:1002:15d8"),
     "driver-nvme":          (10, 524288, True,  "pciclass:01:08:02"),
     "driver-vnet":          (11, 524288, False, "pci:1af4:1000,pci:1af4:1041"),
