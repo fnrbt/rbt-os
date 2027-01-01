@@ -260,6 +260,9 @@ services/virtualization/hv_pmem.fs
 services/virtualization/hv_media.fs
 lib/wayland/wire.fs
 services/graphics/compositor_cap.fs
+lib/protocols/RemoteDisplayWire.fs
+services/compositor/VirtualDisplay.fs
+services/remote-display/RemoteWinBridge.fs
 services/graphics/wayland_adapter.fs
 lib/wayland/wayland.fs
 services/virtualization/hv_vsock.fs
