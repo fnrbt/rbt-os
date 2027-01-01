@@ -239,8 +239,8 @@ let private enumLoop
      onPlug: UsbWorkerKind -> RecvEndpoint -> ProcIdentity,
      onMscPlug: UsbMscPort -> SendEndpoint -> int -> unit) =
     bufCapStrict ()
-    // Open separately compiled UsbDescActor (#16) with a tiny 32 KiB semispace.
-    let descActor = rtActorOpenSized 16 usbDescActorSemispaceBytes
+    // Open separately compiled UsbDescActor (#18) with a tiny 32 KiB semispace.
+    let descActor = rtActorOpenSized 18 usbDescActorSemispaceBytes
     let active : ActiveDevice option[] = Array.create 128 None
     let mutable mscHandedOff = (int64 msc.Changes = 0L)
     putS "[USB-ENUM] ready ctrl="

@@ -212,6 +212,7 @@ EFI_FLAGS = ("--kernel", "--entry", "main", "--define", "ADDR64", "--define", "R
 # Only value protocols appear in both source lists. Never add the kernel
 # prelude (raw intrinsics) or the adapter to the actor's compiler invocation.
 ACTOR_FLAGS = ("--kernel", "--entry", "main")
+DYNAMIC_ACTOR_FLAGS = ("--kernel", "--dynamic-rbo", "--entry", "main")
 # The language engine comes from the published Rbt.Lang NuGet package. This is its
 # only pin: IME_PROJECT gets the version from here. Change both values together.
 IME_VERSION = "0.1.1"
@@ -265,9 +266,35 @@ ACTORS = {
                     "lib/graphics/UiTextMetrics.fs", "user/apps/Candidate.fs",
                     "user/compositor/ImeWire.fs", "user/compositor/ImeActor.fs")),
     "machines": (15, "user/machines/MachineTransport.fs", WINDOW_SOURCES),
-    "driver-usb-desc": (16, "services/usb/usb_enum.fs",
+    "driver-rtw88": (16, "drivers/network/rtw88_os.fs",
+                     ("drivers/network/rtw88.fs",
+                      "drivers/network/Rtw88Actor.fs")),
+    "driver-usb-nic": (17, "drivers/usb/xhci.fs",
+                       ("drivers/network/usb_r8152.fs",
+                        "drivers/network/usb_cdc_ncm.fs",
+                        "drivers/network/UsbNicActor.fs")),
+    "driver-usb-desc": (18, "services/usb/usb_enum.fs",
                         ("drivers/usb/UsbDescActor.fs",)),
 }
+# Hardware match specs & boot-critical flags for Pure-PIC v4 loadable drivers.
+# `driver-nvme` stays boot-critical in core BOOTX64.EFI so the kernel can mount
+# the root/ESP/generation volume to load the rest on demand via os/driver_loader.fs.
+DYNAMIC_DRIVER_SPECS = {
+    "driver-buttons":       (1,  524288, False, "acpi:PNP0C0C,acpi:PNP0C0D,acpi:PNP0C0E"),
+    "driver-virtio-gpu":    (4,  524288, False, "pci:1af4:1050,pci:1af4:1051"),
+    "driver-ps2":           (5,  262144, False, "platform:ps2"),
+    "driver-usb-hid":       (6,  262144, False, "usbclass:03:01"),
+    "driver-touchpad":      (7,  262144, False, "acpi:ELAN0000,acpi:SYNA0000,acpi:PNP0C50"),
+    "driver-intel-display": (8,  524288, False, "pci:8086:46a6,pci:8086:9a49,pci:8086:3e9b,pci:8086:5916,pci:8086:a7a0,pci:8086:7d55"),
+    "driver-amd-display":   (9,  524288, False, "pci:1002:73df,pci:1002:1638,pci:1002:15d8"),
+    "driver-nvme":          (10, 524288, True,  "pciclass:01:08:02"),
+    "driver-vnet":          (11, 524288, False, "pci:1af4:1000,pci:1af4:1041"),
+    "driver-hda":           (12, 524288, False, "pciclass:04:03:*"),
+    "driver-ec":            (13, 262144, False, "acpi:PNP0C09"),
+    "driver-rtw88":         (16, 524288, False, "pci:10ec:b822"),
+    "driver-usb-nic":       (17, 524288, False, "usbclass:02:0d,pci:0bda:8152,pci:0bda:8153,pci:0bda:8156"),
+}
+DYNAMIC_NON_BOOT_DRIVERS = frozenset(name for name, (_, _, boot, _) in DYNAMIC_DRIVER_SPECS.items() if not boot)
 IME_NOTICES = (f"{IME_NATIVE}/LEXICON-NOTICE.txt", f"{IME_NATIVE}/MODEL-NOTICE.txt")
 # The generator, the validator module it imports, then its packs in argument
 # order. It writes NativeData.fs, which is compiled immediately after Lexicon.fs.
@@ -416,10 +443,21 @@ def unit_inputs(ctx):
             *ctx.get("motif_inputs", ())]
 
 
+def drivers_rbo_inputs(ctx):
+    return list(dict.fromkeys(f for _, unit in ctx["driver_units"] for f in unit_inputs(unit)))
+
+
+def drivers_rbo_extra(ctx):
+    units = [(name, unit_extra(unit)) for name, unit in ctx["driver_units"]]
+    return f"drivers={units!r} specs={sorted(DYNAMIC_DRIVER_SPECS.items())!r} recipe=drivers-pic-v4-1"
+
+
 def efi_extra(ctx):
     # Source order, unit boundaries and numeric actor bindings are part of the ABI.
     units = [(name, ident, unit_extra(unit)) for name, ident, unit in ctx["units"]]
-    return f"osimg={ctx['osimg'][0]} units={units!r} recipe=static-actors1"
+    mode = "dynamic-drivers1" if ctx.get("dynamic_drivers") else "static-actors1"
+    drv = f" drivers_rbo={ctx['drivers_rbo'][0]}" if "drivers_rbo" in ctx else ""
+    return f"osimg={ctx['osimg'][0]} units={units!r}{drv} recipe={mode}"
 
 
 def qemu_inputs(ctx):
@@ -743,6 +781,7 @@ COMPONENTS = {
                  art="prefix/bin/qemu-system-x86_64"),
     **{name: dict(inputs=unit_inputs, extra=unit_extra, art="out/unit.rbo")
        for name in ("kernel", *ACTORS)},
+    "drivers-rbo": dict(inputs=drivers_rbo_inputs, extra=drivers_rbo_extra, art="drivers/manifest.txt"),
     "efi": dict(inputs=lambda c: list(dict.fromkeys(f for _, _, unit in c["units"] for f in unit_inputs(unit)))
                 + c["notices"] + ([c["asset"]] if c["asset"] else []),
                 extra=efi_extra, art="BOOTX64.EFI"),
@@ -2324,6 +2363,239 @@ def recipe_unit(ctx, stage, logf):
         raise BuildError(f"rbtc did not produce all objects for {ctx['comp']}")
 
 
+def _parse_rbo_v4_meta(data, label):
+    """Validate an RBTAOTM1 Pure-PIC v4 module and return (exported_syms, got_import_syms)."""
+    if len(data) < 32 or data[:8] != b"RBTAOTM1":
+        raise BuildError(f"{label}: not an RBTAOTM1 module")
+    pos = 8
+    def rd_u32():
+        nonlocal pos
+        if pos + 4 > len(data):
+            raise BuildError(f"{label}: truncated u32")
+        v = int.from_bytes(data[pos:pos + 4], "little")
+        pos += 4
+        return v
+    def rd_u8():
+        nonlocal pos
+        if pos + 1 > len(data):
+            raise BuildError(f"{label}: truncated u8")
+        v = data[pos]
+        pos += 1
+        return v
+    def rd_str():
+        nonlocal pos
+        n = rd_u32()
+        if pos + n > len(data):
+            raise BuildError(f"{label}: truncated string")
+        s = data[pos:pos + n].decode("utf-8")
+        pos += n
+        return s
+    ver, arch = rd_u32(), rd_u32()
+    if ver != 4 or arch != 0:
+        raise BuildError(f"{label}: expected Pure-PIC v4 x64 (got ver={ver} arch={arch})")
+    flags, ro_off, got_off = rd_u32(), rd_u32(), rd_u32()
+    if flags != 1 or ro_off <= 0 or (ro_off % 4096) != 0 or got_off < ro_off or (got_off % 4096) != 0:
+        raise BuildError(f"{label}: invalid Pure-PIC v4 header (flags={flags} ro={ro_off} got={got_off})")
+    nsec = rd_u32()
+    if nsec != 3:
+        raise BuildError(f"{label}: expected 3 sections, got {nsec}")
+    for _ in range(nsec):
+        _sname = rd_str()
+        _align = rd_u32()
+        slen = rd_u32()
+        pos += slen
+        if pos > len(data):
+            raise BuildError(f"{label}: truncated section")
+    nsym = rd_u32()
+    exported = set()
+    for _ in range(nsym):
+        sname = rd_str()
+        sec = rd_str()
+        _off, sz = rd_u32(), rd_u32()
+        sflags = rd_u8()
+        _salign = rd_u32()
+        if (sflags & 1) and sec in (".text", ".rodata") and sz > 0:
+            exported.add(sname)
+    text_relocs = rd_u32()
+    if text_relocs != 0:
+        raise BuildError(f"{label}: Pure-PIC v4 module has {text_relocs} .text relocations (must be 0)")
+    data_relocs = rd_u32()
+    for _ in range(data_relocs):
+        _sec = rd_str()
+        _off = rd_u32()
+        _sym = rd_str()
+        pos += 8
+    got_count = rd_u32()
+    got_imports = set()
+    for _ in range(got_count):
+        kind = rd_u8()
+        sym = rd_str()
+        pos += 8  # addend
+        if kind == 0 and sym != "__rbt_functable":
+            got_imports.add(sym)
+    return exported, got_imports
+
+
+def recipe_drivers_rbo(ctx, stage, logf):
+    drv_dir = stage / "drivers"
+    drv_dir.mkdir(parents=True, exist_ok=True)
+    work = stage / "drv-work"
+    work.mkdir(parents=True, exist_ok=True)
+    rbtc = ctx["rbtc"][1]
+    proto_gen = ctx["protocolgen"][1] if "protocolgen" in ctx else None
+
+    # Pre-generate protocol sources once inside stage/src/generated.
+    gen_cache = {}
+    def prepare_sources(sources):
+        if proto_gen and any(f.endswith(".protocol.fs") for f in sources):
+            key = tuple(sources)
+            if key not in gen_cache:
+                gen_cache[key] = generate_sources(sources, proto_gen, Path("generated"), stage / "src", logf)
+            return gen_cache[key]
+        return sources
+
+    driver_exports = {}
+    driver_got_imports = {}
+    rt_candidates = []  # (name, runtime_path, exports_set)
+    stubs_path = None
+    stubs_exports = set()
+
+    for name, unit in ctx["driver_units"]:
+        sources = prepare_sources(unit["sources"])
+        out_rbo = drv_dir / f"{name}.rbo"
+        argv = [rbtc, *DYNAMIC_ACTOR_FLAGS, "-o", out_rbo, *sources]
+        tok = pe_admit(PE_RESERVE, f"drivers-rbo:{name}")
+        try:
+            run_logged(mem_scope(argv, PE_RESERVE + 4096, f"rbtc --dynamic-rbo {name}", 800),
+                       logf, cwd=stage / "src", env=build_env(stage))
+        finally:
+            try:
+                os.ftruncate(tok, 0)
+            finally:
+                os.close(tok)
+        if not out_rbo.is_file() or not out_rbo.stat().st_size:
+            raise BuildError(f"drivers-rbo: rbtc produced no {out_rbo}")
+        k_rbo = out_rbo.with_suffix(".kernel.rbo")
+        r_rbo = out_rbo.with_suffix(".runtime.rbo")
+        c_rbo = out_rbo.with_suffix(".crypto.rbo")
+        if not k_rbo.is_file() or not r_rbo.is_file():
+            raise BuildError(f"drivers-rbo: missing companion .kernel.rbo/.runtime.rbo for {name}")
+        if c_rbo.is_file():
+            c_rbo.unlink()
+        exp, gimp = _parse_rbo_v4_meta(out_rbo.read_bytes(), f"{name}.rbo")
+        driver_exports[name] = exp
+        driver_got_imports[name] = gimp
+        k_exp, _ = _parse_rbo_v4_meta(k_rbo.read_bytes(), f"{name}.kernel.rbo")
+        r_exp, _ = _parse_rbo_v4_meta(r_rbo.read_bytes(), f"{name}.runtime.rbo")
+        if stubs_path is None:
+            stubs_path = work / "driver-stubs.rbo"
+            shutil.copy2(k_rbo, stubs_path)
+            stubs_exports = k_exp
+        rt_copy = work / f"{name}.runtime.rbo"
+        shutil.copy2(r_rbo, rt_copy)
+        rt_candidates.append((name, rt_copy, r_exp))
+        k_rbo.unlink()
+        r_rbo.unlink()
+
+    # Build/select a single shared Pure-PIC v4 driver-runtime.rbo covering ALL GOT
+    # imports across all loadable driver .rbo modules (0 undefined symbols).
+    all_needed = set().union(*driver_got_imports.values())
+    builtin_provided = {"__rbt_heap_literals", "__rbt_heap_literals_size"}
+    needed_from_rt = all_needed - stubs_exports - builtin_provided
+    chosen_rt = None
+    for name, rt_path, r_exp in rt_candidates:
+        if needed_from_rt.issubset(r_exp):
+            chosen_rt = (rt_path, r_exp)
+            break
+
+    if chosen_rt is None:
+        # Compile a union driver probe referencing every driver's sources so rbtc
+        # emits the exact superset Pure-PIC v4 driver-runtime.rbo.
+        union_dir = stage / "src" / "_drv_union"
+        union_dir.mkdir(parents=True, exist_ok=True)
+        union_sources = list(prepare_sources(contract_sources()))
+        seen_shared = set(union_sources)
+        actor_mods = []
+        for idx, (name, unit) in enumerate(ctx["driver_units"]):
+            actor_src = ACTORS[name][2]
+            for s in actor_src:
+                p = stage / "src" / s
+                txt = p.read_text(encoding="utf-8")
+                if re.search(r"^\s*module\s+Actor\b", txt, re.M):
+                    mod_name = f"UnionActor{idx}"
+                    rewritten = re.sub(r"^(\s*module\s+)Actor\b", rf"\1{mod_name}", txt, count=1, flags=re.M)
+                    out_s = union_dir / f"{mod_name}.fs"
+                    out_s.write_text(rewritten, encoding="utf-8")
+                    union_sources.append(f"_drv_union/{mod_name}.fs")
+                    actor_mods.append(mod_name)
+                elif s not in seen_shared:
+                    seen_shared.add(s)
+                    union_sources.append(s)
+        entry_fs = union_dir / "UnionEntry.fs"
+        calls = "\n".join(f"    let _f{i} = {m}.create ()" for i, m in enumerate(actor_mods))
+        entry_fs.write_text(f"module DriverRuntimeUnion\nlet main () =\n{calls}\n    0L\n", encoding="utf-8")
+        union_sources.append("_drv_union/UnionEntry.fs")
+        union_out = work / "union.rbo"
+        argv = [rbtc, *DYNAMIC_ACTOR_FLAGS, "-o", union_out, *union_sources]
+        tok = pe_admit(PE_RESERVE, "drivers-rbo:runtime-union")
+        try:
+            run_logged(mem_scope(argv, PE_RESERVE + 4096, "rbtc --dynamic-rbo runtime-union", 800),
+                       logf, cwd=stage / "src", env=build_env(stage))
+        finally:
+            try:
+                os.ftruncate(tok, 0)
+            finally:
+                os.close(tok)
+        union_rt = union_out.with_suffix(".runtime.rbo")
+        union_k = union_out.with_suffix(".kernel.rbo")
+        if not union_rt.is_file() or not union_k.is_file():
+            raise BuildError("drivers-rbo: runtime union build produced no .runtime.rbo/.kernel.rbo")
+        k_exp, _ = _parse_rbo_v4_meta(union_k.read_bytes(), "union.kernel.rbo")
+        r_exp, _ = _parse_rbo_v4_meta(union_rt.read_bytes(), "union.runtime.rbo")
+        shutil.copy2(union_k, stubs_path)
+        stubs_exports = k_exp
+        chosen_rt = (union_rt, r_exp)
+
+    rt_path, rt_exports = chosen_rt
+    final_stubs = drv_dir / "driver-stubs.rbo"
+    final_rt = drv_dir / "driver-runtime.rbo"
+    shutil.copy2(stubs_path, final_stubs)
+    shutil.copy2(rt_path, final_rt)
+
+    # Verify ZERO unresolved GOT imports across every single loadable driver .rbo!
+    all_provided = stubs_exports | rt_exports | builtin_provided
+    for name, gimp in sorted(driver_got_imports.items()):
+        missing = sorted(gimp - all_provided)
+        if missing:
+            raise BuildError(f"drivers-rbo: {name}.rbo has unresolved GOT symbols: {', '.join(missing)}")
+    # Also verify stubs/runtime themselves have 0 unresolved GOT imports against each other.
+    _, k_gimp = _parse_rbo_v4_meta(final_stubs.read_bytes(), "driver-stubs.rbo")
+    _, r_gimp = _parse_rbo_v4_meta(final_rt.read_bytes(), "driver-runtime.rbo")
+    for label, gimp in (("driver-stubs.rbo", k_gimp), ("driver-runtime.rbo", r_gimp)):
+        missing = sorted(gimp - all_provided)
+        if missing:
+            raise BuildError(f"drivers-rbo: {label} has unresolved GOT symbols: {', '.join(missing)}")
+
+    # Write deterministic drivers/manifest.txt with SHA-256 digests.
+    lines = [
+        "# RBT-OS Pure-PIC v4 Loadable Driver Manifest (v1)",
+        f"RUNTIME stubs drivers/driver-stubs.rbo sha256={sha_file(final_stubs)}",
+        f"RUNTIME runtime drivers/driver-runtime.rbo sha256={sha_file(final_rt)}",
+    ]
+    for name, (ident, heap_bytes, boot_crit, match_spec) in sorted(DYNAMIC_DRIVER_SPECS.items(), key=lambda kv: kv[1][0]):
+        if boot_crit:
+            lines.append(
+                f"DRIVER {name} actor={ident} path=drivers/{name}.rbo heap={heap_bytes} boot=1 match={match_spec}"
+            )
+        else:
+            p = drv_dir / f"{name}.rbo"
+            lines.append(
+                f"DRIVER {name} actor={ident} path=drivers/{name}.rbo heap={heap_bytes} boot=0 "
+                f"sha256={sha_file(p)} match={match_spec}"
+            )
+    (drv_dir / "manifest.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def recipe_efi(ctx, stage, logf):
     objects = ["--asset", ctx["asset"]] if ctx["asset"] else []
     for ident, path in ctx["objects"]:
@@ -2335,6 +2607,9 @@ def recipe_efi(ctx, stage, logf):
         raise BuildError("osimg exited 0 but wrote no EFI")
     for notice in ctx["notices"]:
         shutil.copy2(stage / "src" / notice, stage / Path(notice).name)
+    if "drivers_rbo" in ctx:
+        src_dir = Path(ctx["drivers_rbo"][1]).parent
+        shutil.copytree(src_dir, stage / "drivers")
 
 
 def _qemu_download_cache(link):
@@ -2413,7 +2688,9 @@ def recipe_qemu(ctx, stage, logf):
 
 RECIPES = dict(rbtc=recipe_rbtc, osimg=recipe_osimg, protocolgen=recipe_protocolgen,
                igt=recipe_igt, media=recipe_media, so=recipe_so,
-               coretests=recipe_coretests, regscheck=recipe_regscheck, qemu=recipe_qemu, efi=recipe_efi)
+               coretests=recipe_coretests, regscheck=recipe_regscheck, qemu=recipe_qemu,
+               efi=recipe_efi)
+RECIPES["drivers-rbo"] = recipe_drivers_rbo
 RECIPES.update(dict.fromkeys(("kernel", *ACTORS), recipe_unit))
 
 
@@ -2442,11 +2719,24 @@ def isolate_snapshot(src, rels):
 
 
 def resolve_deps(comp, ctx):
-    if comp not in ("efi", "kernel", *ACTORS):
+    if comp not in ("efi", "kernel", "drivers-rbo", *ACTORS):
         return
     require_rbt()
     if "rbtc" not in ctx:
         ctx["rbtc"] = ensure("rbtc", {})
+    if comp == "drivers-rbo":
+        ctx["driver_units"] = []
+        need_proto = False
+        for name in sorted(DYNAMIC_NON_BOOT_DRIVERS, key=lambda n: ACTORS[n][0]):
+            unit = {"rbtc": ctx["rbtc"]}
+            resolve_deps(name, unit)
+            unit["flags"] = DYNAMIC_ACTOR_FLAGS
+            if "protocolgen" in unit:
+                need_proto = True
+            ctx["driver_units"].append((name, unit))
+        if need_proto:
+            ctx["protocolgen"] = ensure("protocolgen", {})
+        return
     if comp in ACTORS:
         sources = [CONTRACTS, *ACTORS[comp][2]]
         if comp == "native-window":
@@ -2488,9 +2778,23 @@ def resolve_deps(comp, ctx):
         ctx["osimg"] = ensure("osimg", {})
     ctx["asset"] = "lib/graphics/UiTextData.bin" if "lib/graphics/UiTextRaster.fs" in files else None
     ctx["notices"] = ["lib/graphics/UiText-OFL.txt"] if ctx["asset"] else []
+    # Dynamic driver mode: omit non-boot hardware driver actors from BOOTX64.EFI
+    # and stage Pure-PIC v4 drivers/*.rbo + manifest.txt alongside BOOTX64.EFI.
+    # Enabled by default for desktop EFI (when os/driver_loader.fs is present and
+    # --static-drivers / B_STATIC_DRIVERS=1 is not set) or whenever --dynamic-drivers
+    # / B_DYNAMIC_DRIVERS=1 is set.
+    static_override = ctx.get("static_drivers") or os.environ.get("B_STATIC_DRIVERS", "") not in ("", "0")
+    dynamic_req = ctx.get("dynamic_drivers") or os.environ.get("B_DYNAMIC_DRIVERS", "") not in ("", "0")
+    is_desktop = "os/boot_ext_desktop.fs" in files
+    dynamic_mode = (not static_override) and ("os/driver_loader.fs" in files) and (dynamic_req or is_desktop)
+    ctx["dynamic_drivers"] = dynamic_mode
+    if dynamic_mode:
+        ctx["drivers_rbo"] = ensure("drivers-rbo", {"rbtc": ctx["rbtc"]})
     ctx["units"] = []
     for name, (ident, host, _) in ACTORS.items():
         if host in files:
+            if dynamic_mode and name in DYNAMIC_NON_BOOT_DRIVERS:
+                continue
             if name == "native-ime":
                 ctx["notices"].extend(IME_NOTICES)
             unit = {"rbtc": ctx["rbtc"]}
@@ -5484,6 +5788,10 @@ def parse_ctx(args):
     for a in it:
         if a == "--files":
             ctx["files"] = []
+        elif a == "--dynamic-drivers":
+            ctx["dynamic_drivers"] = True
+        elif a == "--static-drivers":
+            ctx["static_drivers"] = True
         elif a in ("--files-from", "--app-from"):
             option = "app_from" if a == "--app-from" else "files_from"
             if option in ctx:

@@ -719,6 +719,66 @@ def parse_assets(specs):
     return assets
 
 
+DRIVERS_RBO_PACKAGE, DRIVERS_RBO_ASSET = 'drv-rbo-modules', 'drivers-rbo.rpk1'
+
+
+def check_pure_pic_v4(data, label):
+    """Validate Pure-PIC v4 RBTAOTM1 header (magic, version=4, arch=x64, flags=1)."""
+    check(len(data) >= 32 and data[:8] == b'RBTAOTM1', f'{label}: not an RBTAOTM1 module')
+    ver, arch, flags, ro_off, got_off = struct.unpack_from('<5I', data, 8)
+    check(ver == 4 and arch == 0 and flags == 1 and ro_off > 0 and ro_off % 4096 == 0
+          and got_off >= ro_off and got_off % 4096 == 0,
+          f'{label}: not a valid Pure-PIC v4 x64 .rbo (ver={ver} arch={arch} flags={flags})')
+
+
+def pack_drivers_dir_rpk1(drivers_dir):
+    """Validate a `drivers-rbo` directory (manifest.txt + Pure-PIC v4 *.rbo) and pack into RPK1 bytes."""
+    root = Path(os.path.abspath(drivers_dir))
+    check(root.is_dir() and root.resolve(strict=True) == root, f'{root}: invalid drivers directory')
+    manifest_path = root / 'manifest.txt'
+    manifest_bytes = read_input(manifest_path, MAX_MANIFEST)
+    manifest_text = manifest_bytes.decode('ascii')
+    entries = {'drivers/manifest.txt': manifest_bytes}
+    for raw_line in manifest_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#'):
+            continue
+        parts = line.split()
+        if parts[0] == 'RUNTIME' and len(parts) >= 4:
+            rbo_rel = parts[2]
+            kv = dict(p.split('=', 1) for p in parts[3:] if '=' in p)
+            expected_sha = kv.get('sha256')
+            check(rbo_rel.startswith('drivers/') and RBO.fullmatch(rbo_rel[8:]) and expected_sha,
+                  f'bad RUNTIME manifest line: {line}')
+            data = read_input(root / rbo_rel[8:], MAX_DRIVER)
+            check(sha256(data) == expected_sha, f'{rbo_rel}: SHA-256 mismatch against manifest.txt')
+            check_pure_pic_v4(data, rbo_rel)
+            entries[rbo_rel] = data
+        elif parts[0] == 'DRIVER' and len(parts) >= 4:
+            kv = dict(p.split('=', 1) for p in parts[2:] if '=' in p)
+            if kv.get('boot') == '1':
+                continue
+            rbo_rel = kv.get('path', '')
+            expected_sha = kv.get('sha256')
+            check(rbo_rel.startswith('drivers/') and RBO.fullmatch(rbo_rel[8:]) and expected_sha,
+                  f'bad DRIVER manifest line: {line}')
+            data = read_input(root / rbo_rel[8:], MAX_DRIVER)
+            check(sha256(data) == expected_sha, f'{rbo_rel}: SHA-256 mismatch against manifest.txt')
+            check_pure_pic_v4(data, rbo_rel)
+            entries[rbo_rel] = data
+    check('drivers/driver-stubs.rbo' in entries and 'drivers/driver-runtime.rbo' in entries,
+          f'{root}: manifest.txt missing RUNTIME stubs/runtime entries')
+    check(len(entries) >= 4, f'{root}: manifest.txt lists no loadable driver .rbo modules')
+    chunks = [RPK1_MAGIC, struct.pack('<I', len(entries))]
+    for rel in sorted(entries):
+        name_b = rel.encode('ascii')
+        payload = entries[rel]
+        chunks.append(struct.pack('<I', len(name_b)) + name_b + struct.pack('<I', len(payload)) + payload)
+    packed = b''.join(chunks)
+    check_rpk1(packed, str(root))
+    return packed
+
+
 def parse_drivers(specs):
     """Return {driver package name: path} for each --driver NAME:FILE.rpk1."""
     drivers = {}
@@ -754,17 +814,20 @@ def check_bootstrap(bootstrap, expected):
 
 
 def publish(generation, efi, expected, bootstrap, specs, executables, art=None, fonts=None, app_specs=(),
-            version_specs=(), legacy=False, driver_specs=()):
+            version_specs=(), legacy=False, driver_specs=(), drivers_dir=None):
     """Publish `specs` as plain assets, `driver_specs` as .rpk1 driver bundles, and `executables` as executable.
 
-    `art` is the directory of the DESKTOP_ART files and `fonts` the font pack, if they are to be published.
+    `art` is the directory of the DESKTOP_ART files, `fonts` the font pack, and `drivers_dir` a
+    `drivers-rbo` directory (manifest.txt + Pure-PIC v4 *.rbo), if they are to be published.
     `app_specs`, `driver_specs`, and `version_specs` are the operands of --app, --driver, and --package-version.
     `legacy` publishes a version 1 envelope, which allows none of those three.
     """
-    check(not legacy or not (app_specs or driver_specs or version_specs),
-          '--legacy-boot allows neither --app, --driver, nor --package-version')
+    check(not legacy or not (app_specs or driver_specs or drivers_dir or version_specs),
+          '--legacy-boot allows neither --app, --driver, --drivers-dir, nor --package-version')
     assets, drivers, apps, versions = (
         parse_assets(specs), parse_drivers(driver_specs), parse_apps(app_specs), parse_versions(version_specs))
+    check(drivers_dir is None or (DRIVERS_RBO_PACKAGE not in assets and DRIVERS_RBO_PACKAGE not in drivers),
+          f'--drivers-dir conflicts with {DRIVERS_RBO_PACKAGE}')
     for name in drivers:
         check(name not in assets, f'--driver and --asset both name {name}')
         check(name not in executables, f'--driver and {EXECUTABLES[name].option} both name {name}')
@@ -786,6 +849,8 @@ def publish(generation, efi, expected, bootstrap, specs, executables, art=None, 
     made = {*assets, *drivers, *executables, *art_files, *(app.name for app, _ in apps)}
     if fonts is not None:
         made.add(FONTS_PACKAGE)
+    if drivers_dir is not None:
+        made.add(DRIVERS_RBO_PACKAGE)
     for name, version in versions.items():
         check(name in made, f'--package-version {name}: no option given here makes that package')
         # package-release takes these as NAME:VERSION:FILE.
@@ -845,6 +910,12 @@ def publish(generation, efi, expected, bootstrap, specs, executables, art=None, 
                 copy.parent.mkdir(parents=True)
                 copy.write_bytes(data)
                 packages.append(f'{name}:{expect(name, copy.name, data)}:{copy}')
+            if drivers_dir is not None:
+                data = pack_drivers_dir_rpk1(drivers_dir)
+                copy = stage / 'drivers' / DRIVERS_RBO_PACKAGE / DRIVERS_RBO_ASSET
+                copy.parent.mkdir(parents=True)
+                copy.write_bytes(data)
+                packages.append(f'{DRIVERS_RBO_PACKAGE}:{expect(DRIVERS_RBO_PACKAGE, DRIVERS_RBO_ASSET, data)}:{copy}')
             for app, path in apps:
                 data = read_input(path, APP_KIND.max_file)
                 APP_KIND.check(data, path)
@@ -959,6 +1030,8 @@ def main():
                          help='.rbo file, never executable; repeatable')
     command.add_argument('--driver', action='append', default=[], metavar='NAME:PATH',
                          help='.rpk1 loadable driver bundle, verified for safe unique assets; repeatable')
+    command.add_argument('--drivers-dir', action='append', default=[], metavar='DIR',
+                         help='publish Pure-PIC v4 drivers/*.rbo + manifest.txt from DIR as signed RPK1 package')
     for name, kind in EXECUTABLES.items():
         command.add_argument(kind.option, dest=name, action='append', default=[], metavar='FILE',
                              help=f'authorize this exact {kind.format} to run, as {name}; at most once')
@@ -992,19 +1065,23 @@ def main():
             parser.error('--desktop-fonts may be given only once')
         if '' in args.desktop_fonts:
             parser.error('--desktop-fonts requires a FILE')
+        if len(args.drivers_dir) > 1:
+            parser.error('--drivers-dir may be given only once')
+        if '' in args.drivers_dir:
+            parser.error('--drivers-dir requires a DIR')
         if args.legacy_boot > 1:
             parser.error('--legacy-boot may be given only once')
-        if args.legacy_boot and (args.app or args.driver or args.package_version):
-            parser.error('--legacy-boot allows neither --app, --driver, nor --package-version')
-        if not (args.asset or args.driver or args.app or executables or args.desktop_art or args.desktop_fonts):
+        if args.legacy_boot and (args.app or args.driver or args.drivers_dir or args.package_version):
+            parser.error('--legacy-boot allows neither --app, --driver, --drivers-dir, nor --package-version')
+        if not (args.asset or args.driver or args.drivers_dir or args.app or executables or args.desktop_art or args.desktop_fonts):
             options = ', '.join(kind.option for kind in (APP_KIND, *EXECUTABLES.values()))
-            parser.error(f'at least one --asset, --driver, {options}, --desktop-art or --desktop-fonts is required')
+            parser.error(f'at least one --asset, --driver, --drivers-dir, {options}, --desktop-art or --desktop-fonts is required')
     try:
         if args.command == 'publish':
             publish(args.generation, args.efi, args.sha256, args.bootstrap_sha256, args.asset, executables,
                     art=next(iter(args.desktop_art), None), fonts=next(iter(args.desktop_fonts), None),
                     app_specs=args.app, version_specs=args.package_version, legacy=bool(args.legacy_boot),
-                    driver_specs=args.driver)
+                    driver_specs=args.driver, drivers_dir=next(iter(args.drivers_dir), None))
         else:
             verify(args.generation)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
