@@ -91,3 +91,13 @@ Rebuild with `bash user/components/build.sh`. Use `bash user/components/build.sh
 When changing a component, trace its inputs through helpers, startup, failure and restart. Replace implicit access along the affected path, migrate callers and remove the old lookup. Moving a global into a wrapper or passing a universal context object does not fix the dependency. Record remaining unrelated violations separately; do not make them a precedent.
 
 Test the real protocol from the same kind of client used in production. Exercise two independently wired instances, absent and insufficient grants, stale or foreign handles, a denied operation with no side effects, and peer death with work outstanding. Check that the other client continues and that resources are released exactly once. For multiplexers, run the same client against dedicated and shared providers.
+
+## Universal Non-Specialness, Recursive Composition, Authority-Split Contracts, and Pure-PIC v4 `.rbo` Modules
+
+Every subsystem in RBT-OS — the compositor, VMM, Settings app, driver loader, and compatibility environments — obeys **universal non-specialness**:
+
+1. **No privileged singletons or backdoors**: A VMM, Settings app, compositor, or driver loader receives only explicit capabilities (`MemRegionCap`, `MemBudgetCap`, `CompositorCap`, `SurfaceCap`, `PciSlotCap`, `Firmware`, etc.). No component discovers host hardware, scans storage, or acquires ambient rights by name or PID.
+2. **Recursive composition**: Any consumer of an `Environment` or capability set can also be wrapped by an interposer that narrows, audits, records, or virtualizes those same contracts (e.g., nested compositors over `CompositorCap`/`SurfaceCap`, recursive Settings environments, out-of-VMM VirtIO 1.2 PCI backends wired through `PciSlotCap`/`ShmWindowCap`).
+3. **Authority-split `Rbt.Contracts`**: Contracts in `lib/protocols/Rbt.Contracts.fsproj` separate distinct authorities into minimal, composable interfaces (e.g., `AudioStream` vs. `AudioControl`, `Battery` vs. `Backlight` vs. `PowerPolicy`, `Net` vs. `Vpn`, `InputPrefs`, `Theme`, `Notify`, `Clipboard`, `GrantAudit`, `GenerationControl`, `DeviceWatch`, `Compartment`) with ProtocolGen ABI fingerprinting and enum bounds checks.
+4. **On-demand Pure-PIC v4 `.rbo` modules**: Non-boot-critical hardware drivers (`driver-rtw88.rbo`, `driver-usb-nic.rbo`, etc.) and shared GPU/app code (`Rbt.Gpu.rbo`, `Composit.rbo`) compile as immutable Pure-PIC v4 `.rbo` modules mapped once into the shared code region (`PML4[50]`), loaded on demand by the non-special `driver-loader` service only when matching hardware or packages are present, with private per-instance Cheney heaps and zero shared writable state.
+
