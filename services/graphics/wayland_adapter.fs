@@ -101,6 +101,7 @@ type WlObjKind =
     | KindSeat
     | KindPointer
     | KindKeyboard
+    | KindOutput
 
 type WlObject = {
     Id: uint32
@@ -305,6 +306,7 @@ let private handleDisplay (a: Adapter) (opcode: uint16) (msg: byte[]) (off: int)
             emitEvent a (encodeRegistryGlobal regId GLOBAL_SHM "wl_shm" VER_SHM) |> ignore
             emitEvent a (encodeRegistryGlobal regId GLOBAL_XDG_WM_BASE "xdg_wm_base" VER_XDG_WM_BASE) |> ignore
             emitEvent a (encodeRegistryGlobal regId GLOBAL_SEAT "wl_seat" VER_SEAT) |> ignore
+            emitEvent a (encodeRegistryGlobal regId GLOBAL_OUTPUT "wl_output" VER_OUTPUT) |> ignore
             emitEvent a (encodeRegistryGlobal regId GLOBAL_LINUX_DMABUF "zwp_linux_dmabuf_v1" VER_LINUX_DMABUF) |> ignore
             resOk ()
     else failProtocol a WL_DISPLAY_ID WL_DISPLAY_ERR_INVALID_METHOD "bad_display_request"
@@ -326,6 +328,7 @@ let private handleRegistry (a: Adapter) (regId: uint32) (opcode: uint16) (msg: b
                     elif globalName = GLOBAL_SHM && iface = "wl_shm" then Some KindShm
                     elif globalName = GLOBAL_XDG_WM_BASE && iface = "xdg_wm_base" then Some KindXdgWmBase
                     elif globalName = GLOBAL_SEAT && iface = "wl_seat" then Some KindSeat
+                    elif globalName = GLOBAL_OUTPUT && iface = "wl_output" then Some KindOutput
                     elif globalName = GLOBAL_LINUX_DMABUF && iface = "zwp_linux_dmabuf_v1" then Some KindLinuxDmabuf
                     else None
                 match kindOpt with
@@ -346,6 +349,11 @@ let private handleRegistry (a: Adapter) (regId: uint32) (opcode: uint16) (msg: b
                         | KindSeat ->
                             emitEvent a (encodeSeatCapabilities newId (WL_SEAT_CAP_POINTER ||| WL_SEAT_CAP_KEYBOARD)) |> ignore
                             emitEvent a (encodeSeatName newId "rbt-seat0") |> ignore
+                        | KindOutput ->
+                            emitEvent a (encodeOutputGeometry newId 0 0 340 190 0 "RBT-OS" "Sumi-Display" 0) |> ignore
+                            emitEvent a (encodeOutputMode newId 3u 1280 720 60000) |> ignore
+                            emitEvent a (encodeOutputScale newId 1) |> ignore
+                            emitEvent a (encodeOutputDone newId) |> ignore
                         | _ -> ()
                         resOk ()
 
@@ -782,6 +790,11 @@ let private dispatchOneMessage (a: Adapter) (msg: byte[]) (off: int) (size: int)
         resOk ()
     | Some KindKeyboard ->
         if opcode = WL_KEYBOARD_OP_RELEASE then
+            removeObj a objId
+            emitEvent a (encodeDisplayDeleteId objId) |> ignore
+        resOk ()
+    | Some KindOutput ->
+        if opcode = 0us then
             removeObj a objId
             emitEvent a (encodeDisplayDeleteId objId) |> ignore
         resOk ()
