@@ -29,7 +29,7 @@ let private MaxAssetBytes = 2097152 // 2 MiB
 let private MaxCompositorBytes = 8388608 // 8 MiB
 
 [<Literal>]
-let private MaxGpuRboBytes = 12582912 // 12 MiB
+let private MaxGpuRboBytes = 16777216 // 16 MiB
 
 /// All envelopes start with four little-endian int32 words.
 [<Literal>]

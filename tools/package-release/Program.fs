@@ -330,7 +330,7 @@ let private MaxBootObjectBytes = 2 * 1024 * 1024
 let private MaxCompositorBytes = 8 * 1024 * 1024
 
 // Raw limit; the encoded one is again PackageRelease.MaxBootObjectBytes.
-let private MaxGpuRboBytes = 12 * 1024 * 1024
+let private MaxGpuRboBytes = 16 * 1024 * 1024
 
 /// The outer checks of PkgAppHost.plan (RBP1) and CompositImage.plan (RMC1): the
 /// magic, then three positive segment lengths that exactly cover the rest of the file.

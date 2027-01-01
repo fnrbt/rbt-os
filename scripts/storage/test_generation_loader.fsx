@@ -785,7 +785,7 @@ let run () =
     let image = workerImage 6000 7
     let worker = { part "rbt-gpu" "1" [ "Rbt.Gpu.rbo", image ] with Runs = [ "Rbt.Gpu.rbo" ] }
     let workerOf bytes = { worker with Files = [ "Rbt.Gpu.rbo", bytes ] }
-    for what, bytes in [ "small gpu rbo", image; "largest gpu rbo", workerImage (12 * 1024 * 1024) 8 ] do
+    for what, bytes in [ "small gpu rbo", image; "largest gpu rbo", workerImage (16 * 1024 * 1024) 8 ] do
         withParts what [ workerOf bytes ] (fun os ->
             let _, loaded = GenerationLoader.gpuRbo os |> some what
             require (loaded = bytes) $"{what}: wrong bytes")
@@ -796,7 +796,7 @@ let run () =
           "no entrypoint", { worker with Runs = [] }
           "dependency", { worker with Needs = [ "stable" ] }
           "second asset", { worker with Files = [ "Rbt.Gpu.rbo", image; "extra", [| 1uy |] ] }
-          "oversized", workerOf (workerImage (12 * 1024 * 1024 + 1) 8)
+          "oversized", workerOf (workerImage (16 * 1024 * 1024 + 1) 8)
           "compositor image", workerOf (compositorImage 4000 9)
           "userspace image", workerOf (userspaceImage 9)
           "truncated header", workerOf (Array.sub image 0 16) ] do
