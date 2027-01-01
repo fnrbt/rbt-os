@@ -917,6 +917,19 @@ let guestPhysFrames (cap: MemRegionCap) : MemResult<PAddr[]> =
         | HostPhysBacking (pages, _, _) ->
             if startPage + count > pages.Length then Err OutOfBounds
             else Ok (Array.init count (fun i -> pages.[startPage + i]))
+        | HostFrozenBacking (frozen, totalLen) ->
+            if int64 (startPage + count) * PageSize64 > totalLen then Err OutOfBounds
+            else
+                let out = Array.zeroCreate<PAddr> count
+                let mutable i = 0
+                let mutable ok = true
+                while i < count && ok do
+                    let pa = bufFrozenFrame frozen (((startPage + i) * PageSize) * 1<bytes>)
+                    if int64 pa = 0L then ok <- false
+                    else
+                        out.[i] <- pa
+                        i <- i + 1
+                if ok then Ok out else Err BackingUnavailable
         | _ -> Err BackingUnavailable
 #endif
 

@@ -33,6 +33,7 @@ let private vpConfigSize (device: int) =
     elif device = 18 then 136   // input
     elif device = 23 then 40    // iommu
     elif device = HvVirtioMem.VIRTIO_ID_MEM then HvVirtioMem.VIRTIO_MEM_CONFIG_SIZE // virtio-mem 56B config
+    elif device = HvPmem.VIRTIO_ID_PMEM then HvPmem.VIRTIO_PMEM_CONFIG_SIZE
     elif device = hvSoundId then 12 // jacks, streams, channel maps (no control feature)
     else -1
 
@@ -45,6 +46,7 @@ let private vpClass (device: int) =
     elif device = 16 then 0x038000
     elif device = 23 then 0x080600
     elif device = HvVirtioMem.VIRTIO_ID_MEM then HvVirtioMem.VIRTIO_MEM_PCI_CLASS
+    elif device = HvPmem.VIRTIO_ID_PMEM then HvPmem.VIRTIO_PMEM_PCI_CLASS
     elif device = hvSoundId then 0x040100
     else 0x098000
 
@@ -82,6 +84,12 @@ let vPciVirtioInit (vm: KPtr) (slot: int) =
         pciCfgPut vm slot 0xD0 4 (int64 VP_NOTIFY_MULTIPLIER)
         vpCapability vm slot 0xD4 16 3 VP_ISR 1
         if configSize > 0 then vpCapability vm slot 0xE4 16 4 VP_CONFIG configSize
+        if device = HvPmem.VIRTIO_ID_PMEM then
+            let pmemStart = kRd64 s (VIO_CFG * 1<bytes>)
+            let pmemSize = kRd64 s ((VIO_CFG + 8) * 1<bytes>)
+            if pmemSize > 0L then
+                pciRegisterShmBar vm slot pmemStart (int pmemSize)
+                HvVirtioPci.vpciWriteShmCap64 vm slot 0x94 4 (int HvPmem.VIRTIO_PMEM_SHMEM_REGION_ID) 0L pmemSize
 
 let vPciVirtioSyncIntx (vm: KPtr) (slot: int) =
     if vpAttached vm slot then

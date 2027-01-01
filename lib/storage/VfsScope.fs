@@ -205,6 +205,8 @@ type private Lease = {
     EntryQuota: int
     mutable Active: bool
     Parent: Lease option
+    Children: ResizeArray<Lease>
+    OnRevoke: ResizeArray<unit -> unit>
 }
 
 type Provider = private {
@@ -226,6 +228,8 @@ type Provider = private {
     Documents: DocumentRoute
     /// Capture one directory incarnation; the result says whether it still stands.
     AnchorFn: (string[] -> ScopeResult<unit -> bool>) option
+    RootLeases: ResizeArray<Lease>
+    ChildProviders: ResizeArray<Provider>
     mutable NextGen: int64
     mutable Retired: bool
 }
@@ -508,6 +512,8 @@ let createProvider (store: BackingStore) : Provider =
       MayGrantFolder = (fun _ -> true)
       Documents = NoDocuments
       AnchorFn = None
+      RootLeases = ResizeArray<Lease>()
+      ChildProviders = ResizeArray<Provider>()
       NextGen = 1L
       Retired = false }
 
@@ -557,16 +563,46 @@ let createRangeProvider
     let provider = createProviderWithReadRange store readRange
     { provider with HasTruncate = true; TruncateFn = truncate; WriteRangeFn = Some writeRange }
 
-/// Retire the provider, immediately invalidating all grants it issued.
-let retire (provider: Provider) : unit =
-    provider.Retired <- true
+let rec private fireLeaseRevokeHooks (lease: Lease) : unit =
+    let mutable i = lease.Children.Count - 1
+    while i >= 0 do
+        fireLeaseRevokeHooks lease.Children.[i]
+        i <- i - 1
+    lease.Children.Clear ()
+    let mutable j = 0
+    while j < lease.OnRevoke.Count do
+        lease.OnRevoke.[j] ()
+        j <- j + 1
+    lease.OnRevoke.Clear ()
+
+/// Retire the provider, immediately invalidating all grants it issued
+/// and firing every registered revocation hook deterministically.
+let rec retire (provider: Provider) : unit =
+    if not provider.Retired then
+        provider.Retired <- true
+        let mutable c = provider.ChildProviders.Count - 1
+        while c >= 0 do
+            retire provider.ChildProviders.[c]
+            c <- c - 1
+        provider.ChildProviders.Clear ()
+        let mutable i = provider.RootLeases.Count - 1
+        while i >= 0 do
+            fireLeaseRevokeHooks provider.RootLeases.[i]
+            i <- i - 1
+        provider.RootLeases.Clear ()
 
 /// Derive a provider over the same store whose grants are live only while
 /// `live ()` holds and the original provider is live. Retiring the original
 /// (or failing its own liveness callback) invalidates derived grants; retiring
 /// the derived provider leaves the original untouched.
 let withLiveness (live: unit -> bool) (provider: Provider) : Provider =
-    { provider with LiveFn = Some (fun () -> providerLive provider && live ()) }
+    let derived =
+        { provider with
+            LiveFn = Some (fun () -> providerLive provider && live ())
+            RootLeases = ResizeArray<Lease>()
+            ChildProviders = ResizeArray<Provider>() }
+    provider.ChildProviders.Add derived
+    derived
 
 /// Derive a provider that additionally requires `mayWrite path` for every
 /// mutation. Policies only accumulate, so a derived provider never gains
@@ -636,7 +672,10 @@ let issueRootGrant
                     EntryQuota = entryQuota
                     Active = true
                     Parent = None
+                    Children = ResizeArray<Lease>()
+                    OnRevoke = ResizeArray<unit -> unit>()
                 }
+                provider.RootLeases.Add lease
                 Ok { Scope = provider; Lease = lease; Generation = gen; Holder = holder }
 
 /// Delegate a strictly narrower child grant (deeper subdir, same or narrower
@@ -672,15 +711,27 @@ let narrow
                     EntryQuota = entryQuota
                     Active = true
                     Parent = Some parent.Lease
+                    Children = ResizeArray<Lease>()
+                    OnRevoke = ResizeArray<unit -> unit>()
                 }
+                parent.Lease.Children.Add lease
                 Ok { Scope = parent.Scope; Lease = lease; Generation = gen; Holder = childHolder }
 
+/// Register a revocation callback that fires atomically when this grant, any
+/// ancestor grant, or its backing provider is revoked/retired.
+let registerRevokeHook (grant: Grant) (hook: unit -> unit) : ScopeResult<unit> =
+    if not (checkLive grant) then Err Revoked
+    else
+        grant.Lease.OnRevoke.Add hook
+        Ok ()
+
 /// Revoke a grant by invalidating its generation token. Any narrowed child
-/// grants derived from it are also invalidated; sibling and parent grants
-/// remain unaffected.
+/// grants derived from it are also invalidated (and their revoke hooks fired);
+/// sibling and parent grants remain unaffected.
 let revoke (grant: Grant) : unit =
     grant.Lease.Active <- false
     grant.Lease.Generation <- nextGeneration grant.Scope
+    fireLeaseRevokeHooks grant.Lease
 
 /// Check whether a grant is currently live (neither revoked nor retired).
 let isLive (grant: Grant) : bool = checkLive grant

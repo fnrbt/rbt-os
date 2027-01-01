@@ -1849,6 +1849,90 @@ let private vmAddBalloon (vm: KPtr) =
         true
     else false
 
+let private vmAddPmem (vm: KPtr) : (unit -> unit) option =
+    let ramSize = kRd64 vm (VM_RAMSIZE * 1<bytes>)
+    match MemRegionCap.createKernelPhysBudget 0L HvPmem.HV_PMEM_BYTES with
+    | MemRegionCap.MemResult.Err _ -> None
+    | MemRegionCap.MemResult.Ok budget ->
+        match MemRegionCap.allocRegion budget HvPmem.HV_PMEM_BYTES MemRegionCap.rightsAll with
+        | MemRegionCap.MemResult.Err _ ->
+            MemRegionCap.revokeBudget budget
+            None
+        | MemRegionCap.MemResult.Ok rawRegion ->
+            // Stamp deterministic DAX verification headers on page 0 and page 1.
+            let hdr0 = [|
+                byte 'R'; byte 'B'; byte 'T'; byte '-'; byte 'P'; byte 'M'; byte 'E'; byte 'M'
+                byte '-'; byte 'D'; byte 'A'; byte 'X'; byte '-'; byte 'V'; byte '1'; 0uy
+                0xDEuy; 0xADuy; 0xBEuy; 0xEFuy
+            |]
+            let hdr1 = [|
+                byte 'R'; byte 'B'; byte 'T'; byte '-'; byte 'P'; byte 'M'; byte 'E'; byte 'M'
+                byte '-'; byte 'P'; byte 'A'; byte 'G'; byte 'E'; byte '1'; byte '!'; 0uy
+            |]
+            let stamped =
+                match MemRegionCap.writeBytes rawRegion 0L hdr0 0 hdr0.Length,
+                      MemRegionCap.writeBytes rawRegion 4096L hdr1 0 hdr1.Length with
+                | MemRegionCap.MemResult.Ok (), MemRegionCap.MemResult.Ok () -> true
+                | _ -> false
+            if not stamped then
+                MemRegionCap.release rawRegion
+                MemRegionCap.revokeBudget budget
+                None
+            else
+                match HvPmem.createSharedReadOnlyView rawRegion with
+                | MemRegionCap.MemResult.Err _ ->
+                    MemRegionCap.release rawRegion
+                    MemRegionCap.revokeBudget budget
+                    None
+                | MemRegionCap.MemResult.Ok roRegion ->
+                    match HvCaps.createKernelVmSpace vm HvPmem.hvPmemSlot budget with
+                    | HvCaps.Err _ ->
+                        MemRegionCap.release roRegion
+                        MemRegionCap.release rawRegion
+                        MemRegionCap.revokeBudget budget
+                        None
+                    | HvCaps.Ok vmSpace ->
+                        match HvCaps.attenuateShmWindow vmSpace 4 (guestPA HvPmem.HV_PMEM_GPA) (HvPmem.HV_PMEM_BYTES * 1L<bytes>) with
+                        | HvCaps.Err _ ->
+                            HvCaps.revokeVmSpace vmSpace
+                            MemRegionCap.release roRegion
+                            MemRegionCap.release rawRegion
+                            MemRegionCap.revokeBudget budget
+                            None
+                        | HvCaps.Ok shmWin ->
+                            match HvCaps.shmMap shmWin 0L roRegion with
+                            | HvCaps.Err _ ->
+                                HvCaps.shmRevoke shmWin
+                                HvCaps.revokeVmSpace vmSpace
+                                MemRegionCap.release roRegion
+                                MemRegionCap.release rawRegion
+                                MemRegionCap.revokeBudget budget
+                                None
+                            | HvCaps.Ok _ ->
+                                let pmemFeat = int64 HvPmem.VIRTIO_PMEM_F_SHMEM_REGION
+                                if vmStartBackend vm HvPmem.hvPmemSlot HvPmem.VIRTIO_ID_PMEM HvPmem.hvPmemIrq 1 pmemFeat "hv-pmem" ramSize
+                                        (fun (ring, up, maxRam) -> HvPmem.hvPmemProc ring up HvPmem.hvPmemSlot maxRam) then
+                                    let cfg = kAdd (vioSlot vm HvPmem.hvPmemSlot) (VIO_CFG * 1<bytes>)
+                                    kWr64 cfg 0<bytes> HvPmem.HV_PMEM_GPA
+                                    kWr64 cfg 8<bytes> HvPmem.HV_PMEM_BYTES
+                                    putS "[HV] virtio-pmem PCI slot=4 dev=0x105B bar4=0xD8000000 size=2MiB RO-DAX\n"
+                                    let doneFlag = [| false |]
+                                    Some (fun () ->
+                                        if not doneFlag.[0] then
+                                            doneFlag.[0] <- true
+                                            HvCaps.shmRevoke shmWin
+                                            HvCaps.revokeVmSpace vmSpace
+                                            MemRegionCap.release roRegion
+                                            MemRegionCap.release rawRegion
+                                            MemRegionCap.revokeBudget budget)
+                                else
+                                    HvCaps.shmRevoke shmWin
+                                    HvCaps.revokeVmSpace vmSpace
+                                    MemRegionCap.release roRegion
+                                    MemRegionCap.release rawRegion
+                                    MemRegionCap.revokeBudget budget
+                                    None
+
 let private vmInitViommu (vm: KPtr) desktop net =
     let mask = 3 ||| (if net then 4 else 0) ||| (if desktop then 56 else 0)
     viommuInit vm mask && hvGuestMemEnableIommu vm
@@ -6678,6 +6762,7 @@ let private vmRunGuest (boot: HvBootInput) (placement: int array) (disk: HvDiskP
             let all = (1L <<< ncpu) - 1L
             let ready = spawnOk && vmWaitVcpus vm all
             let testDevices = mode = 1 && hvHasTestPayload boot.Media
+            let pmemCleanup : (unit -> unit) array = [| ignore |]
             if not ready then putS "[HV] vCPU procs failed to start\n"
             elif (mode = 1 && (not testDevices || vmAddDevices vm disk network true None)) ||
                  (mode = 2 &&
@@ -6690,6 +6775,12 @@ let private vmRunGuest (boot: HvBootInput) (placement: int array) (disk: HvDiskP
                   (match sound with Some port -> vmAddSound vm port | None -> true) &&
                   (not boot.PciProfile || boot.Viommu || Option.isSome sound || vmAddRng vm) &&
                   (not boot.PciProfile || desktop || boot.Viommu || vmAddBalloon vm) &&
+                  (not boot.PciProfile || desktop || boot.Viommu ||
+                   match vmAddPmem vm with
+                   | Some releaseFn ->
+                       pmemCleanup.[0] <- releaseFn
+                       true
+                   | None -> false) &&
                   (boot.PciProfile || (match vsock with
                                       | Some spec -> hvVsockBootAllowed boot (not standalone) spec && vmAddVsock vm spec
                                       | None -> true)) &&
@@ -6766,7 +6857,7 @@ let private vmRunGuest (boot: HvBootInput) (placement: int array) (disk: HvDiskP
                                 putS "[HV] guest reboot\n"
                                 again <- 1
             let stopped = kRd64 vm (VM_STATE * 1<bytes>) = 1L
-            let gone = vmTeardown vm
+            let gone = vmTeardownWith vm (fun () -> pmemCleanup.[0] ())
             // The scheduler has already retired each worker on success.
             if standalone then
                 procReapDead ()

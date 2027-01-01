@@ -20,6 +20,7 @@ let private pciFn (vm: KPtr) (slot: int) = kAdd vm ((0x4100 + 0x110 * slot) * 1<
 let private downstream = 0x100<bytes> // zero = root bus; otherwise device number + 1
 let private irqRequest = 0x104<bytes>
 let private barFlags = 0x108<bytes>
+let private shmBarSizeOff = 0x10C<bytes>
 
 let pciEnabled (vm: KPtr) = kRd32 vm pciState <> 0
 let pciPioPort (port: int) = port >= 0xCF8 && port <= 0xCFF
@@ -127,6 +128,14 @@ let pciRegister (vm: KPtr) (slot: int) (vendor: int) (device: int) (classCode: i
     pciCfgPut vm slot 0x3D 1 1L                   // INTA# unless transport omits it
     pciCfgPut vm slot 0x3C 1 (int64 (pciGsi vm slot))
     pciAddPcie vm slot false
+
+// Register a 64-bit prefetchable SHM BAR at BAR4/BAR5 (PCI config 0x20/0x24).
+// `sizeBytes` must be a non-zero power of two (at least 4096).
+let pciRegisterShmBar (vm: KPtr) (slot: int) (baseGpa: int64) (sizeBytes: int) =
+    if slot >= 0 && slot < PCI_SLOTS && sizeBytes >= 4096 && (sizeBytes &&& (sizeBytes - 1)) = 0 then
+        kWr32 (pciFn vm slot) shmBarSizeOff sizeBytes
+        pciCfgPut vm slot 0x20 4 ((baseGpa &&& 0xFFFFFFF0L) ||| 0x0CL)
+        pciCfgPut vm slot 0x24 4 ((baseGpa >>> 32) &&& 0xFFFFFFFFL)
 
 // The root port supplies a point-to-point link to one optional function.
 // Its bus number is always taken from the bridge registers, never from slot.
@@ -278,6 +287,12 @@ let pciConfigWrite (vm: KPtr) (slot: int) (off: int) (size: int) (value: int64) 
             // bits. The resulting address is outside the routed aperture.
             pciMerge vm slot reg off size 0xFFFF0000L value
         elif slot < PCI_SLOTS && reg = 0x14 && kRd32 (pciFn vm slot) barFlags &&& 4 <> 0 then
+            pciMerge vm slot reg off size 0xFFFFFFFFL value
+        elif slot < PCI_SLOTS && reg = 0x20 && kRd32 (pciFn vm slot) shmBarSizeOff <> 0 then
+            let sz = int64 (kRd32 (pciFn vm slot) shmBarSizeOff) &&& 0xFFFFFFFFL
+            let mask = ~~~(sz - 1L) &&& 0xFFFFFFF0L
+            pciMerge vm slot reg off size mask value
+        elif slot < PCI_SLOTS && reg = 0x24 && kRd32 (pciFn vm slot) shmBarSizeOff <> 0 then
             pciMerge vm slot reg off size 0xFFFFFFFFL value
         elif reg = 0x3C then
             let mask = if slot = pciBridge then 0x004300FFL else 0xFFL

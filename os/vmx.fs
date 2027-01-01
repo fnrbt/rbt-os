@@ -464,6 +464,9 @@ let private hvVmxCpuEnable (stubs: KPtr) (revision: int) =
 let hvNptTable (vendor: int) (pa: PAddr) = int64 pa ||| 7L
 let hvNptLeaf4K (vendor: int) (pa: PAddr) =
     if vendor = HV_VMX then int64 pa ||| (6L <<< 3) ||| 7L else int64 pa ||| 7L
+let hvNptLeaf4KRo (vendor: int) (pa: PAddr) =
+    // Read-only WB leaf: VMX EPT R|X (Write=0, WB memtype=6); AMD NPT P|US (RW=0).
+    if vendor = HV_VMX then int64 pa ||| (6L <<< 3) ||| 5L else int64 pa ||| 5L
 let hvNptLeaf2M (vendor: int) (pa: PAddr) = hvNptLeaf4K vendor pa ||| (1L <<< 7)
 
 // Next level of an NPT walk, allocating a zeroed table.
@@ -574,6 +577,11 @@ let hvNptMap4K (vendor: int) (root: KPtr) (gpa: int64) (hpa: PAddr) =
         let hpaRaw = int64 hpa
         if hpaRaw < 0L || (hpaRaw &&& 0xFFF0000000000FFFL) <> 0L then 0
         else hvNptInstall4K vendor root gpa (hvNptLeaf4K vendor hpa)
+
+let hvNptMap4KRo (vendor: int) (root: KPtr) (gpa: int64) (hpa: PAddr) =
+    let hpaRaw = int64 hpa
+    if hpaRaw < 0L || (hpaRaw &&& 0xFFF0000000000FFFL) <> 0L then 0
+    else hvNptInstall4K vendor root gpa (hvNptLeaf4KRo vendor hpa)
 
 // Portable guest page mapping seam across VMX EPT, SVM NPT, and ARM64 Stage-2.
 let hvMapGuest (vendor: int) (root: KPtr) (gpa: int64) (hpa: PAddr) (is2M: bool) =

@@ -904,6 +904,7 @@ let attenuateEntropy (parent: EntropyCap) (subMaxPerFill: int) (subQuota: int64)
 type MockMappedPage = {
     Gpa: int64<guestpa>
     Frame: byte[]
+    Writable: bool
 }
 
 type MockVmSpaceHost = {
@@ -982,7 +983,7 @@ let private buildMockVmSpace
                     let mutable i = 0
                     while i < frames.Length do
                         let pageGpa = guestPA (int64 baseGpa + int64 i * PageSize64)
-                        host.ShmPages.Add { Gpa = pageGpa; Frame = frames.[i] }
+                        host.ShmPages.Add { Gpa = pageGpa; Frame = frames.[i]; Writable = region.Rights.Write }
                         i <- i + 1
                     Ok ()
             let unmapShm (baseGpa: int64<guestpa>) (len: int64<bytes>) : unit =
@@ -1158,6 +1159,38 @@ let mockShmReadByte (host: MockVmSpaceHost) (gpa: int64<guestpa>) : byte option 
         i <- i + 1
     found
 
+/// Read a contiguous guest byte range across mapped SHM pages in a MockVmSpaceHost.
+let mockShmReadBytes (host: MockVmSpaceHost) (gpa: int64<guestpa>) (len: int) : byte[] option =
+    if len < 0 then None
+    elif len = 0 then Some [||]
+    else
+        let out = Array.zeroCreate<byte> len
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            match mockShmReadByte host (guestPA (int64 gpa + int64 i)) with
+            | Some b ->
+                out.[i] <- b
+                i <- i + 1
+            | None -> ok <- false
+        if ok then Some out else None
+
+/// Write a byte to a mapped SHM page in a MockVmSpaceHost.
+/// Enforces ReadOnly EPT write-protection: returns Err Denied if the mapped page is ReadOnly!
+let mockShmWriteByte (host: MockVmSpaceHost) (gpa: int64<guestpa>) (value: byte) : HvCapResult<unit> =
+    let pageGpa = int64 gpa &&& ~~~(PageSize64 - 1L)
+    let pageOff = int (int64 gpa &&& (PageSize64 - 1L))
+    let mutable foundIdx = -1
+    let mutable i = 0
+    while i < host.ShmPages.Count && foundIdx < 0 do
+        if int64 host.ShmPages.[i].Gpa = pageGpa then foundIdx <- i
+        i <- i + 1
+    if foundIdx < 0 then Err OutOfBounds
+    elif not host.ShmPages.[foundIdx].Writable then Err Denied
+    else
+        host.ShmPages.[foundIdx].Frame.[pageOff] <- value
+        Ok ()
+
 #if !HOST_TEST
 // ============================================================================
 // Ring-0 Kernel Adapters (wrapping live VM EPT/NPT + GuestDmaView + HvMsi)
@@ -1231,7 +1264,10 @@ let createKernelVmSpace (vm: KPtr) (slotForIrq: int) (budget: MemBudgetCap) : Hv
             let mutable ok = true
             while i < frames.Length && ok do
                 let g = int64 baseGpa + int64 i * PageSize64
-                if hvNptMap4K vendor root g frames.[i] <> 1 then ok <- false
+                let rc =
+                    if region.Rights.Write then hvNptMap4K vendor root g frames.[i]
+                    else hvNptMap4KRo vendor root g frames.[i]
+                if rc <> 1 then ok <- false
                 else i <- i + 1
             if ok then Ok ()
             else
@@ -1438,6 +1474,7 @@ type PciDeviceKind =
     | VirtioSound
     | VirtioVsock of uint64
     | VirtioFs of string
+    | VirtioPmem of MemRegionCap
     | CustomPciDevice of string
 
 type PciDeviceFactory = {
