@@ -150,6 +150,7 @@ os/dyn_rbo.fs
 ../rbt-compiler/stdlib/Trig.fs
 ../rbt-compiler/stdlib/Text.fs
 ../rbt-compiler/stdlib/Calendar.fs
+services/env/EnvInterposers.fs
 user/compositor/SurfaceLease.fs
 services/graphics/gpu_comp_minimal.fs
 os/cap_rpc.fs
