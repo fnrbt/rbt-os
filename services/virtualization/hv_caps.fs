@@ -21,7 +21,9 @@ module HvCaps
 open MemRegionCap
 
 #if HOST_TEST
+#if !HOST_UNITS
 [<Measure>] type bytes
+#endif
 [<Measure>] type guestpa
 [<Measure>] type guestiova
 let guestPA (raw: int64) : int64<guestpa> = raw * 1L<guestpa>
@@ -1475,6 +1477,7 @@ type PciDeviceKind =
     | VirtioVsock of uint64
     | VirtioFs of string
     | VirtioPmem of MemRegionCap
+    | VirtioMedia of string
     | CustomPciDevice of string
 
 type PciDeviceFactory = {

@@ -34,6 +34,7 @@ let private vpConfigSize (device: int) =
     elif device = 23 then 40    // iommu
     elif device = HvVirtioMem.VIRTIO_ID_MEM then HvVirtioMem.VIRTIO_MEM_CONFIG_SIZE // virtio-mem 56B config
     elif device = HvPmem.VIRTIO_ID_PMEM then HvPmem.VIRTIO_PMEM_CONFIG_SIZE
+    elif device = 44 then 40    // virtio-media (device_caps, device_type, card[32])
     elif device = hvSoundId then 12 // jacks, streams, channel maps (no control feature)
     else -1
 
@@ -47,6 +48,7 @@ let private vpClass (device: int) =
     elif device = 23 then 0x080600
     elif device = HvVirtioMem.VIRTIO_ID_MEM then HvVirtioMem.VIRTIO_MEM_PCI_CLASS
     elif device = HvPmem.VIRTIO_ID_PMEM then HvPmem.VIRTIO_PMEM_PCI_CLASS
+    elif device = 44 then 0x048000
     elif device = hvSoundId then 0x040100
     else 0x098000
 
