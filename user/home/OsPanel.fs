@@ -33,11 +33,19 @@ let private crashBtnW = 164
 [<Literal>]
 let private recBtnW = 84
 [<Literal>]
+let private powerBtnW = 54
+[<Literal>]
+let private powerMenuW = 168
+[<Literal>]
+let private powerHitId = -2
+[<Literal>]
 let private rightInfoW = 152
 
 type WindowTab = { Sid: int; Title: string; Focused: bool }
 
-type Menu = Closed | Applications | InputSources | Updates | Appearance
+type PowerAction = PowerRestart | PowerShutdown
+
+type Menu = Closed | Applications | InputSources | Updates | Appearance | Power
 
 type Action =
     | NoAction
@@ -48,6 +56,7 @@ type Action =
     | OpenNetwork
     | ViewCrash
     | SwitchWorkspace of int   // zero-based, 0..3
+    | PowerCommand of PowerAction
 
 /// Frosted wallpaper behind one Prism surface, valid for this position and backdrop.
 type GlassTile =
@@ -61,6 +70,8 @@ type GlassTile =
 type PrismBar =
     { TextSize: float          // compact bars keep the smaller classic size
       HasCrash: bool           // the notice is pending, even if its button is hidden
+      PowerX: int
+      PowerW: int
       ClockX: int              // -1 when there is no room
       RamX: int                // -1 when there is no room
       RecX: int
@@ -115,6 +126,8 @@ type State =
       // Floating panels only from here on.
       mutable Launcher: Composit.Shell.PanelCore.State
       mutable SourceRow: int   // highlighted input source
+      mutable PowerEnabled: bool
+      mutable PowerRow: int    // 0=Restart, 1=Shut Down
       mutable Workspace: int
       mutable ReducedMotion: bool
       Pager: Composit.Motion.Axis // indicator offset in pixels from the first slot
@@ -262,6 +275,8 @@ let create width height (clockOffsetMs: int64) (uiFonts: DesktopHost.UiFonts opt
           HeldKeys = []
           Launcher = Composit.Shell.PanelCore.create [||]
           SourceRow = 0
+          PowerEnabled = false
+          PowerRow = 0
           Workspace = 0
           ReducedMotion = false
           Pager = Composit.Motion.axis 0.0
@@ -274,13 +289,16 @@ let create width height (clockOffsetMs: int64) (uiFonts: DesktopHost.UiFonts opt
     rebuildLauncher state
     state
 
-let private recBtnX (s: State) = s.Width - rightInfoW - recBtnW - 8
+let private powerBtnX (s: State) = s.Width - powerBtnW - 6
+let private rightEdgeX (s: State) = if s.PowerEnabled then powerBtnX s - 4 else s.Width
+let private recBtnX (s: State) = rightEdgeX s - rightInfoW - recBtnW - 8
 let private netBtnX (s: State) = recBtnX s - netBtnW - 6
 [<Literal>]
 let private tabsX0 = 84
 let private sourceBtnX (s: State) = netBtnX s - sourceBtnW - 6
 let private crashBtnX (s: State) = sourceBtnX s - crashBtnW - 6
 let private tabsX1 (s: State) = (if s.CrashNotice then crashBtnX s else sourceBtnX s) - 10
+let private powerLabel row = if row = 0 then "Restart" else "Shut Down"
 let private sourceLabel id =
     match id with
     | 1 -> "Chinese SC"
@@ -378,12 +396,15 @@ let private prismTextSize = 13.0
 /// 10 the input source, 11 the crash notice and 12 the active recording dot.
 let private placeControls (s: State) (size: float) (level: int) : PrismBar =
     let panelEnd = s.Width - Composit.Shell.PanelCore.prismInset
-    let clockX = if level < 7 then panelEnd - 14 - textWidth s.BoldFonts size "00:00" else -1
+    let powerW = if s.PowerEnabled then 30 else 0
+    let powerX = if powerW > 0 then panelEnd - 8 - powerW else panelEnd
+    let clockRight = if powerW > 0 then powerX - 10 else panelEnd - 14
+    let clockX = if level < 7 then clockRight - textWidth s.BoldFonts size "00:00" else -1
     let ramX = if level < 4 then clockX - 20 - textWidth s.Fonts size (ramText s) else -1
     let controlsEnd =
         if level < 4 then ramX - 14
         elif level < 7 then clockX - 14
-        else panelEnd - 6
+        else (if powerW > 0 then powerX - 8 else panelEnd - 6)
     // A hidden control takes no gap either.
     let nextEnd x w = if w > 0 then x - 4 else x
     let recLabel = if level < 6 then "Rec" else ""
@@ -411,6 +432,8 @@ let private placeControls (s: State) (size: float) (level: int) : PrismBar =
         else 30 + textWidth s.BoldFonts size crashLabel
     { TextSize = size
       HasCrash = s.CrashNotice
+      PowerX = powerX
+      PowerW = powerW
       ClockX = clockX
       RamX = ramX
       RecX = recX
@@ -484,6 +507,7 @@ let private launcherStart (s: State) =
 
 let private prismMenuH (s: State) =
     if s.Menu = InputSources then 5 * prismRowH + 2 * prismPad
+    elif s.Menu = Power then 2 * prismRowH + 2 * prismPad
     else
         let rows = launcherRows s
         prismRowsTop + rows * prismRowH + (if s.Launcher.Names.Length > rows then prismFooterH else 0) + prismPad
@@ -492,6 +516,9 @@ let private menuX (s: State) =
     if s.Menu = Appearance then
         // Fixed on every theme: stepping presets must not move it from under the pointer.
         max 0 (min Composit.Shell.PanelCore.prismInset (s.Width - Composit.Shell.AppearancePanel.width))
+    elif s.Menu = Power then
+        let inset = if isFloating () then Composit.Shell.PanelCore.prismInset else 6
+        max inset (s.Width - inset - powerMenuW)
     elif isFloating () then
         let inset = Composit.Shell.PanelCore.prismInset
         if s.Menu = InputSources then
@@ -511,6 +538,7 @@ let private menuTop (s: State) =
 
 let private menuItemCount (s: State) =
     if s.Menu = InputSources then 5
+    elif s.Menu = Power then 2
     else appearanceRow s + 1
 
 // Visible rows. An overflowing Apps menu keeps its last row for page navigation.
@@ -546,17 +574,27 @@ let private menuH (s: State) =
 let private popupW (s: State) =
     if s.Menu = Updates then SystemUpdates.Width
     elif s.Menu = Appearance then Composit.Shell.AppearancePanel.width
+    elif s.Menu = Power then powerMenuW
     elif isFloating () then (if s.Menu = InputSources then prismSourceW else Composit.Shell.PanelCore.prismMenuWidth)
     else menuW
 
 /// Prism counterpart of menuEntry: the catalog index behind a visible row.
 let private prismEntry (s: State) row =
     if s.Menu = InputSources then (if row >= 0 && row < 5 then row else noEntry)
+    elif s.Menu = Power then (if row >= 0 && row < 2 then row else noEntry)
     else
         let i = launcherStart s + row
         if row >= 0 && row < launcherRows s && i < s.Launcher.Count then
             Composit.Shell.PanelCore.resultIndex s.Launcher i
         else noEntry
+
+/// Enable the panel's Power menu (Restart / Shut Down). Only enabled when the
+/// host supplies an explicit power capability callback.
+let enablePower (s: State) =
+    if not s.PowerEnabled then
+        s.PowerEnabled <- true
+        s.Layout <- None
+        s.Dirty <- true
 
 /// Add the System Updates entry. `send` queues one request to the provider.
 let enableUpdates (s: State) (send: int -> int -> bool) =
@@ -684,20 +722,28 @@ let private renderBar (s: State) : Framebuffer =
         else colBtn, (if recArmed then colRecIdle else colMuted), (if recArmed then "● Rec" else "○ Rec")
     cmds <- drawButton cmds rx 3 recBtnW (h - 7) recBg colBorder recFg s.BoldFonts s.FontSize recLabel
 
-    // 4. Free RAM + UTC clock
+    // 4. Free RAM + UTC clock + optional Power button
     let struct (_, clockStr) = formatClock s.ClockOffsetMs (int64 (nowMs ()))
     let ramStr = string s.FreeMb + " MB"
-    let infoX = float (s.Width - rightInfoW)
+    let re = rightEdgeX s
+    let infoX = float (re - rightInfoW)
     cmds <- cmds @ [ FillRect(rect (infoX - 2.0) 5.0 1.0 (float (h - 11)), Color.rgb 150uy 150uy 144uy) ]
     cmds <- cmds @ emitText s.Fonts s.FontSize (infoX + 8.0) 18.0 colMuted ramStr
-    cmds <- cmds @ emitText s.BoldFonts s.FontSize (float (s.Width - 50)) 18.0 colText clockStr
+    cmds <- cmds @ emitText s.BoldFonts s.FontSize (float (re - 50)) 18.0 colText clockStr
+    if s.PowerEnabled then
+        let px = powerBtnX s
+        let pbg =
+            if s.Menu = Power then colBtnActive
+            elif s.HoverId = powerHitId then colBtnHover
+            else colBtn
+        cmds <- drawButton cmds px 3 powerBtnW (h - 7) pbg colBorder colText s.BoldFonts s.FontSize "Power"
 
     s.Raster.Init w h
     s.Raster.Submit cmds
     s.Raster.Finish ()
 
 let private renderMenu (s: State) : Framebuffer =
-    let w = menuW
+    let w = popupW s
     let h = menuH s
     let theme = panelTheme ()
     let modern = theme.Name = "Modern"
@@ -716,6 +762,7 @@ let private renderMenu (s: State) : Framebuffer =
             let (label, tag) =
                 if i = navEntry then ((if lastPage s then "First page" else "Next page"), "")
                 elif s.Menu = InputSources then (sourceName i, (if i = s.Source then "Active" else ""))
+                elif s.Menu = Power then (powerLabel i, "")
                 else appEntry s i
             let iy = 3 + row * menuItemH
             let hovered = s.HoverId = 10 + row
@@ -885,13 +932,25 @@ let private renderPrismBar (s: State) : Framebuffer =
         control (s.HoverId = 2) bar.RecX bar.RecW recColor bar.RecLabel s.BoldFonts recText
     if bar.ClockX >= 0 then separator (bar.RecX + bar.RecW + 7)
 
-    // Readouts
+    // Readouts + Power button
     if bar.RamX >= 0 then
         drawText fb s.Fonts size (bar.RamX - inset) baseline p.Dim (ramText s)
         separator (bar.ClockX - 10)
     if bar.ClockX >= 0 then
         let struct (_, clock) = formatClock s.ClockOffsetMs (int64 (nowMs ()))
         drawText fb s.BoldFonts size (bar.ClockX - inset) baseline p.Text clock
+    if bar.PowerW > 0 then
+        if s.Menu = Power || s.HoverId = powerHitId then wash bar.PowerX bar.PowerW
+        if s.Menu = Power then marker bar.PowerX bar.PowerW
+        // Clean IEC power glyph (ring + top stem)
+        let cx = float (bar.PowerX - inset + bar.PowerW / 2)
+        let cy = float mid + 1.0
+        let fg = if s.Menu = Power then p.Accent else p.Text
+        let ring =
+            Raster.roundedRectPath (rect (cx - 5.5) (cy - 5.5) 11.0 11.0) 5.5<px>
+            @ Raster.roundedRectPath (rect (cx - 3.8) (cy - 3.8) 7.6 7.6) 3.8<px>
+        Raster.dispatch fb (AntiAlias(4, [ FillPath(ring, Solid fg, EvenOdd) ]))
+        Raster.dispatch fb (Line(vec2 cx (cy - 7.0), vec2 cx (cy - 1.0), fg, 1.8<px>))
     fb
 
 let private drawPrismRow (s: State) (p: Composit.Shell.AppearancePanel.Palette) fb w y selected (label: string) (tag: string) =
@@ -955,6 +1014,9 @@ let private renderPrismMenu (s: State) : Framebuffer =
         for row = 0 to 4 do
             let tag = if row = s.Source then "Active" else ""
             drawPrismRow s p fb w (prismPad + row * prismRowH) (row = s.SourceRow) (sourceName row) tag
+    elif s.Menu = Power then
+        for row = 0 to 1 do
+            drawPrismRow s p fb w (prismPad + row * prismRowH) (row = s.PowerRow) (powerLabel row) ""
     else drawLauncher s p fb w
     fb
 
@@ -988,7 +1050,7 @@ let ensureFrames (s: State) =
         let noticeChanged = match s.Layout with Some bar -> bar.HasCrash <> s.CrashNotice | None -> true
         if s.Dirty || s.BarDirty || s.BarFrame.IsNone || noticeChanged || staleGlass s.BarGlass then
             s.BarFrame <- Some (renderPrismBar s)
-        let menuGlassStale = (s.Menu = Applications || s.Menu = InputSources) && staleGlass s.MenuGlass
+        let menuGlassStale = (s.Menu = Applications || s.Menu = InputSources || s.Menu = Power) && staleGlass s.MenuGlass
         if s.Dirty || menuGlassStale then s.MenuFrame <- renderPopup s
         s.BarDirty <- false
         s.Dirty <- false
@@ -1106,8 +1168,11 @@ let private prismHit (s: State) x y =
         // The updates and appearance popups do their own hit testing.
         if s.Menu = Updates || s.Menu = Appearance || px < 8 || px >= popupW s - 8 then 0
         else
-            let top = if s.Menu = InputSources then prismPad else prismRowsTop
-            let rows = if s.Menu = InputSources then 5 else launcherRows s
+            let top = if s.Menu = InputSources || s.Menu = Power then prismPad else prismRowsTop
+            let rows =
+                if s.Menu = InputSources then 5
+                elif s.Menu = Power then 2
+                else launcherRows s
             if py < top then 0
             else
                 let row = (py - top) / prismRowH
@@ -1128,6 +1193,7 @@ let private prismHit (s: State) x y =
             elif within bar.NetX bar.NetW then 3
             elif bar.HasCrash && within bar.CrashX bar.CrashW then 4
             elif within bar.SourceX bar.SourceW then 5
+            elif bar.PowerW > 0 && within bar.PowerX bar.PowerW then powerHitId
             else
                 let mutable found = 0
                 for i = 0 to bar.TabCount - 1 do
@@ -1154,6 +1220,7 @@ let private hitTest (s: State) x y =
             elif x >= nx && x < nx + netBtnW && y >= 3 && y < height - 4 then 3
             elif s.CrashNotice && x >= crashBtnX s && x < crashBtnX s + crashBtnW && y >= 3 && y < height - 4 then 4
             elif x >= sourceBtnX s && x < sourceBtnX s + sourceBtnW && y >= 3 && y < height - 4 then 5
+            elif s.PowerEnabled && x >= powerBtnX s && x < powerBtnX s + powerBtnW && y >= 3 && y < height - 4 then powerHitId
             else
                 let tw = tabWidth s
                 let mutable found = 0
@@ -1182,6 +1249,9 @@ let move (s: State) x y : bool =
         if s.Menu = InputSources then
             moved <- s.SourceRow <> hid - 10
             s.SourceRow <- hid - 10
+        elif s.Menu = Power then
+            moved <- s.PowerRow <> hid - 10
+            s.PowerRow <- hid - 10
         elif s.Menu = Applications then
             let selected = launcherStart s + hid - 10
             moved <- s.Launcher.Selected <> selected
@@ -1210,6 +1280,7 @@ let private openMenu (s: State) menu =
     s.Page <- 0
     if menu = Applications then Composit.Shell.PanelCore.show s.Launcher
     s.SourceRow <- s.Source
+    s.PowerRow <- 0
     s.AppearanceRow <- 0
     s.Dirty <- true
 
@@ -1271,6 +1342,25 @@ let private sourceKey (s: State) evdev : Action =
             s.Dirty <- true
         NoAction
 
+let private powerKey (s: State) evdev : Action =
+    if evdev = 28 || evdev = 96 then
+        let row = s.PowerRow
+        dismiss s |> ignore
+        PowerCommand (if row = 0 then PowerRestart else PowerShutdown)
+    elif evdev = 1 then
+        dismiss s |> ignore
+        NoAction
+    else
+        let row =
+            if evdev = 102 then 0
+            elif evdev = 107 then 1
+            elif evdev = 103 || evdev = 108 then 1 - s.PowerRow
+            else s.PowerRow
+        if row <> s.PowerRow then
+            s.PowerRow <- row
+            s.Dirty <- true
+        NoAction
+
 let private launcherKey (s: State) evdev : Action =
     let entry = Composit.Shell.PanelCore.prismKey s.Launcher evdev
     s.Dirty <- true
@@ -1279,7 +1369,7 @@ let private launcherKey (s: State) evdev : Action =
     openEntry s entry
 
 /// Keyboard input for the appearance popup on every theme, and for the floating
-/// launcher and input-source menu. None passes the key on; Some NoAction consumes it.
+/// launcher, input-source and power menus. None passes the key on; Some NoAction consumes it.
 let key (s: State) (evdev: int) (pressed: bool) : Action option =
     // Held keys are checked first: the press may have changed the theme.
     let held = List.exists (fun k -> k = evdev) s.HeldKeys
@@ -1296,6 +1386,9 @@ let key (s: State) (evdev: int) (pressed: bool) : Action option =
         if not held || evdev = 103 || evdev = 108 then
             appearanceResult s (Composit.Shell.AppearancePanel.key s.AppearanceRow evdev)
         Some NoAction
+    elif s.Menu = Power then
+        if not held then s.HeldKeys <- evdev :: s.HeldKeys
+        Some (powerKey s evdev)
     elif isFloating () && (s.Menu = Applications || s.Menu = InputSources) then
         if not held then s.HeldKeys <- evdev :: s.HeldKeys
         Some (if s.Menu = Applications then launcherKey s evdev else sourceKey s evdev)
@@ -1347,11 +1440,17 @@ let private panelButton (s: State) x y down : Action =
             s.Page <- 0
             s.Dirty <- true
             NoAction
+        | h when h = powerHitId ->
+            if menu <> Power && s.PowerEnabled then openMenu s Power
+            s.Dirty <- true
+            NoAction
         | 6 | 7 | 8 | 9 -> SwitchWorkspace (hid - 6)
         | 2 -> ToggleRecord
         | 3 -> OpenNetwork
         | 4 -> ViewCrash
         | _ when menu = InputSources && entry >= 0 -> SelectSource entry
+        | _ when menu = Power && entry >= 0 ->
+            PowerCommand (if entry = 0 then PowerRestart else PowerShutdown)
         | _ when menu = Applications && entry = navEntry ->
             s.Menu <- Applications
             s.Page <- nextPage

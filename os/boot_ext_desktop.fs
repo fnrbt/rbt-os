@@ -137,6 +137,17 @@ let private readDesktopArt () : FrozenBuf[] =
             bufFrozenRelease source
             noFrozenBuf)
 
+let private rootPowerAction (act: OsPanel.PowerAction) : unit =
+    match act with
+    | OsPanel.PowerRestart ->
+        putS "[PWR] desktop restart requested\n"
+        bootLogFlushNow ()
+        acpiReboot ()
+    | OsPanel.PowerShutdown ->
+        putS "[PWR] desktop shutdown requested\n"
+        bootLogFlushNow ()
+        acpiPoweroff ()
+
 let startDesktopHome
     (displayLane: struct (GpuPort * GpuServerPort)) (themeName: string) (gate: Ring3Gate)
     (wallClock: int64) (netWeb: WebFactory) (browserCa: FrozenBuf) (fontPack: FrozenBuf)
@@ -212,7 +223,8 @@ let startDesktopHome
           SshCfg = defaultSshCfg
           RenderInstall = renderInstall
           Scene = scene
-          MachineRenders = machineRenders }
+          MachineRenders = machineRenders
+          PowerAction = Some rootPowerAction }
     DesktopHome.start bootEnv |> ignore
     // Desktop Home now has its own references, or the spawn failed.
     DesktopArt.releaseAll art

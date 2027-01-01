@@ -1214,6 +1214,20 @@ let private storagePublishFirmware (tx: SendEndpoint) =
     addKind PART_RAW_FAT
     bdevReadGrantsSend grants tx count |> ignore
 
+let mutable private bootLogSinkActive = 0
+let mutable private bootLogFlushReq = 0L
+let mutable private bootLogFlushAck = 0L
+
+/// Durably flush all buffered kernel logs to RBT-LOG before reboot/poweroff.
+let bootLogFlushNow () =
+    if bootLogSinkActive <> 0 then
+        let req = bootLogFlushReq + 1L
+        bootLogFlushReq <- req
+        putS "[BOOTLOG] flush before power action\n"
+        let dl = deadlineInMs 1500L<ms>
+        while bootLogFlushAck < req && not (deadlinePassed dl) do
+            syncUntil Never (deadlineInMs 10L<ms>) |> ignore
+
 // Persistent bare-metal boot + Wi-Fi debug log sink on raw GPT partition "RBT-LOG".
 // Sector 0 holds selector.efi's breadcrumb ("RBTLOG01\n..."); sectors 1..N hold
 // the live kernel log stream flushed incrementally and durably via bdevFlush.
@@ -1258,6 +1272,7 @@ let private bootLogSinkProc (pi: int) =
                         if ok then
                             bdevFlush h |> ignore
                             flushed <- stop
+                bootLogSinkActive <- 1
                 putS "[BOOTLOG] active on RBT-LOG pi="
                 putd pi
                 putS " sectors="
@@ -1265,11 +1280,21 @@ let private bootLogSinkProc (pi: int) =
                 nl ()
                 flushRange ()
                 while flushed < maxBytes do
-                    if logRingPos = flushed then
-                        syncUntil (Proc.logChangeEvent flushed) (deadlineInMs 1000L<ms>) |> ignore
+                    let req = bootLogFlushReq
+                    if req > bootLogFlushAck then
+                        flushRange ()
+                        bdevFlush h |> ignore
+                        bootLogFlushAck <- req
+                    elif logRingPos = flushed then
+                        syncUntil (Proc.logChangeEvent flushed) (deadlineInMs 500L<ms>) |> ignore
                     else
                         syncUntil Never (deadlineInMs 250L<ms>) |> ignore
                     flushRange ()
+                    let req2 = bootLogFlushReq
+                    if req2 > bootLogFlushAck then
+                        bdevFlush h |> ignore
+                        bootLogFlushAck <- req2
+                bootLogSinkActive <- 0
                 bdevBufFree dma
         bdevClose h
 

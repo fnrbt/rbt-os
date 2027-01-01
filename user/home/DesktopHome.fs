@@ -50,7 +50,10 @@ type BootEnv =
       Scene: Render.Port option
       /// Mints that provider's lanes for the brokers of machine windows. Never give it
       /// to a guest. None without an installed worker. `start` takes ownership.
-      MachineRenders: Render.Factory option }
+      MachineRenders: Render.Factory option
+      /// Injected power action capability (Restart / Shut Down). None hides the power menu
+      /// (e.g. in nested environments or when overridden by a parent host).
+      PowerAction: (OsPanel.PowerAction -> unit) option }
 
 /// The one executable image that may open Notes: its medium, borrowed from the
 /// boot snapshot, and its sealed ImageRva >>> 16.
@@ -1711,7 +1714,8 @@ type private HomeArgs =
       Scene: Render.Port option
       /// Opens render lanes for nested machines. Used only inside the compositor,
       /// which owns it from here on and closes it; no client ever holds it.
-      MachineRenders: Render.Factory option }
+      MachineRenders: Render.Factory option
+      PowerAction: (OsPanel.PowerAction -> unit) option }
 
 let openWaylandWindow width height () : GpuServerPort option =
     match hvWaylandBridgeTryPopOpen () with
@@ -1810,6 +1814,7 @@ let private desktopRun (args: HomeArgs) =
     gpuApplyTheme args.ThemeName |> ignore
     let panel = OsPanel.create args.Width args.Height args.WallClock uiFonts args.RecTrigger menuItems
     panel.CrashNotice <- LogReader.bootId LogReader.crash <> 0L
+    if args.PowerAction.IsSome then OsPanel.enablePower panel
     match args.Updates with
     | Some lane ->
         OsPanel.enableUpdates panel (SystemUpdates.send lane)
@@ -1910,6 +1915,11 @@ let private desktopRun (args: HomeArgs) =
                 putS "[PANEL] screen recording active\n"
             else
                 putS "[PANEL] recorder not armed (pass opt/fsc/record-wait=1)\n"
+            OverlayNone
+        | OsPanel.PowerCommand act ->
+            match args.PowerAction with
+            | Some runPower -> runPower act
+            | None -> ()
             OverlayNone
     let overlay: HostedOverlay =
         { TopInset = fun () -> OsPanel.reservedTop panel
@@ -2143,7 +2153,8 @@ let start (env: BootEnv) : ProcIdentity =
                                Updates = movedUpdates
                                UpdateFlags = updateFlags
                                Scene = movedScene
-                               MachineRenders = movedRenders })
+                               MachineRenders = movedRenders
+                               PowerAction = env.PowerAction })
                 desktopRun homeAbort
         // As for RenderInstall: this closes only what did not move.
         Option.iter Render.close env.Scene
