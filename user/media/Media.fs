@@ -10,7 +10,7 @@ type Session = private {
     Decoder: FrozenBuf; Layout: MediaProtocol.Layout; Input: FrozenBuf; Size: int
     Still: bool; mutable Tracks: int; mutable Duration: int64; mutable Failed: bool
     mutable Streaming: bool; mutable Used: int; mutable More: bool; mutable Waiting: bool; mutable Opened: bool
-    mutable Loans: FrozenBuf list; mutable LoanCount: int
+    mutable Loans: FrozenBuf list; mutable LoanedOffHeap: VideoCodecWire.OffHeapBufRef list; mutable LoanCount: int
     mutable Ready: bool; mutable Closed: bool
     mutable Pages: int; mutable Credit: int64; mutable Outstanding: bool
     mutable CachedPage: int; mutable CachedPtr: KPtr }
@@ -35,13 +35,17 @@ let close (s: Session) =
         pageFreeK s.State
         List.iter bufFrozenRelease s.Loans
         s.Loans <- []
+        List.iter (fun r -> VideoCodecWire.offHeapRelease r |> ignore) s.LoanedOffHeap
+        s.LoanedOffHeap <- []
         bufFrozenRelease s.Input
         bufFrozenRelease s.Decoder
 
-let private create gate decoder input still tracks streaming =
-    let size = bufFrozenLength input
+let private createCore gate decoder input size still tracks streaming =
     let length = bufFrozenLength decoder
-    if size <= 0 || size > MediaProtocol.inputLimit || length < MediaProtocol.headerBytes ||
+    let inputOk =
+        if input = noFrozenBuf then streaming && size = 0
+        else size > 0 && size <= MediaProtocol.inputLimit
+    if not inputOk || length < MediaProtocol.headerBytes ||
        length > MediaProtocol.decoderLimit || tracks < 0 || tracks > 3 ||
        cpuIndex () <> 0 || hwReadMsr 0xC0000080 &&& 0x800L = 0L then None
     else
@@ -51,7 +55,7 @@ let private create gate decoder input still tracks streaming =
             | None -> None
         match parsed with
         | Some layout when bufFrozenRetain decoder ->
-            if not (bufFrozenRetain input) then
+            if input <> noFrozenBuf && not (bufFrozenRetain input) then
                 bufFrozenRelease decoder
                 None
             else
@@ -73,10 +77,13 @@ let private create gate decoder input still tracks streaming =
                            Still = still; Tracks = if tracks = 0 then 3 else tracks
                            Duration = -1L; Failed = false; Ready = false; Closed = false
                            Streaming = streaming; Used = size; More = streaming; Waiting = false; Opened = false
-                           Loans = []; LoanCount = 0
+                           Loans = []; LoanedOffHeap = []; LoanCount = 0
                            Pages = 0; Credit = 0L; Outstanding = false
                            CachedPage = -1; CachedPtr = kptrNull }
         | _ -> None
+
+let private create gate decoder input still tracks streaming =
+    createCore gate decoder input (bufFrozenLength input) still tracks streaming
 
 // Never loan a partial last page: padding can belong to another object.
 // BSS, stack and output have a combined 320 MiB private resident limit.
@@ -496,3 +503,213 @@ let bootProbe gate decoder =
     bufFrozenRelease still
     bufFrozenRelease movie
     if pid = 0L<procidentity> then putS "[MEDIA] FAIL wiring\n"
+
+// ============================================================================
+// VideoCodec/1 Sandboxed Ring-3 Software Fallback Worker Bridge (RBM1)
+// ============================================================================
+// Loans read-only off-heap bitstream pages from VideoCodec/1 `OffHeapBufRef`
+// into an isolated stopped Ring-3 FFmpeg 8.0.1 + libaom address space, and
+// emits decoded NV12/P010/BGRA8 frames directly into the session's off-heap
+// DPB slot `BufH`. Strict teardown via `Media.close` on destroy/revoke/fault.
+
+let private appendOffHeapPartial (s: Session) (srcKva: KPtr) (srcOff: int) (count: int) : bool =
+    let start = s.Used
+    let va = MediaProtocol.input + int64 (start &&& -4096)
+    let within = start % 4096
+    if within = 0 then
+        if s.Pages >= 81920 then false
+        else
+            let p = umTryNewPage ()
+            if kIsNull p then false
+            else
+                kCopy p (kAdd srcKva (srcOff * 1<bytes>)) (count * 1<bytes>)
+                if umTryMapUserPage s.Root (va * 1L<userva>) (paddrOfKva p) (umNx ||| 5L) then
+                    s.Pages <- s.Pages + 1
+                    true
+                else
+                    pageFreeK p
+                    false
+    else
+        let slot = umLeafSlot s.Root (va * 1L<userva>)
+        let pte = if kIsNull slot then 0L else kRd64 slot 0<bytes>
+        if pte &&& (umNx ||| umLoan ||| 7L) <> (umNx ||| 5L) then false
+        else
+            let dst = kAdd (kvaOfPaddr (paddrOf (pte &&& umPageAddressMask))) (within * 1<bytes>)
+            kCopy dst (kAdd srcKva (srcOff * 1<bytes>)) (count * 1<bytes>)
+            true
+
+/// Append off-heap bitstream bytes into a stopped Ring-3 RBM1 `Media.Session`,
+/// loaning whole 4 KiB page-aligned slices read-only via `umLoan` (0 copies)
+/// and isolating partial boundary pages privately so adjacent padding never leaks.
+let appendOffHeap
+    (s: Session)
+    (bsBuf: VideoCodecWire.OffHeapBufRef)
+    (bsOff: int<bytes>)
+    (bsLen: int<bytes>)
+    (final: bool)
+    : struct (bool * int) =
+    let off = int bsOff
+    let len = int bsLen
+    if s.Closed || not s.More || bsBuf.Released || off < 0 || len < 0 ||
+       (len = 0 && not final) || off + len > int bsBuf.CapacityBytes ||
+       len > MediaProtocol.inputLimit - s.Used then
+        struct (false, 0)
+    else
+        let canLoan =
+            (s.Used % 4096) = 0 && (off % 4096) = 0 && len >= 4096 &&
+            s.LoanCount < 128 && VideoCodecWire.offHeapRetain bsBuf
+        if canLoan then
+            s.LoanedOffHeap <- bsBuf :: s.LoanedOffHeap
+            s.LoanCount <- s.LoanCount + 1
+        let mutable pos = 0
+        let mutable loanedPages = 0
+        let mutable ok = true
+        while ok && pos < len do
+            let at = s.Used
+            let count = min (len - pos) (4096 - at % 4096)
+            if canLoan && count = 4096 && (at % 4096) = 0 then
+                let pa = paddrOf (int64 bsBuf.Paddr + int64 (off + pos))
+                ok <- int64 pa <> 0L && umTryMapUserPage s.Root ((MediaProtocol.input + int64 at) * 1L<userva>) pa (umNx ||| 5L ||| umLoan)
+                if ok then loanedPages <- loanedPages + 1
+            else
+                ok <- appendOffHeapPartial s bsBuf.Kva (off + pos) count
+            if ok then
+                s.Used <- s.Used + count
+                pos <- pos + count
+        if ok then
+            s.More <- not final
+            s.Waiting <- false
+            struct (true, loanedPages)
+        else
+            s.Failed <- true
+            close s
+            struct (false, 0)
+
+let private openOffHeapFeed
+    (gate: Ring3Gate)
+    (decoder: FrozenBuf)
+    (bsBuf: VideoCodecWire.OffHeapBufRef)
+    (bsOff: int<bytes>)
+    (bsLen: int<bytes>)
+    : struct (Session option * int) =
+    match createCore gate decoder noFrozenBuf 0 false 1 true with
+    | None -> struct (None, 0)
+    | Some s ->
+        let struct (ok, loaned) = appendOffHeap s bsBuf bsOff bsLen false
+        if not ok then struct (None, 0)
+        else
+            finishOpen s
+            if s.Closed then struct (None, 0)
+            else struct (Some s, loaned)
+
+type private CodecWorkerSlot =
+    { mutable Live: bool
+      mutable SessionId: int
+      mutable Handle: int64
+      mutable MediaSession: Session option
+      mutable Fence: int64 }
+
+/// Create a `VideoCodecSvc.Ring3MediaWorkerPort` backed by RBT-OS's sandboxed
+/// Ring-3 FFmpeg 8.0.1 + libaom (`RBM1` stopped address space) worker.
+/// Supports zero-ambient-authority decode for H.264, HEVC, VP9, and AV1.
+let createVideoCodecSwWorker (gate: Ring3Gate) (decoder: FrozenBuf) : VideoCodecSvc.Ring3MediaWorkerPort =
+    let slots =
+        Array.init VideoCodecSvc.MAX_CODEC_SESSIONS (fun _ ->
+            { Live = false; SessionId = 0; Handle = 0L; MediaSession = None; Fence = 0L })
+    let nextHandle = [| 1L |]
+    let findSlot (sid: int) (wh: int64) : int =
+        let mutable idx = -1
+        let mutable i = 0
+        while i < slots.Length && idx < 0 do
+            if slots.[i].Live && slots.[i].SessionId = sid && slots.[i].Handle = wh then idx <- i
+            i <- i + 1
+        idx
+    let closeSlotIdx (idx: int) : unit =
+        if idx >= 0 && idx < slots.Length && slots.[idx].Live then
+            let sl = slots.[idx]
+            match sl.MediaSession with
+            | Some ms -> close ms
+            | None -> ()
+            sl.MediaSession <- None
+            sl.Live <- false
+            sl.SessionId <- 0
+            sl.Handle <- 0L
+            sl.Fence <- 0L
+    { SupportedCodecsMask = VideoCodecWire.CODEC_MASK_ALL
+      SupportedModesMask = VideoCodecWire.MODE_MASK_DECODE
+      MaxWidth = 8192
+      MaxHeight = 4320
+      OpenWorkerSession = fun sid _codec _w _h ->
+          let mutable freeIdx = -1
+          let mutable i = 0
+          while i < slots.Length && freeIdx < 0 do
+              if not slots.[i].Live then freeIdx <- i
+              i <- i + 1
+          if freeIdx < 0 then VideoCodecWire.CodecErr VideoCodecWire.PoolExhausted
+          else
+              let wh = nextHandle.[0]
+              nextHandle.[0] <- wh + 1L
+              slots.[freeIdx].Live <- true
+              slots.[freeIdx].SessionId <- sid
+              slots.[freeIdx].Handle <- wh
+              slots.[freeIdx].MediaSession <- None
+              slots.[freeIdx].Fence <- 0L
+              VideoCodecWire.CodecOk wh
+      DecodeToOffHeapSurface = fun sid wh _codec _pic pixFmt bsBuf bsOff bsLen outBuf yStride uvRow ->
+          let idx = findSlot sid wh
+          if idx < 0 then VideoCodecWire.CodecErr VideoCodecWire.SessionNotFound
+          else
+              let sl = slots.[idx]
+              let struct (sessionOpt, loanedPages) =
+                  match sl.MediaSession with
+                  | None ->
+                      let struct (msOpt, loaned) = openOffHeapFeed gate decoder bsBuf bsOff bsLen
+                      sl.MediaSession <- msOpt
+                      struct (msOpt, loaned)
+                  | Some ms ->
+                      let struct (ok, loaned) = appendOffHeap ms bsBuf bsOff bsLen false
+                      if ok then struct (Some ms, loaned)
+                      else
+                          sl.MediaSession <- None
+                          struct (None, 0)
+              match sessionOpt with
+              | None ->
+                  closeSlotIdx idx
+                  VideoCodecWire.CodecErr VideoCodecWire.HardwareFault
+              | Some ms ->
+                  match next ms with
+                  | None ->
+                      if failed ms then
+                          closeSlotIdx idx
+                          VideoCodecWire.CodecErr VideoCodecWire.HardwareFault
+                      else VideoCodecWire.CodecErr VideoCodecWire.InvalidBitstream
+                  | Some frame ->
+                      let ok =
+                          VideoCodecSvc.convertBgra32ReaderToSurface
+                              (fun off -> read32 frame off)
+                              frame.Width
+                              frame.Height
+                              pixFmt
+                              outBuf
+                              yStride
+                              uvRow
+                      release frame
+                      if not ok then
+                          VideoCodecWire.CodecErr VideoCodecWire.InvalidSurfaceLayout
+                      else
+                          sl.Fence <- sl.Fence + 1L
+                          VideoCodecWire.CodecOk
+                              { Width = frame.Width
+                                Height = frame.Height
+                                PixelFormat = pixFmt
+                                LoanedInputPages = loanedPages
+                                FenceSeq = sl.Fence }
+      EncodeFromOffHeapSurface = None
+      CloseWorkerSession = fun sid wh ->
+          let idx = findSlot sid wh
+          if idx >= 0 then closeSlotIdx idx }
+
+/// Convenience wrapper exposing the sandboxed Ring-3 FFmpeg/libaom worker directly
+/// as a `VideoCodecSvc.HardwareCodecAdapter` (`BackendKind = SandboxedSw`).
+let createVideoCodecSwAdapter (gate: Ring3Gate) (decoder: FrozenBuf) : VideoCodecSvc.HardwareCodecAdapter =
+    VideoCodecSvc.createSandboxedSwAdapter (createVideoCodecSwWorker gate decoder)

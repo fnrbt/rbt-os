@@ -630,12 +630,48 @@ match clientEncodeZeroCopy intelEncCli { encDesc with SessionId = intelEncCli.Se
         (pkt.IsKeyframe && int pkt.Length = 8 && pkt.PacketDma = eODma && lastHwOutputDma = eYDma && kRd8 pkt.PacketKva 4<bytes> = 0x65)
 | CodecErr e -> check $"Intel VDEnc H.264 encode ok ({e})" false
 
-// Verify AMD VCN 2.2 Cezanne broker rejects AV1 fail-closed while decoding H.264/HEVC/VP9!
+// Verify AMD VCN 2.2 Cezanne broker rejects AV1 fail-closed when no SW fallback is wired,
+// AND transparently falls back to SandboxedSw Ring-3 worker when fallback is wired!
 let vcn22Ring = vcnRingCreate vcn22 vcnMmio vcnDb vcnDecRingKva 256 vcnEncRingKva 256
 let struct (cezBroker, cezAuth) = createBroker 0x778899AAL (makeAmdVcnBackend vcn22 vcn22Ring)
 let cezGrant = match mintCodecGrant cezBroker cezAuth 250 CODEC_MASK_ALL MODE_MASK_BOTH 1920 1080 2 131072 true with CodecOk g -> g | _ -> failwith "cezGrant"
-check "AMD VCN 2.2 Cezanne rejects AV1 decode HardwareUnsupported"
+check "AMD VCN 2.2 Cezanne rejects AV1 decode HardwareUnsupported without fallback"
     (match clientOpen cezBroker cezGrant Av1 Decode Nv12 1920 1080 60 1 0 2 kptrNull 0 with CodecErr HardwareUnsupported -> true | _ -> false)
+
+let mutable cezSwClosed = 0
+let cezSwPort : Ring3MediaWorkerPort =
+    { SupportedCodecsMask = CODEC_MASK_ALL; SupportedModesMask = MODE_MASK_DECODE
+      MaxWidth = 8192; MaxHeight = 4320
+      OpenWorkerSession = fun sid _ _ _ -> CodecOk (int64 sid)
+      DecodeToOffHeapSurface = fun _ _ _ pic pixFmt _ _ bsLen outBuf yStride uvRow ->
+          let ok = convertBgra32ReaderToSurface (fun _ -> 0xFFE8E8E8u) (min pic.Width 8) (min pic.Height 8) pixFmt outBuf yStride uvRow
+          if ok then CodecOk { Width = pic.Width; Height = pic.Height; PixelFormat = pixFmt; LoanedInputPages = max 1 ((int bsLen + 4095) / 4096); FenceSeq = 1L }
+          else CodecErr InvalidSurfaceLayout
+      EncodeFromOffHeapSurface = None
+      CloseWorkerSession = fun _ _ -> cezSwClosed <- cezSwClosed + 1 }
+let struct (cezFbBroker, cezFbAuth) = createBrokerWithFallback 0x778899BBL (Some (makeAmdVcnBackend vcn22 vcn22Ring)) (createSandboxedSwAdapter cezSwPort)
+let cezFbGrant = match mintCodecGrant cezFbBroker cezFbAuth 251 CODEC_MASK_ALL MODE_MASK_BOTH 2560 1440 2 131072 true with CodecOk g -> g | _ -> failwith "cezFbGrant"
+let struct (_, cezFbPipe, _, _) = allocZeroed (int (vcodecPipeBytes 8))
+let cezFbCli = match clientOpen cezFbBroker cezFbGrant Av1 Decode Nv12 2560 1440 60 1 0 2 cezFbPipe 8 with CodecOk c -> c | CodecErr e -> failwithf "cezFb open %A" e
+let struct (cfBsPa, cfBsKva, cfBsDma, cfBsGtt) = allocZeroed 65536
+writeOffHeapBytes cfBsKva 0 av1Au
+let _ = registerOffHeapBuffer cezFbBroker cezFbCli.SessionId (bufH 4901) cfBsKva cfBsPa cfBsDma cfBsGtt 65536<bytes>
+let struct (_, _, _, cfSurfBytes) = surfaceLayout Nv12 2560 1440
+let struct (cfSPa, cfSKva, cfSDma, cfSGtt) = allocZeroed cfSurfBytes
+let cfSRef = match registerOffHeapBuffer cezFbBroker cezFbCli.SessionId (bufH 4902) cfSKva cfSPa cfSDma cfSGtt (cfSurfBytes * 1<bytes>) with CodecOk r -> r | _ -> failwith "cfSRef"
+attachDpbSurface cezFbBroker cezFbCli.SessionId cfSRef |> ignore
+match clientSubmitBitstreamZeroCopy cezFbCli (bufH 4901) 0<bytes> (av1Au.Length * 1<bytes>) 16666666L<ns> SUBMIT_FLAG_KEYFRAME with
+| CodecOk lease ->
+    let tFb = telemetrySnapshot cezFbBroker
+    check "AMD VCN 2.2 Cezanne + SandboxedSw transparently decodes AV1 (bsCopies=0)"
+        (sessionBackendKind cezFbBroker cezFbCli.SessionId = Some SandboxedSw &&
+         tFb.HwFramesDecoded = 0L && tFb.SwFallbackFramesDecoded = 1L &&
+         tFb.SwFallbackSessions = 1L && tFb.BitstreamCopies = 0L &&
+         lease.FrameDma = cfSDma && kRd8 lease.FrameKva 0<bytes> >= 200)
+    check "AMD VCN 2.2 Cezanne + SandboxedSw revoke closes Ring-3 worker (0 leaks)"
+        (revokeSession cezFbBroker cezFbAuth cezFbCli.SessionId &&
+         cezSwClosed = 1 && activeLeasedSurfaces cezFbBroker = 0 && activeBufferCount cezFbBroker = 0)
+| CodecErr e -> check $"AMD VCN 2.2 + SandboxedSw AV1 decode ok ({e})" false
 
 // ============================================================================
 // TEST 5: Security Confinement, Foreign-Handle Denial & Client Death 0-Leak

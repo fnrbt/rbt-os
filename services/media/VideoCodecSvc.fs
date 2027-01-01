@@ -32,13 +32,445 @@ let MAX_REGISTERED_BUFS = 128
 type VideoCodecAuthority =
     private { Secret: int64; IssuerId: int }
 
-/// Hardware execution adapter injected into the broker (live MMIO/GT or hardware oracle).
+/// Hardware or sandboxed software execution adapter injected into the broker
+/// (bare-metal Intel VDBOX / AMD VCN MMIO/GT, hardware oracle, or sandboxed
+/// Ring-3 FFmpeg 8.0.1 + libaom RBM1 software fallback worker).
 type HardwareCodecAdapter =
     { BackendKind: CodecBackendKind
       Supports: VideoCodecId -> VideoCodecMode -> bool
       SubmitDecode: VideoCodecId -> ParsedPictureInfo -> VideoPixelFormat -> OffHeapBufRef -> int<bytes> -> int<bytes> -> OffHeapBufRef -> int -> int -> GttVa[] -> CodecResult<int64>
       SubmitEncode: VideoCodecId -> EncodeFrameDesc -> OffHeapBufRef -> OffHeapBufRef -> CodecResult<struct (int<bytes> * bool)>
       DestroySession: int -> VideoCodecMode -> unit }
+
+/// Per-session routing decision recorded at session open (or mid-stream profile fallback).
+type SessionBackendRoute =
+    | RoutePrimary
+    | RouteFallback
+
+/// Policy controlling automatic hardware-first -> sandboxed Ring-3 software fallback.
+/// Hardware engines (Intel VDBOX / AMD VCN / future VideoToolbox) always run first;
+/// fallback triggers transparently when:
+///   1. No hardware engine is present (`primary = None`), OR
+///   2. The hardware engine does not support `(codec, mode)`, OR
+///   3. Explicit policy triggers on resolution, 10-bit profile, forced SW codec mask,
+///      or a `HardwareUnsupported` return from the primary engine.
+type FallbackPolicy =
+    { AllowFallback: bool
+      MaxHwWidth: int
+      MaxHwHeight: int
+      AllowHw10Bit: bool
+      ForceSoftwareCodecsMask: int }
+
+let defaultFallbackPolicy : FallbackPolicy =
+    { AllowFallback = true
+      MaxHwWidth = 0
+      MaxHwHeight = 0
+      AllowHw10Bit = true
+      ForceSoftwareCodecsMask = 0 }
+
+/// Decoded frame metadata returned by a Ring-3 RBM1 sandboxed media worker
+/// (`user/media/Media.fs`) after decoding from loaned read-only input pages.
+[<Struct>]
+type Ring3DecodedSurface =
+    { Width: int
+      Height: int
+      PixelFormat: VideoPixelFormat
+      LoanedInputPages: int
+      FenceSeq: int64 }
+
+/// Sandboxed Ring-3 RBM1 media worker port injected into VideoCodecSvc.
+/// Wraps `user/media/Media.fs` (FFmpeg 8.0.1 + libaom inside a stopped Ring-3
+/// address space with read-only loaned input pages and zero ambient authority).
+type Ring3MediaWorkerPort =
+    { SupportedCodecsMask: int
+      SupportedModesMask: int
+      MaxWidth: int
+      MaxHeight: int
+      OpenWorkerSession: int -> VideoCodecId -> int -> int -> CodecResult<int64>
+      DecodeToOffHeapSurface:
+          int ->
+          int64 ->
+          VideoCodecId ->
+          ParsedPictureInfo ->
+          VideoPixelFormat ->
+          OffHeapBufRef ->
+          int<bytes> ->
+          int<bytes> ->
+          OffHeapBufRef ->
+          int ->
+          int ->
+          CodecResult<Ring3DecodedSurface>
+      EncodeFromOffHeapSurface:
+          (int -> int64 -> VideoCodecId -> EncodeFrameDesc -> OffHeapBufRef -> OffHeapBufRef -> CodecResult<struct (int<bytes> * bool)>) option
+      CloseWorkerSession: int -> int64 -> unit }
+
+let private clampInt (lo: int) (hi: int) (v: int) : int =
+    if v < lo then lo elif v > hi then hi else v
+
+/// Convert straight BGRA32 pixels supplied by a bounded pixel reader (such as
+/// `Media.read32 frame` from a stopped Ring-3 RBM1 output window) directly into
+/// a pre-allocated off-heap DPB slot `BufH` (`Bgra8`, `Nv12`, or `P010`) with
+/// zero managed pixel array allocations.
+let convertBgra32ReaderToSurface
+    (readBgra32AtByteOffset: int -> uint32)
+    (srcWidth: int)
+    (srcHeight: int)
+    (pixFmt: VideoPixelFormat)
+    (outBuf: OffHeapBufRef)
+    (yStride: int)
+    (uvRow: int)
+    : bool =
+    if srcWidth <= 0 || srcHeight <= 0 || yStride <= 0 || kIsNull outBuf.Kva || outBuf.Released then
+        false
+    else
+        let cap = int outBuf.CapacityBytes
+        match pixFmt with
+        | Bgra8 ->
+            let rowBytes = srcWidth * 4
+            if yStride < rowBytes || yStride * srcHeight > cap then false
+            else
+                for y = 0 to srcHeight - 1 do
+                    let dstRowOff = y * yStride
+                    let srcRowOff = y * srcWidth * 4
+                    for x = 0 to srcWidth - 1 do
+                        let px = readBgra32AtByteOffset (srcRowOff + x * 4)
+                        kWr32 outBuf.Kva ((dstRowOff + x * 4) * 1<bytes>) (int px)
+                true
+        | Nv12 ->
+            let uvRows = (srcHeight + 1) / 2
+            let uvBase = yStride * uvRow
+            if yStride < srcWidth || uvRow < srcHeight || uvBase + yStride * uvRows > cap then false
+            else
+                for y = 0 to srcHeight - 1 do
+                    let yOff = y * yStride
+                    let srcRowOff = y * srcWidth * 4
+                    for x = 0 to srcWidth - 1 do
+                        let px = readBgra32AtByteOffset (srcRowOff + x * 4)
+                        let b = int (px &&& 0xFFu)
+                        let g = int ((px >>> 8) &&& 0xFFu)
+                        let r = int ((px >>> 16) &&& 0xFFu)
+                        let y8 = clampInt 16 235 (16 + ((47 * r + 157 * g + 16 * b + 128) >>> 8))
+                        kWr8 outBuf.Kva ((yOff + x) * 1<bytes>) y8
+                let chromaW = (srcWidth + 1) / 2
+                for cy = 0 to uvRows - 1 do
+                    let sy0 = cy * 2
+                    let sy1 = min (srcHeight - 1) (sy0 + 1)
+                    let uvOff = uvBase + cy * yStride
+                    for cx = 0 to chromaW - 1 do
+                        let sx0 = cx * 2
+                        let sx1 = min (srcWidth - 1) (sx0 + 1)
+                        let p00 = readBgra32AtByteOffset ((sy0 * srcWidth + sx0) * 4)
+                        let p01 = readBgra32AtByteOffset ((sy0 * srcWidth + sx1) * 4)
+                        let p10 = readBgra32AtByteOffset ((sy1 * srcWidth + sx0) * 4)
+                        let p11 = readBgra32AtByteOffset ((sy1 * srcWidth + sx1) * 4)
+                        let b = (int (p00 &&& 0xFFu) + int (p01 &&& 0xFFu) + int (p10 &&& 0xFFu) + int (p11 &&& 0xFFu) + 2) >>> 2
+                        let g = (int ((p00 >>> 8) &&& 0xFFu) + int ((p01 >>> 8) &&& 0xFFu) + int ((p10 >>> 8) &&& 0xFFu) + int ((p11 >>> 8) &&& 0xFFu) + 2) >>> 2
+                        let r = (int ((p00 >>> 16) &&& 0xFFu) + int ((p01 >>> 16) &&& 0xFFu) + int ((p10 >>> 16) &&& 0xFFu) + int ((p11 >>> 16) &&& 0xFFu) + 2) >>> 2
+                        let u8 = clampInt 16 240 (128 + ((-26 * r - 87 * g + 112 * b + 128) >>> 8))
+                        let v8 = clampInt 16 240 (128 + ((112 * r - 102 * g - 10 * b + 128) >>> 8))
+                        kWr8 outBuf.Kva ((uvOff + cx * 2) * 1<bytes>) u8
+                        kWr8 outBuf.Kva ((uvOff + cx * 2 + 1) * 1<bytes>) v8
+                true
+        | P010 ->
+            let uvRows = (srcHeight + 1) / 2
+            let uvBase = yStride * uvRow
+            if yStride < srcWidth * 2 || uvRow < srcHeight || uvBase + yStride * uvRows > cap then false
+            else
+                for y = 0 to srcHeight - 1 do
+                    let yOff = y * yStride
+                    let srcRowOff = y * srcWidth * 4
+                    for x = 0 to srcWidth - 1 do
+                        let px = readBgra32AtByteOffset (srcRowOff + x * 4)
+                        let b = int (px &&& 0xFFu)
+                        let g = int ((px >>> 8) &&& 0xFFu)
+                        let r = int ((px >>> 16) &&& 0xFFu)
+                        let y10 = clampInt 64 940 (64 + ((187 * r + 629 * g + 63 * b + 128) >>> 8))
+                        kWr16 outBuf.Kva ((yOff + x * 2) * 1<bytes>) (y10 <<< 6)
+                let chromaW = (srcWidth + 1) / 2
+                for cy = 0 to uvRows - 1 do
+                    let sy0 = cy * 2
+                    let sy1 = min (srcHeight - 1) (sy0 + 1)
+                    let uvOff = uvBase + cy * yStride
+                    for cx = 0 to chromaW - 1 do
+                        let sx0 = cx * 2
+                        let sx1 = min (srcWidth - 1) (sx0 + 1)
+                        let p00 = readBgra32AtByteOffset ((sy0 * srcWidth + sx0) * 4)
+                        let p01 = readBgra32AtByteOffset ((sy0 * srcWidth + sx1) * 4)
+                        let p10 = readBgra32AtByteOffset ((sy1 * srcWidth + sx0) * 4)
+                        let p11 = readBgra32AtByteOffset ((sy1 * srcWidth + sx1) * 4)
+                        let b = (int (p00 &&& 0xFFu) + int (p01 &&& 0xFFu) + int (p10 &&& 0xFFu) + int (p11 &&& 0xFFu) + 2) >>> 2
+                        let g = (int ((p00 >>> 8) &&& 0xFFu) + int ((p01 >>> 8) &&& 0xFFu) + int ((p10 >>> 8) &&& 0xFFu) + int ((p11 >>> 8) &&& 0xFFu) + 2) >>> 2
+                        let r = (int ((p00 >>> 16) &&& 0xFFu) + int ((p01 >>> 16) &&& 0xFFu) + int ((p10 >>> 16) &&& 0xFFu) + int ((p11 >>> 16) &&& 0xFFu) + 2) >>> 2
+                        let u10 = clampInt 64 960 (512 + ((-103 * r - 346 * g + 448 * b + 128) >>> 8))
+                        let v10 = clampInt 64 960 (512 + ((448 * r - 407 * g - 41 * b + 128) >>> 8))
+                        kWr16 outBuf.Kva ((uvOff + cx * 4) * 1<bytes>) (u10 <<< 6)
+                        kWr16 outBuf.Kva ((uvOff + cx * 4 + 2) * 1<bytes>) (v10 <<< 6)
+                true
+
+/// Convert a strided off-heap BGRA32 KPtr image directly into a pre-allocated
+/// off-heap DPB surface BufH (`Bgra8`, `Nv12`, or `P010`) with zero managed copies.
+let convertOffHeapBgra32ToSurface
+    (srcKva: KPtr)
+    (srcStride: int)
+    (srcWidth: int)
+    (srcHeight: int)
+    (pixFmt: VideoPixelFormat)
+    (outBuf: OffHeapBufRef)
+    (yStride: int)
+    (uvRow: int)
+    : bool =
+    if kIsNull srcKva || srcStride < srcWidth * 4 then false
+    else
+        let readAt (tightByteOff: int) : uint32 =
+            let pxIdx = tightByteOff / 4
+            let y = pxIdx / srcWidth
+            let x = pxIdx - y * srcWidth
+            uint32 (kRd32 srcKva ((y * srcStride + x * 4) * 1<bytes>))
+        convertBgra32ReaderToSurface readAt srcWidth srcHeight pixFmt outBuf yStride uvRow
+
+type private SwWorkerSlot =
+    { mutable Live: bool
+      mutable SessionId: int
+      mutable WorkerHandle: int64
+      mutable Codec: VideoCodecId }
+
+/// Wrap a sandboxed Ring-3 `user/media/Media.fs` worker (`RBM1` stopped address
+/// space, loaned read-only input pages, output NV12/P010/BGRA8 into pre-allocated
+/// off-heap DPB `BufH`) as a `HardwareCodecAdapter` with `BackendKind = SandboxedSw`.
+/// Guarantees strict teardown on `DestroySession`, revocation, client death, and faults.
+let createSandboxedSwAdapter (worker: Ring3MediaWorkerPort) : HardwareCodecAdapter =
+    let slots =
+        Array.init MAX_CODEC_SESSIONS (fun _ ->
+            { Live = false; SessionId = 0; WorkerHandle = 0L; Codec = H264 })
+    let findSlot (sid: int) : int =
+        let mutable idx = -1
+        let mutable i = 0
+        while i < slots.Length && idx < 0 do
+            if slots.[i].Live && slots.[i].SessionId = sid then idx <- i
+            i <- i + 1
+        idx
+    let closeSlot (idx: int) : unit =
+        if idx >= 0 && idx < slots.Length && slots.[idx].Live then
+            let s = slots.[idx]
+            let sid = s.SessionId
+            let wh = s.WorkerHandle
+            s.Live <- false
+            s.SessionId <- 0
+            s.WorkerHandle <- 0L
+            worker.CloseWorkerSession sid wh
+    let ensureOpen (sid: int) (codec: VideoCodecId) (w: int) (h: int) : CodecResult<struct (int * int64)> =
+        let existing = findSlot sid
+        if existing >= 0 then
+            CodecOk (struct (existing, slots.[existing].WorkerHandle))
+        else
+            let mutable freeIdx = -1
+            let mutable i = 0
+            while i < slots.Length && freeIdx < 0 do
+                if not slots.[i].Live then freeIdx <- i
+                i <- i + 1
+            if freeIdx < 0 then CodecErr PoolExhausted
+            else
+                match worker.OpenWorkerSession sid codec w h with
+                | CodecErr e -> CodecErr e
+                | CodecOk wh ->
+                    slots.[freeIdx].Live <- true
+                    slots.[freeIdx].SessionId <- sid
+                    slots.[freeIdx].WorkerHandle <- wh
+                    slots.[freeIdx].Codec <- codec
+                    CodecOk (struct (freeIdx, wh))
+    let supports (codec: VideoCodecId) (mode: VideoCodecMode) : bool =
+        (worker.SupportedCodecsMask &&& codecMaskBit codec) <> 0
+        && (worker.SupportedModesMask &&& modeMaskBit mode) <> 0
+    { BackendKind = SandboxedSw
+      Supports = supports
+      SubmitDecode = fun codec pic pixFmt bsBuf bsOff bsLen outBuf yStride uvRow _refs ->
+          if not (supports codec Decode) then CodecErr HardwareUnsupported
+          elif pic.Width <= 0 || pic.Height <= 0 || (worker.MaxWidth > 0 && pic.Width > worker.MaxWidth) || (worker.MaxHeight > 0 && pic.Height > worker.MaxHeight) then
+              CodecErr ResolutionExceeded
+          elif int bsOff < 0 || int bsLen <= 0 || int bsOff + int bsLen > int bsBuf.CapacityBytes then
+              CodecErr InvalidBitstream
+          elif kIsNull outBuf.Kva || outBuf.Released then
+              CodecErr InvalidSurfaceLayout
+          else
+              let sid = outBuf.OwnerSessionId
+              match ensureOpen sid codec pic.Width pic.Height with
+              | CodecErr e -> CodecErr e
+              | CodecOk (struct (slotIdx, wh)) ->
+                  match worker.DecodeToOffHeapSurface sid wh codec pic pixFmt bsBuf bsOff bsLen outBuf yStride uvRow with
+                  | CodecOk surf -> CodecOk surf.FenceSeq
+                  | CodecErr HardwareFault ->
+                      // Fault containment: immediately destroy trapped Ring-3 address space.
+                      closeSlot slotIdx
+                      CodecErr HardwareFault
+                  | CodecErr e -> CodecErr e
+      SubmitEncode = fun codec frame inBuf outBuf ->
+          if not (supports codec Encode) then CodecErr HardwareUnsupported
+          else
+              match worker.EncodeFromOffHeapSurface with
+              | None -> CodecErr HardwareUnsupported
+              | Some encFn ->
+                  let sid = inBuf.OwnerSessionId
+                  match ensureOpen sid codec frame.Width frame.Height with
+                  | CodecErr e -> CodecErr e
+                  | CodecOk (struct (slotIdx, wh)) ->
+                      match encFn sid wh codec frame inBuf outBuf with
+                      | CodecOk r -> CodecOk r
+                      | CodecErr HardwareFault ->
+                          closeSlot slotIdx
+                          CodecErr HardwareFault
+                      | CodecErr e -> CodecErr e
+      DestroySession = fun sid _mode ->
+          let idx = findSlot sid
+          if idx >= 0 then closeSlot idx }
+
+let private primaryEligibleForOpen
+    (policy: FallbackPolicy)
+    (primary: HardwareCodecAdapter)
+    (codec: VideoCodecId)
+    (mode: VideoCodecMode)
+    (pixelFormat: VideoPixelFormat)
+    (width: int)
+    (height: int)
+    : bool =
+    primary.Supports codec mode
+    && (policy.ForceSoftwareCodecsMask &&& codecMaskBit codec) = 0
+    && (policy.MaxHwWidth <= 0 || width <= policy.MaxHwWidth)
+    && (policy.MaxHwHeight <= 0 || height <= policy.MaxHwHeight)
+    && (policy.AllowHw10Bit || pixelFormat <> P010)
+
+let private primaryEligibleForPicture
+    (policy: FallbackPolicy)
+    (codec: VideoCodecId)
+    (pixelFormat: VideoPixelFormat)
+    (pic: ParsedPictureInfo)
+    : bool =
+    (policy.ForceSoftwareCodecsMask &&& codecMaskBit codec) = 0
+    && (policy.MaxHwWidth <= 0 || pic.Width <= policy.MaxHwWidth)
+    && (policy.MaxHwHeight <= 0 || pic.Height <= policy.MaxHwHeight)
+    && (policy.AllowHw10Bit || (pixelFormat <> P010 && pic.BitDepth <= 8))
+
+type private CompositeSessionPin =
+    { mutable Live: bool
+      mutable SessionId: int
+      mutable Route: SessionBackendRoute }
+
+/// Create a composite hardware-first + automatic sandboxed Ring-3 software fallback
+/// adapter governed by `policy`. Remembers each session's exact route (`Primary` vs
+/// `Fallback`) so `SubmitDecode`, `SubmitEncode`, and `DestroySession` always target
+/// the matching backend.
+let createCompositeAdapterWithPolicy
+    (primary: HardwareCodecAdapter option)
+    (fallback: HardwareCodecAdapter)
+    (policy: FallbackPolicy)
+    : HardwareCodecAdapter =
+    let pins =
+        Array.init MAX_CODEC_SESSIONS (fun _ ->
+            { Live = false; SessionId = 0; Route = RoutePrimary })
+    let findPin (sid: int) : int =
+        let mutable idx = -1
+        let mutable i = 0
+        while i < pins.Length && idx < 0 do
+            if pins.[i].Live && pins.[i].SessionId = sid then idx <- i
+            i <- i + 1
+        idx
+    let pinRoute (sid: int) (route: SessionBackendRoute) : unit =
+        let existing = findPin sid
+        if existing >= 0 then
+            pins.[existing].Route <- route
+        else
+            let mutable freeIdx = -1
+            let mutable i = 0
+            while i < pins.Length && freeIdx < 0 do
+                if not pins.[i].Live then freeIdx <- i
+                i <- i + 1
+            if freeIdx >= 0 then
+                pins.[freeIdx].Live <- true
+                pins.[freeIdx].SessionId <- sid
+                pins.[freeIdx].Route <- route
+    let supports (codec: VideoCodecId) (mode: VideoCodecMode) : bool =
+        let hwOk = match primary with Some p -> p.Supports codec mode | None -> false
+        let swOk = policy.AllowFallback && fallback.Supports codec mode
+        hwOk || swOk
+    let kind =
+        match primary with
+        | Some p -> p.BackendKind
+        | None -> fallback.BackendKind
+    { BackendKind = kind
+      Supports = supports
+      SubmitDecode = fun codec pic pixFmt bsBuf bsOff bsLen outBuf yStride uvRow refs ->
+          let sid = outBuf.OwnerSessionId
+          let existingIdx = findPin sid
+          let pinnedFallback = existingIdx >= 0 && pins.[existingIdx].Route = RouteFallback
+          let tryFallback () =
+              if policy.AllowFallback && fallback.Supports codec Decode then
+                  pinRoute sid RouteFallback
+                  fallback.SubmitDecode codec pic pixFmt bsBuf bsOff bsLen outBuf yStride uvRow refs
+              else CodecErr HardwareUnsupported
+          if pinnedFallback then
+              tryFallback ()
+          else
+              match primary with
+              | Some hw when hw.Supports codec Decode && primaryEligibleForPicture policy codec pixFmt pic ->
+                  match hw.SubmitDecode codec pic pixFmt bsBuf bsOff bsLen outBuf yStride uvRow refs with
+                  | CodecOk seq ->
+                      pinRoute sid RoutePrimary
+                      CodecOk seq
+                  | CodecErr HardwareUnsupported when policy.AllowFallback && fallback.Supports codec Decode ->
+                      if existingIdx >= 0 && pins.[existingIdx].Route = RoutePrimary then
+                          hw.DestroySession sid Decode
+                      tryFallback ()
+                  | CodecErr e -> CodecErr e
+              | Some hw ->
+                  if existingIdx >= 0 && pins.[existingIdx].Route = RoutePrimary then
+                      hw.DestroySession sid Decode
+                  tryFallback ()
+              | None ->
+                  tryFallback ()
+      SubmitEncode = fun codec frame inBuf outBuf ->
+          let sid = inBuf.OwnerSessionId
+          let existingIdx = findPin sid
+          let pinnedFallback = existingIdx >= 0 && pins.[existingIdx].Route = RouteFallback
+          let tryFallback () =
+              if policy.AllowFallback && fallback.Supports codec Encode then
+                  pinRoute sid RouteFallback
+                  fallback.SubmitEncode codec frame inBuf outBuf
+              else CodecErr HardwareUnsupported
+          if pinnedFallback then
+              tryFallback ()
+          else
+              match primary with
+              | Some hw when primaryEligibleForOpen policy hw codec Encode frame.PixelFormat frame.Width frame.Height ->
+                  match hw.SubmitEncode codec frame inBuf outBuf with
+                  | CodecOk res ->
+                      pinRoute sid RoutePrimary
+                      CodecOk res
+                  | CodecErr HardwareUnsupported when policy.AllowFallback && fallback.Supports codec Encode ->
+                      if existingIdx >= 0 && pins.[existingIdx].Route = RoutePrimary then
+                          hw.DestroySession sid Encode
+                      tryFallback ()
+                  | CodecErr e -> CodecErr e
+              | _ -> tryFallback ()
+      DestroySession = fun sid mode ->
+          let idx = findPin sid
+          if idx >= 0 then
+              let r = pins.[idx].Route
+              pins.[idx].Live <- false
+              pins.[idx].SessionId <- 0
+              match r with
+              | RoutePrimary ->
+                  match primary with
+                  | Some hw -> hw.DestroySession sid mode
+                  | None -> ()
+              | RouteFallback ->
+                  fallback.DestroySession sid mode }
+
+/// Create a composite hardware-first + automatic sandboxed Ring-3 software fallback
+/// adapter with the default fallback policy.
+let createCompositeAdapter
+    (primary: HardwareCodecAdapter option)
+    (fallback: HardwareCodecAdapter)
+    : HardwareCodecAdapter =
+    createCompositeAdapterWithPolicy primary fallback defaultFallbackPolicy
 
 type private DpbSlot =
     { SlotIndex: int
@@ -74,14 +506,23 @@ type private CodecSession =
       DpbSlots: DpbSlot[]
       mutable NextSlotCursor: int
       mutable FramesProcessed: int64
-      mutable EncodeSeq: int }
+      mutable EncodeSeq: int
+      mutable Route: SessionBackendRoute
+      mutable ActiveBackendKind: CodecBackendKind }
 
-/// Telemetry proving 0 bitstream copies, 0 pixel copies, and 0 surface leaks.
+/// Telemetry proving 0 bitstream copies, 0 pixel copies, HW vs SW fallback routing,
+/// and 0 surface leaks.
 type CodecTelemetry =
     { mutable BitstreamCopies: int64
       mutable PixelCopies: int64
       mutable FramesDecoded: int64
       mutable FramesEncoded: int64
+      mutable HwFramesDecoded: int64
+      mutable SwFallbackFramesDecoded: int64
+      mutable HwFramesEncoded: int64
+      mutable SwFallbackFramesEncoded: int64
+      mutable HwSessions: int64
+      mutable SwFallbackSessions: int64
       mutable LeasesIssued: int64
       mutable LeasesReleased: int64
       mutable CleanerDrops: int64
@@ -93,7 +534,9 @@ type CodecTelemetry =
 type VideoCodecBroker =
     private
         { AuthoritySecret: int64
-          Backend: HardwareCodecAdapter
+          PrimaryBackend: HardwareCodecAdapter option
+          FallbackBackend: HardwareCodecAdapter option
+          FallbackPolicy: FallbackPolicy
           Sessions: CodecSession[]
           Buffers: OffHeapBufRef option[]
           mutable NextSessionId: int
@@ -136,13 +579,22 @@ let private emptySession () : CodecSession =
       DpbSlots = Array.init MAX_SESSION_DPB_SLOTS emptyDpbSlot
       NextSlotCursor = 0
       FramesProcessed = 0L
-      EncodeSeq = 0 }
+      EncodeSeq = 0
+      Route = RoutePrimary
+      ActiveBackendKind = IntelVdboxGen12 }
 
-let createBroker (authoritySeed: int64) (backend: HardwareCodecAdapter) : struct (VideoCodecBroker * VideoCodecAuthority) =
+let private makeBrokerInternal
+    (authoritySeed: int64)
+    (primary: HardwareCodecAdapter option)
+    (fallback: HardwareCodecAdapter option)
+    (policy: FallbackPolicy)
+    : struct (VideoCodecBroker * VideoCodecAuthority) =
     let secret = if authoritySeed = 0L then 0x56434F44454331L else authoritySeed ^^^ 0x517CC1B727220A95L
     let broker =
         { AuthoritySecret = secret
-          Backend = backend
+          PrimaryBackend = primary
+          FallbackBackend = fallback
+          FallbackPolicy = policy
           Sessions = Array.init MAX_CODEC_SESSIONS (fun _ -> emptySession ())
           Buffers = Array.create MAX_REGISTERED_BUFS None
           NextSessionId = 1
@@ -154,6 +606,12 @@ let createBroker (authoritySeed: int64) (backend: HardwareCodecAdapter) : struct
               PixelCopies = 0L
               FramesDecoded = 0L
               FramesEncoded = 0L
+              HwFramesDecoded = 0L
+              SwFallbackFramesDecoded = 0L
+              HwFramesEncoded = 0L
+              SwFallbackFramesEncoded = 0L
+              HwSessions = 0L
+              SwFallbackSessions = 0L
               LeasesIssued = 0L
               LeasesReleased = 0L
               CleanerDrops = 0L
@@ -163,6 +621,61 @@ let createBroker (authoritySeed: int64) (backend: HardwareCodecAdapter) : struct
               RejectedRevokedOps = 0L } }
     let auth = { Secret = secret; IssuerId = 1 }
     struct (broker, auth)
+
+/// Create a VideoCodec/1 broker backed by a single adapter (hardware or software).
+/// When `backend.BackendKind` is `SandboxedSw` or `SoftwareFallback`, sessions are
+/// recorded as software fallback sessions automatically.
+let createBroker (authoritySeed: int64) (backend: HardwareCodecAdapter) : struct (VideoCodecBroker * VideoCodecAuthority) =
+    if isSoftwareBackend backend.BackendKind then
+        makeBrokerInternal authoritySeed None (Some backend) defaultFallbackPolicy
+    else
+        makeBrokerInternal authoritySeed (Some backend) None { defaultFallbackPolicy with AllowFallback = false }
+
+/// Create a hardware-first VideoCodec/1 broker with automatic transparent fallback
+/// to the sandboxed Ring-3 FFmpeg/libaom software worker under `policy`.
+let createBrokerWithFallbackPolicy
+    (authoritySeed: int64)
+    (primary: HardwareCodecAdapter option)
+    (fallback: HardwareCodecAdapter)
+    (policy: FallbackPolicy)
+    : struct (VideoCodecBroker * VideoCodecAuthority) =
+    makeBrokerInternal authoritySeed primary (Some fallback) policy
+
+/// Create a hardware-first VideoCodec/1 broker with automatic transparent fallback
+/// to the sandboxed Ring-3 FFmpeg/libaom software worker using `defaultFallbackPolicy`.
+let createBrokerWithFallback
+    (authoritySeed: int64)
+    (primary: HardwareCodecAdapter option)
+    (fallback: HardwareCodecAdapter)
+    : struct (VideoCodecBroker * VideoCodecAuthority) =
+    makeBrokerInternal authoritySeed primary (Some fallback) defaultFallbackPolicy
+
+/// True when the broker can serve `(codec, mode)` on either primary hardware or
+/// enabled sandboxed software fallback (used by `mfplat.dll` `MFTEnumEx`, `WebMedia`,
+/// and `hv_media` capability advertisement).
+let brokerSupports (b: VideoCodecBroker) (codec: VideoCodecId) (mode: VideoCodecMode) : bool =
+    let hwOk = match b.PrimaryBackend with Some hw -> hw.Supports codec mode | None -> false
+    let swOk =
+        b.FallbackPolicy.AllowFallback
+        && match b.FallbackBackend with Some sw -> sw.Supports codec mode | None -> false
+    hwOk || swOk
+
+let brokerBackendKind (b: VideoCodecBroker) : CodecBackendKind =
+    match b.PrimaryBackend, b.FallbackBackend with
+    | Some hw, _ -> hw.BackendKind
+    | None, Some sw -> sw.BackendKind
+    | None, None -> SandboxedSw
+
+let brokerFallbackBackendKind (b: VideoCodecBroker) : CodecBackendKind option =
+    Option.map (fun sw -> sw.BackendKind) b.FallbackBackend
+
+let brokerBackendName (b: VideoCodecBroker) : string =
+    match b.PrimaryBackend, b.FallbackBackend with
+    | Some hw, Some sw when b.FallbackPolicy.AllowFallback ->
+        backendKindName hw.BackendKind + "+" + backendKindName sw.BackendKind
+    | Some hw, _ -> backendKindName hw.BackendKind
+    | None, Some sw -> backendKindName sw.BackendKind
+    | None, None -> "None"
 
 let private authorityValid (b: VideoCodecBroker) (auth: VideoCodecAuthority) : bool =
     auth.Secret = b.AuthoritySecret && auth.IssuerId > 0
@@ -230,6 +743,35 @@ let private findSession (b: VideoCodecBroker) (sessionId: int) : CodecSession op
         i <- i + 1
     found
 
+let sessionBackendKind (b: VideoCodecBroker) (sessionId: int) : CodecBackendKind option =
+    match findSession b sessionId with
+    | Some s when s.Live && not s.Revoked -> Some s.ActiveBackendKind
+    | _ -> None
+
+let sessionIsFallback (b: VideoCodecBroker) (sessionId: int) : bool =
+    match findSession b sessionId with
+    | Some s when s.Live && not s.Revoked -> s.Route = RouteFallback
+    | _ -> false
+
+let private selectSessionBackend
+    (b: VideoCodecBroker)
+    (codec: VideoCodecId)
+    (mode: VideoCodecMode)
+    (pixelFormat: VideoPixelFormat)
+    (width: int)
+    (height: int)
+    : (struct (SessionBackendRoute * CodecBackendKind)) option =
+    match b.PrimaryBackend with
+    | Some hw when primaryEligibleForOpen b.FallbackPolicy hw codec mode pixelFormat width height ->
+        Some (struct (RoutePrimary, hw.BackendKind))
+    | _ ->
+        if b.FallbackPolicy.AllowFallback then
+            match b.FallbackBackend with
+            | Some sw when sw.Supports codec mode ->
+                Some (struct (RouteFallback, sw.BackendKind))
+            | _ -> None
+        else None
+
 let openSession
     (b: VideoCodecBroker)
     (grant: VideoCodecGrant)
@@ -252,8 +794,6 @@ let openSession
     elif (grant.AllowedModesMask &&& modeMaskBit mode) = 0 then
         b.Telemetry.RejectedQuotaOverflows <- b.Telemetry.RejectedQuotaOverflows + 1L
         CodecErr ModeNotAllowed
-    elif not (b.Backend.Supports codec mode) then
-        CodecErr HardwareUnsupported
     elif width < 16 || height < 16 || width > grant.MaxWidth || height > grant.MaxHeight then
         b.Telemetry.RejectedQuotaOverflows <- b.Telemetry.RejectedQuotaOverflows + 1L
         CodecErr ResolutionExceeded
@@ -261,48 +801,56 @@ let openSession
         b.Telemetry.RejectedQuotaOverflows <- b.Telemetry.RejectedQuotaOverflows + 1L
         CodecErr SurfaceQuotaExceeded
     else
-        let mutable freeIdx = -1
-        let mutable i = 0
-        while i < b.Sessions.Length && freeIdx < 0 do
-            if not b.Sessions.[i].Live then freeIdx <- i
-            i <- i + 1
-        if freeIdx < 0 then CodecErr PoolExhausted
-        else
-            let sid = b.NextSessionId
-            let gen = b.GlobalGeneration
-            if not (kIsNull pipeKva) && not (vcodecPipeInit pipeKva pipeCapacity sid gen) then
-                CodecErr InvalidSurfaceLayout
+        match selectSessionBackend b codec mode pixelFormat width height with
+        | None -> CodecErr HardwareUnsupported
+        | Some (struct (route, backendKind)) ->
+            let mutable freeIdx = -1
+            let mutable i = 0
+            while i < b.Sessions.Length && freeIdx < 0 do
+                if not b.Sessions.[i].Live then freeIdx <- i
+                i <- i + 1
+            if freeIdx < 0 then CodecErr PoolExhausted
             else
-                let struct (yStride, uvOffset, uvStride, totalBytes) = surfaceLayout pixelFormat width height
-                b.NextSessionId <- sid + 1
-                let s = b.Sessions.[freeIdx]
-                s.Live <- true
-                s.Revoked <- false
-                s.SessionId <- sid
-                s.OwnerPid <- grant.OwnerPid
-                s.Generation <- gen
-                s.Grant <- Some grant
-                s.Codec <- codec
-                s.Mode <- mode
-                s.PixelFormat <- pixelFormat
-                s.Width <- width
-                s.Height <- height
-                s.YStride <- yStride
-                s.UvOffset <- uvOffset
-                s.UvStride <- uvStride
-                s.SurfaceBytes <- totalBytes
-                s.FpsNum <- max 1 fpsNum
-                s.FpsDen <- max 1 fpsDen
-                s.BitrateKbps <- max 64 bitrateKbps
-                s.PipeKva <- pipeKva
-                s.PipeCapacity <- pipeCapacity
-                s.DpbCount <- 0
-                s.NextSlotCursor <- 0
-                s.FramesProcessed <- 0L
-                s.EncodeSeq <- 0
-                for k = 0 to s.DpbSlots.Length - 1 do
-                    s.DpbSlots.[k] <- emptyDpbSlot k
-                CodecOk sid
+                let sid = b.NextSessionId
+                let gen = b.GlobalGeneration
+                if not (kIsNull pipeKva) && not (vcodecPipeInit pipeKva pipeCapacity sid gen) then
+                    CodecErr InvalidSurfaceLayout
+                else
+                    let struct (yStride, uvOffset, uvStride, totalBytes) = surfaceLayout pixelFormat width height
+                    b.NextSessionId <- sid + 1
+                    let s = b.Sessions.[freeIdx]
+                    s.Live <- true
+                    s.Revoked <- false
+                    s.SessionId <- sid
+                    s.OwnerPid <- grant.OwnerPid
+                    s.Generation <- gen
+                    s.Grant <- Some grant
+                    s.Codec <- codec
+                    s.Mode <- mode
+                    s.PixelFormat <- pixelFormat
+                    s.Width <- width
+                    s.Height <- height
+                    s.YStride <- yStride
+                    s.UvOffset <- uvOffset
+                    s.UvStride <- uvStride
+                    s.SurfaceBytes <- totalBytes
+                    s.FpsNum <- max 1 fpsNum
+                    s.FpsDen <- max 1 fpsDen
+                    s.BitrateKbps <- max 64 bitrateKbps
+                    s.PipeKva <- pipeKva
+                    s.PipeCapacity <- pipeCapacity
+                    s.DpbCount <- 0
+                    s.NextSlotCursor <- 0
+                    s.FramesProcessed <- 0L
+                    s.EncodeSeq <- 0
+                    s.Route <- route
+                    s.ActiveBackendKind <- backendKind
+                    match route with
+                    | RoutePrimary -> b.Telemetry.HwSessions <- b.Telemetry.HwSessions + 1L
+                    | RouteFallback -> b.Telemetry.SwFallbackSessions <- b.Telemetry.SwFallbackSessions + 1L
+                    for k = 0 to s.DpbSlots.Length - 1 do
+                        s.DpbSlots.[k] <- emptyDpbSlot k
+                    CodecOk sid
 
 /// Register an off-heap cleaner-backed BufH owned strictly by `sessionId`.
 let registerOffHeapBuffer
@@ -481,7 +1029,45 @@ let decodeBitstreamDirect (b: VideoCodecBroker) (desc: BitstreamSliceDesc) : Cod
                                         | Some outBuf ->
                                             let uvRow = if s.YStride > 0 then s.UvOffset / s.YStride else s.Height
                                             let refs = collectDpbRefVas s slot.SlotIndex
-                                            match b.Backend.SubmitDecode s.Codec pic s.PixelFormat bsBuf desc.Offset desc.Length outBuf s.YStride uvRow refs with
+                                            let dispatchFallback () =
+                                                if b.FallbackPolicy.AllowFallback then
+                                                    match b.FallbackBackend with
+                                                    | Some sw when sw.Supports s.Codec Decode ->
+                                                        sw.SubmitDecode s.Codec pic s.PixelFormat bsBuf desc.Offset desc.Length outBuf s.YStride uvRow refs
+                                                    | _ -> CodecErr HardwareUnsupported
+                                                else CodecErr HardwareUnsupported
+                                            let decodeRes =
+                                                match s.Route with
+                                                | RouteFallback -> dispatchFallback ()
+                                                | RoutePrimary ->
+                                                    match b.PrimaryBackend with
+                                                    | Some hw when primaryEligibleForPicture b.FallbackPolicy s.Codec s.PixelFormat pic ->
+                                                        match hw.SubmitDecode s.Codec pic s.PixelFormat bsBuf desc.Offset desc.Length outBuf s.YStride uvRow refs with
+                                                        | CodecOk f -> CodecOk f
+                                                        | CodecErr HardwareUnsupported when b.FallbackPolicy.AllowFallback ->
+                                                            match b.FallbackBackend with
+                                                            | Some sw when sw.Supports s.Codec Decode ->
+                                                                hw.DestroySession s.SessionId s.Mode
+                                                                s.Route <- RouteFallback
+                                                                s.ActiveBackendKind <- sw.BackendKind
+                                                                b.Telemetry.SwFallbackSessions <- b.Telemetry.SwFallbackSessions + 1L
+                                                                sw.SubmitDecode s.Codec pic s.PixelFormat bsBuf desc.Offset desc.Length outBuf s.YStride uvRow refs
+                                                            | _ -> CodecErr HardwareUnsupported
+                                                        | CodecErr e -> CodecErr e
+                                                    | Some hw ->
+                                                        // Mid-stream profile/resolution fallback (still within client grant!)
+                                                        if b.FallbackPolicy.AllowFallback then
+                                                            match b.FallbackBackend with
+                                                            | Some sw when sw.Supports s.Codec Decode ->
+                                                                hw.DestroySession s.SessionId s.Mode
+                                                                s.Route <- RouteFallback
+                                                                s.ActiveBackendKind <- sw.BackendKind
+                                                                b.Telemetry.SwFallbackSessions <- b.Telemetry.SwFallbackSessions + 1L
+                                                                sw.SubmitDecode s.Codec pic s.PixelFormat bsBuf desc.Offset desc.Length outBuf s.YStride uvRow refs
+                                                            | _ -> CodecErr HardwareUnsupported
+                                                        else CodecErr HardwareUnsupported
+                                                    | None -> dispatchFallback ()
+                                            match decodeRes with
                                             | CodecErr e -> CodecErr e
                                             | CodecOk _fenceSeq ->
                                                 let leaseId = b.NextLeaseId
@@ -495,6 +1081,9 @@ let decodeBitstreamDirect (b: VideoCodecBroker) (desc: BitstreamSliceDesc) : Cod
                                                 slot.LastPtsNs <- desc.PtsNs
                                                 s.FramesProcessed <- s.FramesProcessed + 1L
                                                 b.Telemetry.FramesDecoded <- b.Telemetry.FramesDecoded + 1L
+                                                match s.Route with
+                                                | RoutePrimary -> b.Telemetry.HwFramesDecoded <- b.Telemetry.HwFramesDecoded + 1L
+                                                | RouteFallback -> b.Telemetry.SwFallbackFramesDecoded <- b.Telemetry.SwFallbackFramesDecoded + 1L
                                                 b.Telemetry.LeasesIssued <- b.Telemetry.LeasesIssued + 1L
                                                 CodecOk
                                                     { LeaseId = leaseId
@@ -595,7 +1184,17 @@ let encodeFrameDirect (b: VideoCodecBroker) (frame: EncodeFrameDesc) (outBitstre
                                 b.Telemetry.RejectedQuotaOverflows <- b.Telemetry.RejectedQuotaOverflows + 1L
                                 CodecErr BitstreamQuotaExceeded
                             else
-                                match b.Backend.SubmitEncode s.Codec frame inBuf outBuf with
+                                let encodeRes =
+                                    match s.Route with
+                                    | RoutePrimary ->
+                                        match b.PrimaryBackend with
+                                        | Some hw -> hw.SubmitEncode s.Codec frame inBuf outBuf
+                                        | None -> CodecErr HardwareUnsupported
+                                    | RouteFallback ->
+                                        match b.FallbackBackend with
+                                        | Some sw -> sw.SubmitEncode s.Codec frame inBuf outBuf
+                                        | None -> CodecErr HardwareUnsupported
+                                match encodeRes with
                                 | CodecErr e -> CodecErr e
                                 | CodecOk (struct (writtenLen, isKey)) ->
                                     let leaseId = b.NextLeaseId
@@ -604,6 +1203,9 @@ let encodeFrameDirect (b: VideoCodecBroker) (frame: EncodeFrameDesc) (outBitstre
                                     s.EncodeSeq <- seq + 1
                                     s.FramesProcessed <- s.FramesProcessed + 1L
                                     b.Telemetry.FramesEncoded <- b.Telemetry.FramesEncoded + 1L
+                                    match s.Route with
+                                    | RoutePrimary -> b.Telemetry.HwFramesEncoded <- b.Telemetry.HwFramesEncoded + 1L
+                                    | RouteFallback -> b.Telemetry.SwFallbackFramesEncoded <- b.Telemetry.SwFallbackFramesEncoded + 1L
                                     CodecOk
                                         { LeaseId = leaseId
                                           Generation = s.Generation
@@ -688,7 +1290,15 @@ let private teardownSession (b: VideoCodecBroker) (s: CodecSession) : int =
             b.Buffers.[i] <- None
             reclaimed <- reclaimed + 1
         | _ -> ()
-    b.Backend.DestroySession s.SessionId s.Mode
+    match s.Route with
+    | RoutePrimary ->
+        match b.PrimaryBackend with
+        | Some hw -> hw.DestroySession s.SessionId s.Mode
+        | None -> ()
+    | RouteFallback ->
+        match b.FallbackBackend with
+        | Some sw -> sw.DestroySession s.SessionId s.Mode
+        | None -> ()
     reclaimed
 
 /// Revoke a session fail-closed via broker authority.
@@ -733,6 +1343,12 @@ let telemetrySnapshot (b: VideoCodecBroker) : CodecTelemetry =
       PixelCopies = b.Telemetry.PixelCopies
       FramesDecoded = b.Telemetry.FramesDecoded
       FramesEncoded = b.Telemetry.FramesEncoded
+      HwFramesDecoded = b.Telemetry.HwFramesDecoded
+      SwFallbackFramesDecoded = b.Telemetry.SwFallbackFramesDecoded
+      HwFramesEncoded = b.Telemetry.HwFramesEncoded
+      SwFallbackFramesEncoded = b.Telemetry.SwFallbackFramesEncoded
+      HwSessions = b.Telemetry.HwSessions
+      SwFallbackSessions = b.Telemetry.SwFallbackSessions
       LeasesIssued = b.Telemetry.LeasesIssued
       LeasesReleased = b.Telemetry.LeasesReleased
       CleanerDrops = b.Telemetry.CleanerDrops

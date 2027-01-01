@@ -46,6 +46,53 @@ type CodecBackendKind =
     | AmdVcn22
     | AmdVcn30
     | SoftwareFallback
+    | SandboxedSw
+
+[<Literal>]
+let BACKEND_WIRE_INTEL_VDBOX_GEN9 = 1
+[<Literal>]
+let BACKEND_WIRE_INTEL_VDBOX_GEN12 = 2
+[<Literal>]
+let BACKEND_WIRE_AMD_VCN_22 = 3
+[<Literal>]
+let BACKEND_WIRE_AMD_VCN_30 = 4
+[<Literal>]
+let BACKEND_WIRE_SOFTWARE_FALLBACK = 5
+[<Literal>]
+let BACKEND_WIRE_SANDBOXED_SW = 6
+
+let backendKindToWire (k: CodecBackendKind) : int =
+    match k with
+    | IntelVdboxGen9 -> BACKEND_WIRE_INTEL_VDBOX_GEN9
+    | IntelVdboxGen12 -> BACKEND_WIRE_INTEL_VDBOX_GEN12
+    | AmdVcn22 -> BACKEND_WIRE_AMD_VCN_22
+    | AmdVcn30 -> BACKEND_WIRE_AMD_VCN_30
+    | SoftwareFallback -> BACKEND_WIRE_SOFTWARE_FALLBACK
+    | SandboxedSw -> BACKEND_WIRE_SANDBOXED_SW
+
+let backendKindFromWire (v: int) : CodecBackendKind option =
+    match v with
+    | BACKEND_WIRE_INTEL_VDBOX_GEN9 -> Some IntelVdboxGen9
+    | BACKEND_WIRE_INTEL_VDBOX_GEN12 -> Some IntelVdboxGen12
+    | BACKEND_WIRE_AMD_VCN_22 -> Some AmdVcn22
+    | BACKEND_WIRE_AMD_VCN_30 -> Some AmdVcn30
+    | BACKEND_WIRE_SOFTWARE_FALLBACK -> Some SoftwareFallback
+    | BACKEND_WIRE_SANDBOXED_SW -> Some SandboxedSw
+    | _ -> None
+
+let backendKindName (k: CodecBackendKind) : string =
+    match k with
+    | IntelVdboxGen9 -> "Intel-VDBOX-Gen9"
+    | IntelVdboxGen12 -> "Intel-VDBOX-Gen12"
+    | AmdVcn22 -> "AMD-VCN-2.2"
+    | AmdVcn30 -> "AMD-VCN-3.0"
+    | SoftwareFallback -> "SoftwareFallback"
+    | SandboxedSw -> "SandboxedSw-Ring3"
+
+let isSoftwareBackend (k: CodecBackendKind) : bool =
+    match k with
+    | SandboxedSw | SoftwareFallback -> true
+    | _ -> false
 
 [<Literal>]
 let CODEC_WIRE_H264 = 1
