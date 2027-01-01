@@ -26,9 +26,9 @@ module HostPages =
 
     // os/page.fs owns the window and its activation.
     let pageSparseBase = 0x8100000000L
-    let pageSparseLimit = 0x8300000000L
+    let pageSparseLimit = 0xC100000000L
     let mutable sparseEnabled = true
-    let pageSparsePdpt (i: int) : bool = sparseEnabled && i >= 4 && i < 12
+    let pageSparsePdpt (i: int) : bool = sparseEnabled && i >= 4 && i < 260
 
     let paddrOf (raw: int64) : PAddr = raw * 1L<paddr>
     let kvaOfPaddr (p: PAddr) : KPtr = int64 p * 1L<kva>
@@ -97,14 +97,14 @@ let private barsClear () =
 let enable () : unit = pageEnableSparse (barsClear ())
 #endif
 
-let private windowPages = 0x200000
-// PML4[1] holds the window in PDPT entries 4..11.
+let private windowPages = 0x4000000
+// PML4[1] holds the 256 GiB window in PDPT entries 4..259.
 let private firstIndex = 4
-let private lastIndex = 11
-let private pageMask = 0x1fffff
+let private lastIndex = 259
+let private pageMask = 0x3ffffff
 
 // Bounds host heap use: two buffers of three words per run for each child.
-let private maxRuns = 2048
+let private maxRuns = 8192
 
 // A committed NOACCESS frame stays in its leaf, nonpresent, with this
 // software bit. The generic page-table walkers skip it, so it is freed here.
@@ -114,6 +114,8 @@ let private reserved = 0
 let private readWrite = 1
 let private readOnly = 2
 let private noAccess = 3
+let private readExec = 4
+let private readWriteExec = 5
 
 let private success = 0
 let private invalid = 1
@@ -180,6 +182,8 @@ let private tableConflict (space: Space) first finish =
 let private leafBits state =
     if state = readWrite then umNx ||| 7L
     elif state = readOnly then umNx ||| 5L
+    elif state = readExec then 5L
+    elif state = readWriteExec then 7L
     else hiddenLeaf
 
 // Apply a state to every frame already present in [first, finish). `reserved`
@@ -275,7 +279,7 @@ let alias (child: KPtr) (app: KPtr) (live: bool) : unit =
 let private runFirst (space: Space) i = space.Runs.[3 * i]
 let private runEnd (space: Space) i = space.Runs.[3 * i + 1]
 let private runOwner (space: Space) i = space.Runs.[3 * i + 2] &&& pageMask
-let private runState (space: Space) i = space.Runs.[3 * i + 2] >>> 21
+let private runState (space: Space) i = space.Runs.[3 * i + 2] >>> 26
 
 // First run ending after `page`; it contains the page unless it starts later.
 let private seek (space: Space) page =
@@ -317,7 +321,7 @@ type private Edit = Insert | Assign | Remove
 let private edited edit tag state =
     match edit with
     | Remove -> -1
-    | _ -> (tag &&& pageMask) ||| (state <<< 21)
+    | _ -> (tag &&& pageMask) ||| (state <<< 26)
 
 // Build the edited list in the spare buffer without touching the live one.
 // Returns its length, or -1 when it would exceed the metadata bound.
@@ -334,12 +338,12 @@ let private plan (space: Space) first finish edit state =
         let b = runEnd space i
         let tag = space.Runs.[3 * i + 2]
         if not inserted && a >= finish then
-            count <- emit runs count first finish (first ||| (state <<< 21))
+            count <- emit runs count first finish (first ||| (state <<< 26))
             inserted <- true
         count <- emit runs count a (min b first) tag
         count <- emit runs count (max a first) (min b finish) (edited edit tag state)
         count <- emit runs count (max a finish) b tag
-    if not inserted then count <- emit runs count first finish (first ||| (state <<< 21))
+    if not inserted then count <- emit runs count first finish (first ||| (state <<< 26))
     if count > maxRuns then -1 else count
 
 let private publish (space: Space) count =
@@ -428,7 +432,9 @@ let private faultIn (space: Space) page =
 let private query (space: Space) page =
     let i = seek space page
     if i = space.Count || runFirst space i > page then conflict
-    else 0x10000000 ||| (runState space i <<< 21) ||| (runEnd space i - page - 1)
+    else
+        let run = min (runEnd space i - page) 0x200000
+        0x10000000 ||| (runState space i <<< 21) ||| (run - 1)
 
 /// One protocol word from the engine or its fault path. A well-formed fault is
 /// answered at any time and leaves an open transaction as it was, whatever the
@@ -437,16 +443,19 @@ let call (space: Space) (word: int) : int =
     let op = word >>> 24
     let payload = word &&& 0xffffff
     let usable = word >= 0 && space.Live && cpuIndex () = 0
-    let isFault = usable && op = 0x25 && payload <= pageMask
+    let isFault = usable && (op = 0x25 || (op >= 0x29 && op <= 0x2b))
     let start = space.Pending
     if not isFault then space.Pending <- -1
     if not usable then invalid
-    elif isFault then faultIn space payload
+    elif isFault then
+        let bank = if op = 0x25 then 0 else op - 0x28
+        faultIn space ((bank <<< 24) ||| payload)
     elif start >= 0 then
-        let state = (payload >>> 21) + 1
-        let finish = start + (payload &&& pageMask) + 1
-        // Bit 23 or protection 3 gives a state above noAccess.
-        if state > noAccess || finish > windowPages then invalid
+        let coarse = (payload &&& 0x800000) <> 0
+        let state = ((payload >>> 21) &&& 3) + 1
+        let count = if coarse then ((payload &&& 0x1fffff) + 1) <<< 4 else (payload &&& 0x1fffff) + 1
+        let finish = start + count
+        if state > readExec || finish > windowPages then invalid
         else
             match op with
             | 0x21 -> reserve space start finish reserved
@@ -455,14 +464,20 @@ let call (space: Space) (word: int) : int =
             | 0x24 -> release space start finish
             | 0x26 -> protect space start finish state
             | 0x28 -> reserve space start finish state
+            | 0x2c -> commit space start finish readWriteExec
+            | 0x2d -> protect space start finish readWriteExec
+            | 0x2e -> reserve space start finish readWriteExec
             | _ -> invalid
-    elif payload > pageMask then invalid
     else
         match op with
         | 0x20 ->
             space.Pending <- payload
             success
+        | 0x2c | 0x2d | 0x2e ->
+            space.Pending <- ((op - 0x2b) <<< 24) ||| payload
+            success
         | 0x27 -> query space payload
+        | 0x2f | 0x30 | 0x31 -> query space (((op - 0x2e) <<< 24) ||| payload)
         | _ -> invalid
 
 /// Call once, after withdrawing aliases and before the root's tables are

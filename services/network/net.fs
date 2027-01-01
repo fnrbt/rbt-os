@@ -110,7 +110,7 @@ let nmTcpAccept = 22   // stack -> app {sock=listenSock arg=clientSock ip port}
 // Removed slots have status=-1. The subscription lasts until endpoint close.
 let nmWatch = 23
 let netWebWindow = 16  // max outstanding nmTcpData grants per browser socket
-let netWebStreams = 5  // four media feeds plus a foreground request
+let netWebStreams = 48 // concurrent web/browser streams per session
 let netWebSlots = 8    // contiguous browser sessions; one outstanding lookup each
 
 // Message bufs.  netCurReq: id of the request being served (stack proc);

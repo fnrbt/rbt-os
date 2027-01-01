@@ -77,21 +77,32 @@ let maxSize = 0x1400000<bytes>
 let private onBsp () = cpuIndex () = 0
 
 // The target page is an address-space lifetime record, not a registry. It
-// contains incoming view slots and, only for owners, a pointer to a private
-// slot page. No heap refs cross proc boundaries.
-let private ownerSlots = pageBytes / 16<bytes>
+// contains incoming view chunk pointers and, only for owners, pointers to
+// lazily allocated private owner slot pages. No heap refs cross proc boundaries.
+let private ownerChunks = 4
+let private ownersPerChunk = pageBytes / 16<bytes>
+let private ownerSlots = ownerChunks * ownersPerChunk
 // The pager and host share this supervisor-only stop word on the BSP.
 // It belongs to one target lifetime, never to a reusable PID or user VA.
 let private stopOffset = 12<bytes>
-let private ownerOffset = 16<bytes>
-let private viewBase = 24<bytes>
+let private ownerBase = 16<bytes>
+let private viewBase = ownerBase + ownerChunks * 8<bytes>
 // The host and its caller retain separate leases to this cell. Only a
 // stopped pager host can have a subordinate page root selected on its lease.
 let private activeOffset = pageBytes - 8<bytes>
-let private viewSlots = (activeOffset - viewBase) / 40<bytes>
-let private maxViews = 64
-let private ownerSlot cell index = kAdd (kRdPtr cell ownerOffset) (index * 16<bytes>)
-let private viewSlot cell index = kAdd cell (viewBase + index * 40<bytes>)
+// View directory inside cell: up to 16 lazily-allocated 4 KiB view-chunk pages,
+// each holding 102 40-byte view records (1,632 simultaneous section views per target).
+let private viewChunks = 16
+let private viewsPerChunk = pageBytes / 40<bytes>
+let private maxViews = 1024
+let private ownerChunkPtr cell c = kAdd cell (ownerBase + c * 8<bytes>)
+let private ownerSlot cell index =
+    let c = index / ownersPerChunk
+    let j = index % ownersPerChunk
+    let chunk = kRdPtr (ownerChunkPtr cell c) 0<bytes>
+    if chunk = kptrNull then kptrNull else kAdd chunk (j * 16<bytes>)
+let private viewChunkPtr cell c = kAdd cell (viewBase + c * 8<bytes>)
+let private viewInChunk chunk j = kAdd chunk (j * 40<bytes>)
 
 // Target leases are local to the holder; only retain creates a lease for
 // spawn wiring. Section keys carry the generation of the owning target slot.
@@ -140,7 +151,7 @@ let private sectionState section =
     if cell = kptrNull then kptrNull
     else
         let slot = ownerSlot cell section.Slot
-        if kRd64 slot 8<bytes> <> section.Generation then kptrNull else kRdPtr slot 0<bytes>
+        if slot = kptrNull || kRd64 slot 8<bytes> <> section.Generation then kptrNull else kRdPtr slot 0<bytes>
 
 // Section: length, view count, optional writable owner, view list head,
 // then a directory of frame-vector pages. Allocate vectors only for the
@@ -162,26 +173,33 @@ let internal ownership (target: Target) =
     let mutable pages = 1
     let mutable sections = 0
     let mutable views = 0
-    if kRdPtr cell ownerOffset <> kptrNull then
-        pages <- pages + 1
-        for i = 0 to ownerSlots - 1 do
-            let state = kRdPtr (ownerSlot cell i) 0<bytes>
-            if state <> kptrNull then
-                let length = kRd32 state 0<bytes> * 1<bytes>
-                pages <- pages + 1 + (length + chunkSpan - 1<bytes>) / chunkSpan + length / pageBytes
-                pages <- pages + kRd32 state privateOffset
-                sections <- sections + 1
-                views <- views + kRd32 state 4<bytes>
+    for c = 0 to ownerChunks - 1 do
+        let chunk = kRdPtr (ownerChunkPtr cell c) 0<bytes>
+        if chunk <> kptrNull then
+            pages <- pages + 1
+            for j = 0 to ownersPerChunk - 1 do
+                let state = kRdPtr (kAdd chunk (j * 16<bytes>)) 0<bytes>
+                if state <> kptrNull then
+                    let length = kRd32 state 0<bytes> * 1<bytes>
+                    pages <- pages + 1 + (length + chunkSpan - 1<bytes>) / chunkSpan + length / pageBytes
+                    pages <- pages + kRd32 state privateOffset
+                    sections <- sections + 1
+                    views <- views + kRd32 state 4<bytes>
+    for c = 0 to viewChunks - 1 do
+        if kRdPtr (viewChunkPtr cell c) 0<bytes> <> kptrNull then pages <- pages + 1
     struct (pages, sections, views)
 
 // Frames that writes to copy-on-write views of this owner's sections have taken.
 let internal privatePages (target: Target) =
     let cell = liveCell target
     let mutable pages = 0
-    if cell <> kptrNull && kRdPtr cell ownerOffset <> kptrNull then
-        for i = 0 to ownerSlots - 1 do
-            let state = kRdPtr (ownerSlot cell i) 0<bytes>
-            if state <> kptrNull then pages <- pages + kRd32 state privateOffset
+    if cell <> kptrNull then
+        for c = 0 to ownerChunks - 1 do
+            let chunk = kRdPtr (ownerChunkPtr cell c) 0<bytes>
+            if chunk <> kptrNull then
+                for j = 0 to ownersPerChunk - 1 do
+                    let state = kRdPtr (kAdd chunk (j * 16<bytes>)) 0<bytes>
+                    if state <> kptrNull then pages <- pages + kRd32 state privateOffset
     pages
 
 let private freeBacking state =
@@ -207,14 +225,23 @@ let create (owner: Target) (length: int<bytes>) allowOwnerWrite =
     if not (onBsp ()) || length <= 0<bytes> || length > maxSize || length % pageBytes <> 0<bytes> then None
     else
         let cell = liveCell owner
-        if cell <> kptrNull && kRdPtr cell ownerOffset = kptrNull then
-            kWrPtr cell ownerOffset (umTryNewPage ())
-        if cell = kptrNull || kRdPtr cell ownerOffset = kptrNull then None
+        if cell = kptrNull then None
         else
-            let mutable i = 0
-            while i < ownerSlots && kRdPtr (ownerSlot cell i) 0<bytes> <> kptrNull do i <- i + 1
-            if i = ownerSlots then None
+            let mutable freeIdx = -1
+            let mutable c = 0
+            while freeIdx < 0 && c < ownerChunks do
+                let mutable chunk = kRdPtr (ownerChunkPtr cell c) 0<bytes>
+                if chunk = kptrNull then
+                    chunk <- umTryNewPage ()
+                    if chunk <> kptrNull then kWrPtr (ownerChunkPtr cell c) 0<bytes> chunk
+                if chunk <> kptrNull then
+                    let mutable j = 0
+                    while j < ownersPerChunk && kRdPtr (kAdd chunk (j * 16<bytes>)) 0<bytes> <> kptrNull do j <- j + 1
+                    if j < ownersPerChunk then freeIdx <- c * ownersPerChunk + j
+                c <- c + 1
+            if freeIdx < 0 then None
             else
+                let i = freeIdx
                 let state = umTryNewPage ()
                 if state = kptrNull then None
                 else
@@ -310,21 +337,28 @@ let private closeSlot slot =
 let private retireCell cell =
     let mutable freed = 0
     if kRdPtr cell 0<bytes> <> kptrNull then
-        let owners = kRdPtr cell ownerOffset
-        if owners <> kptrNull then
-            for i in 0 .. ownerSlots - 1 do
-                let slot = ownerSlot cell i
-                if kRdPtr slot 0<bytes> <> kptrNull then freed <- freed + closeSlot slot
-            pageFreeK owners
-            freed <- freed + 1
-            kWrPtr cell ownerOffset kptrNull
-        for i in 0 .. viewSlots - 1 do
-            let view = viewSlot cell i
-            let state = kRdPtr view 0<bytes>
-            if state <> kptrNull then
-                let mutable link = kAdd state 16<bytes>
-                while kRdPtr link 0<bytes> <> view do link <- kAdd (kRdPtr link 0<bytes>) 8<bytes>
-                freed <- freed + removeView link view
+        for c in 0 .. ownerChunks - 1 do
+            let owners = kRdPtr (ownerChunkPtr cell c) 0<bytes>
+            if owners <> kptrNull then
+                for j in 0 .. ownersPerChunk - 1 do
+                    let slot = kAdd owners (j * 16<bytes>)
+                    if kRdPtr slot 0<bytes> <> kptrNull then freed <- freed + closeSlot slot
+                pageFreeK owners
+                freed <- freed + 1
+                kWrPtr (ownerChunkPtr cell c) 0<bytes> kptrNull
+        for c in 0 .. viewChunks - 1 do
+            let chunk = kRdPtr (viewChunkPtr cell c) 0<bytes>
+            if chunk <> kptrNull then
+                for j in 0 .. viewsPerChunk - 1 do
+                    let view = viewInChunk chunk j
+                    let state = kRdPtr view 0<bytes>
+                    if state <> kptrNull then
+                        let mutable link = kAdd state 16<bytes>
+                        while kRdPtr link 0<bytes> <> view do link <- kAdd (kRdPtr link 0<bytes>) 8<bytes>
+                        freed <- freed + removeView link view
+                pageFreeK chunk
+                freed <- freed + 1
+                kWrPtr (viewChunkPtr cell c) 0<bytes> kptrNull
         kWrPtr cell 0<bytes> kptrNull
         kWrPtr cell activeOffset kptrNull
     freed
@@ -388,9 +422,19 @@ let private installView sparse section issuer (target: Target) (va: UserVa) offs
            not (fits (kRd32 state 0<bytes> * 1<bytes>) offset length) ||
            (access = OwnerWrite && (liveCell issuer = kptrNull || kRdPtr state 8<bytes> <> liveCell issuer)) then false
         else
-            let mutable i = 0
-            while i < viewSlots && kRdPtr (viewSlot cell i) 0<bytes> <> kptrNull do i <- i + 1
-            if i = viewSlots then false
+            let mutable view = kptrNull
+            let mutable c = 0
+            while c < viewChunks && view = kptrNull do
+                let mutable chunk = kRdPtr (viewChunkPtr cell c) 0<bytes>
+                if chunk = kptrNull then
+                    chunk <- umTryNewPage ()
+                    if chunk <> kptrNull then kWrPtr (viewChunkPtr cell c) 0<bytes> chunk
+                if chunk <> kptrNull then
+                    let mutable j = 0
+                    while j < viewsPerChunk && kRdPtr (viewInChunk chunk j) 0<bytes> <> kptrNull do j <- j + 1
+                    if j < viewsPerChunk then view <- viewInChunk chunk j
+                c <- c + 1
+            if view = kptrNull then false
             else
                 let root = kRdPtr cell 0<bytes>
                 let writable = access = OwnerWrite
@@ -403,7 +447,6 @@ let private installView sparse section issuer (target: Target) (va: UserVa) offs
                     if ok then mapped <- mapped + pageBytes
                 if not ok then clearLeaves root va state offset mapped flags sparse false |> ignore
                 else
-                    let view = viewSlot cell i
                     kWrPtr view 0<bytes> state
                     kWrPtr view 8<bytes> (kRdPtr state 16<bytes>)
                     kWrPtr view 16<bytes> root
@@ -471,11 +514,20 @@ let internal privatize (target: Target) (va: UserVa) allowed =
                 let size = kRd32 view 36<bytes>
                 let delta = int64 va - kRd64 view 24<bytes>
                 size &&& copyView <> 0 && delta >= 0L && delta < int64 (viewLength size)
-        let mutable i = 0
-        while i < viewSlots && not (covers (viewSlot cell i)) do i <- i + 1
-        if i = viewSlots then 1
+        let mutable found = kptrNull
+        let mutable c = 0
+        while c < viewChunks && found = kptrNull do
+            let chunk = kRdPtr (viewChunkPtr cell c) 0<bytes>
+            if chunk <> kptrNull then
+                let mutable j = 0
+                while j < viewsPerChunk && found = kptrNull do
+                    let v = viewInChunk chunk j
+                    if covers v then found <- v
+                    j <- j + 1
+            c <- c + 1
+        if found = kptrNull then 1
         else
-            let view = viewSlot cell i
+            let view = found
             let state = kRdPtr view 0<bytes>
             let offset = (kRd32 view 32<bytes> + int (int64 va - kRd64 view 24<bytes>)) * 1<bytes>
             let leaf = umLeafSlot (kRdPtr cell 0<bytes>) va

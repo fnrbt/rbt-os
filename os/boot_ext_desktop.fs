@@ -306,6 +306,7 @@ let readRenderScene () : byte[] =
 // IPv4 then port. Anything absent or malformed grants nothing.
 let private readEngineTcp (profile: int) (network: WebFactory) : (WebFactory * uint32 * int) option =
     if profile <> 10 || not (netWebFactoryValid network) || fwcfgFind "opt/fsc/engine-screen" = 0 then None
+    elif fwcfgFind "opt/fsc/nt-egress-any" <> 0 then Some (network, 0u, 0)
     else
         let file = hvFwcfgFile "opt/fsc/engine-tcp"
         if file = 0L || (file >>> 16) <> 6L then None

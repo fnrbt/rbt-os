@@ -886,6 +886,12 @@ let private gpuWallpaper (state: GpuSurfaceState) : PrismSurface.OffHeapBackdrop
         Some (PrismSurface.wallpaperOffHeap state.Width state.Height)
     else None
 
+let mutable winDemoFocusX = 0
+let mutable winDemoFocusY = 0
+let mutable winDemoFocusW = 0
+let mutable winDemoFocusH = 0
+let mutable winDemoFramedCount = 0
+
 let private gpuNode state s =
     let chrome =
         match state.Chrome with
@@ -905,8 +911,17 @@ let private gpuNode state s =
         | Some m when m.Label <> "" && raw = m.Label -> ""
         | _ -> raw
     let struct (w, h) = gpuShownSize state s
-    DesktopHost.node chrome s title (WM.focused state.Desktop = s) (gpuShownFocus state s) mark
-        (gpuShownX state s) (gpuShownY state s) w h
+    let sx = gpuShownX state s
+    let sy = gpuShownY state s
+    let isFocused = WM.focused state.Desktop = s
+    if state.Parent.IsNone && w > 80 && h > 60 then
+        if winDemoFramedCount < 1000000 then winDemoFramedCount <- winDemoFramedCount + 1
+        if isFocused || winDemoFocusW = 0 then
+            winDemoFocusX <- sx
+            winDemoFocusY <- sy
+            winDemoFocusW <- w
+            winDemoFocusH <- h
+    DesktopHost.node chrome s title isFocused (gpuShownFocus state s) mark sx sy w h
 
 
 let private gpuVisible state sid =

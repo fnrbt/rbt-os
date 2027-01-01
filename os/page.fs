@@ -607,10 +607,10 @@ let private pageMapIdentity4kWbLocked (a: PAddr) : int =
 type UserVa = int64<userva>
 let umUserWindowBase : UserVa = 0x8000000000L<userva>
 
-// Sparse NT address space: PDPT entries 4..11 of the same PML4 slot. The gap
-// between the two windows stays available to supervisor identity mappings.
+// Sparse NT address space: PDPT entries 4..259 (256 GiB) of the same PML4 slot.
+// Supports Chromium/Edge PartitionAlloc GigaCage 32 GiB aligned reservations + V8 cages.
 let pageSparseBase = 0x8100000000L
-let pageSparseLimit = 0x8300000000L
+let pageSparseLimit = 0xC100000000L
 // Optional PML4[0] low-VA user windows (compatible with crysis-pml4-0).
 let pageLowBase = 0x90000000L
 let pageLowLimit = 0xC0000000L
@@ -628,7 +628,7 @@ let mutable private pageSparseAllowed = false
 
 /// True for a PML4[1] PDPT index owned by private sparse mappings. Always false
 /// while the window is inactive: supervisor entries are then shared as usual.
-let pageSparsePdpt (i: int) : bool = pageSparseEnabled && i >= 4 && i < 12
+let pageSparsePdpt (i: int) : bool = pageSparseEnabled && i >= 4 && i < 260
 
 let private pageSparseOverlap (start: int64) (finish: int64) =
     start < pageSparseLimit && finish > pageSparseBase

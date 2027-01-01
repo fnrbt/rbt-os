@@ -28,12 +28,14 @@ let wsaReset = -10054L
 let wsaNoBuffers = -10055L
 let wsaTimedOut = -10060L
 let wsaRefused = -10061L
+let wsaHostNotFound = -11001L
 
 let opConnect = 1L
 let opSend = 2L
 let opRecv = 3L
 let opPoll = 4L
 let opClose = 5L
+let opDns = 6L
 
 // Same bits as NetCap.
 let pollRead = 1L
@@ -46,7 +48,7 @@ let ndHeadroom = 128        // matches services/network/netdev.fs ndHeadroom=128
 let ringSlotBytes = 2048    // payload slot size in shared SPSC ring (128B headroom + 1460B MSS + pad)
 let ringDepth = 32          // power-of-2 SPSC ring depth
 let ringMask = ringDepth - 1
-let maxStreams = 5          // netWebStreams
+let maxStreams = 48         // netWebStreams
 let receiveWindow = 16      // netWebWindow
 let sendWindow = 32         // unacknowledged sends per stream; netsvc holds 64
 let maxToken = 0x1FFFFFFFL
@@ -69,6 +71,7 @@ let kindAbort = 9           // Sock: reset
 let kindClosed = 10         // Sock Status
 let kindDown = 11           // the transport is gone
 let kindBarrier = 12        // answered by kindReady after all earlier requests
+let kindDns = 13            // hostname -> Req Status Ip
 
 type Packet =
     { Kind: int; Sock: int64; Req: int64; Ip: int64; Port: int
@@ -313,7 +316,7 @@ let private awaitConnect (g: Grant) req until =
             | None -> ()
     answer
 
-let private openStream (g: Grant) =
+let private openStream (g: Grant) (ip: int64) (port: int) =
     let until = g.Link.Clock () + callWaitMs
     advance g
     let slot = freeSlot g
@@ -325,7 +328,7 @@ let private openStream (g: Grant) =
         g.NextReq <- g.NextReq + 1L
         let req = g.NextReq
         let request : Packet =
-            { Kind = kindConnect; Sock = 0L; Req = req; Ip = g.Ip; Port = g.Port
+            { Kind = kindConnect; Sock = 0L; Req = req; Ip = ip; Port = port
               Count = 0; Status = 0; Data = Array.zeroCreate<byte> 0 }
         let sent = post g request until
         if sent < 0 then wsaNetDown
@@ -349,6 +352,8 @@ let private openStream (g: Grant) =
                                Eof = false; Error = 0L }
                     token
 
+let private isEgressAny (g: Grant) = g.Ip = 0L && g.Port = 0
+
 let private connect (g: Grant) (buffer: byte[]) length token =
     if length <> 6L || token <> 0L || buffer.Length < 6 then wsaInvalid
     elif g.Revoked then wsaDenied
@@ -357,8 +362,61 @@ let private connect (g: Grant) (buffer: byte[]) length token =
             (int64 buffer.[0] <<< 24) ||| (int64 buffer.[1] <<< 16) |||
             (int64 buffer.[2] <<< 8) ||| int64 buffer.[3]
         let port = (int buffer.[4] <<< 8) ||| int buffer.[5]
-        if ip = 0L || port = 0 || ip <> g.Ip || port <> g.Port then wsaDenied
-        else openStream g
+        let first = int (ip >>> 24) &&& 0xFF
+        let allowed =
+            if isEgressAny g then first <> 0 && first < 224 && port > 0
+            else ip <> 0L && port > 0 && ip = g.Ip && port = g.Port
+        if not allowed then wsaDenied
+        else openStream g ip port
+
+let private awaitDns (g: Grant) req until =
+    let mutable answer : Packet option = None
+    let mutable go = true
+    while go && not g.Down do
+        let left = until - g.Link.Clock ()
+        if left <= 0L then go <- false
+        else
+            match g.Link.Receive left with
+            | Some p ->
+                if p.Kind = kindDns && p.Req = req then
+                    answer <- Some p
+                    go <- false
+                else handle g p
+            | None -> ()
+    answer
+
+let private resolveDns (g: Grant) (buffer: byte[]) length token =
+    if token <> 0L || length < 1L || length > 253L || int length > buffer.Length || buffer.Length < 4 then wsaInvalid
+    elif g.Revoked || not (isEgressAny g) then wsaDenied
+    else
+        let until = g.Link.Clock () + callWaitMs
+        advance g
+        if g.Down then wsaNetDown
+        elif not (awaitReady g until) then (if g.Down then wsaNetDown else wsaTimedOut)
+        elif not (flush g until) then (if g.Down then wsaNetDown else wsaNoBuffers)
+        else
+            g.NextReq <- g.NextReq + 1L
+            let req = g.NextReq
+            let name = Array.zeroCreate<byte> (int length)
+            for i = 0 to int length - 1 do name.[i] <- buffer.[i]
+            let request : Packet =
+                { Kind = kindDns; Sock = 0L; Req = req; Ip = 0L; Port = 0
+                  Count = 0; Status = 0; Data = name }
+            let sent = post g request until
+            if sent < 0 then wsaNetDown
+            elif sent = 0 then wsaNoBuffers
+            else
+                match awaitDns g req until with
+                | None -> if g.Down then wsaNetDown else wsaTimedOut
+                | Some p ->
+                    if p.Status <> 0 || p.Ip = 0L then wsaHostNotFound
+                    else
+                        let ip = p.Ip
+                        buffer.[0] <- byte ((ip >>> 24) &&& 0xFFL)
+                        buffer.[1] <- byte ((ip >>> 16) &&& 0xFFL)
+                        buffer.[2] <- byte ((ip >>> 8) &&& 0xFFL)
+                        buffer.[3] <- byte (ip &&& 0xFFL)
+                        4L
 
 // ---------------------------------------------------------------- streams
 // Zero-copy slice send: writes directly from (buffer, offset, count) into the
@@ -531,6 +589,7 @@ let revoke (g: Grant) : unit =
 
 let call (g: Grant) (op: int64) (buffer: byte[]) (length: int64) (token: int64) : int64 =
     if op = opConnect then connect g buffer length token
+    elif op = opDns then resolveDns g buffer length token
     elif op < opSend || op > opClose then wsaUnsupported
     elif token <= 0L then wsaInvalid
     elif (op = opSend || op = opRecv) &&
@@ -682,6 +741,7 @@ let private messageOf kind =
     elif kind = kindCredit then nmWebRead
     elif kind = kindClose then nmTcpClose
     elif kind = kindBarrier then nmOpen  // an open session just answers again
+    elif kind = kindDns then nmDns
     else nmTcpAbort
 
 let private kindOf op =
@@ -691,6 +751,7 @@ let private kindOf op =
     elif op = nmTcpData then kindData
     elif op = nmTcpEof then kindEof
     elif op = nmTcpClosed then kindClosed
+    elif op = nmDns then kindDns
     else kindIgnored
 
 let private endpointSendSlice ep sock (buffer: byte[]) (offset: int) (count: int) =
@@ -761,7 +822,7 @@ let private endpointReceive ep responses wait =
             Some p
         else
             let p : Packet =
-                { Kind = kind; Sock = m.sock; Req = m.req; Ip = 0L; Port = 0
+                { Kind = kind; Sock = m.sock; Req = m.req; Ip = m.ip; Port = 0
                   Count = int m.arg; Status = int m.status; Data = Array.zeroCreate<byte> 0 }
             bufRelease h
             Some p

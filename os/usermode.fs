@@ -179,14 +179,18 @@ let private retryPage (h: UmHost) =
         let delta = address - UmSection.apertureBase
         let imagePage = int64 (address - umUserWindowBase) / int64 pageBytes
         if NtSparse.contains (int64 address) then
-            // Only a nonpresent data access can be satisfied. The reply is
-            // not trusted: the exact leaf must now permit the access.
-            if err <> 4L && err <> 6L then 0
-            elif umCall port (0x25000000L ||| ((int64 address - 0x8100000000L) >>> 12)) <> 0L then 0
+            // Nonpresent data read (4), data write (6), or instruction fetch (20 = 0x14, V8 JIT RX/RWX).
+            // The reply is not trusted: the exact leaf must now permit the access.
+            let spPage = (int64 address - 0x8100000000L) >>> 12
+            let spBank = int (spPage >>> 24)
+            let spOp = if spBank = 0 then 0x25000000L else int64 (0x28 + spBank) <<< 24
+            if err <> 4L && err <> 6L && err <> 20L then 0
+            elif umCall port (spOp ||| (spPage &&& 0xffffffL)) <> 0L then 0
             else
                 let leaf = umLeafSlot (currentRoot h) address
-                let need = umNx ||| 5L ||| (err &&& 2L)
-                if leaf <> kptrNull && kRd64 leaf 0<bytes> &&& need = need then 1 else 0
+                let pte = if leaf = kptrNull then 0L else kRd64 leaf 0<bytes>
+                let need = 5L ||| (err &&& 2L)
+                if pte &&& need = need && (err <> 20L || pte &&& umNx = 0L) then 1 else 0
         elif engineImagePage imagePage then
             if retryImage (currentRoot h) port address err then 1 else 0
         // 7 is a write to a present page, which may be copy-on-write.
@@ -737,7 +741,7 @@ let private appFrameSize = 192L
 let private desktopFrameSize = 704L
 let private desktopFxOff = 192<bytes>
 let private stateFxOff = 176<bytes>
-let private appThreadLimit = 64
+let private appThreadLimit = 128
 // Live child roots of one engine, each of which may run one application.
 let private engineChildLimit = 8
 let private appRenderCall = 0x71000002L
@@ -976,6 +980,9 @@ let private appAlias (app: EngineApp) live =
     NtSparse.alias app.AppChild app.AppRoot live
     // This subtree is supervisor-only except for read-only KUSER_SHARED_DATA.
     if live then kWr64 app.AppRoot 0<bytes> (kRd64 app.AppChild 0<bytes> ||| umLoan)
+    // CR4.PCIDE loads AppRoot with NOFLUSH=1; flush AppRoot's PCID whenever
+    // its borrowed tables, overlay leaves, sparse slots, or PML4[0] change.
+    pcidFlushSpace app.AppRoot
 
 let private appPrepare (app: EngineApp) turn =
     appAlias app true
@@ -5210,17 +5217,29 @@ let private tcpCopy tables va (scratch: byte[]) (length: int) write =
             else scratch.[i] <- byte (kRd8 page at)
         true
 
-// Ops: 1 connect (6 bytes), 2 send, 3 receive, 4 poll, 5 close. Received bytes
-// reach the child only if it is still live once the call returns.
+// Ops: 1 connect (6 bytes), 2 send, 3 receive, 4 poll, 5 close, 6 DNS resolve (hostname -> 4-byte IPv4).
+// Received bytes reach the child only if it is still live once the call returns.
 let private tcpRequest grant (scratch: byte[]) (live: unit -> bool) tables op va length token : int64 =
     let shaped =
         match op with
         | 1L -> length = 6L
         | 2L | 3L -> length >= 1L && length <= int64 tcpLimit
         | 4L | 5L -> length = 0L
+        | 6L -> length >= 1L && length <= 253L && token = 0L
         | _ -> false
     if not shaped then -10022L
-    elif op >= 4L then TcpGrant.call grant op scratch 0L token
+    elif op = 4L || op = 5L then TcpGrant.call grant op scratch 0L token
+    elif op = 6L then
+        let outLen = if length < 4L then 4 else int length
+        if not (childBufferValid tables va outLen true) then -10014L
+        elif not (tcpCopy tables va scratch (int length) false) then -10014L
+        else
+            let result = TcpGrant.call grant op scratch length 0L
+            if result = 4L then
+                if not (live ()) then -10013L
+                elif not (tcpCopy tables va scratch 4 true) then -10014L
+                else 4L
+            else result
     elif op = 3L then
         if not (childBufferValid tables va (int length) true) then -10014L
         else
@@ -5263,11 +5282,11 @@ type private EngineBudget =
 let private engineBudget () : EngineBudget =
     // As NtSparse.reserve: the whole window must be active, and NX enabled.
     let mutable sparse = hwReadMsr 0xC0000080 &&& 0x800L <> 0L
-    for index = 4 to 11 do
+    for index = 4 to 259 do
         if not (pageSparsePdpt index) then sparse <- false
-    // One bounded aperture per engine, including the CSR based heap, less both
-    // pool grants and their read-only twins.
-    { SectionPages = UmSection.apertureSize / pageBytes - 4096
+    // Raise section budget to 256 MiB (65,536 pages) so multi-page Chromium
+    // shared-memory tile rasters and live navigation never exhaust sections.
+    { SectionPages = 65536
       SparsePages = if sparse then 262144 else 0 }
 
 // BUDGET_GRANT in harness/nt-host/engine/memory_budget.h: magic, version, size and
@@ -5493,7 +5512,9 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
             | _ -> 0
         | _ -> 0
     let destination index = if index >= 0x2800 then current else target
-    let sections : (UmSection.Section * int) option[] = Array.create 192 None
+    let sections : (UmSection.Section * int) option[] = Array.create 1024 None
+    let mutable slotHi = 0
+    let mutable pendingSlot = 0
     let epoch = nowMs ()
     let diagnostic = Array.zeroCreate<byte> 512
     let mutable used = 0
@@ -5569,13 +5590,19 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
     let address i = UmSection.apertureBase + int64 i * int64 pageBytes * 1L<userva>
     let request word =
         let op = word >>> 24
-        let slot = (word >>> 16) &&& 255
+        let hi = slotHi
+        if op <> 0x1b && op <> 0x1a && op <> 0x40 && op <> 0x50 && not (op = 0x25 || (op >= 0x29 && op <= 0x2b)) then slotHi <- 0
+        let slot = (hi <<< 8) ||| ((word >>> 16) &&& 255)
         let idx = word &&& 0x7fff
         let offset = ((word >>> 12) &&& 4095) * pageBytes
         let length = ((word &&& 4095) + 1) * pageBytes
         let first = pending
+        let firstSlot = pendingSlot
         pending <- -1
         if complete then false
+        elif op = 0x1b && word &&& 0xfffffc = 0 then
+            slotHi <- word &&& 3
+            true
         elif first >= 0 && first >>> 24 = 0x35 then
             let index = find active
             op = 0x36 && word &&& 0xfc0000 = 0 && index < spaces.Length &&
@@ -5583,7 +5610,7 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
              | Some space -> engineCommit image space (first &&& 0xffffff) ((word &&& 0x3ffff) + 1)
              | None -> false)
         elif first >= 0 then
-            match sections.[(first >>> 16) &&& 255] with
+            match sections.[firstSlot] with
             | Some (section, _) when op = 0x11 ->
                 if first >>> 24 = 0x15 then UmSection.populate section offset length
                 else
@@ -5699,13 +5726,16 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
             match op, sections.[slot] with
             | 0x15, Some _ when word &&& 0xffff = 0 ->
                 pending <- word
+                pendingSlot <- slot
                 true
             | 0x10, Some _ when idx >= 4096 ->
                 pending <- word
+                pendingSlot <- slot
                 true
             // The same for a copy-on-write view, which only a child can have.
             | 0x19, Some _ when word &&& 0x8000 = 0 && idx >= 0x2800 ->
                 pending <- word
+                pendingSlot <- slot
                 true
             | 0x12, None when word &&& 0xffff > 0 &&
                               word &&& 0xffff <= remaining - UmSection.privatePages target ->
@@ -5757,24 +5787,25 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
             else syncUntil (if watch then events else calls) (if exiting then exitBy else deadlineInMs 10000L<ms>)
         // The host sends nothing more until it has acted on the last reply.
         if word >= 0 then drainWithdrawn withdrawn
-        let sparse = word >= 0x20000000 && word < 0x29000000
+        let sparse = word >= 0x20000000 && word < 0x32000000
+        let kind = word >>> 24
+        let isSparseFault = kind = 0x25 || (kind >= 0x29 && kind <= 0x2b)
         // Any other component command abandons a partial sparse request,
         // including a root switch. Bit 30 marks a kernel retry, which can
         // interrupt a multiword request and must leave it intact.
-        if word >= 0 && word < 0x40000000 && not sparse && word >>> 24 <> 0x1a then
+        if word >= 0 && word < 0x40000000 && not sparse && kind <> 0x1a then
             match activeSpace () with
             | Some space -> NtSparse.cancel space.Sparse
             | None -> ()
-        // Page faults (0x1a, 0x25, 0x40, 0x50) may split a staged pointer acquire;
+        // Page faults (0x1a, 0x25/0x29..0x2b, 0x40, 0x50) may split a staged pointer acquire;
         // any other request abandons it.
-        let kind = word >>> 24
-        if word >= 0 && kind <> 0x32 && kind <> 0x1a && kind <> 0x25 && kind <> 0x40 && kind <> 0x50 then pointerHigh <- -1
+        if word >= 0 && kind <> 0x32 && kind <> 0x1a && not isSparseFault && kind <> 0x40 && kind <> 0x50 then pointerHigh <- -1
         if word = desktopInputReady then serving <- not (halted ())
         elif word = ENDPOINT_CLOSED then serving <- false
         elif word < 0 then
             ok <- false
             serving <- false
-        elif sparse && not complete && (word >>> 24 = 0x25 || (pending < 0 && expected = 0)) then
+        elif sparse && not complete && (isSparseFault || (pending < 0 && expected = 0)) then
             // A sparse fault (0x25) may arrive between the words of a section
             // or diagnostic record; answer it without consuming that record.
             let response =
@@ -6590,7 +6621,14 @@ let private bootEntries image (units: (struct (int * int)) option) (tcp: (NetEnd
         else refuse ()
     | None ->
         let unit = if Option.isSome tcp || Option.isSome resources then soleExecutable image else 0
-        if unit = 0 then refuse () else [| engineLaunch unit tcp resources |]
+        if unit = 0 then refuse ()
+        else
+            match tcp with
+            | Some (_, ip, port) ->
+                putS "[NT-TCP] boot grant unit="; putd unit
+                putS (if ip = 0u && port = 0 then " mode=egress-any\n" else " mode=pinned\n")
+            | None -> ()
+            [| engineLaunch unit tcp resources |]
 
 let private pagerComposer (gate, media, size, profile, left, right, diskBoot, services: DesktopServices,
                            units: (struct (int * int)) option,

@@ -114,7 +114,7 @@ def map_fast(stage, pages):
                          '4d 8d 9a f6 ff fb ff 49 83 fb 16 72 2d'
                          '4d 8d 9a cc ff fb ff 49 83 fb 2c 72 20'
                          '4d 8d 9a 7f ff fb ff 49 81 fb 7d 01 00 00 72 10'
-                         '4d 8d 9a 00 f8 fb ff 49 81 fb 00 10 00 00 73 88'
+                         '4d 8d 9a 00 f8 fb ff 49 81 fb 00 00 02 00 73 88'
                          '49 ba 00 00 00 0c 80 00 00 00'
                          'f0 41 0f ba aa 00 01 00 00 00 0f 82 6e ff ff ff')
                      and doorbell not in data
@@ -140,7 +140,7 @@ def map_fast(stage, pages):
                 '4d 8d 9a f6 ff fb ff 49 83 fb 16 72 31'
                 '4d 8d 9a cc ff fb ff 49 83 fb 2c 72 24'
                 '4d 8d 9a 7f ff fb ff 49 81 fb 7d 01 00 00 72 14'
-                '4d 8d 9a 00 f8 fb ff 49 81 fb 00 10 00 00 0f 83 99 fb ff ff'
+                '4d 8d 9a 00 f8 fb ff 49 81 fb 00 00 02 00 0f 83 99 fb ff ff'
                 # mov r11, ring+0x2000; r10 = [r11+64], nonzero; [r11+96] == 'QPC1'
                 '49 bb 00 20 00 0c 80 00 00 00 4d 8b 53 40 4d 85 d2 0f 84 82 fb ff ff'
                 '41 81 7b 60 51 50 43 31 0f 85 74 fb ff ff'
@@ -235,7 +235,7 @@ def bind_client(cache, symbols, record, pages, split=False):
         if sorted(entries.values()) != list(range(len(names))):
             raise ValueError('NTDLL and ntoskrnl service inventories differ')
         for export in dll.DIRECTORY_ENTRY_EXPORT.symbols:
-            if export.name and re.fullmatch(rb'(Nt|Zw)[A-Z]\w*', export.name) and export.name != b'NtGetTickCount':
+            if export.name and re.fullmatch(rb'(Nt|Zw)[A-Z]\w*', export.name) and export.name not in (b'NtGetTickCount', b'NtOpenKeyEx'):
                 index = entries.get(export.address)
                 if index is None or names[index] != export.name.decode('ascii')[2:]:
                     raise ValueError(f'NTDLL service number mismatch: {export.name}')
@@ -268,7 +268,7 @@ def boot_trampoline(kernel, record, pages, cache, split=False):
                  if patch['provider'] == 'hal.dll' and patch['symbol'] == name]
         offset = record['base'] - BASE + slot
         kind, data = pages[offset & -PAGE]
-        if kind != 1 or offset & 7:
+        if kind not in (1, 3) or offset & 7:
             raise ValueError(f'invalid kernel HAL import: {name}')
         struct.pack_into('<Q', data, offset % PAGE, code_symbol(symbols, local, record, pages))
     service_entry = bind_client(cache, symbols, record, pages, split)

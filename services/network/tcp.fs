@@ -4,9 +4,9 @@ module Tcp
 // Maximum app message payload; a connection segments it to the peer's MSS.
 let tcMss = netMaxData
 
-let private tcMax = 64
-let private tcIdMask = 0x7FFFFFC0
-let private tcSessionQuota = 16
+let private tcMax = 128
+let private tcIdMask = 0x7FFFFF80
+let private tcSessionQuota = 64
 let private tcSynBacklogMax = 8
 let private tcMinMss = 536
 // A sender may enqueue this many grants before waiting for nmTcpSent.

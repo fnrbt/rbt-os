@@ -68,8 +68,8 @@
     lea -WINDOW-129(%r10), %r11     /* 129..509 */
     cmp $381, %r11
     jb \client
-    lea -WINDOW-2048(%r10), %r11    /* Sparse: 0x8100000000, 8 GiB. */
-    cmp $4096, %r11
+    lea -WINDOW-2048(%r10), %r11    /* Sparse: 0x8100000000, 256 GiB. */
+    cmp $131072, %r11
     jae .Ldirect
 .endm
 

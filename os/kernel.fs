@@ -1249,6 +1249,7 @@ pageInitPatWc ()
 let private recPlan = BootExt.recPrepare ()
 let private demoV3Plan = DemoV3.prepare (Option.isSome (BootExt.recCaptureServer recPlan))
 let private vsockDisplayPlan = VsockDisplay.prepare (Option.isSome (BootExt.recCaptureServer recPlan) || Option.isSome demoV3Plan)
+let private edgeDemoPlan = EdgeDemo.prepare ()
 let private rootDisplayLane = wireWindow "Desktop Home" 0 0 (desktopHome || dualGpuDemo)
 // Opt-in graphics lane for one trusted NT desktop client, apart from the guest scanouts.
 let private ntClientEnabled =
@@ -1343,12 +1344,16 @@ let graphics =
     let ports = if ntClientEnabled then Array.append ports [| ntClientServer |] else ports
     let directApps = if rootEnv then 0L else appFile
     let gpuDesktopInputs =
-        match demoV3Plan with
-        | Some p -> p.InputRx :: desktopInputs
-        | None ->
-            match vsockDisplayPlan with
+        let baseInputs =
+            match demoV3Plan with
             | Some p -> p.InputRx :: desktopInputs
-            | None -> desktopInputs
+            | None ->
+                match vsockDisplayPlan with
+                | Some p -> p.InputRx :: desktopInputs
+                | None -> desktopInputs
+        match edgeDemoPlan with
+        | Some p -> p.InputRx :: baseInputs
+        | None -> baseInputs
     let gpuCapture =
         match BootExt.recCaptureServer recPlan with
         | Some s -> Some s
@@ -1382,8 +1387,11 @@ let graphics =
                 Option.iter Render.close rootLane
                 [||]
         else BootExt.startRenderWorker userBoot.Gate count
-    let bootArt = if ntClientEnabled then BootExt.readBootDesktopArt () else [||]
-    let bootOverlay = if ntClientEnabled then Some BootExt.makeRootlessPrismOverlay else None
+    let bootArt = if ntClientEnabled || Option.isSome edgeDemoPlan then BootExt.readBootDesktopArt () else [||]
+    let bootOverlay =
+        match edgeDemoPlan with
+        | Some _ -> Some EdgeDemo.makeEdgePanelOverlay
+        | None -> if ntClientEnabled then Some BootExt.makeRootlessPrismOverlay else None
     gpuStartWithOverlay bootOverlay bootArt gpuDesktopInputs consoleInput.Tx gpuCapture gpuAudio firmware.Graphics guestGrant guestDisplay0 guestDisplay1 mixedDesktop presentation startWorker BootExt.readRenderScene renderEnv directApps ports uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont uiThemeName
 
 // Start the namespace with separate clients for each role. A failed or absent
@@ -1999,6 +2007,7 @@ let main () : int64 =
     apSignalReady ()
     pageGuardTestStart ()
     BootExt.lineTestStart ()
+    EdgeDemo.boot edgeDemoPlan
     dmaWmb ()
     putS "[RBT] Ready.\n"
     kernelSchedule ()

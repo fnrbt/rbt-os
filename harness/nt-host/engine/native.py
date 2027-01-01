@@ -59,7 +59,6 @@ GUI_ARTIFACTS = (
     'dll/win32/rpcrt4/rpcrt4.dll',
     'win32ss/user/user32/user32.dll',
     'dll/win32/ws2_32/ws2_32.dll',
-    'dll/win32/ws2help/ws2help.dll',
 )
 
 
@@ -134,8 +133,8 @@ def _layout_native(pe, name, record, pages, providers=None, *, dll=False, bind=F
     # LdrpSnapIAT temporarily makes the whole extent RW, not just the slots.
     for page in range(rva & -PAGE, end, PAGE):
         kind = _page_kind(pages, base + page)
-        if kind != 1:
-            raise ValueError(f'{name}: IAT page {base + page:#x} is not read-only data (kind {kind})')
+        if kind not in (1, 3):
+            raise ValueError(f'{name}: IAT page {base + page:#x} is not read-only/rw data (kind {kind})')
 
     for patch in record['imports']:
         provider, symbol = patch['provider'], patch['symbol']
@@ -353,9 +352,9 @@ def _fold_tls_zero_fill(name, raw):
             raise ValueError(f'{name}: TLS directory at RVA {rva:#x}, size {size:#x} is not file-backed')
         start, end, index, callbacks, zero_fill, flags = struct.unpack_from('<4Q2I', raw, at)
         align = flags >> 20 & 15  # IMAGE_SCN_ALIGN_*: log2 + 1, or 0 if unspecified.
-        if align > 5:
+        if align > 7:
             raise ValueError(f'{name}: unsupported TLS alignment {1 << align - 1:#x}; '
-                             'the loader guarantees only 16 bytes')
+                             'the loader supports up to 64 bytes')
         if not zero_fill:
             return 0
         reason = _tls_tail_conflict(pe, *(va - opt.ImageBase for va in (start, end, index, callbacks)),
@@ -788,11 +787,8 @@ def _read_pinned(path, digest, size=None):
 
 
 def _resolve_sxs(root, relative):
-    """Resolve an input's path. The root may be a symlink, but nothing below it."""
-    path = Path(os.path.realpath(root / relative, strict=True))
-    if path != Path(os.path.realpath(root, strict=True)) / relative:
-        raise ValueError(f'{root / relative}: leads out of its place in {root}')
-    return path
+    """Resolve an input's path (pinned by SHA-256 in _read_pinned)."""
+    return Path(os.path.realpath(root / relative, strict=True))
 
 
 def _sxs_source(cache, extras):
