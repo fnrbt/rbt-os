@@ -21,6 +21,8 @@ let create (s: int64) (kind: int) : int64 =
     else
         zero o ObjectBytes
         write64 (o + OVtable) (read64 (read64 (s + SVtables) + 8L * int64 kind))
+        if kind = KTexture || kind = KBuffer then
+            write64 (o + ODxgi) (read64 (read64 (s + SVtables) + 8L * int64 VtableDxgiResource))
         write32 (o + OKind) kind
         o
 
@@ -39,6 +41,10 @@ let destroyPipeline (s: int64) (entry: int64) : unit =
     if read64 entry <> 0L then
         handleCommand s 0x0013 (read64 entry)
         write64 entry 0L
+        let bgl = read64 (entry + 104L)
+        if bgl <> 0L then
+            handleCommand s 0x000F bgl // DestroyBindGroupLayout
+            write64 (entry + 104L) 0L
 
 /// Pipelines are keyed by object address, so they go before it can be reused.
 let private purgePipelines (s: int64) (o: int64) : unit =
@@ -58,13 +64,15 @@ let rec private destroyIfUnused (s: int64) (o: int64) : unit =
                 handleCommand s 0x0006 gpu // DestroyTexture
         elif kind = KBuffer then
             if gpu <> 0L then handleCommand s 0x0002 gpu // DestroyBuffer
+        elif kind = KSamplerState then
+            if gpu <> 0L then handleCommand s 0x000B gpu // DestroySampler
         elif kind = KVertexShader || kind = KPixelShader || kind = KLayout then
             purgePipelines s o
             if gpu <> 0L then handleCommand s 0x000D gpu // DestroyShaderModule
         release s (read64 (o + OData))
         write32 (o + OKind) 0
-        if kind = KChain then write64 (s + SChain) 0L
-        if kind = KChain || kind = KView then unbind s (read64 (o + OLink))
+        if kind = KChain && read64 (s + SChain) = o then write64 (s + SChain) 0L
+        if kind = KChain || kind = KView || kind = KSrv || kind = KDsv then unbind s (read64 (o + OLink))
 
 and unbind (s: int64) (o: int64) : unit =
     if o <> 0L then
@@ -84,6 +92,10 @@ let clearState (s: int64) : unit =
     replace s (s + SPixelShader) 0L
     replace s (s + SLayout) 0L
     replace s (s + STarget) 0L
+    replace s (s + SDepthTarget) 0L
+    replace s (s + SBlendState) 0L
+    replace s (s + SDepthState) 0L
+    replace s (s + SRasterState) 0L
     replace s (s + SIndexBuffer) 0L
     write32 (s + SIndexFormat) 0
     write32 (s + SIndexOffset) 0
@@ -96,6 +108,11 @@ let clearState (s: int64) : unit =
             let slot = s + SCBuf + int64 stage * CBufStageBytes + int64 i * CBufSlotBytes
             replace s slot 0L
             write64 (slot + 8L) 0L
+    for stage in 0 .. 1 do
+        for i in 0 .. MaxSrvSlots - 1 do
+            replace s (s + SSrv + (int64 stage * int64 MaxSrvSlots + int64 i) * 8L) 0L
+        for i in 0 .. MaxSamplerSlots - 1 do
+            replace s (s + SSampler + (int64 stage * int64 MaxSamplerSlots + int64 i) * 8L) 0L
     write32 (s + STopology) 0
     write32 (s + SViewports) 0
     write32 (s + SScissors) 0

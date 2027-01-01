@@ -59,6 +59,50 @@ _Static_assert(offsetof(DXGI_SWAP_CHAIN_DESC, OutputWindow) == 48 && sizeof(DXGI
                "Dxgi.fs swap chain description layout");
 _Static_assert(WinCompactWidth == 320 && WinCompactHeight == 200, "Dxgi.fs display mode");
 
+#ifdef D3D11_DESKTOP
+static inline void dxgiDebugStr(const char *s, uint32_t len) {
+    register uint64_t r10 __asm__("r10") = 1;
+    register const char *rdx __asm__("rdx") = s;
+    register uint64_t r8 __asm__("r8") = len;
+    int32_t st;
+    __asm__ volatile("syscall"
+                     : "=a"(st), "+r"(r10), "+r"(rdx), "+r"(r8)
+                     : "a"(0x71000001u)
+                     : "rcx", "r11", "r9", "memory", "cc");
+    (void)st;
+}
+static void dxgiLog(const char *tag, uint64_t a, uint64_t b, uint64_t c) {
+    char buf[160];
+    uint32_t n = 0;
+    const char *p = "[DXGI] ";
+    while (*p && n < 140) buf[n++] = *p++;
+    while (tag && *tag && n < 100) buf[n++] = *tag++;
+    const uint64_t vals[3] = {a, b, c};
+    static const char hex[] = "0123456789abcdef";
+    for (int k = 0; k < 3 && n < 140; ++k) {
+        buf[n++] = ' '; buf[n++] = '0'; buf[n++] = 'x';
+        uint64_t v = vals[k];
+        int started = 0;
+        for (int s = 60; s >= 0; s -= 4) {
+            int d = (int)((v >> s) & 0xf);
+            if (d || started || s == 0) { buf[n++] = hex[d]; started = 1; }
+        }
+    }
+    buf[n++] = '\n';
+    dxgiDebugStr(buf, n);
+}
+static void dxgiLogGuid(const char *tag, const GUID *g, HRESULT hr) {
+    if (!g) { dxgiLog(tag, 0, 0, (uint64_t)(uint32_t)hr); return; }
+    uint64_t hi = ((uint64_t)g->Data1 << 32) | ((uint64_t)g->Data2 << 16) | (uint64_t)g->Data3;
+    uint64_t lo = 0;
+    for (int i = 0; i < 8; ++i) lo = (lo << 8) | g->Data4[i];
+    dxgiLog(tag, hi, lo, (uint64_t)(uint32_t)hr);
+}
+#else
+#define dxgiLog(tag, a, b, c) ((void)0)
+#define dxgiLogGuid(tag, g, hr) ((void)0)
+#endif
+
 // Methods shared by all three interfaces; self is always the object address.
 HRESULT WINAPI DxgiQueryInterface(void *, REFIID, void **);
 ULONG WINAPI DxgiAddRef(void *);
@@ -68,6 +112,17 @@ HRESULT WINAPI DxgiSetPrivateDataInterface(void *, REFGUID, const IUnknown *);
 HRESULT WINAPI DxgiGetPrivateData(void *, REFGUID, UINT *, void *);
 HRESULT WINAPI DxgiGetParent(void *, REFIID, void **);
 HRESULT WINAPI DxgiEnumChild(void *, UINT, void **);
+
+static HRESULT WINAPI trQueryInterface(void *self, REFIID iid, void **out) {
+    HRESULT hr = DxgiQueryInterface(self, iid, out);
+    if (hr != S_OK) dxgiLogGuid("QI-miss", iid, hr);
+    return hr;
+}
+static HRESULT WINAPI trEnumChild(void *self, UINT idx, void **out) {
+    HRESULT hr = DxgiEnumChild(self, idx, out);
+    dxgiLog("EnumChild", (uint64_t)(uintptr_t)self, idx, (uint32_t)hr);
+    return hr;
+}
 
 HRESULT WINAPI DxgiMakeWindowAssociation(IDXGIFactory2 *, HWND, UINT);
 HRESULT WINAPI DxgiGetWindowAssociation(IDXGIFactory2 *, HWND *);
@@ -106,19 +161,19 @@ HRESULT WINAPI DxgiGetFrameStatistics(IDXGIOutput *, DXGI_FRAME_STATISTICS *);
 
 // One F# entry serves several nominal COM types, hence the casts.
 #define OBJECT_METHODS \
-    .QueryInterface = (void *)DxgiQueryInterface, .AddRef = (void *)DxgiAddRef, \
+    .QueryInterface = (void *)trQueryInterface, .AddRef = (void *)DxgiAddRef, \
     .Release = (void *)DxgiRelease, .SetPrivateData = (void *)DxgiSetPrivateData, \
     .SetPrivateDataInterface = (void *)DxgiSetPrivateDataInterface, \
     .GetPrivateData = (void *)DxgiGetPrivateData, .GetParent = (void *)DxgiGetParent
 
 static const IDXGIFactory2Vtbl factoryMethods = {
     OBJECT_METHODS,
-    .EnumAdapters = (void *)DxgiEnumChild,
+    .EnumAdapters = (void *)trEnumChild,
     .MakeWindowAssociation = DxgiMakeWindowAssociation,
     .GetWindowAssociation = DxgiGetWindowAssociation,
     .CreateSwapChain = DxgiCreateSwapChain,
     .CreateSoftwareAdapter = DxgiCreateSoftwareAdapter,
-    .EnumAdapters1 = (void *)DxgiEnumChild,
+    .EnumAdapters1 = (void *)trEnumChild,
     .IsCurrent = DxgiIsCurrent,
     .IsWindowedStereoEnabled = DxgiIsWindowedStereoEnabled,
     .CreateSwapChainForHwnd = DxgiCreateSwapChainForHwnd,
@@ -135,7 +190,7 @@ static const IDXGIFactory2Vtbl factoryMethods = {
 
 static const IDXGIAdapter2Vtbl adapterMethods = {
     OBJECT_METHODS,
-    .EnumOutputs = (void *)DxgiEnumChild,
+    .EnumOutputs = (void *)trEnumChild,
     .GetDesc = DxgiAdapterGetDesc,
     .CheckInterfaceSupport = DxgiCheckInterfaceSupport,
     .GetDesc1 = DxgiAdapterGetDesc1,
@@ -186,17 +241,23 @@ HRESULT WINAPI DxgiCreateFactory2(struct Object *, UINT, REFIID, void **);
 
 HRESULT WINAPI CreateDXGIFactory(REFIID iid, void **out)
 {
-    return DxgiCreateFactory(&objects[Factory], iid, out);
+    HRESULT hr = DxgiCreateFactory(&objects[Factory], iid, out);
+    dxgiLogGuid("CreateFactory", iid, hr);
+    return hr;
 }
 
 HRESULT WINAPI CreateDXGIFactory1(REFIID iid, void **out)
 {
-    return DxgiCreateFactory(&objects[Factory], iid, out);
+    HRESULT hr = DxgiCreateFactory(&objects[Factory], iid, out);
+    dxgiLogGuid("CreateFactory1", iid, hr);
+    return hr;
 }
 
 HRESULT WINAPI CreateDXGIFactory2(UINT flags, REFIID iid, void **out)
 {
-    return DxgiCreateFactory2(&objects[Factory], flags, iid, out);
+    HRESULT hr = DxgiCreateFactory2(&objects[Factory], flags, iid, out);
+    dxgiLogGuid("CreateFactory2", iid, hr);
+    return hr;
 }
 
 // Virtual calls on caller-owned interfaces stored as private data.

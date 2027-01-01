@@ -33,11 +33,9 @@ let internalAddRef (s: int64) (o: int64) : int = D3dObjects.addRef s o
 [<UnmanagedCallersOnly(EntryPoint="CoreRelease")>]
 let internalRelease (s: int64) (o: int64) : int = D3dObjects.releaseRef s o
 
-/// Return an object with a new reference.
 [<UnmanagedCallersOnly(EntryPoint="CoreGive")>]
 let internalGive (s: int64) (o: int64) (out: int64) : unit = D3dObjects.giveObject s o out
 
-/// Clear an out parameter, which may be null.
 [<UnmanagedCallersOnly(EntryPoint="CoreZero")>]
 let internalZero (address: int64) (bytes: int64) : unit = zero address bytes
 
@@ -54,6 +52,30 @@ let internalCreateTexture2D (s: int64) (desc: int64) (initial: int64) (out: int6
 [<UnmanagedCallersOnly(EntryPoint="CoreCreateView")>]
 let internalCreateView (s: int64) (resource: int64) (desc: int64) (out: int64) : int =
     D3dDevice.createView s resource desc out
+
+[<UnmanagedCallersOnly(EntryPoint="CoreCreateSrv")>]
+let internalCreateSrv (s: int64) (resource: int64) (desc: int64) (out: int64) : int =
+    D3dDevice.createSrv s resource desc out
+
+[<UnmanagedCallersOnly(EntryPoint="CoreCreateDsv")>]
+let internalCreateDsv (s: int64) (resource: int64) (desc: int64) (out: int64) : int =
+    D3dDevice.createDsv s resource desc out
+
+[<UnmanagedCallersOnly(EntryPoint="CoreCreateBlendState")>]
+let internalCreateBlendState (s: int64) (desc: int64) (isV1: int64) (out: int64) : int =
+    D3dDevice.createBlendState s desc (isV1 <> 0L) out
+
+[<UnmanagedCallersOnly(EntryPoint="CoreCreateDepthState")>]
+let internalCreateDepthState (s: int64) (desc: int64) (out: int64) : int =
+    D3dDevice.createDepthState s desc out
+
+[<UnmanagedCallersOnly(EntryPoint="CoreCreateRasterState")>]
+let internalCreateRasterState (s: int64) (desc: int64) (isV1: int64) (out: int64) : int =
+    D3dDevice.createRasterState s desc (isV1 <> 0L) out
+
+[<UnmanagedCallersOnly(EntryPoint="CoreCreateSamplerState")>]
+let internalCreateSamplerState (s: int64) (desc: int64) (out: int64) : int =
+    D3dDevice.createSamplerState s desc out
 
 [<UnmanagedCallersOnly(EntryPoint="CoreCreateLayout")>]
 let internalCreateLayout (s: int64) (descs: int64) (count: int64) (code: int64) (length: int64) (out: int64) : int =
@@ -154,6 +176,22 @@ let internalGetConstantBuffers (s: int64) (stage: int64) (start: int64) (count: 
                                (buffers: int64) (firstConstants: int64) (numConstants: int64) : unit =
     D3dContext.getConstantBuffers s (int stage) start count buffers firstConstants numConstants
 
+[<UnmanagedCallersOnly(EntryPoint="CoreSetShaderResources")>]
+let internalSetShaderResources (s: int64) (stage: int64) (start: int64) (count: int64) (views: int64) : unit =
+    D3dContext.setShaderResources s (int stage) start count views
+
+[<UnmanagedCallersOnly(EntryPoint="CoreGetShaderResources")>]
+let internalGetShaderResources (s: int64) (stage: int64) (start: int64) (count: int64) (views: int64) : unit =
+    D3dContext.getShaderResources s (int stage) start count views
+
+[<UnmanagedCallersOnly(EntryPoint="CoreSetSamplers")>]
+let internalSetSamplers (s: int64) (stage: int64) (start: int64) (count: int64) (samplers: int64) : unit =
+    D3dContext.setSamplers s (int stage) start count samplers
+
+[<UnmanagedCallersOnly(EntryPoint="CoreGetSamplers")>]
+let internalGetSamplers (s: int64) (stage: int64) (start: int64) (count: int64) (samplers: int64) : unit =
+    D3dContext.getSamplers s (int stage) start count samplers
+
 [<UnmanagedCallersOnly(EntryPoint="CoreSetTopology")>]
 let internalSetTopology (s: int64) (topology: int64) : unit = write32 (s + STopology) (int topology)
 
@@ -180,6 +218,14 @@ let internalSetDepthState (s: int64) (state: int64) (reference: int64) : unit =
 [<UnmanagedCallersOnly(EntryPoint="CoreGetDepthState")>]
 let internalGetDepthState (s: int64) (state: int64) (reference: int64) : unit =
     D3dContext.getDepthState s state reference
+
+[<UnmanagedCallersOnly(EntryPoint="CoreSetRasterState")>]
+let internalSetRasterState (s: int64) (state: int64) : unit =
+    D3dContext.setRasterState s state
+
+[<UnmanagedCallersOnly(EntryPoint="CoreGetRasterState")>]
+let internalGetRasterState (s: int64) (state: int64) : unit =
+    D3dContext.getRasterState s state
 
 [<UnmanagedCallersOnly(EntryPoint="CoreSetViewports")>]
 let internalSetViewports (s: int64) (count: int64) (source: int64) : unit = D3dContext.setViewports s count source
@@ -243,6 +289,10 @@ let internalGetData (s: int64) (asyncObj: int64) (data: int64) (dataSize: int64)
 
 [<UnmanagedCallersOnly(EntryPoint="CoreClearTarget")>]
 let internalClearTarget (s: int64) (view: int64) (color: int64) : unit = D3dContext.clearTarget s view color
+
+[<UnmanagedCallersOnly(EntryPoint="CoreClearDepthStencil")>]
+let internalClearDepthStencil (s: int64) (dsv: int64) (flags: int64) (depthBits: int64) (stencil: int64) : unit =
+    D3dContext.clearDepthStencil s dsv (int flags) (int depthBits) (int stencil)
 
 [<UnmanagedCallersOnly(EntryPoint="CoreClearState")>]
 let internalClearState (s: int64) : unit = D3dObjects.clearState s

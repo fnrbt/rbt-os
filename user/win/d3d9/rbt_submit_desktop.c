@@ -43,17 +43,21 @@ static inline struct RbtDirectGpuDesc *activeDirectGpu(void) {
 // Legacy NT syscall fallback (ONLY used when no direct GPU ring is bound).
 static inline BOOL gpuCall(uint32_t number, HWND window, const uint32_t *frame,
                            uint64_t lengths, void *output) {
-    register HWND r10 __asm__("r10") = window;
-    register const uint32_t *rdx __asm__("rdx") = frame;
-    register uint64_t r8 __asm__("r8") = lengths;
-    register void *r9 __asm__("r9") = output;
-    int32_t status;
-    __asm__ volatile("syscall"
-                     : "=a"(status), "+r"(r10), "+r"(rdx), "+r"(r8), "+r"(r9)
-                     : "a"(number)
-                     : "rcx", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
-                       "memory", "cc");
-    return status == 0;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        register HWND r10 __asm__("r10") = window;
+        register const uint32_t *rdx __asm__("rdx") = frame;
+        register uint64_t r8 __asm__("r8") = lengths;
+        register void *r9 __asm__("r9") = output;
+        int32_t status;
+        __asm__ volatile("syscall"
+                         : "=a"(status), "+r"(r10), "+r"(rdx), "+r"(r8), "+r"(r9)
+                         : "a"(number)
+                         : "rcx", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
+                           "memory", "cc");
+        if (status == 0) return TRUE;
+        if ((uint32_t)status != 0xC000022Du) return FALSE; // STATUS_RETRY
+    }
+    return FALSE;
 }
 
 BOOL WINAPI RbtSubmitGpu(HWND window, const uint32_t *frame, UINT bytes) {

@@ -13,7 +13,57 @@
 #include "../d3d9/rbt_gpu_direct.h"
 
 int _fltused;
+#ifdef D3D11_DESKTOP
+BOOL WINAPI RbtSubmitGpu(HWND, const uint32_t *, UINT);
+static inline void d3d11DebugStr(const char *s, uint32_t len) {
+    register uint64_t r10 __asm__("r10") = 1;
+    register const char *rdx __asm__("rdx") = s;
+    register uint64_t r8 __asm__("r8") = len;
+    int32_t st;
+    __asm__ volatile("syscall"
+                     : "=a"(st), "+r"(r10), "+r"(rdx), "+r"(r8)
+                     : "a"(0x71000001u)
+                     : "rcx", "r11", "r9", "memory", "cc");
+    (void)st;
+}
+static void d3d11Log(const char *tag, uint64_t a, uint64_t b, uint64_t c) {
+    char buf[160];
+    uint32_t n = 0;
+    const char *p = "[D3D11] ";
+    while (*p && n < 140) buf[n++] = *p++;
+    while (tag && *tag && n < 100) buf[n++] = *tag++;
+    const uint64_t vals[3] = {a, b, c};
+    static const char hex[] = "0123456789abcdef";
+    for (int k = 0; k < 3 && n < 140; ++k) {
+        buf[n++] = ' '; buf[n++] = '0'; buf[n++] = 'x';
+        uint64_t v = vals[k];
+        int started = 0;
+        for (int s = 60; s >= 0; s -= 4) {
+            int d = (int)((v >> s) & 0xf);
+            if (d || started || s == 0) { buf[n++] = hex[d]; started = 1; }
+        }
+    }
+    buf[n++] = '\n';
+    d3d11DebugStr(buf, n);
+}
+static void d3d11LogGuid(const char *tag, const GUID *g, HRESULT hr) {
+    if (!g) { d3d11Log(tag, 0, 0, (uint64_t)(uint32_t)hr); return; }
+    uint64_t hi = ((uint64_t)g->Data1 << 32) | ((uint64_t)g->Data2 << 16) | (uint64_t)g->Data3;
+    uint64_t lo = 0;
+    for (int i = 0; i < 8; ++i) lo = (lo << 8) | g->Data4[i];
+    d3d11Log(tag, hi, lo, (uint64_t)(uint32_t)hr);
+}
+static HWND d3d11TopWindow(HWND hwnd) {
+    if (!hwnd) return hwnd;
+    HWND top = GetAncestor(hwnd, GA_ROOT);
+    return top ? top : hwnd;
+}
+#else
 __declspec(dllimport) BOOL WINAPI RbtSubmitGpu(HWND, const uint32_t *, UINT);
+#define d3d11Log(tag, a, b, c) ((void)0)
+#define d3d11LogGuid(tag, g, hr) ((void)0)
+#define d3d11TopWindow(hwnd) (hwnd)
+#endif
 
 // Process-private direct GPU capability block bound by RBT-OS loader (NULL on legacy path).
 struct RbtDirectGpuDesc *g_rbtDirectGpu = NULL;
@@ -55,7 +105,7 @@ static _Alignas(16) struct State {
     uint32_t blend[4];
     struct { uint64_t buffer; uint32_t stride, offset; } vertex[32];
     uint32_t viewport[16][6], scissor[16][4], grant_bytes[256];
-    struct { uint64_t gpu, key[3]; uint32_t topology, unused, stride[16], pad[2]; } pipelines[32];
+    struct { uint64_t gpu, key[3]; uint32_t topology, state_hash, stride[16]; uint64_t bgl; } pipelines[32];
     // D3D11.1 + DXGI 1.2 state block
     uint32_t max_frame_latency;
     int32_t gpu_thread_priority;
@@ -67,9 +117,14 @@ static _Alignas(16) struct State {
     uint32_t chain_dirty_count, chain_present_flags;
     int32_t chain_dirty_rect[4];
     struct { uint64_t buffer; uint32_t first, count; } cbuf[3][14];
+    // ANGLE / D3D11.1 pipeline state & resource bindings
+    uint64_t blend_state, depth_state, raster_state, depth_target;
+    uint64_t draw_count, present_count;
+    uint64_t srv[2][16];
+    uint64_t sampler[2][16];
     uint64_t pad_align;
-    struct Object objects[128];
-    BYTE stream[32768], payload[32768], frame[32768], arena[196608];
+    struct Object objects[512];
+    BYTE stream[65536], payload[65536], frame[65536], arena[65536];
 } state;
 #define AT(field, offset) _Static_assert(offsetof(struct State, field) == offset, "D3dMemory.fs " #field)
 AT(adapter, 8); AT(factory, 16); AT(device, 24); AT(context, 32); AT(chain, 40); AT(pass, 48);
@@ -81,20 +136,25 @@ AT(pipelines, 2368); AT(max_frame_latency, 5952); AT(gpu_thread_priority, 5956);
 AT(mt_protected, 5960); AT(mt_depth, 5964); AT(query_clock, 5968); AT(context_state, 5976);
 AT(chain_scaling, 5984); AT(chain_alpha, 5988); AT(chain_stereo, 5992); AT(chain_rotation, 5996);
 AT(chain_bg_color, 6000); AT(chain_dirty_count, 6016); AT(chain_present_flags, 6020);
-AT(chain_dirty_rect, 6024); AT(cbuf, 6040); AT(objects, 6720); AT(stream, 27200);
-AT(payload, 59968); AT(frame, 92736); AT(arena, 125504);
+AT(chain_dirty_rect, 6024); AT(cbuf, 6040);
+AT(blend_state, 6712); AT(depth_state, 6720); AT(raster_state, 6728); AT(depth_target, 6736);
+AT(draw_count, 6744); AT(present_count, 6752); AT(srv, 6760); AT(sampler, 7016);
+AT(objects, 7280); AT(stream, 89200); AT(payload, 154736); AT(frame, 220272); AT(arena, 285808);
 #undef AT
 
 _Static_assert(sizeof(DXGI_SWAP_CHAIN_DESC1) == 48 && sizeof(DXGI_PRESENT_PARAMETERS) == 32 &&
                sizeof(D3D11_TEXTURE2D_DESC) == 44 && sizeof(D3D11_QUERY_DESC) == 8 &&
                sizeof(D3D11_QUERY_DATA_TIMESTAMP_DISJOINT) == 16 &&
                sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS) == 56 &&
-               sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS1) == 16,
+               sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS1) == 16 &&
+               sizeof(D3D11_DEPTH_STENCIL_DESC) == 52 &&
+               sizeof(D3D11_RASTERIZER_DESC) == 40 &&
+               sizeof(D3D11_SAMPLER_DESC) == 52,
                "D3D11.1 / DXGI 1.2 struct sizes");
 
 enum {
     Device = 1, Context, Chain, Texture, View, Buffer, Layout, VertexShader, PixelShader,
-    Query, ContextState
+    Query, ContextState, MultithreadSlot, Srv, Dsv, BlendState, DepthState, RasterState, SamplerState
 };
 enum { StageVS = 0, StagePS = 1, StageCS = 2 };
 
@@ -102,8 +162,6 @@ enum { StageVS = 0, StagePS = 1, StageCS = 2 };
 #define P(pointer) ((int64_t)(uintptr_t)(pointer))
 #define U(value) ((int64_t)(UINT)(value))
 #define FIELD(name) ((int64_t)offsetof(struct State, name))
-// Win64 callers pass arguments in fixed registers and clean up the stack, so
-// one function that ignores its arguments can fill slots of any signature.
 #define ANY(function) ((void *)(function))
 
 enum Status {
@@ -124,6 +182,12 @@ void CoreZero(int64_t, int64_t);
 int CoreCreateBuffer(int64_t, int64_t, int64_t, int64_t);
 int CoreCreateTexture2D(int64_t, int64_t, int64_t, int64_t);
 int CoreCreateView(int64_t, int64_t, int64_t, int64_t);
+int CoreCreateSrv(int64_t, int64_t, int64_t, int64_t);
+int CoreCreateDsv(int64_t, int64_t, int64_t, int64_t);
+int CoreCreateBlendState(int64_t, int64_t, int64_t, int64_t);
+int CoreCreateDepthState(int64_t, int64_t, int64_t);
+int CoreCreateRasterState(int64_t, int64_t, int64_t, int64_t);
+int CoreCreateSamplerState(int64_t, int64_t, int64_t);
 int CoreCreateLayout(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 int CoreCreateShader(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 int CoreCreateQuery(int64_t, int64_t, int64_t);
@@ -149,6 +213,10 @@ void CoreSetIndexBuffer(int64_t, int64_t, int64_t, int64_t);
 void CoreGetIndexBuffer(int64_t, int64_t, int64_t, int64_t);
 void CoreSetConstantBuffers(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 void CoreGetConstantBuffers(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+void CoreSetShaderResources(int64_t, int64_t, int64_t, int64_t, int64_t);
+void CoreGetShaderResources(int64_t, int64_t, int64_t, int64_t, int64_t);
+void CoreSetSamplers(int64_t, int64_t, int64_t, int64_t, int64_t);
+void CoreGetSamplers(int64_t, int64_t, int64_t, int64_t, int64_t);
 void CoreSetTopology(int64_t, int64_t);
 void CoreSetTargets(int64_t, int64_t, int64_t, int64_t);
 void CoreGetTargets(int64_t, int64_t, int64_t, int64_t);
@@ -156,6 +224,8 @@ void CoreSetBlend(int64_t, int64_t, int64_t, int64_t);
 void CoreGetBlend(int64_t, int64_t, int64_t, int64_t);
 void CoreSetDepthState(int64_t, int64_t, int64_t);
 void CoreGetDepthState(int64_t, int64_t, int64_t);
+void CoreSetRasterState(int64_t, int64_t);
+void CoreGetRasterState(int64_t, int64_t);
 void CoreSetViewports(int64_t, int64_t, int64_t);
 void CoreGetViewports(int64_t, int64_t, int64_t);
 void CoreSetScissors(int64_t, int64_t, int64_t);
@@ -173,6 +243,7 @@ void CoreBeginQuery(int64_t, int64_t);
 void CoreEndQuery(int64_t, int64_t);
 int CoreGetData(int64_t, int64_t, int64_t, int64_t, int64_t);
 void CoreClearTarget(int64_t, int64_t, int64_t);
+void CoreClearDepthStencil(int64_t, int64_t, int64_t, int64_t, int64_t);
 void CoreClearState(int64_t);
 void CoreDraw(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 int CorePresent(int64_t, int64_t, int64_t, int64_t);
@@ -188,6 +259,36 @@ int CoreGetRotation(int64_t, int64_t);
 
 // Imported by F# as win64:RbtD3d11*.
 int64_t RbtD3d11IsWindow(int64_t window) { return IsWindow((HWND)(uintptr_t)window) != 0; }
+int64_t RbtD3d11WindowSize(int64_t window) {
+#ifdef D3D11_DESKTOP
+    RECT rc = {0, 0, 0, 0};
+    if (window && GetClientRect((HWND)(uintptr_t)window, &rc)) {
+        int32_t w = rc.right - rc.left;
+        int32_t h = rc.bottom - rc.top;
+        if (w > 0 && h > 0) return (int64_t)(uint32_t)w | ((int64_t)(uint32_t)h << 32);
+    }
+    return 0;
+#else
+    (void)window;
+    return 0;
+#endif
+}
+int64_t RbtD3d11Alloc(int64_t bytes) {
+#ifdef D3D11_DESKTOP
+    if (bytes <= 0) return 0;
+    return (int64_t)(uintptr_t)VirtualAlloc(NULL, (SIZE_T)bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+    (void)bytes;
+    return 0;
+#endif
+}
+void RbtD3d11Free(int64_t ptr) {
+#ifdef D3D11_DESKTOP
+    if (ptr) VirtualFree((LPVOID)(uintptr_t)ptr, 0, MEM_RELEASE);
+#else
+    (void)ptr;
+#endif
+}
 int64_t RbtD3d11Submit(int64_t window, int64_t frame, int64_t bytes)
 {
     struct RbtDirectGpuDesc *desc = rbtGpuDirectValid(g_rbtDirectGpu);
@@ -195,9 +296,12 @@ int64_t RbtD3d11Submit(int64_t window, int64_t frame, int64_t bytes)
         const uint32_t *hdr = (const uint32_t *)(uintptr_t)frame;
         return rbtGpuDirectSubmitBatch(desc, hdr, (uint32_t)bytes, hdr[3]) != 0;
     }
-    return RbtSubmitGpu((HWND)(uintptr_t)window, (const uint32_t *)(uintptr_t)frame, (UINT)bytes) != 0;
+    HWND top = d3d11TopWindow((HWND)(uintptr_t)window);
+    BOOL ok = RbtSubmitGpu(top, (const uint32_t *)(uintptr_t)frame, (UINT)bytes);
+    if (state.present_count < 16 || (state.present_count & 31) == 0)
+        d3d11Log("Submit", (uint64_t)(uintptr_t)top, state.draw_count, (uint64_t)ok);
+    return ok != 0;
 }
-// Zero-copy dirty-rect-aware Present1 bridge into DirectGpuContext / Render/1.
 int64_t RbtD3d11SubmitPresent1(int64_t window, int64_t frame, int64_t bytes,
                                int64_t surface, int64_t extentWH, int64_t dirtyFlags)
 {
@@ -219,11 +323,21 @@ int64_t RbtD3d11SubmitPresent1(int64_t window, int64_t frame, int64_t bytes,
                 (void)rbtGpuDirectEmitCmd(desc, RBT_GPU_CMD_PRESENT, ringFlags,
                                           (uint64_t)surface, dirtyLT, dirtyRB, dirtyCount);
             }
-            return rbtGpuDirectPresent(desc, (uint64_t)surface, w, h, ringFlags) != 0;
+            int ok = rbtGpuDirectPresent(desc, (uint64_t)surface, w, h, ringFlags) != 0;
+            if (state.present_count < 16 || (state.present_count & 31) == 0)
+                d3d11Log("Present1-direct", (uint64_t)surface, state.draw_count, (uint64_t)ok);
+            return ok;
         }
-        return rbtGpuDirectSubmitBatch(desc, hdr, (uint32_t)bytes, (uint32_t)surface) != 0;
+        int ok = rbtGpuDirectSubmitBatch(desc, hdr, (uint32_t)bytes, (uint32_t)surface) != 0;
+        if (state.present_count < 16 || (state.present_count & 31) == 0)
+            d3d11Log("Present1-direct", (uint64_t)surface, state.draw_count, (uint64_t)ok);
+        return ok;
     }
-    return RbtSubmitGpu((HWND)(uintptr_t)window, (const uint32_t *)(uintptr_t)frame, (UINT)bytes) != 0;
+    HWND top = d3d11TopWindow((HWND)(uintptr_t)window);
+    BOOL ok = RbtSubmitGpu(top, (const uint32_t *)(uintptr_t)frame, (UINT)bytes);
+    if (state.present_count < 16 || (state.present_count & 31) == 0)
+        d3d11Log("Present1", (uint64_t)(uintptr_t)top, state.draw_count, (uint64_t)ok);
+    return ok != 0;
 }
 int64_t RbtD3d11DmaAlloc(int64_t bytes)
 {
@@ -263,20 +377,29 @@ void RbtD3d11DirectCacheInsert(int64_t keyA, int64_t keyB, int64_t keyC, int64_t
 
 // --- shared slots -----------------------------------------------------------
 
-static HRESULT WINAPI query(void *self, REFIID iid, void **out) { return CoreQuery(S, P(self), P(iid), P(out)); }
+static HRESULT WINAPI query(void *self, REFIID iid, void **out) {
+    HRESULT hr = CoreQuery(S, P(self), P(iid), P(out));
+    if (hr != S_OK) d3d11LogGuid("QI-miss", iid, hr);
+    return hr;
+}
 static ULONG WINAPI addRef(void *self) { return (ULONG)CoreAddRef(S, P(self)); }
 static ULONG WINAPI release(void *self) { return (ULONG)CoreRelease(S, P(self)); }
 static void WINAPI getDevice(void *, ID3D11Device **out) { CoreGive(S, P(state.device), P(out)); }
 
-static HRESULT WINAPI notImplemented(void) { return E_NOTIMPL; }
+static HRESULT WINAPI notImplemented(void) {
+    d3d11Log("E_NOTIMPL", (uint64_t)(uintptr_t)__builtin_return_address(0), 0, 0);
+    return E_NOTIMPL;
+}
+static HRESULT WINAPI setPrivateDataOk(void *, REFGUID, UINT, const void *) { return S_OK; }
+static HRESULT WINAPI setPrivateDataIfOk(void *, REFGUID, const IUnknown *) { return S_OK; }
 static HRESULT WINAPI getPrivateData(void *, REFGUID, UINT *size, void *)
 {
     CoreZero(P(size), sizeof *size);
     return NotFound;
 }
 #define PRIVATE_DATA \
-    .GetPrivateData = ANY(getPrivateData), .SetPrivateData = ANY(notImplemented), \
-    .SetPrivateDataInterface = ANY(notImplemented)
+    .GetPrivateData = ANY(getPrivateData), .SetPrivateData = ANY(setPrivateDataOk), \
+    .SetPrivateDataInterface = ANY(setPrivateDataIfOk)
 #define UNKNOWN .QueryInterface = ANY(query), .AddRef = ANY(addRef), .Release = ANY(release)
 #define CHILD UNKNOWN, .GetDevice = ANY(getDevice), PRIVATE_DATA
 
@@ -301,6 +424,24 @@ static const ID3D11Texture2DVtbl textureMethods = {
 };
 static const ID3D11RenderTargetViewVtbl viewMethods = {
     CHILD, .GetResource = ANY(viewResource), .GetDesc = ANY(describe),
+};
+static const ID3D11ShaderResourceViewVtbl srvMethods = {
+    CHILD, .GetResource = ANY(viewResource), .GetDesc = ANY(describe),
+};
+static const ID3D11DepthStencilViewVtbl dsvMethods = {
+    CHILD, .GetResource = ANY(viewResource), .GetDesc = ANY(describe),
+};
+static const ID3D11BlendState1Vtbl blendStateMethods = {
+    CHILD, .GetDesc = ANY(describe), .GetDesc1 = ANY(describe),
+};
+static const ID3D11DepthStencilStateVtbl depthStateMethods = {
+    CHILD, .GetDesc = ANY(describe),
+};
+static const ID3D11RasterizerState1Vtbl rasterStateMethods = {
+    CHILD, .GetDesc = ANY(describe), .GetDesc1 = ANY(describe),
+};
+static const ID3D11SamplerStateVtbl samplerStateMethods = {
+    CHILD, .GetDesc = ANY(describe),
 };
 static const ID3D11InputLayoutVtbl layoutMethods = {CHILD};
 static const ID3D11VertexShaderVtbl vertexShaderMethods = {CHILD};
@@ -338,37 +479,95 @@ static const ID3D10MultithreadVtbl multithreadMethods = {
 static HRESULT WINAPI createBuffer(ID3D11Device1 *, const D3D11_BUFFER_DESC *desc,
                                    const D3D11_SUBRESOURCE_DATA *data, ID3D11Buffer **out)
 {
-    return CoreCreateBuffer(S, P(desc), P(data), P(out));
+    HRESULT hr = CoreCreateBuffer(S, P(desc), P(data), P(out));
+    if (hr != S_OK && desc) d3d11Log("CreateBuf-fail", desc->ByteWidth, ((uint64_t)desc->Usage << 32) | desc->BindFlags, (uint32_t)hr);
+    return hr;
 }
 
 static HRESULT WINAPI createTexture2D(ID3D11Device1 *, const D3D11_TEXTURE2D_DESC *desc,
                                       const D3D11_SUBRESOURCE_DATA *data, ID3D11Texture2D **out)
 {
-    return CoreCreateTexture2D(S, P(desc), P(data), P(out));
+    HRESULT hr = CoreCreateTexture2D(S, P(desc), P(data), P(out));
+    if (hr != S_OK && desc) d3d11Log("CreateTex2D-fail", ((uint64_t)desc->Width << 32) | desc->Height, ((uint64_t)desc->Format << 32) | desc->BindFlags, (uint32_t)hr);
+    return hr;
 }
 
 static HRESULT WINAPI createView(ID3D11Device1 *, ID3D11Resource *resource,
                                  const D3D11_RENDER_TARGET_VIEW_DESC *desc, ID3D11RenderTargetView **out)
 {
-    return CoreCreateView(S, P(resource), P(desc), P(out));
+    HRESULT hr = CoreCreateView(S, P(resource), P(desc), P(out));
+    if (hr != S_OK) d3d11Log("CreateRTV-fail", desc ? desc->Format : 0, desc ? desc->ViewDimension : 0, (uint32_t)hr);
+    return hr;
+}
+
+static HRESULT WINAPI createSrv(ID3D11Device1 *, ID3D11Resource *resource,
+                                const D3D11_SHADER_RESOURCE_VIEW_DESC *desc, ID3D11ShaderResourceView **out)
+{
+    HRESULT hr = CoreCreateSrv(S, P(resource), P(desc), P(out));
+    if (hr != S_OK) d3d11Log("CreateSRV-fail", desc ? desc->Format : 0, desc ? desc->ViewDimension : 0, (uint32_t)hr);
+    return hr;
+}
+
+static HRESULT WINAPI createDsv(ID3D11Device1 *, ID3D11Resource *resource,
+                                const D3D11_DEPTH_STENCIL_VIEW_DESC *desc, ID3D11DepthStencilView **out)
+{
+    HRESULT hr = CoreCreateDsv(S, P(resource), P(desc), P(out));
+    if (hr != S_OK) d3d11Log("CreateDSV-fail", desc ? desc->Format : 0, desc ? desc->ViewDimension : 0, (uint32_t)hr);
+    return hr;
+}
+
+static HRESULT WINAPI createBlendState(ID3D11Device1 *, const D3D11_BLEND_DESC *desc, ID3D11BlendState **out)
+{
+    return CoreCreateBlendState(S, P(desc), 0, P(out));
+}
+
+static HRESULT WINAPI createBlendState1(ID3D11Device1 *, const D3D11_BLEND_DESC1 *desc, ID3D11BlendState1 **out)
+{
+    return CoreCreateBlendState(S, P(desc), 1, P(out));
+}
+
+static HRESULT WINAPI createDepthState(ID3D11Device1 *, const D3D11_DEPTH_STENCIL_DESC *desc, ID3D11DepthStencilState **out)
+{
+    return CoreCreateDepthState(S, P(desc), P(out));
+}
+
+static HRESULT WINAPI createRasterState(ID3D11Device1 *, const D3D11_RASTERIZER_DESC *desc, ID3D11RasterizerState **out)
+{
+    return CoreCreateRasterState(S, P(desc), 0, P(out));
+}
+
+static HRESULT WINAPI createRasterState1(ID3D11Device1 *, const D3D11_RASTERIZER_DESC1 *desc, ID3D11RasterizerState1 **out)
+{
+    return CoreCreateRasterState(S, P(desc), 1, P(out));
+}
+
+static HRESULT WINAPI createSamplerState(ID3D11Device1 *, const D3D11_SAMPLER_DESC *desc, ID3D11SamplerState **out)
+{
+    return CoreCreateSamplerState(S, P(desc), P(out));
 }
 
 static HRESULT WINAPI createLayout(ID3D11Device1 *, const D3D11_INPUT_ELEMENT_DESC *elements, UINT count,
                                    const void *code, SIZE_T length, ID3D11InputLayout **out)
 {
-    return CoreCreateLayout(S, P(elements), U(count), P(code), (int64_t)length, P(out));
+    HRESULT hr = CoreCreateLayout(S, P(elements), U(count), P(code), (int64_t)length, P(out));
+    if (hr != S_OK) d3d11Log("CreateLayout-fail", count, (uint64_t)length, (uint32_t)hr);
+    return hr;
 }
 
 static HRESULT WINAPI createVertexShader(ID3D11Device1 *, const void *code, SIZE_T length,
                                          ID3D11ClassLinkage *linkage, ID3D11VertexShader **out)
 {
-    return CoreCreateShader(S, VertexShader, P(code), (int64_t)length, P(linkage), P(out));
+    HRESULT hr = CoreCreateShader(S, VertexShader, P(code), (int64_t)length, P(linkage), P(out));
+    if (hr != S_OK) d3d11Log("CreateVS-fail", (uint64_t)length, 0, (uint32_t)hr);
+    return hr;
 }
 
 static HRESULT WINAPI createPixelShader(ID3D11Device1 *, const void *code, SIZE_T length,
                                         ID3D11ClassLinkage *linkage, ID3D11PixelShader **out)
 {
-    return CoreCreateShader(S, PixelShader, P(code), (int64_t)length, P(linkage), P(out));
+    HRESULT hr = CoreCreateShader(S, PixelShader, P(code), (int64_t)length, P(linkage), P(out));
+    if (hr != S_OK) d3d11Log("CreatePS-fail", (uint64_t)length, 0, (uint32_t)hr);
+    return hr;
 }
 
 static HRESULT WINAPI createQuery(ID3D11Device1 *, const D3D11_QUERY_DESC *desc, ID3D11Query **out)
@@ -410,8 +609,15 @@ static HRESULT WINAPI createContextState(ID3D11Device1 *, UINT flags, const D3D_
 static const ID3D11Device1Vtbl deviceMethods = {
     UNKNOWN, PRIVATE_DATA,
     .CreateBuffer = createBuffer, .CreateTexture2D = createTexture2D,
-    .CreateRenderTargetView = createView, .CreateInputLayout = createLayout,
+    .CreateRenderTargetView = createView,
+    .CreateShaderResourceView = createSrv,
+    .CreateDepthStencilView = createDsv,
+    .CreateInputLayout = createLayout,
     .CreateVertexShader = createVertexShader, .CreatePixelShader = createPixelShader,
+    .CreateBlendState = createBlendState,
+    .CreateDepthStencilState = createDepthState,
+    .CreateRasterizerState = createRasterState,
+    .CreateSamplerState = createSamplerState,
     .CreateQuery = createQuery,
     .CheckFormatSupport = formatSupport, .CheckMultisampleQualityLevels = multisampleLevels,
     .CheckCounterInfo = counterInfo, .CheckFeatureSupport = featureSupport,
@@ -419,20 +625,19 @@ static const ID3D11Device1Vtbl deviceMethods = {
     .GetDeviceRemovedReason = removedReason, .GetImmediateContext = getContext,
     .SetExceptionMode = setExceptionMode, .GetExceptionMode = getExceptionMode,
     .CreateTexture1D = ANY(notImplemented), .CreateTexture3D = ANY(notImplemented),
-    .CreateShaderResourceView = ANY(notImplemented), .CreateUnorderedAccessView = ANY(notImplemented),
-    .CreateDepthStencilView = ANY(notImplemented), .CreateGeometryShader = ANY(notImplemented),
+    .CreateUnorderedAccessView = ANY(notImplemented),
+    .CreateGeometryShader = ANY(notImplemented),
     .CreateGeometryShaderWithStreamOutput = ANY(notImplemented), .CreateHullShader = ANY(notImplemented),
     .CreateDomainShader = ANY(notImplemented), .CreateComputeShader = ANY(notImplemented),
-    .CreateClassLinkage = ANY(notImplemented), .CreateBlendState = ANY(notImplemented),
-    .CreateDepthStencilState = ANY(notImplemented), .CreateRasterizerState = ANY(notImplemented),
-    .CreateSamplerState = ANY(notImplemented), .CreatePredicate = ANY(notImplemented),
+    .CreateClassLinkage = ANY(notImplemented),
+    .CreatePredicate = ANY(notImplemented),
     .CreateCounter = ANY(notImplemented), .CreateDeferredContext = ANY(notImplemented),
     .OpenSharedResource = ANY(notImplemented), .CheckCounter = ANY(notImplemented),
     // ID3D11Device1
     .GetImmediateContext1 = getContext1,
     .CreateDeferredContext1 = ANY(notImplemented),
-    .CreateBlendState1 = ANY(notImplemented),
-    .CreateRasterizerState1 = ANY(notImplemented),
+    .CreateBlendState1 = createBlendState1,
+    .CreateRasterizerState1 = createRasterState1,
     .CreateDeviceContextState = createContextState,
     .OpenSharedResource1 = ANY(notImplemented),
     .OpenSharedResourceByName = ANY(notImplemented),
@@ -448,7 +653,6 @@ static HRESULT WINAPI dxgiQuery(IDXGIDevice2 *self, REFIID iid, void **out)
 static ULONG WINAPI dxgiAddRef(IDXGIDevice2 *self) { return (ULONG)CoreAddRef(S, DEVICE(self)); }
 static ULONG WINAPI dxgiRelease(IDXGIDevice2 *self) { return (ULONG)CoreRelease(S, DEVICE(self)); }
 
-// Objects of dxgi.dll are called from here, never from F#: they may call back.
 static HRESULT queryParent(void *object, REFIID iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -488,6 +692,53 @@ static const IDXGIDevice2Vtbl dxgiMethods = {
     .SetMaximumFrameLatency = dxgiSetMaxLatency, .GetMaximumFrameLatency = dxgiGetMaxLatency,
     .OfferResources = dxgiOfferResources, .ReclaimResources = dxgiReclaimResources,
     .EnqueueSetEvent = dxgiEnqueueSetEvent,
+};
+
+// --- IDXGIResource (sub-interface on Texture2D & Buffer at Object.dxgi) -----
+
+static HRESULT WINAPI resDxgiDevice(IDXGIResource *, REFIID iid, void **out)
+{
+    return CoreQuery(S, P(state.device), P(iid), P(out));
+}
+static HRESULT WINAPI resSharedHandle(IDXGIResource *self, HANDLE *out)
+{
+    if (!out) return E_POINTER;
+    *out = (HANDLE)(uintptr_t)DEVICE(self);
+    return S_OK;
+}
+static HRESULT WINAPI resGetUsage(IDXGIResource *self, DXGI_USAGE *out)
+{
+    if (!out) return E_POINTER;
+    const struct Object *o = (const struct Object *)(uintptr_t)DEVICE(self);
+    DXGI_USAGE u = 0;
+    if (o->kind == Texture) {
+        const uint32_t bind = o->desc[8]; // OTexBind (offset 96 - 64 = 32 = desc[8])
+        if (bind & 0x20u) u |= DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        if (bind & 0x08u) u |= DXGI_USAGE_SHADER_INPUT;
+        if (o->desc[17] & 1u) u |= DXGI_USAGE_BACK_BUFFER; // OTexFlags (offset 132 - 64 = 68 = desc[17])
+    } else if (o->kind == Buffer) {
+        const uint32_t bind = o->desc[2];
+        if (bind & 0x08u) u |= DXGI_USAGE_SHADER_INPUT;
+    }
+    *out = u;
+    return S_OK;
+}
+static HRESULT WINAPI resSetPriority(IDXGIResource *self, UINT prio)
+{
+    ((struct Object *)(uintptr_t)DEVICE(self))->extra = prio;
+    return S_OK;
+}
+static HRESULT WINAPI resGetPriority(IDXGIResource *self, UINT *out)
+{
+    if (!out) return E_POINTER;
+    *out = ((const struct Object *)(uintptr_t)DEVICE(self))->extra;
+    return S_OK;
+}
+static const IDXGIResourceVtbl dxgiResourceMethods = {
+    .QueryInterface = ANY(dxgiQuery), .AddRef = ANY(dxgiAddRef), .Release = ANY(dxgiRelease), PRIVATE_DATA,
+    .GetParent = resDxgiDevice, .GetDevice = resDxgiDevice,
+    .GetSharedHandle = resSharedHandle, .GetUsage = resGetUsage,
+    .SetEvictionPriority = resSetPriority, .GetEvictionPriority = resGetPriority,
 };
 
 // --- IDXGISwapChain1 --------------------------------------------------------
@@ -575,7 +826,6 @@ static const IDXGISwapChain1Vtbl chainMethods = {
     .GetFullscreenState = getFullscreen, .GetDesc = chainDesc, .ResizeBuffers = resizeBuffers,
     .ResizeTarget = ANY(unavailable), .GetContainingOutput = ANY(notSupported),
     .GetFrameStatistics = ANY(notSupported), .GetLastPresentCount = presentCount,
-    // IDXGISwapChain1
     .GetDesc1 = chainDesc1, .GetFullscreenDesc = chainFullscreenDesc,
     .GetHwnd = chainHwnd, .GetCoreWindow = chainCoreWindow,
     .Present1 = present1, .IsTemporaryMonoSupported = isTempMono,
@@ -612,7 +862,6 @@ static void WINAPI getLayout(ID3D11DeviceContext1 *, ID3D11InputLayout **out)
     CoreGive(S, (int64_t)state.layout, P(out));
 }
 
-// Constant buffers (D3D11 & D3D11.1 with offset slicing)
 static void WINAPI vsSetCB(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer *const *bufs)
 {
     CoreSetConstantBuffers(S, StageVS, U(start), U(count), P(bufs), 0, 0);
@@ -666,6 +915,39 @@ static void WINAPI csGetCB1(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D
                             UINT *first, UINT *num)
 {
     CoreGetConstantBuffers(S, StageCS, U(start), U(count), P(bufs), P(first), P(num));
+}
+
+static void WINAPI vsSetSRV(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11ShaderResourceView *const *views)
+{
+    CoreSetShaderResources(S, StageVS, U(start), U(count), P(views));
+}
+static void WINAPI psSetSRV(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11ShaderResourceView *const *views)
+{
+    CoreSetShaderResources(S, StagePS, U(start), U(count), P(views));
+}
+static void WINAPI vsGetSRV(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11ShaderResourceView **views)
+{
+    CoreGetShaderResources(S, StageVS, U(start), U(count), P(views));
+}
+static void WINAPI psGetSRV(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11ShaderResourceView **views)
+{
+    CoreGetShaderResources(S, StagePS, U(start), U(count), P(views));
+}
+static void WINAPI vsSetSamplers(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11SamplerState *const *samplers)
+{
+    CoreSetSamplers(S, StageVS, U(start), U(count), P(samplers));
+}
+static void WINAPI psSetSamplers(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11SamplerState *const *samplers)
+{
+    CoreSetSamplers(S, StagePS, U(start), U(count), P(samplers));
+}
+static void WINAPI vsGetSamplers(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11SamplerState **samplers)
+{
+    CoreGetSamplers(S, StageVS, U(start), U(count), P(samplers));
+}
+static void WINAPI psGetSamplers(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11SamplerState **samplers)
+{
+    CoreGetSamplers(S, StagePS, U(start), U(count), P(samplers));
 }
 
 static void WINAPI setVertexBuffers(ID3D11DeviceContext1 *, UINT start, UINT count, ID3D11Buffer *const *buffers,
@@ -731,6 +1013,14 @@ static void WINAPI setDepthState(ID3D11DeviceContext1 *, ID3D11DepthStencilState
 static void WINAPI getDepthState(ID3D11DeviceContext1 *, ID3D11DepthStencilState **depth, UINT *reference)
 {
     CoreGetDepthState(S, P(depth), P(reference));
+}
+static void WINAPI setRasterState(ID3D11DeviceContext1 *, ID3D11RasterizerState *rs)
+{
+    CoreSetRasterState(S, P(rs));
+}
+static void WINAPI getRasterState(ID3D11DeviceContext1 *, ID3D11RasterizerState **rs)
+{
+    CoreGetRasterState(S, P(rs));
 }
 static void WINAPI setViewports(ID3D11DeviceContext1 *, UINT count, const D3D11_VIEWPORT *viewports)
 {
@@ -810,6 +1100,12 @@ static void WINAPI clearTarget(ID3D11DeviceContext1 *, ID3D11RenderTargetView *v
 {
     CoreClearTarget(S, P(view), P(color));
 }
+static void WINAPI clearDepthStencil(ID3D11DeviceContext1 *, ID3D11DepthStencilView *dsv, UINT flags,
+                                     FLOAT depth, UINT8 stencil)
+{
+    union { FLOAT f; uint32_t u; } d = { .f = depth };
+    CoreClearDepthStencil(S, P(dsv), U(flags), U(d.u), U(stencil));
+}
 
 static void WINAPI draw(ID3D11DeviceContext1 *, UINT count, UINT first)
 {
@@ -843,7 +1139,6 @@ static void WINAPI getNothing1(ID3D11DeviceContext1 *, UINT, UINT count, void **
     CoreZero(P(num), U(count) * 4);
 }
 static void WINAPI getNoTargets(ID3D11DeviceContext1 *, UINT count, void **out) { CoreZero(P(out), U(count) * 8); }
-static void WINAPI getNoState(ID3D11DeviceContext1 *, void **out) { CoreZero(P(out), 8); }
 static void WINAPI getNoShader(ID3D11DeviceContext1 *, void **out, ID3D11ClassInstance **, UINT *count)
 {
     CoreZero(P(out), 8);
@@ -855,7 +1150,10 @@ static void WINAPI getNoPredicate(ID3D11DeviceContext1 *, ID3D11Predicate **out,
     CoreZero(P(value), sizeof *value);
 }
 static FLOAT WINAPI getMinLod(ID3D11DeviceContext1 *, ID3D11Resource *) { return 0.f; }
-static void WINAPI unsupported(void) { CoreUnsupported(S); }
+static void WINAPI unsupported(void) {
+    d3d11Log("UNSUPPORTED", (uint64_t)(uintptr_t)__builtin_return_address(0), 0, 0);
+    CoreUnsupported(S);
+}
 
 #define SET_NO_SRV_SAMPLER(stage) \
     .stage##SetShaderResources = ANY(bindNothing), .stage##SetSamplers = ANY(bindNothing), \
@@ -867,9 +1165,13 @@ static void WINAPI unsupported(void) { CoreUnsupported(S); }
 
 static const ID3D11DeviceContext1Vtbl contextMethods = {
     CHILD,
-    SET_NO_SRV_SAMPLER(VS), .VSSetConstantBuffers = vsSetCB, .VSGetConstantBuffers = vsGetCB,
+    .VSSetShaderResources = vsSetSRV, .VSGetShaderResources = vsGetSRV,
+    .VSSetSamplers = vsSetSamplers, .VSGetSamplers = vsGetSamplers,
+    .VSSetConstantBuffers = vsSetCB, .VSGetConstantBuffers = vsGetCB,
     .VSSetShader = setVertexShader, .VSGetShader = getVertexShader,
-    SET_NO_SRV_SAMPLER(PS), .PSSetConstantBuffers = psSetCB, .PSGetConstantBuffers = psGetCB,
+    .PSSetShaderResources = psSetSRV, .PSGetShaderResources = psGetSRV,
+    .PSSetSamplers = psSetSamplers, .PSGetSamplers = psGetSamplers,
+    .PSSetConstantBuffers = psSetCB, .PSGetConstantBuffers = psGetCB,
     .PSSetShader = setPixelShader, .PSGetShader = getPixelShader,
     NO_STAGE(GS), NO_STAGE(HS), NO_STAGE(DS),
     SET_NO_SRV_SAMPLER(CS), .CSSetConstantBuffers = csSetCB, .CSGetConstantBuffers = csGetCB,
@@ -884,7 +1186,7 @@ static const ID3D11DeviceContext1Vtbl contextMethods = {
     .OMGetRenderTargetsAndUnorderedAccessViews = getTargetsAndUavs,
     .OMSetBlendState = setBlend, .OMGetBlendState = getBlend,
     .OMSetDepthStencilState = setDepthState, .OMGetDepthStencilState = getDepthState,
-    .RSSetState = ANY(bindNothing), .RSGetState = ANY(getNoState),
+    .RSSetState = setRasterState, .RSGetState = getRasterState,
     .RSSetViewports = setViewports, .RSGetViewports = getViewports,
     .RSSetScissorRects = setScissors, .RSGetScissorRects = getScissors,
     .SOSetTargets = ANY(bindNothing), .SOGetTargets = ANY(getNoTargets),
@@ -892,17 +1194,19 @@ static const ID3D11DeviceContext1Vtbl contextMethods = {
     .Map = map, .Unmap = unmap, .UpdateSubresource = update,
     .CopySubresourceRegion = copySubresourceRegion, .CopyResource = copyResource,
     .ClearRenderTargetView = clearTarget,
+    .ClearDepthStencilView = clearDepthStencil,
     .Draw = draw, .DrawIndexed = drawIndexed, .DrawInstanced = drawInstanced,
     .DrawIndexedInstanced = drawIndexedInstanced,
     .Begin = beginQuery, .End = endQuery, .GetData = getData,
     .ClearState = clearState, .Flush = flush, .GetType = contextType, .GetContextFlags = contextFlags,
     .GetResourceMinLOD = getMinLod,
+    .GenerateMips = ANY(bindNothing),
+    .SetResourceMinLOD = ANY(bindNothing),
+    .ResolveSubresource = ANY(bindNothing),
     .DrawAuto = ANY(unsupported), .DrawIndexedInstancedIndirect = ANY(unsupported),
     .DrawInstancedIndirect = ANY(unsupported), .Dispatch = ANY(unsupported),
     .DispatchIndirect = ANY(unsupported), .CopyStructureCount = ANY(unsupported),
     .ClearUnorderedAccessViewUint = ANY(unsupported), .ClearUnorderedAccessViewFloat = ANY(unsupported),
-    .ClearDepthStencilView = ANY(unsupported), .GenerateMips = ANY(unsupported),
-    .SetResourceMinLOD = ANY(unsupported), .ResolveSubresource = ANY(unsupported),
     .ExecuteCommandList = ANY(unsupported), .FinishCommandList = ANY(notImplemented),
     // ID3D11DeviceContext1
     .CopySubresourceRegion1 = copySubresourceRegion1,
@@ -933,13 +1237,17 @@ static const void *const vtables[] = {
     &dxgiMethods, &deviceMethods, &contextMethods, &chainMethods, &textureMethods,
     &viewMethods, &bufferMethods, &layoutMethods, &vertexShaderMethods, &pixelShaderMethods,
     &queryMethods, &contextStateMethods, &multithreadMethods,
+    &srvMethods, &dsvMethods, &blendStateMethods, &depthStateMethods, &rasterStateMethods, &samplerStateMethods,
+    &dxgiResourceMethods,
 };
 
 struct Interface { const IID *iid; uint32_t kinds, offset; };
 _Static_assert(sizeof(struct Interface) == 16, "D3dObjects.fs interface layout");
 #define K(kind) (1u << (kind))
 #define RESOURCES (K(Texture) | K(Buffer))
-#define CHILDREN (RESOURCES | K(Context) | K(View) | K(Layout) | K(VertexShader) | K(PixelShader) | K(Query) | K(ContextState))
+#define VIEWS (K(View) | K(Srv) | K(Dsv))
+#define STATES (K(BlendState) | K(DepthState) | K(RasterState) | K(SamplerState))
+#define CHILDREN (RESOURCES | VIEWS | STATES | K(Context) | K(Layout) | K(VertexShader) | K(PixelShader) | K(Query) | K(ContextState))
 #define DXGI offsetof(struct Object, dxgi)
 #define MT offsetof(struct Object, multithread)
 static const struct Interface interfaces[] = {
@@ -955,10 +1263,21 @@ static const struct Interface interfaces[] = {
     {&IID_ID3D11DeviceContext, K(Context), 0},
     {&IID_ID3D11DeviceContext1, K(Context), 0},
     {&IID_ID3D11Resource, RESOURCES, 0},
+    {&IID_IDXGIObject, RESOURCES, DXGI},
+    {&IID_IDXGIDeviceSubObject, RESOURCES, DXGI},
+    {&IID_IDXGIResource, RESOURCES, DXGI},
     {&IID_ID3D11Texture2D, K(Texture), 0},
     {&IID_ID3D11Buffer, K(Buffer), 0},
-    {&IID_ID3D11View, K(View), 0},
+    {&IID_ID3D11View, VIEWS, 0},
     {&IID_ID3D11RenderTargetView, K(View), 0},
+    {&IID_ID3D11ShaderResourceView, K(Srv), 0},
+    {&IID_ID3D11DepthStencilView, K(Dsv), 0},
+    {&IID_ID3D11BlendState, K(BlendState), 0},
+    {&IID_ID3D11BlendState1, K(BlendState), 0},
+    {&IID_ID3D11DepthStencilState, K(DepthState), 0},
+    {&IID_ID3D11RasterizerState, K(RasterState), 0},
+    {&IID_ID3D11RasterizerState1, K(RasterState), 0},
+    {&IID_ID3D11SamplerState, K(SamplerState), 0},
     {&IID_ID3D11InputLayout, K(Layout), 0},
     {&IID_ID3D11VertexShader, K(VertexShader), 0},
     {&IID_ID3D11PixelShader, K(PixelShader), 0},
@@ -988,11 +1307,12 @@ HRESULT WINAPI D3D11CreateDevice(
     const D3D_FEATURE_LEVEL *levels, UINT levelCount, UINT sdk,
     ID3D11Device **device, D3D_FEATURE_LEVEL *level, ID3D11DeviceContext **context)
 {
-    return CoreCreateDevice(S, P(vtables), P(interfaces), P(adapter), U(driver), P(software), U(flags),
-                            P(levels), U(levelCount), U(sdk), 0, 0, P(device), P(level), P(context));
+    HRESULT hr = CoreCreateDevice(S, P(vtables), P(interfaces), P(adapter), U(driver), P(software), U(flags),
+                                  P(levels), U(levelCount), U(sdk), 0, 0, P(device), P(level), P(context));
+    d3d11Log("CreateDevice", ((uint64_t)driver << 32) | flags, levelCount, (uint32_t)hr);
+    return hr;
 }
 
-// Private contract with dxgi.dll, which imports this library.
 HRESULT WINAPI RbtD3D11RegisterDxgi(IDXGIAdapter *adapter, IDXGIFactory *factory)
 {
     if (!adapter != !factory) return E_INVALIDARG;
@@ -1010,5 +1330,7 @@ HRESULT WINAPI RbtD3D11CreateSwapChainHwnd(
     IUnknown *device, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 *desc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fsDesc, IDXGIOutput *restrictOut, IDXGISwapChain1 **out)
 {
-    return CoreCreateSwapChainForHwnd(S, P(device), P(hwnd), P(desc), P(fsDesc), P(restrictOut), P(out));
+    HRESULT hr = CoreCreateSwapChainForHwnd(S, P(device), P(hwnd), P(desc), P(fsDesc), P(restrictOut), P(out));
+    d3d11Log("CreateSCHwnd", (uint64_t)(uintptr_t)hwnd, desc ? (((uint64_t)desc->Width << 32) | desc->Height) : 0, (uint32_t)hr);
+    return hr;
 }

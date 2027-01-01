@@ -445,13 +445,19 @@ let adapterDesc1 (self: int64) (out: int64) : int = describeAdapter self out 312
 [<UnmanagedCallersOnly(EntryPoint = "DxgiAdapterGetDesc2")>]
 let adapterDesc2 (self: int64) (out: int64) : int = describeAdapter self out 320L
 
-/// This query covers Direct3D 10 only; Windows also answers Direct3D 11 interfaces this way.
+/// Return a valid driver UMD version for IDXGIDevice so ANGLE's Renderer11::populateRenderer11DeviceCaps succeeds.
 [<UnmanagedCallersOnly(EntryPoint = "DxgiCheckInterfaceSupport")>]
 let checkInterfaceSupport (_self: int64) (name: int64) (version: int64) : int =
     if name = 0L then InvalidCall
     else
-        if version <> 0L then write64 version 0L
-        Unsupported
+        // IID_IDXGIDevice = {54ec77fa-1377-44e6-8c32-88fd5f44c84c}
+        let isDxgiDev = read64 name = 0x44e6137754ec77faL && read64 (name + 8L) = 0x4cc8445ffd88328cL
+        if isDxgiDev then
+            if version <> 0L then write64 version 0x001F000000010000L
+            Ok
+        else
+            if version <> 0L then write64 version 0L
+            Unsupported
 
 // ---- Output ----
 
