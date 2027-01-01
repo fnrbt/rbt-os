@@ -8,6 +8,8 @@
 #define RBT_IMAGE_END   0x4000000UL
 #define RBT_EXTERNAL_START 0x10200000UL
 #define RBT_EXTERNAL_END   0x3fc00000UL
+#define RBT_FIXED_EXE_START 0x3fc00000UL
+#define RBT_FIXED_EXE_END   0x3fe00000UL
 #define RBT_IMAGE_ALIGN 0x10000UL
 #define RBT_REACTOS_PATH L"\\ReactOS"
 #define RBT_GLOBALIZATION_PATH RBT_REACTOS_PATH L"\\Globalization"
@@ -16,6 +18,8 @@
     L"amd64_microsoft.windows.common-controls_6595b64144ccf1df_" version L"_none_deadbeef"
 #define RBT_SXS_STEM_5 RBT_SXS_STEM(L"5.82.2600.2982")
 #define RBT_SXS_STEM_6 RBT_SXS_STEM(L"6.0.2600.2982")
+#define RBT_SXS_VC80_STEM \
+    L"amd64_microsoft.vc80.crt_1fc8b3b9a1e18e3b_8.0.50727.762_none_deadbeef"
 
 #define RBT_VOLUME_TAG 'loVR'
 
@@ -42,7 +46,8 @@ enum {
     VolumeWinSxS = VolumeDirectoryCount,
     VolumeSxsManifests,
     VolumeSxsAssemblies, /* One per version. */
-    VolumeDirectoryEnd = VolumeSxsAssemblies + RBT_SXS_COUNT,
+    VolumeSxsVc80 = VolumeSxsAssemblies + RBT_SXS_COUNT,
+    VolumeDirectoryEnd,
     VolumeSxsDirectoryCount = VolumeDirectoryEnd - VolumeDirectoryCount,
     VolumeSxsNodeCount = VolumeSxsDirectoryCount + 2 * RBT_SXS_COUNT,
 };
@@ -62,6 +67,7 @@ static const struct {
     [VolumeSxsManifests] = {VolumeWinSxS, RTL_CONSTANT_STRING(RBT_WINSXS_PATH L"\\Manifests\\")},
     [VolumeSxsAssemblies] = {VolumeWinSxS, RTL_CONSTANT_STRING(RBT_WINSXS_PATH L"\\" RBT_SXS_STEM_5 L"\\")},
     [VolumeSxsAssemblies + 1] = {VolumeWinSxS, RTL_CONSTANT_STRING(RBT_WINSXS_PATH L"\\" RBT_SXS_STEM_6 L"\\")},
+    [VolumeSxsVc80] = {VolumeWinSxS, RTL_CONSTANT_STRING(RBT_WINSXS_PATH L"\\" RBT_SXS_VC80_STEM L"\\")},
 };
 
 /* In the order of RBT_SXS_MEDIA.Manifests and of the assembly directories. */
@@ -150,7 +156,8 @@ static BOOLEAN volume_image_rva(ULONG rva)
 {
     return !(rva & (RBT_IMAGE_ALIGN - 1)) &&
            ((rva >= RBT_IMAGE_START && rva < RBT_IMAGE_END) ||
-            (rva >= RBT_EXTERNAL_START && rva < RBT_EXTERNAL_END));
+            (rva >= RBT_EXTERNAL_START && rva < RBT_EXTERNAL_END) ||
+            (rva >= RBT_FIXED_EXE_START && rva < RBT_FIXED_EXE_END));
 }
 
 static BOOLEAN volume_extent(const RBT_FILE *file)
@@ -175,6 +182,10 @@ static VOID volume_set_file(RBT_VOLUME_NODE *node, const RBT_FILE *file)
 static BOOLEAN volume_init_files(RBT_VOLUME *volume, const RBT_MEDIA *media)
 {
     static const UNICODE_STRING sortName = RTL_CONSTANT_STRING(L"sortdefault.nls");
+    static const UNICODE_STRING vc80Manifest = RTL_CONSTANT_STRING(L"Microsoft.VC80.CRT.manifest");
+    static const UNICODE_STRING vc80SxsManifest = RTL_CONSTANT_STRING(RBT_SXS_VC80_STEM L".manifest");
+    static const UNICODE_STRING msvcr80Name = RTL_CONSTANT_STRING(L"msvcr80.dll");
+    static const UNICODE_STRING msvcp80Name = RTL_CONSTANT_STRING(L"msvcp80.dll");
     RBT_VOLUME_NODE *nodes = &volume->Nodes[VolumeDirectoryCount];
     for (ULONG i = 0; i < VolumeDirectoryCount; ++i) volume->Nodes[i].Directory = i;
     volume->DirectoryMask = (1u << VolumeReactOS) | (1u << VolumeSystem32);
@@ -199,6 +210,15 @@ static BOOLEAN volume_init_files(RBT_VOLUME *volume, const RBT_MEDIA *media)
         } else if (!file->ImageRva && RtlEqualUnicodeString(&nodes[i].Name, &sortName, TRUE)) {
             nodes[i].Directory = VolumeSorting;
             volume->DirectoryMask |= (1u << VolumeGlobalization) | (1u << VolumeSorting);
+        } else if (!file->ImageRva && RtlEqualUnicodeString(&nodes[i].Name, &vc80Manifest, TRUE)) {
+            nodes[i].Name = vc80SxsManifest;
+            nodes[i].Directory = VolumeSxsManifests;
+            volume->DirectoryMask |= (1u << VolumeWinSxS) | (1u << VolumeSxsManifests);
+        } else if (file->ImageRva &&
+                   (RtlEqualUnicodeString(&nodes[i].Name, &msvcr80Name, TRUE) ||
+                    RtlEqualUnicodeString(&nodes[i].Name, &msvcp80Name, TRUE))) {
+            nodes[i].Directory = VolumeSxsVc80;
+            volume->DirectoryMask |= (1u << VolumeWinSxS) | (1u << VolumeSxsVc80);
         } else {
             nodes[i].Directory = VolumeSystem32;
         }
@@ -350,6 +370,8 @@ static VOID volume_unlock(RBT_VOLUME_NODE *node)
     FsRtlExitFileSystem();
 }
 
+extern BOOLEAN RbtExternalProcess(PEPROCESS process);
+
 static NTSTATUS volume_create(PDEVICE_OBJECT device, PIO_STACK_LOCATION stack)
 {
     PFILE_OBJECT file = stack->FileObject;
@@ -358,6 +380,68 @@ static NTSTATUS volume_create(PDEVICE_OBJECT device, PIO_STACK_LOCATION stack)
      * of RemainingDesiredAccess. Validate the original (generic-mapped) mask. */
     ACCESS_MASK access = security->AccessState->OriginalDesiredAccess;
     ULONG options = stack->Parameters.Create.Options;
+    BOOLEAN isExt = RbtExternalProcess(PsGetCurrentProcess());
+    if (isExt && file->FileName.Length > 0) {
+        /* Reparse external app's C:\ReactOS\System32\Game[\...] to \??\G:\Game[\...]
+         * so unmodified apps that derive their root from GetModuleFileName(NULL) find
+         * their read-only game installation on G: transparently via standard IO_REPARSE. */
+        static const UNICODE_STRING sys32Pfx = RTL_CONSTANT_STRING(L"\\ReactOS\\System32\\");
+        static const UNICODE_STRING gamePfx = RTL_CONSTANT_STRING(L"game");
+        static const UNICODE_STRING bin64Pfx = RTL_CONSTANT_STRING(L"bin64");
+        UNICODE_STRING rel = file->FileName;
+        BOOLEAN matchGame = FALSE;
+        if (!file->RelatedFileObject && RtlPrefixUnicodeString(&sys32Pfx, &rel, TRUE)) {
+            rel.Buffer += sys32Pfx.Length / sizeof(WCHAR);
+            rel.Length -= sys32Pfx.Length;
+            rel.MaximumLength -= sys32Pfx.Length;
+            if ((rel.Length >= gamePfx.Length && RtlPrefixUnicodeString(&gamePfx, &rel, TRUE) &&
+                 (rel.Length == gamePfx.Length || rel.Buffer[gamePfx.Length / sizeof(WCHAR)] == L'\\')) ||
+                (rel.Length >= bin64Pfx.Length && RtlPrefixUnicodeString(&bin64Pfx, &rel, TRUE) &&
+                 (rel.Length == bin64Pfx.Length || rel.Buffer[bin64Pfx.Length / sizeof(WCHAR)] == L'\\'))) {
+                matchGame = TRUE;
+            }
+        }
+        if (matchGame) {
+            static const WCHAR gDrive[] = L"\\??\\G:\\";
+            const USHORT gPfx = sizeof(gDrive) - sizeof(WCHAR);
+            ULONG total = (ULONG)gPfx + (ULONG)rel.Length;
+            if (total <= 0xfffe) {
+                PUCHAR target = ExAllocatePoolWithTag(PagedPool, total, RBT_VOLUME_TAG);
+                if (!target) return STATUS_INSUFFICIENT_RESOURCES;
+                RtlCopyMemory(target, gDrive, gPfx);
+                RtlCopyMemory(target + gPfx, rel.Buffer, rel.Length);
+                ExFreePoolWithTag(file->FileName.Buffer, 0);
+                file->FileName.Buffer = (PWSTR)target;
+                file->FileName.Length = file->FileName.MaximumLength = (USHORT)total;
+                security->AccessState->RemainingDesiredAccess = access;
+                security->AccessState->PreviouslyGrantedAccess = 0;
+                return STATUS_REPARSE;
+            }
+        }
+        USHORT len = file->FileName.Length / sizeof(WCHAR);
+        BOOLEAN isSysImg = (len >= 4 && file->FileName.Buffer[len - 4] == L'.' &&
+                            ((file->FileName.Buffer[len - 1] | 0x20) == L'l' ||
+                             (file->FileName.Buffer[len - 1] | 0x20) == L'e' ||
+                             (file->FileName.Buffer[len - 1] | 0x20) == L's' ||
+                             (file->FileName.Buffer[len - 1] | 0x20) == L'v'));
+        BOOLEAN skip = (isSysImg && file->FileName.Length >= 34 &&
+                        (RtlPrefixUnicodeString(&(UNICODE_STRING)RTL_CONSTANT_STRING(L"\\ReactOS\\System32\\"), &file->FileName, TRUE) ||
+                         RtlPrefixUnicodeString(&(UNICODE_STRING)RTL_CONSTANT_STRING(L"\\ReactOS\\winsxs\\"), &file->FileName, TRUE)));
+        if (!skip && len >= 12 &&
+            (file->FileName.Buffer[len - 1] == L'V' || file->FileName.Buffer[len - 1] == L'v') &&
+            (file->FileName.Buffer[len - 4] == L'.'))
+            skip = TRUE; /* skip *.DRV */
+        if (!skip && len >= 7 &&
+            file->FileName.Buffer[len - 1] == L't' && file->FileName.Buffer[len - 4] == L'.' &&
+            file->FileName.Buffer[len - 7] == L'L')
+            skip = TRUE; /* skip *Log.txt */
+        static ULONG ext_c = 0;
+        if (!skip && ext_c < 10) {
+            ext_c++;
+            DbgPrint("[C-EXT] disp=%lu acc=0x%08lx name=%wZ\n",
+                     options >> 24, (ULONG)access, &file->FileName);
+        }
+    }
     if ((options >> 24) != FILE_OPEN || (options & FILE_DELETE_ON_CLOSE))
         return STATUS_MEDIA_WRITE_PROTECTED;
     if (access & ~(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)) return STATUS_ACCESS_DENIED;
@@ -731,7 +815,8 @@ static NTSTATUS NTAPI volume_dispatch(PDEVICE_OBJECT device, PIRP irp)
     switch (stack->MajorFunction) {
     case IRP_MJ_CREATE:
         status = volume_create(device, stack);
-        if (NT_SUCCESS(status)) irp->IoStatus.Information = FILE_OPENED;
+        if (status == STATUS_REPARSE) irp->IoStatus.Information = IO_REPARSE;
+        else if (NT_SUCCESS(status)) irp->IoStatus.Information = FILE_OPENED;
         break;
     case IRP_MJ_READ:
         status = volume_read(irp, stack);

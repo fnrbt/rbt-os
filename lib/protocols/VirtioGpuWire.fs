@@ -87,7 +87,7 @@ let permits op h id =
     if op = displayInfo then h = header 0x100 24 0 0
     elif op = createSurface then h = header 0x101 40 0 0
     elif op = attach then h = header 0x106 48 0 0
-    elif op = detachBacking then h = header 0x107 32 1 0
+    elif op = detachBacking then h = header 0x107 32 0 0
     elif op = scanout then h = header 0x103 48 0 0
     elif op = release then h = header 0x102 32 0 0
     elif op = transfer then h = header 0x105 56 1 0
@@ -101,7 +101,7 @@ let permits op h id =
     elif op = unbind then h = header 0x203 32 0 id
     elif op = upload then renderContext id && h = header 0x205 72 0 id
     elif op = readback then renderContext id && h = header 0x206 72 1 id
-    elif op = submit then renderContext id && h = header 0x207 32 1 id
+    elif op = submit then renderContext id && h = header 0x207 32 0 id
     elif op = createBlob then h = header 0x10c 56 0 2
     elif op = mapBlob then h = header 0x208 40 0 0
     elif op = unmapBlob then h = header 0x209 32 0 0

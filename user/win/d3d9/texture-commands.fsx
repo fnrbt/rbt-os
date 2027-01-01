@@ -183,6 +183,14 @@ template "TxCreateSampler" [| Bits64; address; address; address; filter; filter;
           MaxAnisotropy = 1.f; Compare = Option.None }
     [ Command.CreateSampler(sampler a.[0], desc) ])
 
+template "TxCreateSamplerNoMip" [| Bits64; address; address; address; filter; filter |] (fun a ->
+    let desc : SamplerDescriptor =
+        { AddressModeU = addresses.[int a.[1]]; AddressModeV = addresses.[int a.[2]]
+          AddressModeW = addresses.[int a.[3]]
+          MagFilter = filters.[int a.[4]]; MinFilter = filters.[int a.[5]]; MipmapFilter = FilterMode.Nearest
+          MaxAnisotropy = 0.f; Compare = Option.None }
+    [ Command.CreateSampler(sampler a.[0], desc) ])
+
 template "TxDestroyStaging" [| Bits64 |] (fun a -> [ Command.DestroyBuffer(buffer a.[0]) ])
 template "TxDestroyTexture" [| Bits64 |] (fun a -> [ Command.DestroyTexture(texture a.[0]) ])
 template "TxDestroyView" [| Bits64 |] (fun a -> [ Command.DestroyTextureView(view a.[0]) ])

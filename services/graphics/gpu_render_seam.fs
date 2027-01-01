@@ -15,7 +15,7 @@ module GpuRenderSeam
 //   - Once a slot reaches RENDER_MAX_GENERATION it is permanently retired.
 // ============================================================================
 
-let RENDER_SLOTS_PER_CLIENT = 16
+let RENDER_SLOTS_PER_CLIENT = 128
 let RENDER_MAX_CLIENTS = 64
 let RENDER_MAX_GENERATION = 0x00FFFFFF
 
@@ -61,13 +61,13 @@ let RENDER_MAX_HEIGHT = 1024
 let RENDER_MAX_BYTES = 4 * 1024 * 1024
 let RENDER_MAX_VERTEX_BYTES = 65536
 let RENDER_MAX_BUFFER_BYTES = 262144
-let RENDER_MAX_SUBMIT_BYTES = 65504 // 65536 - 32 byte VirtIO-GPU SUBMIT_3D header (16376 dwords)
-let RENDER_MAX_USER3D_RESOURCES = 16
-// All descriptors of one submission under renderGrantContext. At most
-// RENDER_MAX_USER3D_RESOURCES of them may be anything but persistent textures
-// or already-leased geometry buffers.
-let RENDER_MAX_SCOPED_USER3D_RESOURCES = 128
-let RENDER_MAX_OBJECTS_PER_SUBMIT = 256
+let RENDER_MAX_SUBMIT_BYTES = 262112 // 262144 - 32 byte VirtIO-GPU SUBMIT_3D header (65528 dwords)
+let RENDER_MAX_STREAM_BYTES = 262112 // 256 KiB VirGL stream in a retained context (65528 dwords)
+let RENDER_MAX_USER3D_RESOURCES = 128
+// All descriptors of one submission under renderGrantContext. Persistent textures
+// and already-leased geometry buffers bypass transient slot allocation.
+let RENDER_MAX_SCOPED_USER3D_RESOURCES = 512
+let RENDER_MAX_OBJECTS_PER_SUBMIT = 2048
 
 // Gpu/1 submit3d has its own bounds. The desktop path keeps the smaller
 // RENDER_MAX_* limits above.
@@ -82,15 +82,15 @@ let RENDER_SCENE_HEADER = 2048
 let RENDER_SCENE_MAX_BYTES = 8 * 1024 * 1024
 
 // Persistent GPU-only attachments, per granted client.
-let RENDER_CACHE_SLOTS = 1024
-let RENDER_CACHE_MAX_BYTES = 512 * 1024 * 1024
+let RENDER_CACHE_SLOTS = 4096
+let RENDER_CACHE_MAX_BYTES = 1024 * 1024 * 1024
 
 // Immutable geometry leases, whose bytes are counted in whole pages: the limits of
 // one granted client, and those that the PAL enforces over all of them.
-let RENDER_LEASE_CLIENT_SLOTS = 144
-let RENDER_LEASE_CLIENT_BYTES = 48 * 1024 * 1024
-let RENDER_LEASE_SLOTS = 160
-let RENDER_LEASE_MAX_BYTES = 64 * 1024 * 1024
+let RENDER_LEASE_CLIENT_SLOTS = 8192
+let RENDER_LEASE_CLIENT_BYTES = 512 * 1024 * 1024
+let RENDER_LEASE_SLOTS = 8192
+let RENDER_LEASE_MAX_BYTES = 512 * 1024 * 1024
 
 // Real VirGL3D context command opcodes (virgl_protocol.h).
 let VIRGL_CCMD_NOP = 0
@@ -243,18 +243,30 @@ type RenderCacheSlot = {
 }
 
 // The immutable objects alive in a client's persistent VirGL context: their
-// CREATE_OBJECT packets, back to back. The array is private to the seam and never
-// written again; a new submission replaces the whole record.
+// CREATE_OBJECT packets, back to back, plus an O(1) open-addressed handle index
+// so repeated submissions reuse already-compiled shaders and state objects
+// without destroying and recompiling them on every batch switch.
 type RenderReplay = {
     ReplayWords: int[]
+    ReplayCount: int
+    ReplayPos: int[]
+    ReplayIndex: int[]
 }
 
 type RenderClientTable = {
     mutable Retired: bool
     // Empty unless renderGrantCache was called: no grant, no persistence.
     mutable Cache: RenderCacheSlot[]
+    mutable CacheHash: int[]
+    mutable CacheCount: int
+    mutable CacheBytes: int64
+    mutable CacheFreeHint: int
     // Geometry leases. Empty until renderGrantContext, and usable only while it holds.
     mutable LeaseSlots: RenderCacheSlot[]
+    mutable LeaseHash: int[]
+    mutable LeaseCount: int
+    mutable LeaseBytes: int64
+    mutable LeaseFreeHint: int
     // The highest lease key ever committed. Like slot generations, it never goes
     // back, so a stale key cannot name newer bytes.
     mutable LeaseHighKey: int
@@ -298,7 +310,8 @@ let private renderEmptySlot () =
       AcquireFence = 0L }
 
 // The replay state of a new context.
-let renderEmptyReplay () : RenderReplay = { ReplayWords = [||] }
+let renderEmptyReplay () : RenderReplay =
+    { ReplayWords = [||]; ReplayCount = 0; ReplayPos = [||]; ReplayIndex = [||] }
 
 let renderTableCreate (clientCount: int) =
     let count =
@@ -309,7 +322,15 @@ let renderTableCreate (clientCount: int) =
         Array.init count (fun _ ->
             { Retired = false
               Cache = [||]
+              CacheHash = [||]
+              CacheCount = 0
+              CacheBytes = 0L
+              CacheFreeHint = 0
               LeaseSlots = [||]
+              LeaseHash = [||]
+              LeaseCount = 0
+              LeaseBytes = 0L
+              LeaseFreeHint = 0
               LeaseHighKey = 0
               ContextGranted = false
               ContextSerial = 0L
@@ -355,7 +376,7 @@ let private renderValidateSamplerViewFormat (virglFmt: int) =
     renderValidateSurfaceFormat virglFmt || virglFmt = 100 || virglFmt = 104
 
 let private renderHandleOf (slotIdx: int) (generation: int) =
-    ((generation - 1) <<< 4) ||| slotIdx
+    ((generation - 1) <<< 7) ||| slotIdx
 
 let private renderNextFence (table: RenderTable) =
     // Keep fence cookies nonzero and within 32 bits for VirGL context-zero compatibility.
@@ -569,7 +590,12 @@ let renderGrantCache (table: RenderTable) (client: int) =
         let conn = table.Clients.[client]
         if conn.Retired then RENDER_ERR_RETIRED
         else
-            if conn.Cache.Length = 0 then conn.Cache <- renderCacheSlots RENDER_CACHE_SLOTS
+            if conn.Cache.Length = 0 then
+                conn.Cache <- renderCacheSlots RENDER_CACHE_SLOTS
+                conn.CacheHash <- Array.zeroCreate<int> 4096
+                conn.CacheCount <- 0
+                conn.CacheBytes <- 0L
+                conn.CacheFreeHint <- 0
             RENDER_OK
 
 // Let the driver keep one VirGL context for this client between submissions, and
@@ -582,7 +608,12 @@ let renderGrantContext (table: RenderTable) (client: int) : int =
         if conn.Retired then RENDER_ERR_RETIRED
         elif conn.Cache.Length = 0 then RENDER_ERR_BAD_ARG
         else
-            if conn.LeaseSlots.Length = 0 then conn.LeaseSlots <- renderCacheSlots RENDER_LEASE_CLIENT_SLOTS
+            if conn.LeaseSlots.Length = 0 then
+                conn.LeaseSlots <- renderCacheSlots RENDER_LEASE_CLIENT_SLOTS
+                conn.LeaseHash <- Array.zeroCreate<int> 16384
+                conn.LeaseCount <- 0
+                conn.LeaseBytes <- 0L
+                conn.LeaseFreeHint <- 0
             conn.ContextGranted <- true
             RENDER_OK
 
@@ -611,30 +642,74 @@ let renderIsPresentLease (r: RenderUser3dResource) : bool =
 let renderNeedsHandle (table: RenderTable) (client: int) (r: RenderUser3dResource) : bool =
     not ((renderIsPersistentTexture r || renderIsPresentLease r) && renderIsScoped table client)
 
-// Slot holding a key, or -1. Key 0 finds a free slot.
-let private renderCacheFind (cache: RenderCacheSlot[]) (key: int) =
-    let mutable found = -1
-    let mutable i = 0
-    while i < cache.Length && found < 0 do
-        if cache.[i].CacheKey = key then found <- i
-        i <- i + 1
-    found
+// O(1) open-addressing hash lookup for Cache/LeaseSlots. Hash entries store (slotIdx + 1); 0 = empty, -1 = tombstone.
+let private renderHashSlot (ht: int[]) (key: int) =
+    let h = ((key * 0x45d9f3b) >>> 16) ^^^ (key * 0x45d9f3b)
+    h &&& (ht.Length - 1)
+
+let private renderHashFind (slots: RenderCacheSlot[]) (ht: int[]) (key: int) =
+    if ht.Length = 0 || key = 0 then -1
+    else
+        let mask = ht.Length - 1
+        let mutable pos = renderHashSlot ht key
+        let mutable steps = 0
+        let mutable found = -1
+        while steps < ht.Length && found < 0 do
+            let v = ht.[pos]
+            if v = 0 then steps <- ht.Length
+            elif v > 0 && slots.[v - 1].CacheKey = key then found <- v - 1
+            else
+                pos <- (pos + 1) &&& mask
+                steps <- steps + 1
+        found
+
+let private renderHashInsert (ht: int[]) (key: int) (slotIdx: int) =
+    let mask = ht.Length - 1
+    let mutable pos = renderHashSlot ht key
+    let mutable steps = 0
+    while steps < ht.Length do
+        if ht.[pos] <= 0 then
+            ht.[pos] <- slotIdx + 1
+            steps <- ht.Length
+        else
+            pos <- (pos + 1) &&& mask
+            steps <- steps + 1
+
+let private renderHashRemove (slots: RenderCacheSlot[]) (ht: int[]) (key: int) =
+    if ht.Length > 0 && key <> 0 then
+        let mask = ht.Length - 1
+        let mutable pos = renderHashSlot ht key
+        let mutable steps = 0
+        while steps < ht.Length do
+            let v = ht.[pos]
+            if v = 0 then steps <- ht.Length
+            elif v > 0 && slots.[v - 1].CacheKey = key then
+                ht.[pos] <- -1
+                steps <- ht.Length
+            else
+                pos <- (pos + 1) &&& mask
+                steps <- steps + 1
+
+let private renderFindFree (slots: RenderCacheSlot[]) (hint: int) =
+    let n = slots.Length
+    if n = 0 then -1
+    else
+        let mutable i = if hint >= 0 && hint < n then hint else 0
+        let mutable left = n
+        let mutable found = -1
+        while left > 0 && found < 0 do
+            if slots.[i].CacheKey = 0 then found <- i
+            else
+                i <- i + 1
+                if i = n then i <- 0
+                left <- left - 1
+        found
 
 let renderCacheLive (table: RenderTable) (client: int) =
-    let mutable live = 0
-    if renderClientValid table client then
-        let cache = table.Clients.[client].Cache
-        for i = 0 to cache.Length - 1 do
-            if cache.[i].CacheKey <> 0 then live <- live + 1
-    live
+    if renderClientValid table client then table.Clients.[client].CacheCount else 0
 
 let renderCacheBytes (table: RenderTable) (client: int) =
-    let mutable bytes = 0L
-    if renderClientValid table client then
-        let cache = table.Clients.[client].Cache
-        for i = 0 to cache.Length - 1 do
-            if cache.[i].CacheKey <> 0 then bytes <- bytes + int64 cache.[i].CacheBytes
-    bytes
+    if renderClientValid table client then table.Clients.[client].CacheBytes else 0L
 
 // What a lease of byteSize bytes counts against the lease limits: whole pages.
 let renderLeaseCharge (byteSize: int) : int =
@@ -643,21 +718,11 @@ let renderLeaseCharge (byteSize: int) : int =
     else (byteSize + 4095) &&& ~~~4095
 
 let renderLeaseLive (table: RenderTable) (client: int) : int =
-    let mutable live = 0
-    if renderClientValid table client then
-        let leases = table.Clients.[client].LeaseSlots
-        for i = 0 to leases.Length - 1 do
-            if leases.[i].CacheKey <> 0 then live <- live + 1
-    live
+    if renderClientValid table client then table.Clients.[client].LeaseCount else 0
 
 // Page-rounded, unlike renderCacheBytes.
 let renderLeaseBytes (table: RenderTable) (client: int) : int64 =
-    let mutable bytes = 0L
-    if renderClientValid table client then
-        let leases = table.Clients.[client].LeaseSlots
-        for i = 0 to leases.Length - 1 do
-            if leases.[i].CacheKey <> 0 then bytes <- bytes + int64 (renderLeaseCharge leases.[i].CacheBytes)
-    bytes
+    if renderClientValid table client then table.Clients.[client].LeaseBytes else 0L
 
 // Where the data of a new lease starts in the upload grant. Only for the index of
 // such a descriptor in a submission that renderPlanUser3d accepted, which bounds
@@ -673,10 +738,10 @@ let renderCacheDevice (table: RenderTable) (client: int) (key: int) =
     if key <= 0 || not (renderClientValid table client) || table.Clients.[client].Retired then 0
     else
         let conn = table.Clients.[client]
-        let i = renderCacheFind conn.Cache key
+        let i = renderHashFind conn.Cache conn.CacheHash key
         if i >= 0 then conn.Cache.[i].CacheDevice
         else
-            let j = renderCacheFind conn.LeaseSlots key
+            let j = renderHashFind conn.LeaseSlots conn.LeaseHash key
             if j < 0 then 0 else conn.LeaseSlots.[j].CacheDevice
 
 // Whether a descriptor repeats the one that created a live key.
@@ -697,9 +762,9 @@ let private renderCacheCheck (conn: RenderClientTable) (r: RenderUser3dResource)
     elif r.Target = RENDER_TARGET_CUBE && r.Bind <> RENDER_BIND_SAMPLER_VIEW then RENDER_ERR_BAD_BIND
     elif r.Target <> RENDER_TARGET_CUBE && not (renderIsDepthFormat r.Format) && (r.Bind &&& RENDER_BIND_RENDER_TARGET) = 0 then RENDER_ERR_BAD_BIND
     else
-        let i = renderCacheFind conn.Cache key
+        let i = renderHashFind conn.Cache conn.CacheHash key
         if i >= 0 then renderCacheSame conn.Cache.[i] r
-        elif renderCacheFind conn.LeaseSlots key >= 0 then RENDER_ERR_BAD_BIND // names geometry
+        elif renderHashFind conn.LeaseSlots conn.LeaseHash key >= 0 then RENDER_ERR_BAD_BIND // names geometry
         else RENDER_OK
 
 // Check a geometry descriptor, but not the quotas or its place in the upload. A new
@@ -712,9 +777,9 @@ let private renderLeaseCheck (conn: RenderClientTable) (r: RenderUser3dResource)
     elif r.Bind <> RENDER_BIND_VERTEX_BUFFER && r.Bind <> RENDER_BIND_INDEX_BUFFER then RENDER_ERR_BAD_BIND
     elif r.Width < 1 || r.Height <> 1 then RENDER_ERR_BAD_DIMS
     elif r.ByteSize <> r.Width || r.ByteSize > RENDER_GPU1_MAX_BUFFER_BYTES then RENDER_ERR_BAD_BOUNDS
-    elif renderCacheFind conn.Cache key >= 0 then RENDER_ERR_BAD_BIND // names a texture
+    elif renderHashFind conn.Cache conn.CacheHash key >= 0 then RENDER_ERR_BAD_BIND // names a texture
     elif r.UploadBytes = 0 then
-        let i = renderCacheFind conn.LeaseSlots key
+        let i = renderHashFind conn.LeaseSlots conn.LeaseHash key
         if i < 0 then RENDER_ERR_LEASE_MISS else renderCacheSame conn.LeaseSlots.[i] r
     elif r.UploadBytes <> r.ByteSize then RENDER_ERR_BAD_BOUNDS
     // Every live lease has a key up to LeaseHighKey, so none is ever replaced.
@@ -797,7 +862,7 @@ let renderPlanUser3d (table: RenderTable) (client: int) (resources: RenderUser3d
                     if i = readbackIdx || i = outputIdx then rc <- RENDER_ERR_BAD_ARG
                     else
                         rc <- renderCacheCheck conn r
-                        if rc = RENDER_OK && renderCacheFind conn.Cache key < 0 then
+                        if rc = RENDER_OK && renderHashFind conn.Cache conn.CacheHash key < 0 then
                             newSlots <- newSlots + 1
                             newBytes <- newBytes + int64 r.ByteSize
                 // Nothing could ever fill an unnamed cube without an upload.
@@ -856,24 +921,32 @@ let renderCacheCommit (table: RenderTable) (client: int) (r: RenderUser3dResourc
             // Without an upload it names a lease that is live already.
             elif deviceId <= 0 || r.UploadBytes = 0 then RENDER_ERR_BAD_HANDLE
             else
-                let free = renderCacheFind conn.LeaseSlots 0
-                if free < 0 ||
-                   renderLeaseBytes table client + int64 (renderLeaseCharge r.ByteSize) > int64 RENDER_LEASE_CLIENT_BYTES then
+                let free = renderFindFree conn.LeaseSlots conn.LeaseFreeHint
+                let charge = int64 (renderLeaseCharge r.ByteSize)
+                if free < 0 || conn.LeaseBytes + charge > int64 RENDER_LEASE_CLIENT_BYTES then
                     RENDER_ERR_TABLE_FULL
                 else
                     conn.LeaseHighKey <- key
                     renderCacheStore conn.LeaseSlots.[free] r deviceId
+                    renderHashInsert conn.LeaseHash key free
+                    conn.LeaseCount <- conn.LeaseCount + 1
+                    conn.LeaseBytes <- conn.LeaseBytes + charge
+                    conn.LeaseFreeHint <- (free + 1) % conn.LeaseSlots.Length
                     RENDER_OK
         else
             let rc = renderCacheCheck conn r
             if rc <> RENDER_OK then rc
-            elif deviceId <= 0 || renderCacheFind conn.Cache key >= 0 then RENDER_ERR_BAD_HANDLE
+            elif deviceId <= 0 || renderHashFind conn.Cache conn.CacheHash key >= 0 then RENDER_ERR_BAD_HANDLE
             else
-                let free = renderCacheFind conn.Cache 0
-                if free < 0 || renderCacheBytes table client + int64 r.ByteSize > int64 RENDER_CACHE_MAX_BYTES then
+                let free = renderFindFree conn.Cache conn.CacheFreeHint
+                if free < 0 || conn.CacheBytes + int64 r.ByteSize > int64 RENDER_CACHE_MAX_BYTES then
                     RENDER_ERR_TABLE_FULL
                 else
                     renderCacheStore conn.Cache.[free] r deviceId
+                    renderHashInsert conn.CacheHash key free
+                    conn.CacheCount <- conn.CacheCount + 1
+                    conn.CacheBytes <- conn.CacheBytes + int64 r.ByteSize
+                    conn.CacheFreeHint <- (free + 1) % conn.Cache.Length
                     RENDER_OK
 
 // The key is dead before release sees its device ID.
@@ -895,23 +968,34 @@ let renderCacheRelease (table: RenderTable) (client: int) (key: int) (release: i
     elif key <= 0 then RENDER_ERR_BAD_ARG
     else
         let conn = table.Clients.[client]
-        let i = renderCacheFind conn.Cache key
+        let i = renderHashFind conn.Cache conn.CacheHash key
         if i >= 0 then
+            let bytes = int64 conn.Cache.[i].CacheBytes
+            renderHashRemove conn.Cache conn.CacheHash key
+            conn.CacheCount <- conn.CacheCount - 1
+            conn.CacheBytes <- conn.CacheBytes - bytes
+            conn.CacheFreeHint <- i
             renderCacheClear conn.Cache.[i] release
             RENDER_OK
         else
-            let j = renderCacheFind conn.LeaseSlots key
+            let j = renderHashFind conn.LeaseSlots conn.LeaseHash key
             if j < 0 then RENDER_ERR_BAD_HANDLE
             else
+                let charge = int64 (renderLeaseCharge conn.LeaseSlots.[j].CacheBytes)
+                renderHashRemove conn.LeaseSlots conn.LeaseHash key
+                conn.LeaseCount <- conn.LeaseCount - 1
+                conn.LeaseBytes <- conn.LeaseBytes - charge
+                conn.LeaseFreeHint <- j
                 renderCacheClear conn.LeaseSlots.[j] release
                 RENDER_OK
 
-let private renderCacheClearAll (slots: RenderCacheSlot[]) (release: int -> unit) =
+let private renderCacheClearAll (slots: RenderCacheSlot[]) (ht: int[]) (release: int -> unit) =
     let mutable cleared = 0
     for i = 0 to slots.Length - 1 do
         if slots.[i].CacheKey <> 0 then
             renderCacheClear slots.[i] release
             cleared <- cleared + 1
+    for i = 0 to ht.Length - 1 do ht.[i] <- 0
     cleared
 
 // Expire every key of a client, retired or not: textures and leases. The grant
@@ -920,8 +1004,15 @@ let renderCacheDrop (table: RenderTable) (client: int) (release: int -> unit) =
     if not (renderClientValid table client) then 0
     else
         let conn = table.Clients.[client]
-        let textures = renderCacheClearAll conn.Cache release
-        textures + renderCacheClearAll conn.LeaseSlots release
+        let textures = renderCacheClearAll conn.Cache conn.CacheHash release
+        let leases = renderCacheClearAll conn.LeaseSlots conn.LeaseHash release
+        conn.CacheCount <- 0
+        conn.CacheBytes <- 0L
+        conn.CacheFreeHint <- 0
+        conn.LeaseCount <- 0
+        conn.LeaseBytes <- 0L
+        conn.LeaseFreeHint <- 0
+        textures + leases
 
 // The driver's own object handle. A persistent context may hold client objects
 // under any other handle, so renderPrepareReplay refuses this one.
@@ -1263,12 +1354,77 @@ let private renderCheckCopy (words: int[]) (p: int) (resources: RenderUser3dReso
         else RENDER_ERR_BAD_BOUNDS
 
 let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResource[]) (deviceResIds: int[]) (outWords: int[]) =
-    if words.Length < 1 || words.Length * 4 > RENDER_MAX_SUBMIT_BYTES then RENDER_ERR_BAD_BOUNDS
+    if words.Length < 1 || words.Length * 4 > RENDER_MAX_STREAM_BYTES then RENDER_ERR_BAD_BOUNDS
     elif outWords.Length < words.Length || resources.Length <> deviceResIds.Length then RENDER_ERR_BAD_ARG
     else
         let objHandles = Array.zeroCreate<int> RENDER_MAX_OBJECTS_PER_SUBMIT
         let objTypes = Array.zeroCreate<int> RENDER_MAX_OBJECTS_PER_SUBMIT
         let objStages = Array.zeroCreate<int> RENDER_MAX_OBJECTS_PER_SUBMIT // of shaders; 1 (fragment) for cube views
+        // O(1) open-addressed index for object handles (0 = empty, -1 = tombstone, >0 = slot + 1)
+        let objIdxSize = 4096
+        let objIdxMask = objIdxSize - 1
+        let objIndex = Array.zeroCreate<int> objIdxSize
+        let mutable objNextFree = 0
+        let mutable objFreed = false
+        let findObjFast (handle: int) =
+            if handle = 0 then -1
+            else
+                let mutable s = (handle * -1640531527) &&& objIdxMask
+                let mutable found = -1
+                let mutable searching = true
+                while searching do
+                    let v = objIndex.[s]
+                    if v = 0 then searching <- false
+                    elif v > 0 && objHandles.[v - 1] = handle then
+                        found <- v - 1
+                        searching <- false
+                    else s <- (s + 1) &&& objIdxMask
+                found
+        let checkObjFast (handle: int) (expectedType: int) =
+            if handle = 0 then true
+            else
+                let idx = findObjFast handle
+                idx >= 0 && objTypes.[idx] = expectedType
+        let insertObjFast (handle: int) (idx: int) =
+            let mutable s = (handle * -1640531527) &&& objIdxMask
+            let mutable placed = false
+            while not placed do
+                let v = objIndex.[s]
+                if v <= 0 then
+                    objIndex.[s] <- idx + 1
+                    placed <- true
+                else s <- (s + 1) &&& objIdxMask
+        let removeObjFast (handle: int) =
+            let mutable s = (handle * -1640531527) &&& objIdxMask
+            let mutable searching = true
+            while searching do
+                let v = objIndex.[s]
+                if v = 0 then searching <- false
+                elif v > 0 && objHandles.[v - 1] = handle then
+                    objIndex.[s] <- -1
+                    searching <- false
+                else s <- (s + 1) &&& objIdxMask
+        // O(1) open-addressed index for client resource IDs (resources.Length <= 512)
+        let resIdxMask = 1023
+        let resIndex = Array.zeroCreate<int> 1024
+        for ri = 0 to resources.Length - 1 do
+            if deviceResIds.[ri] <> 0 then
+                let cid = resources.[ri].ClientResId
+                let mutable rs = (cid * -1640531527) &&& resIdxMask
+                while resIndex.[rs] <> 0 do rs <- (rs + 1) &&& resIdxMask
+                resIndex.[rs] <- ri + 1
+        let findResFast (clientId: int) =
+            let mutable rs = (clientId * -1640531527) &&& resIdxMask
+            let mutable found = -1
+            let mutable searching = true
+            while searching do
+                let v = resIndex.[rs]
+                if v = 0 then searching <- false
+                elif resources.[v - 1].ClientResId = clientId then
+                    found <- v - 1
+                    searching <- false
+                else rs <- (rs + 1) &&& resIdxMask
+            found
         let total = words.Length
         let mutable pos = 0
         let mutable rc = RENDER_OK
@@ -1278,7 +1434,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
             let objType = (cmd0 >>> 8) &&& 0xFF
             let len = (cmd0 >>> 16) &&& 0xFFFF
             let remaining = total - pos - 1
-            if len > remaining then
+            if len > remaining || 1 + len > RENDER_MAX_SUBMIT_BYTES / 4 then
                 rc <- RENDER_ERR_BAD_STREAM
             else
                 outWords.[pos] <- cmd0
@@ -1293,17 +1449,23 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                         rc <- RENDER_ERR_BAD_OBJECT
                     else
                         let handle = words.[p]
-                        if handle = 0 || renderFindObj objHandles handle >= 0 then
+                        if handle = 0 || findObjFast handle >= 0 then
                             rc <- RENDER_ERR_BAD_OBJECT
                         else
-                            let freeIdx = renderFindObj objHandles 0
+                            let freeIdx =
+                                if objNextFree < RENDER_MAX_OBJECTS_PER_SUBMIT then
+                                    let idx = objNextFree
+                                    objNextFree <- objNextFree + 1
+                                    idx
+                                elif objFreed then renderFindObj objHandles 0
+                                else -1
                             if freeIdx < 0 then
                                 rc <- RENDER_ERR_TABLE_FULL
                             else
                                 if objType = VIRGL_OBJ_SURFACE then
                                     if len <> 5 then rc <- RENDER_ERR_BAD_STREAM
                                     else
-                                        let res = renderFindRes resources deviceResIds words.[p + 1]
+                                        let res = findResFast words.[p + 1]
                                         if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
                                         elif renderResIsRestricted resources res then rc <- RENDER_ERR_BAD_BIND
                                         elif not (renderValidateSurfaceFormat words.[p + 2]) then rc <- RENDER_ERR_BAD_FORMAT
@@ -1313,7 +1475,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                                 elif objType = VIRGL_OBJ_SAMPLER_VIEW then
                                     if len < 2 then rc <- RENDER_ERR_BAD_STREAM
                                     else
-                                        let res = renderFindRes resources deviceResIds words.[p + 1]
+                                        let res = findResFast words.[p + 1]
                                         // A view too short to name its format has format 0.
                                         let viewFmt = if len >= 3 then words.[p + 2] &&& 0x00FFFFFF else 0
                                         if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
@@ -1341,20 +1503,23 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                                         elif objType = VIRGL_OBJ_SAMPLER_VIEW && len = 6 &&
                                              (words.[p + 2] >>> 24) = RENDER_TARGET_CUBE then 1
                                         else 0
+                                    insertObjFast handle freeIdx
                 elif ccmd = VIRGL_CCMD_BIND_OBJECT then
                     if objType < 1 || objType > VIRGL_OBJ_MAX || len <> 1 then
                         rc <- RENDER_ERR_BAD_STREAM
-                    elif not (renderCheckObj objHandles objTypes words.[p] objType) then
+                    elif not (checkObjFast words.[p] objType) then
                         rc <- RENDER_ERR_BAD_OBJECT
                 elif ccmd = VIRGL_CCMD_DESTROY_OBJECT then
                     if len <> 1 then rc <- RENDER_ERR_BAD_STREAM
                     else
                         // Handle 0 marks free table entries.
-                        let idx = if words.[p] = 0 then -1 else renderFindObj objHandles words.[p]
+                        let idx = if words.[p] = 0 then -1 else findObjFast words.[p]
                         if idx < 0 || objTypes.[idx] <> objType then rc <- RENDER_ERR_BAD_OBJECT
                         else
+                            removeObjFast words.[p]
                             objHandles.[idx] <- 0
                             objTypes.[idx] <- 0
+                            objFreed <- true
                 elif ccmd = VIRGL_CCMD_SET_VIEWPORT_STATE then
                     if len < 7 || ((len - 1) % 6) <> 0 then rc <- RENDER_ERR_BAD_STREAM
                 elif ccmd = VIRGL_CCMD_SET_FRAMEBUFFER_STATE then
@@ -1363,12 +1528,12 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                         let nrCbufs = words.[p]
                         if nrCbufs < 0 || nrCbufs > VIRGL_MAX_COLOR_BUFS || len <> 2 + nrCbufs then
                             rc <- RENDER_ERR_BAD_STREAM
-                        elif not (renderCheckObj objHandles objTypes words.[p + 1] VIRGL_OBJ_SURFACE) then
+                        elif not (checkObjFast words.[p + 1] VIRGL_OBJ_SURFACE) then
                             rc <- RENDER_ERR_BAD_OBJECT
                         else
                             let mutable i = 0
                             while i < nrCbufs && rc = RENDER_OK do
-                                if not (renderCheckObj objHandles objTypes words.[p + 2 + i] VIRGL_OBJ_SURFACE) then
+                                if not (checkObjFast words.[p + 2 + i] VIRGL_OBJ_SURFACE) then
                                     rc <- RENDER_ERR_BAD_OBJECT
                                 i <- i + 1
                 elif ccmd = VIRGL_CCMD_SET_VERTEX_BUFFERS then
@@ -1378,7 +1543,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                         while i < len && rc = RENDER_OK do
                             let resId = words.[p + i + 2]
                             if resId <> 0 then
-                                let res = renderFindRes resources deviceResIds resId
+                                let res = findResFast resId
                                 if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
                                 elif renderResIsFloat resources res ||
                                      not (renderBufferAllows resources res RENDER_BIND_VERTEX_BUFFER) then
@@ -1392,7 +1557,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                 elif ccmd = VIRGL_CCMD_RESOURCE_INLINE_WRITE then
                     if len < 11 then rc <- RENDER_ERR_BAD_STREAM
                     else
-                        let res = renderFindRes resources deviceResIds words.[p]
+                        let res = findResFast words.[p]
                         if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
                         // Float targets are never uploaded, inline or otherwise.
                         elif renderResIsFloat resources res then rc <- RENDER_ERR_BAD_FORMAT
@@ -1404,17 +1569,19 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                         let mutable i = 2
                         while i < len && rc = RENDER_OK do
                             let handle = words.[p + i]
-                            if not (renderCheckObj objHandles objTypes handle VIRGL_OBJ_SAMPLER_VIEW) then
-                                rc <- RENDER_ERR_BAD_OBJECT
-                            elif words.[p] <> 1 && handle <> 0 && objStages.[renderFindObj objHandles handle] = 1 then
-                                rc <- RENDER_ERR_BAD_BIND // a cube outside the fragment stage
+                            if handle <> 0 then
+                                let idx = findObjFast handle
+                                if idx < 0 || objTypes.[idx] <> VIRGL_OBJ_SAMPLER_VIEW then
+                                    rc <- RENDER_ERR_BAD_OBJECT
+                                elif words.[p] <> 1 && objStages.[idx] = 1 then
+                                    rc <- RENDER_ERR_BAD_BIND // a cube outside the fragment stage
                             i <- i + 1
                 elif ccmd = VIRGL_CCMD_SET_INDEX_BUFFER then
                     if len <> 1 && len <> 3 then rc <- RENDER_ERR_BAD_STREAM
                     else
                         let resId = words.[p]
                         if resId <> 0 then
-                            let res = renderFindRes resources deviceResIds resId
+                            let res = findResFast resId
                             if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
                             // Leased vertices and indices may share one buffer.
                             elif renderResIsFloat resources res ||
@@ -1444,8 +1611,8 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                 elif ccmd = VIRGL_CCMD_BLIT then
                     if len <> 21 then rc <- RENDER_ERR_BAD_STREAM
                     else
-                        let dst = renderFindRes resources deviceResIds words.[p + 3]
-                        let src = renderFindRes resources deviceResIds words.[p + 12]
+                        let dst = findResFast words.[p + 3]
+                        let src = findResFast words.[p + 12]
                         if dst < 0 || src < 0 then rc <- RENDER_ERR_BAD_HANDLE
                         elif renderResIsRestricted resources dst || renderResIsRestricted resources src then rc <- RENDER_ERR_BAD_BIND
                         elif not (renderValidateVirglFormat words.[p + 5]) || not (renderValidateVirglFormat words.[p + 14]) then
@@ -1457,8 +1624,8 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                 elif ccmd = VIRGL_CCMD_RESOURCE_COPY_REGION then
                     if len <> 13 then rc <- RENDER_ERR_BAD_STREAM
                     else
-                        let dst = renderFindRes resources deviceResIds words.[p]
-                        let src = renderFindRes resources deviceResIds words.[p + 5]
+                        let dst = findResFast words.[p]
+                        let src = findResFast words.[p + 5]
                         if dst < 0 || src < 0 then rc <- RENDER_ERR_BAD_HANDLE
                         elif renderResIsLease resources dst || renderResIsLease resources src then rc <- RENDER_ERR_BAD_BIND
                         elif renderResIsFloat resources dst || renderResIsFloat resources src then rc <- RENDER_ERR_BAD_FORMAT
@@ -1472,7 +1639,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                     else
                         let mutable i = 2
                         while i < len && rc = RENDER_OK do
-                            if not (renderCheckObj objHandles objTypes words.[p + i] VIRGL_OBJ_SAMPLER_STATE) then
+                            if not (checkObjFast words.[p + i] VIRGL_OBJ_SAMPLER_STATE) then
                                 rc <- RENDER_ERR_BAD_OBJECT
                             i <- i + 1
                 elif ccmd = VIRGL_CCMD_SET_CLIP_STATE then
@@ -1485,7 +1652,7 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                     else
                         let resId = words.[p + 4]
                         if resId <> 0 then
-                            let res = renderFindRes resources deviceResIds resId
+                            let res = findResFast resId
                             if res < 0 then rc <- RENDER_ERR_BAD_HANDLE
                             elif renderResIsFloat resources res || renderResIsRestricted resources res then
                                 rc <- RENDER_ERR_BAD_BIND
@@ -1493,10 +1660,10 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
                 elif ccmd = VIRGL_CCMD_BIND_SHADER then
                     if len <> 2 then rc <- RENDER_ERR_BAD_STREAM
                     elif words.[p + 1] <> 0 && words.[p + 1] <> 1 then rc <- RENDER_ERR_BAD_ARG
-                    elif not (renderCheckObj objHandles objTypes words.[p] VIRGL_OBJ_SHADER) then
-                        rc <- RENDER_ERR_BAD_OBJECT
-                    elif words.[p] <> 0 && objStages.[renderFindObj objHandles words.[p]] <> words.[p + 1] then
-                        rc <- RENDER_ERR_BAD_OBJECT
+                    elif words.[p] <> 0 then
+                        let idx = findObjFast words.[p]
+                        if idx < 0 || objTypes.[idx] <> VIRGL_OBJ_SHADER || objStages.[idx] <> words.[p + 1] then
+                            rc <- RENDER_ERR_BAD_OBJECT
                 elif ccmd = VIRGL_CCMD_SET_MIN_SAMPLES then
                     if len <> 1 then rc <- RENDER_ERR_BAD_STREAM
                 elif ccmd = VIRGL_CCMD_END_TRANSFERS then
@@ -1523,8 +1690,11 @@ let renderValidateAndRewriteStream (words: int[]) (resources: RenderUser3dResour
 // not depend on state that this stream did not set.
 // ============================================================================
 
-let RENDER_REPLAY_INDEX = 512 // a power of two, over RENDER_MAX_OBJECTS_PER_SUBMIT
+let RENDER_REPLAY_INDEX = 4096 // a power of two, over RENDER_MAX_OBJECTS_PER_SUBMIT
 let RENDER_REPLAY_SLOTS = 32  // vertex, uniform, sampler and sampler view slots
+let RENDER_REPLAY_MAX_CACHED = 4096 // immutable VirGL objects retained across submissions
+let RENDER_REPLAY_CACHE_INDEX = 8192 // power of two >= 2 * RENDER_REPLAY_MAX_CACHED
+let RENDER_REPLAY_MAX_CACHED_WORDS = 1048576 // 4 MiB of retained CREATE_OBJECT packets
 
 // State bits. 1 <<< objType is a bound blend, rasterizer, DSA or vertex layout,
 // and RENDER_STATE_SHADER <<< stage a shader.
@@ -1550,8 +1720,8 @@ let RENDER_STATE_DRAW = 0xE72E
 // This is no client limit: every input is still bound by RENDER_MAX_SUBMIT_BYTES, as
 // is each SUBMIT_3D (see renderNextSlice).
 let RENDER_REPLAY_MAX_WORDS =
-    RENDER_MAX_SUBMIT_BYTES / 4 +
-    2 * RENDER_MAX_OBJECTS_PER_SUBMIT + 2 * RENDER_MAX_OBJECTS_PER_SUBMIT +
+    RENDER_MAX_STREAM_BYTES / 4 +
+    2 * RENDER_REPLAY_MAX_CACHED + 2 * RENDER_MAX_OBJECTS_PER_SUBMIT +
     2 * RENDER_REPLAY_SLOTS * 6 +
     4 * (2 + RENDER_REPLAY_SLOTS + 1) +
     64
@@ -1834,20 +2004,68 @@ let private renderPutPacket (out: int[]) (at: int) (ccmd: int) (objType: int) (l
         if len > 1 then out.[at + 2] <- second
     at + 1 + len
 
+let private renderReplayBuild (words: int[]) (count: int) : RenderReplay =
+    if count <= 0 || words.Length = 0 then renderEmptyReplay ()
+    else
+        let positions = Array.zeroCreate<int> count
+        let index = Array.zeroCreate<int> RENDER_REPLAY_CACHE_INDEX
+        let mask = RENDER_REPLAY_CACHE_INDEX - 1
+        let mutable pos = 0
+        let mutable k = 0
+        while pos < words.Length && k < count do
+            positions.[k] <- pos
+            let handle = words.[pos + 1]
+            let mutable slot = handle &&& mask
+            while index.[slot] <> 0 do
+                slot <- (slot + 1) &&& mask
+            index.[slot] <- k + 1
+            pos <- pos + 1 + renderPacketLength words.[pos]
+            k <- k + 1
+        { ReplayWords = words; ReplayCount = k; ReplayPos = positions; ReplayIndex = index }
+
+let private renderReplayFind (r: RenderReplay) (handle: int) : int =
+    if r.ReplayCount = 0 || r.ReplayIndex.Length = 0 then -1
+    else
+        let mask = RENDER_REPLAY_CACHE_INDEX - 1
+        let mutable slot = handle &&& mask
+        let mutable found = -1
+        let mutable looking = true
+        while looking do
+            let entry = r.ReplayIndex.[slot]
+            if entry = 0 then looking <- false
+            else
+                let pos = r.ReplayPos.[entry - 1]
+                if r.ReplayWords.[pos + 1] = handle then
+                    found <- pos
+                    looking <- false
+                else slot <- (slot + 1) &&& mask
+        found
+
 // Write the submission into a zeroed array, or only measure it if that is empty.
 // Returns its length. `keepOthers` spares held objects whose handles are not in the stream.
-let private renderReplayEmit (scan: RenderReplayScan) (previous: int[]) (keepOthers: bool) (words: int[]) (out: int[]) =
+let private renderReplayEmit (scan: RenderReplayScan) (previous: RenderReplay) (keepOthers: bool) (replacedCount: int) (words: int[]) (out: int[]) =
     let mutable at = 0
     // Nothing is bound yet, so stale objects can go. A replacement under the same
     // handle, whatever its type, comes later.
-    let mutable pos = 0
-    while pos < previous.Length do
-        let found = renderScanFind scan words previous.[pos + 1]
-        if (if found < 0 then not keepOthers else not scan.ScanKept.[found]) then
-            at <- renderPutPacket out at VIRGL_CCMD_DESTROY_OBJECT (renderPacketObject previous.[pos]) 1 previous.[pos + 1] 0
-        pos <- pos + 1 + renderPacketLength previous.[pos]
+    if keepOthers then
+        if replacedCount > 0 then
+            let prevWords = previous.ReplayWords
+            for i = 0 to scan.ScanCount - 1 do
+                if not scan.ScanKept.[i] then
+                    let handle = words.[scan.ScanAt.[i] + 1]
+                    let prevPos = renderReplayFind previous handle
+                    if prevPos >= 0 then
+                        at <- renderPutPacket out at VIRGL_CCMD_DESTROY_OBJECT (renderPacketObject prevWords.[prevPos]) 1 handle 0
+    else
+        let prevWords = previous.ReplayWords
+        let mutable pos = 0
+        while pos < prevWords.Length do
+            let found = renderScanFind scan words prevWords.[pos + 1]
+            if found < 0 || not scan.ScanKept.[found] then
+                at <- renderPutPacket out at VIRGL_CCMD_DESTROY_OBJECT (renderPacketObject prevWords.[pos]) 1 prevWords.[pos + 1] 0
+            pos <- pos + 1 + renderPacketLength prevWords.[pos]
 
-    pos <- 0
+    let mutable pos = 0
     let mutable next = 0
     while pos < words.Length do
         let size = 1 + renderPacketLength words.[pos]
@@ -1907,19 +2125,28 @@ let private renderReplayRetain (scan: RenderReplayScan) (words: int[]) (size: in
             at <- at + length
     kept
 
-// Copies of the held packets whose handles the stream does not take, `size` words in all.
-let private renderReplayOthers (scan: RenderReplayScan) (previous: int[]) (words: int[]) (size: int) =
-    let kept = Array.zeroCreate<int> size
+// Union of surviving held packets and this stream's newly created immutable packets.
+let private renderReplayMerge (scan: RenderReplayScan) (previous: int[]) (words: int[]) (size: int) =
+    let merged = Array.zeroCreate<int> size
     let mutable at = 0
     let mutable pos = 0
     while pos < previous.Length do
         let length = 1 + renderPacketLength previous.[pos]
-        if renderScanFind scan words previous.[pos + 1] < 0 then
+        let found = renderScanFind scan words previous.[pos + 1]
+        if found < 0 || scan.ScanKept.[found] then
             for k = 0 to length - 1 do
-                kept.[at + k] <- previous.[pos + k]
+                merged.[at + k] <- previous.[pos + k]
             at <- at + length
         pos <- pos + length
-    kept
+    for i = 0 to scan.ScanCount - 1 do
+        if not scan.ScanKept.[i] then
+            let packet = scan.ScanAt.[i]
+            if not (renderIsResourceObject (renderPacketObject words.[packet])) then
+                let length = 1 + renderPacketLength words.[packet]
+                for k = 0 to length - 1 do
+                    merged.[at + k] <- words.[packet + k]
+                at <- at + length
+    merged
 
 // Returns struct (status, words to submit, new replay). Commit the new replay only
 // after the submission's last fence has completed; if any part fails, the context's
@@ -1930,7 +2157,7 @@ let private renderReplayOthers (scan: RenderReplayScan) (previous: int[]) (words
 // is not changed, and the replay never refers to it, but it is itself the output if it
 // holds only copies.
 let renderPrepareReplay (previous: RenderReplay) (rewritten: int[]) : struct (int * int[] * RenderReplay) =
-    if rewritten.Length < 1 || rewritten.Length > RENDER_MAX_SUBMIT_BYTES / 4 then
+    if rewritten.Length < 1 || rewritten.Length > RENDER_MAX_STREAM_BYTES / 4 then
         struct (RENDER_ERR_BAD_STREAM, [||], previous)
     // Copies use no objects or bindings: nothing to add, replace or undo.
     elif renderIsCopyStream rewritten then struct (RENDER_OK, rewritten, previous)
@@ -1957,50 +2184,56 @@ let renderPrepareReplay (previous: RenderReplay) (rewritten: int[]) : struct (in
             pos <- pos + 1 + len
         if rc <> RENDER_OK then struct (rc, [||], previous)
         else
-            // Find what the context already holds.
+            // Match each object created by this stream against the persistent context cache in O(1).
             let old = previous.ReplayWords
-            let mutable replaced = false // a held object's handle now names another
-            let mutable keptWords = 0
-            let mutable otherObjects = 0 // held, and not named by this stream
-            let mutable otherWords = 0
-            pos <- 0
-            while pos < old.Length do
-                let length = 1 + renderPacketLength old.[pos]
-                let found = renderScanFind scan rewritten old.[pos + 1]
-                if found < 0 then
-                    otherObjects <- otherObjects + 1
-                    otherWords <- otherWords + length
-                elif renderSamePacket old pos rewritten scan.ScanAt.[found] then
-                    scan.ScanKept.[found] <- true
-                    keptWords <- keptWords + length
-                else replaced <- true
-                pos <- pos + length
-            let mutable immutableWords = 0
-            let mutable resourceWords = 0
+            let mutable replacedCount = 0
+            let mutable replacedWords = 0
+            let mutable newImmCount = 0
+            let mutable newImmWords = 0
+            let mutable immCount = 0
+            let mutable immWords = 0
             for i = 0 to scan.ScanCount - 1 do
-                let header = rewritten.[scan.ScanAt.[i]]
+                let at = scan.ScanAt.[i]
+                let header = rewritten.[at]
                 let length = 1 + renderPacketLength header
-                if renderIsResourceObject (renderPacketObject header) then resourceWords <- resourceWords + length
-                else immutableWords <- immutableWords + length
+                let isRes = renderIsResourceObject (renderPacketObject header)
+                let handle = rewritten.[at + 1]
+                if not isRes then
+                    immCount <- immCount + 1
+                    immWords <- immWords + length
+                let prevPos = renderReplayFind previous handle
+                if prevPos >= 0 then
+                    if not isRes && renderSamePacket old prevPos rewritten at then
+                        scan.ScanKept.[i] <- true
+                    else
+                        replacedCount <- replacedCount + 1
+                        replacedWords <- replacedWords + 1 + renderPacketLength old.[prevPos]
+                        if not isRes then
+                            newImmCount <- newImmCount + 1
+                            newImmWords <- newImmWords + length
+                elif not isRes then
+                    newImmCount <- newImmCount + 1
+                    newImmWords <- newImmWords + length
 
-            // A pass without immutable objects says nothing about the next draw's. Keep
-            // them if, with this pass's temporary objects, all fit the limits of one stream.
+            // Retain the union of immutable VirGL objects across submissions within bounded
+            // cache capacity so shaders and pipeline state stay compiled across multi-batch frames.
+            let mergedCount = previous.ReplayCount - replacedCount + newImmCount
+            let mergedWords = old.Length - replacedWords + newImmWords
             let keepOthers =
-                immutableWords = 0 &&
-                otherObjects + scan.ScanCount <= RENDER_MAX_OBJECTS_PER_SUBMIT &&
-                otherWords + resourceWords <= RENDER_MAX_SUBMIT_BYTES / 4
+                mergedCount <= RENDER_REPLAY_MAX_CACHED &&
+                mergedWords <= RENDER_REPLAY_MAX_CACHED_WORDS
 
-            let size = renderReplayEmit scan old keepOthers rewritten [||]
+            let size = renderReplayEmit scan previous keepOthers replacedCount rewritten [||]
             // The bound covers every case; this only guards against an error in it.
             if size > RENDER_REPLAY_MAX_WORDS then struct (RENDER_ERR_BAD_BOUNDS, [||], previous)
             else
                 // Zeroed, so an otherwise empty output is a single NOP.
                 let out = Array.zeroCreate<int> (if size = 0 then 1 else size)
-                renderReplayEmit scan old keepOthers rewritten out |> ignore
+                renderReplayEmit scan previous keepOthers replacedCount rewritten out |> ignore
                 let replay =
-                    if not replaced && (keepOthers || (otherObjects = 0 && keptWords = immutableWords)) then previous
-                    elif keepOthers then { ReplayWords = renderReplayOthers scan old rewritten otherWords }
-                    else { ReplayWords = renderReplayRetain scan rewritten immutableWords }
+                    if keepOthers && replacedCount = 0 && newImmCount = 0 then previous
+                    elif keepOthers then renderReplayBuild (renderReplayMerge scan old rewritten mergedWords) mergedCount
+                    else renderReplayBuild (renderReplayRetain scan rewritten immWords) immCount
                 struct (RENDER_OK, out, replay)
 
 // ============================================================================

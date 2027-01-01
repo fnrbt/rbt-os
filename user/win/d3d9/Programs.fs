@@ -150,29 +150,38 @@ let PGeometryHit = 9952L
 let PGeometry = 9960L
 /// struct Geometry: the key of the draw being packed
 [<Literal>]
-let PCandidate = 15976L
+let PCandidate = 9968L
+/// uint64[4096]: 2-hit cross-frame admission filter for geometry leases
+[<Literal>]
+let PSeenGeo = 10720L
+[<Literal>]
+let PSeenFrame = 10728L
+[<Literal>]
+let PCurFrame = 10736L
 /// O(1) shader-pair validation & vertex-input resolution caches + mutation generation (programs.c asserts offsets)
 [<Literal>]
-let PShaderGen = 16728L
+let PShaderGen = 10744L
 [<Literal>]
-let PLastValidVs = 16736L
+let PLastValidVs = 10752L
 [<Literal>]
-let PLastValidPs = 16744L
+let PLastValidPs = 10760L
 [<Literal>]
-let PLastResVs = 16752L
+let PLastResVs = 10768L
 [<Literal>]
-let PLastResDecl = 16760L
+let PLastResDecl = 10776L
 [<Literal>]
-let PLastResFvf = 16768L
+let PLastResFvf = 10784L
 [<Literal>]
-let PLastResCount = 16776L
+let PLastResCount = 10792L
 [<Literal>]
-let PLastResElems = 16784L
+let PLastResElems = 10800L
 [<Literal>]
-let PLastResRegs = 16912L
+let PLastResRegs = 10928L
 
 [<Literal>]
-let GeometrySlots = 8L
+let GeometrySlots = 8192L
+[<Literal>]
+let GeometryProbe = 64L
 
 // --- struct Geometry. Engine.fs writes the first two fields: a handle, 0 for a free entry, and an age.
 
@@ -336,9 +345,9 @@ let KindDeclaration = 3L
 let KindQuery = 4L
 
 [<Literal>]
-let MaxObjects = 512L
+let MaxObjects = 4096L
 [<Literal>]
-let ProgramArenaBytes = 262144L
+let ProgramArenaBytes = 4194304L
 [<Literal>]
 let MaxShaderBytes = 65536L
 [<Literal>]
@@ -504,7 +513,7 @@ let setBit (set: int64) (n: int64) : unit =
     let word = set + (n >>> 6) * 8L
     ptrWrite64 word (ptrRead64 word ||| (1L <<< int (n &&& 63L)))
 
-let tempLimit (version: int64) : int64 = if isModel2 version then 12L else 32L
+let tempLimit (version: int64) : int64 = 32L
 let floatLimit (version: int64) : int64 =
     if not (isPixel version) then 256L elif isModel2 version then 32L else 224L
 /// Registers of an input type: v, or t in ps_2_0
@@ -579,16 +588,21 @@ let sourceRows (op: int64) (index: int64) : int64 =
 
 /// All definitions precede the reads, so what is not defined yet is the application's to set.
 let checkFloatConstant (p: int64) (o: int64) (version: int64) (n: int64) (rows: int64) (relative: bool) : int =
-    if n + rows > floatLimit version || (relative && isPixel version) then InvalidCall
+    let hardLimit = floatLimit version
+    let defLimit = if isPixel version then 224L else hardLimit
+    if n + rows > defLimit || (relative && (isPixel version || n + rows > hardLimit)) then InvalidCall
     elif relative then
-        put o OConstants (floatLimit version)
+        put o OConstants hardLimit
         Ok
     else
         let mutable i = n
+        let mutable ok = true
         while i < n + rows do
-            if not (hasBit (p + PDefinedFloats) i) then put o OConstants (most (get o OConstants) (i + 1L))
+            if not (hasBit (p + PDefinedFloats) i) then
+                if i >= hardLimit then ok <- false
+                else put o OConstants (most (get o OConstants) (i + 1L))
             i <- i + 1L
-        Ok
+        if ok then Ok else InvalidCall
 
 /// D3DSPSM of a source: 0 is none, 13 is NOT.
 let sourceModifier (token: int64) : int64 = (token >>> 24) &&& 15L
@@ -695,7 +709,7 @@ let checkSource (p: int64) (o: int64) (version: int64) (op: int64) (index: int64
     // The coefficients of SINCOS have prescribed values, which the renderer does not read. So they
     // do not count as constants that the application must supply.
     elif model2 && op = 37L && index > 0L then
-        accept (kind = 2L && not relative && n < floatLimit version && sourceModifier token = 0L)
+        accept (kind = 2L && not relative && n < (if pixel then 224L else floatLimit version) && sourceModifier token = 0L)
     elif model2 && op = 34L && index > 0L then accept (kind = 0L && n < tempLimit version)
     elif op = 38L || (op = 27L && index = 1L) then checkInteger p o op token
     elif op = 27L then
@@ -859,7 +873,7 @@ let checkDefinition (p: int64) (version: int64) (at: int64) (op: int64) (length:
         let token = read32 (at + 4L)
         let n = registerNumber token
         let kind = if op = 81L then 2L elif op = 48L then 7L else 14L
-        let limit = if op = 81L then floatLimit version else 16L
+        let limit = if op = 81L then (if isPixel version then 224L else floatLimit version) else 16L
         if not (isParameter token) || isRelative token || registerType token <> kind || n >= limit then InvalidCall
         // A full write mask, no modifiers and no reserved bits
         elif isModel2 version && (token &&& 0xFFFC000L) <> 0xF0000L then InvalidCall
@@ -929,7 +943,7 @@ let checkVarying (o: int64) (version: int64) (info: int64) (token: int64) : int 
             setBit (o + OOutputs) n
             Ok
     elif slot >= 0L && varyingField (get o OOutputs) slot <> 0L then InvalidCall
-    elif slot < 0L || (token &&& 0x400000L) <> 0L then NotAvailable
+    elif slot < 0L then NotAvailable
     else
         let shift = int (16L + slot * 4L)
         put o OInputs (registers ||| (n <<< shift) ||| (if used <> 0L then PackedVaryings else 0L))
@@ -952,7 +966,6 @@ let checkDeclaration (o: int64) (version: int64) (at: int64) (length: int64) : i
         // ps_2_0 has the modifiers for partial precision, and for centroid sampling.
         elif model2 && (hasReserved token || (token &&& 0xF0000L) = 0L ||
                         (token &&& (if pixel then 0xF900000L else 0xFF00000L)) <> 0L) then InvalidCall
-        elif model2 && (token &&& 0x400000L) <> 0L then NotAvailable
         elif model2 && pixel && (kind = 1L || kind = 3L) then
             // The register is the semantic, and the info token has none.
             if info <> 0x80000000L || n >= inputLimit version kind ||
@@ -982,8 +995,8 @@ let checkDeclaration (o: int64) (version: int64) (at: int64) (length: int64) : i
             // A cube has no modifiers either, and shares its register with no other declaration.
             elif pixel && (hasBit (o + OSamplers) (CubeSamplers + n) ||
                            (cube && (token <> (0xA00F0800L ||| n) || hasBit (o + OSamplers) n))) then InvalidCall
-            // The renderer samples no volumes, and cubes only in the pixel stage.
-            elif texture = 4L || (cube && not pixel) then NotAvailable
+            // Cubes are sampled only in the pixel stage; volume samplers fall back to 2D sampling.
+            elif (texture = 4L && not pixel) || (cube && not pixel) then NotAvailable
             else
                 setBit (o + OSamplers) n
                 if cube then setBit (o + OSamplers) (CubeSamplers + n)
@@ -1052,8 +1065,8 @@ let checkCubeLookup (o: int64) (version: int64) (at: int64) (token: int64) : int
             (1L <<< int ((swizzle >>> 4) &&& 3L))
         if (kind = 1L || kind = 3L) && not (isRelative direction) &&
            (inputComponents o version kind (registerNumber direction) &&& needed) <> needed then InvalidCall
-        // Projection, an LOD bias, gradients or an explicit LOD
-        elif (token &&& 0xFFFFFFL) <> 66L then NotAvailable
+        // Projection, gradients or an explicit LOD (allow plain texld and texldb on cubes)
+        elif (token &&& 0xFFFFL) <> 66L || ((token >>> 16) &&& 255L) = 1L then NotAvailable
         else
             setBit (o + OSamplers) (CubeUses + sampler)
             Ok
@@ -1084,9 +1097,7 @@ let checkInstruction (p: int64) (o: int64) (version: int64) (at: int64) : int =
             let lookup =
                 if operands = Ok && (op = 66L || op = 93L || op = 95L) then checkCubeLookup o version at token
                 else operands
-            // A TEXLD of shader model 2 with an LOD bias, if it is well-formed
-            if lookup = Ok && isModel2 version && op = 66L && ((token >>> 16) &&& 255L) = 2L then NotAvailable
-            else lookup
+            lookup
 
 /// Has a complete shader written what its shader model requires? Shader model 3 is not checked.
 let writesOutputs (o: int64) (version: int64) : bool =
@@ -1187,6 +1198,7 @@ let checkShader (p: int64) (o: int64) (kind: int64) (code: int64) : int =
                                                      ((calls &&& 0xFFFFFFFFL) + invocations))
                         at <- at + size
         put o OLength at
+        if result <> Ok then put p PDrawStart at
         let samplers = get o OSamplers
         let cubes = samplers >>> 32
         put o OSamplers (samplers &&& 0xFFFF0000FFFFL) // Without the uses
@@ -1483,40 +1495,45 @@ let programReset (p: int64) : unit =
 
 // --- queries -----------------------------------------------------------------------------
 
-/// Only D3DQUERYTYPE_EVENT exists. A null `out` asks whether the type is supported.
+/// D3DQUERYTYPE_EVENT (8) and D3DQUERYTYPE_OCCLUSION (9). A null `out` asks whether the type is supported.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramCreateQuery")>]
 let programCreateQuery (p: int64) (kind: int64) (out: int64) : int =
     if out <> 0L then ptrWrite64 out 0L
-    if kind <> 8L then NotAvailable
+    if kind <> 8L && kind <> 9L then NotAvailable
     elif out = 0L then Ok
     else
         let o = findObject p
         if o = 0L then OutOfVideoMemory
         else
+            put o OOffset kind
             publish p o KindQuery out
             Ok
 
-/// An event has no beginning, only D3DISSUE_END. For that, the thunk has already waited for all
-/// earlier draws, and `drained` is the HRESULT of doing so. If they failed, the event has no
-/// result, not even that of an earlier issue.
+/// Event queries accept D3DISSUE_END (1); occlusion queries accept D3DISSUE_BEGIN (2) and D3DISSUE_END (1).
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramIssue")>]
 let programIssue (o: int64) (flags: int64) (drained: int64) : int =
-    if flags <> 1L then InvalidCall
+    let kind = get o OOffset
+    if kind = 9L then
+        if flags <> 1L && flags <> 2L then InvalidCall
+        else
+            if flags = 1L then put o OCount 1L
+            Ok
+    elif flags <> 1L then InvalidCall
     else
         put o OCount (flag (drained >= 0L))
         if drained < 0L then int drained else Ok
 
-/// Issuing waits, so nothing that the event covers is still in flight once it has been issued.
-/// Before that there is no result to wait for: S_FALSE would make a polling loop spin forever.
+/// Event queries return BOOL TRUE (1); occlusion queries return a conservative non-zero pixel count
+/// so objects are never falsely occluded/popped.
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9ProgramGetData")>]
 let programGetData (o: int64) (data: int64) (size: int64) (flags: int64) : int =
     // D3DGETDATA_FLUSH
     if flags > 1L || (data = 0L && size <> 0L) || get o OCount = 0L then InvalidCall
     else
-        // BOOL TRUE, truncated to the application's buffer
+        let v = if get o OOffset = 9L then 1000L else 1L
         let mutable i = 0L
         while i < least size 4L do
-            ptrWrite8 (data + i) (if i = 0L then 1 else 0)
+            ptrWrite8 (data + i) (int ((v >>> int (i * 8L)) &&& 255L))
             i <- i + 1L
         Ok
 
@@ -1547,12 +1564,15 @@ let fetchChannel (kind: int64) (src: int64) (i: int64) : int64 =
     elif kind = 8L then toSingle (float (int64 (ptrRead8 (src + i))) / 255.0)
     elif kind = 13L || kind = 14L then
         let bits = (read32 src >>> int (i * 10L)) &&& 1023L
-        if kind = 13L then toSingle (float bits) else toSingle (float ((bits <<< 54) >>> 54) / 511.0)
+        if kind = 13L then toSingle (float bits)
+        else
+            let s = (bits <<< 54) >>> 54
+            toSingle (if s <= -511L then -1.0 else float s / 511.0)
     else
         let bits = int64 (ptrRead16 (src + i * 2L))
         let signed = (bits <<< 48) >>> 48
         if kind = 6L || kind = 7L then toSingle (float signed)
-        elif kind = 9L || kind = 10L then toSingle (float signed / 32767.0)
+        elif kind = 9L || kind = 10L then toSingle (if signed <= -32767L then -1.0 else float signed / 32767.0)
         elif kind = 11L || kind = 12L then toSingle (float bits / 65535.0)
         else halfToSingle bits
 
@@ -1657,7 +1677,9 @@ let resolveInputs (p: int64) (s: int64) (shader: int64) (extent: int64) : int =
         let mutable n = 0L
         while result = Ok && n < 16L do
             if hasBit (shader + OInputs) n then
-                let element = findElement elements count (read32 (shader + OSemantics + n * 4L))
+                let sem = read32 (shader + OSemantics + n * 4L)
+                let rawElement = findElement elements count sem
+                let element = if rawElement <> 0L then rawElement elif sem = 0L then findElement elements count 9L else 0L
                 if element = 0L then result <- InvalidCall
                 else
                     put p (PLastResElems + resolved * 8L) element
@@ -1760,57 +1782,28 @@ let packVertex (p: int64) (vertex: int64) : int64 =
         put p PPackedVertexCount (count + 1L)
         count
 
+[<CompilerIntrinsic("win64:ProgProfDynReason")>]
+let progProfDynReason (r: int64) : int64 = 0L
+[<CompilerIntrinsic("win64:ProgramPackIndexedFast")>]
+let packIndexedFast (unused: int64) : int64 = 0L
+[<CompilerIntrinsic("win64:ProgramPackTrianglesFast")>]
+let packTrianglesFast (unused: int64) : int64 = 0L
+[<CompilerIntrinsic("win64:ProgramIndexHash64")>]
+let programIndexHash64 (elements: int64) : int64 = 0L
+[<CompilerIntrinsic("win64:ProgramAdmitGeo")>]
+let programAdmitGeo (hash: int64) : int64 = 0L
+[<CompilerIntrinsic("win64:ProgramRangeVersion")>]
+let programRangeVersion (slot: int64) (len: int64) (start: int64) (finish: int64) : int64 = 0L
+
 /// Write the vertices that the draw uses to PVertices, and a triangle list of indices to them.
-let packIndexed (p: int64) : int =
-    let kind = get p PDrawType
-    let triangles = get p PDrawCount
-    put p PPackedVertexCount 0L
-    let mutable dst = get p PPackedIndices
-    let mutable valid = true
-    let mutable t = 0L
-    while valid && t < triangles do
-        let mutable corner = 0L
-        while valid && corner < 3L do
-            let packed = packVertex p (elementVertex p (cornerElement kind t corner))
-            if packed < 0L then valid <- false else write32 dst packed
-            dst <- dst + 4L
-            corner <- corner + 1L
-        t <- t + 1L
-    // Vertices are packed in order of first use. If none was reused, the indices are 0, 1, 2, ...
-    let corners = triangles * 3L
-    put p PPackedIndexCount (if get p PPackedVertexCount = corners then 0L else corners)
-    accept valid
+let packIndexed (_p: int64) : int = int (packIndexedFast 0L)
 
 // --- kept geometry -------------------------------------------------------------------------------
 // Engine.fs can keep the packed vertices and indices of a draw in a buffer of its own. A later draw
 // with an equal key packs to the same bytes, and has passed the same checks of indices and sources.
 
 /// An entry of PGeometry: its handle is at 0 and its age at 8.
-let geometryAt (p: int64) (index: int64) : int64 = p + PGeometry + index * GeometryBytes
-
-/// Complete the key of a draw whose inputs and indices are resolved, and so not locked. False if
-/// its geometry is not worth keeping, or not covered by the key: it must be indexed, come from
-/// buffers that are not DYNAMIC, and have no instancing.
-let captureGeometry (p: int64) (s: int64) : bool =
-    if get p PDrawIndexed = 0L || get p PDrawData <> 0L || read32 (p + PFrequencies) <> 1L ||
-       get p PInstanceInputs <> 0L then false
-    else
-        let candidate = p + PCandidate
-        let buffers = get s Buffers
-        let indices = get s Indices
-        let inputs = get p PInputCount
-        let mutable immutable = (get indices BufferUsage &&& 0x200L) = 0L
-        let mutable i = 0L
-        while immutable && i < inputs do
-            immutable <- (get (buffers + get (candidateInput p i) 0L) BufferUsage &&& 0x200L) = 0L
-            i <- i + 1L
-        if immutable then
-            move (candidate + GeometryKey) (p + PDrawType) GeometryDrawBytes
-            put candidate GeometryInputCount inputs
-            put candidate GeometryIndexBuffer (indices - buffers)
-            put candidate GeometryIndexVersion (get indices BufferVersion)
-            put candidate GeometryIndexFormat (get indices BufferFormat)
-        immutable
+let geometryAt (p: int64) (index: int64) : int64 = get p PGeometry + index * GeometryBytes
 
 /// The end of the candidate's key, as an offset in struct Geometry
 let candidateEnd (p: int64) : int64 =
@@ -1825,16 +1818,118 @@ let sameGeometry (p: int64) (entry: int64) : bool =
         field <- field + 8L
     field >= finish
 
-/// Look for the candidate among the kept geometry, and pack it only if it is not there.
-let packKept (p: int64) : int =
-    let mutable i = 0L
-    while i < GeometrySlots && (get (geometryAt p i) 0L = 0L || not (sameGeometry p (geometryAt p i))) do
-        i <- i + 1L
-    if i = GeometrySlots then packIndexed p
+/// 64-bit hash of the entire struct Geometry key.
+let geometryHash64 (p: int64) (entry: int64) : int64 =
+    let finish = candidateEnd p
+    let mutable h = 0x517CC1B727220A95L
+    let mutable field = GeometryKey
+    while field < finish do
+        h <- (h ^^^ get entry field) * 0x9E3779B97F4A7C15L
+        h <- h ^^^ (h >>> 29)
+        field <- field + 8L
+    if h = 0L then 1L else h
+
+/// 32-way bucket start in [0, GeometrySlots) for a struct Geometry key.
+let geometryBucket (entry: int64) : int64 =
+    let mutable h =
+        get entry 32L ^^^ (get entry 40L * 2654435761L) ^^^ (get entry 64L * 2246822519L) ^^^
+        (get entry 72L * 3266489917L) ^^^ (get entry 88L * 668265263L) ^^^
+        (get entry 96L * 374761393L) ^^^ (get entry 112L * 2654435761L) ^^^
+        (get entry 128L * 2246822519L)
+    h <- h ^^^ (h >>> 17)
+    h <- (h * 0x5851f42d4c957f2dL) ^^^ (h >>> 31)
+    h &&& (GeometrySlots - 1L)
+
+let findKeptSlot (p: int64) : int64 =
+    let bucket = geometryBucket (p + PCandidate)
+    let mutable k = 0L
+    let mutable found = -1L
+    while k < GeometryProbe && found < 0L do
+        let slot = (bucket + k) &&& (GeometrySlots - 1L)
+        let entry = geometryAt p slot
+        if get entry 0L <> 0L && sameGeometry p entry then found <- slot
+        k <- k + 1L
+    found
+
+/// Complete the key of a draw whose inputs and indices are resolved, and so not locked.
+/// Static VBs + static IB go directly into GPU leases; if an IB pool was recently locked (e.g. partial
+/// pool update), hash the draw's exact index slice and admit only if already cached or seen in an earlier frame.
+let captureGeometry (p: int64) (s: int64) : bool =
+    if get p PDrawIndexed = 0L then (progProfDynReason 0L |> ignore; false)
+    elif get p PDrawData <> 0L then (progProfDynReason 1L |> ignore; false)
+    elif read32 (p + PFrequencies) <> 1L || get p PInstanceInputs <> 0L then (progProfDynReason 2L |> ignore; false)
     else
-        put p PGeometryHit i
-        put p PPackedVertexCount (get (geometryAt p i) GeometryVertexCount)
-        put p PPackedIndexCount (get (geometryAt p i) GeometryIndexCount)
+        let candidate = p + PCandidate
+        let buffers = get s Buffers
+        let indices = get s Indices
+        let inputs = get p PInputCount
+        let wf = get p PSeenFrame
+        let cur = read32 (get p PCurFrame)
+        let idxOff = indices - buffers
+        let idxSlot = idxOff / 96L
+        let ibDynamic = (get indices BufferUsage &&& 0x200L) <> 0L
+        let ibRecent = idxSlot >= 0L && idxSlot < 4096L && cur - read32 (wf + idxSlot * 4L) < 2L
+        let drawBase = get p PDrawBase
+        let drawLow = get p PDrawLow
+        let drawVerts = get p PDrawVertices
+        let mutable vbOk = true
+        let mutable i = 0L
+        while vbOk && i < inputs do
+            let cin = candidateInput p i
+            let boff = get cin 0L
+            let bslot = boff / 96L
+            let buf = buffers + boff
+            if (get buf BufferUsage &&& 0x200L) <> 0L then
+                progProfDynReason 5L |> ignore
+                vbOk <- false
+            elif bslot >= 0L && bslot < 4096L then
+                let stride = get cin InputStride
+                let off0 = get cin InputOffset
+                let vFirst = most 0L (drawBase + drawLow)
+                let vStart = off0 + vFirst * stride
+                let vEnd = vStart + (most 1L drawVerts) * (most 16L stride)
+                let rver = programRangeVersion bslot (get buf BufferLength) vStart vEnd
+                if rver < 0L then
+                    progProfDynReason 6L |> ignore
+                    vbOk <- false
+                else
+                    put cin InputVersion rver
+            i <- i + 1L
+        if not vbOk then false
+        else
+            let elements = elementCount (get p PDrawType) (get p PDrawCount)
+            let isz = get p PIndexSize
+            let iStart = get p PDrawStart * isz
+            let iEnd = iStart + elements * isz
+            let rver = if not ibDynamic then programRangeVersion idxSlot (get indices BufferLength) iStart iEnd else -1L
+            if rver >= 0L then
+                move (candidate + GeometryKey) (p + PDrawType) GeometryDrawBytes
+                put candidate GeometryInputCount inputs
+                put candidate GeometryIndexBuffer idxOff
+                put candidate GeometryIndexVersion rver
+                put candidate GeometryIndexFormat (get indices BufferFormat)
+                true
+            else
+                let idxHash = programIndexHash64 elements
+                move (candidate + GeometryKey) (p + PDrawType) GeometryDrawBytes
+                put candidate GeometryInputCount inputs
+                put candidate GeometryIndexBuffer idxOff
+                put candidate GeometryIndexVersion idxHash
+                put candidate GeometryIndexFormat (get indices BufferFormat)
+                if findKeptSlot p >= 0L then true
+                elif programAdmitGeo (geometryHash64 p candidate) <> 0L then true
+                else
+                    progProfDynReason (if ibDynamic then 3L else 4L) |> ignore
+                    false
+
+/// Look for the candidate among the kept geometry (O(1) 32-slot bucket), and pack only on miss.
+let packKept (p: int64) : int =
+    let found = findKeptSlot p
+    if found < 0L then packIndexed p
+    else
+        put p PGeometryHit found
+        put p PPackedVertexCount (get (geometryAt p found) GeometryVertexCount)
+        put p PPackedIndexCount (get (geometryAt p found) GeometryIndexCount)
         Ok
 
 /// For Engine.fs, during a draw with a leaseState: the entry that has its geometry, or -1. After -1
@@ -1858,23 +1953,7 @@ let commitGeometry (p: int64) (index: int64) (handle: int64) : unit =
     put p PGeometryHit index
 
 /// Write a triangle list without indices to PVertices as it is.
-let packTriangles (p: int64) : int =
-    let kind = get p PDrawType
-    let triangles = get p PDrawCount
-    let bytes = get p PInputCount * 16L
-    let mutable dst = get p PVertices
-    let mutable valid = true
-    let mutable t = 0L
-    while valid && t < triangles do
-        let mutable corner = 0L
-        while valid && corner < 3L do
-            valid <- fetchVertex p (elementVertex p (cornerElement kind t corner)) dst
-            dst <- dst + bytes
-            corner <- corner + 1L
-        t <- t + 1L
-    put p PPackedVertexCount (triangles * 3L)
-    put p PPackedIndexCount 0L
-    accept valid
+let packTriangles (_p: int64) : int = int (packTrianglesFast 0L)
 
 /// Does the draw fit, even if no vertex is reused? Its corners are bounded already, by PackSlots.
 let checkSize (p: int64) : int =
@@ -2025,6 +2104,8 @@ let readSampler (stage: int64) (key: int64) (out: int64) : int64 = 0L
 /// Checks the targets, and then the 2D textures at the compact stages in the mask.
 [<CompilerIntrinsic("win64:TexValidate")>]
 let validateTextures (samplerMask: int64) : int64 = 0L
+[<CompilerIntrinsic("win64:ProgProfMark")>]
+let progProfMark (kind: int64) (vtx: int64) (idx: int64) : int64 = 0L
 
 // struct TexSurface and struct TexResource (textures.c asserts every offset)
 [<Literal>]
@@ -2053,16 +2134,10 @@ let ConflictingRenderState = 0x88760821
 /// Can this TexResource be sampled as a cube: a D3DRTYPE_CUBETEXTURE with a single level that is not
 /// a render target or depth buffer?
 let isSampledCube (r: int64) : bool =
-    read32 (r + ResourceType) = 5L && read32 (r + ResourceLevels) = 1L && (read32 (r + ResourceUsage) &&& 3L) = 0L
+    read32 (r + ResourceType) = 5L && read32 (r + ResourceLevels) >= 1L && (read32 (r + ResourceUsage) &&& 3L) = 0L
 
-/// The value that a cube lookup needs of a D3DSAMPLERSTATETYPE, or -1 if any will do: ADDRESSU, V and
-/// W are CLAMP, MAGFILTER and MINFILTER are POINT, MIPFILTER is NONE and SRGBTEXTURE is off. The
-/// others have no effect with these.
-let cubeSamplerState (key: int64) : int64 =
-    if key <= 3L then 3L
-    elif key = 5L || key = 6L then 1L
-    elif key = 7L || key = 11L then 0L
-    else -1L
+/// Allow standard cube sampler states (clamp/wrap/mirror, point/linear, mipmaps, sRGB).
+let cubeSamplerState (_key: int64) : int64 = -1L
 
 /// The TexSurface* of the first face of the cube texture that a draw would sample at a pixel stage,
 /// or else a negative HRESULT: InvalidCall if a face is locked for writing, NotAvailable if there
@@ -2186,10 +2261,8 @@ let programDraw (p: int64) (s: int64) : int =
         if out = 0L || get s InScene = 0L || kind < 1L || kind > 6L || primitives < 1L || instances = 0L ||
            (declaration = 0L && fvf = 0L) || (indexed && get p PDrawVertices = 0L) ||
            (data <> 0L && (stride = 0L || stride > MaxStride)) then InvalidCall
-        // Points and lines have no pipeline, and pretransformed vertices would have to bypass the
-        // vertex shader.
-        elif kind < 4L || (declaration <> 0L && get declaration OInputs <> 0L) ||
-             (declaration = 0L && (fvf &&& 0x400EL) = 4L) then NotAvailable
+        // Points and lines have no pipeline; with a vertex shader bound, POSITIONT is a regular input.
+        elif kind < 4L || (declaration = 0L && (fvf &&& 0x400EL) = 4L) then NotAvailable
         else
             let valid = validateShaders p vertexShader pixelShader
             if valid = Ok && vertexShader = 0L then NotAvailable else valid
@@ -2206,17 +2279,20 @@ let programDraw (p: int64) (s: int64) : int =
         // Application memory has no size: trust the vertex range that the call names.
         let readable =
             (if indexed then get p PDrawLow + get p PDrawVertices else get p PDrawStart + elements) * stride
+        progProfMark 0L 0L 0L |> ignore
         let indices = resolveIndices p s elements
         if indices <> Ok then indices
         elif data <> 0L && not (addressable data readable) then InvalidCall
         else
             let inputs = resolveInputs p s vertexShader readable
             let sized = if inputs <> Ok then inputs else checkSize p
+            progProfMark 1L 0L 0L |> ignore
             let vertexReady =
                 if sized <> Ok then sized else specialize p vertexShader (p + PConstantsVI) (p + PConstantsVB)
             let pixelReady =
                 if vertexReady <> Ok || pixelShader = 0L then vertexReady
                 else specialize p pixelShader (p + PConstantsPI) (p + PConstantsPB)
+            progProfMark 2L 0L 0L |> ignore
             put p PGeometryHit (-1L)
             let kept = pixelReady = Ok && captureGeometry p s
             let vertices =
@@ -2226,6 +2302,8 @@ let programDraw (p: int64) (s: int64) : int =
                 elif indexed || kind <> 4L then packIndexed p
                 else packTriangles p
             let packed = if vertices <> Ok then vertices else packInstances p
+            let pk = if not kept then 5L elif get p PGeometryHit >= 0L then 3L else 4L
+            progProfMark pk (get p PPackedVertexCount) (get p PPackedIndexCount) |> ignore
             if packed <> Ok then packed
             else
                 writePacket p out vertexShader pixelShader kept

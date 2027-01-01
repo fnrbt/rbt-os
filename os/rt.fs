@@ -1210,6 +1210,37 @@ let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) 
             // A remote child may already have exited when the caller resumes.
             identity
 
+/// Before BSP enters dispatch, move an unstarted READY process by name from CPU 0 to an online AP.
+let rtMigrateReady (name: string) (target: int) : unit =
+    if target > 0 && target < rtOnlineCpus then
+        let a = kptrOf (rtProcAreaGet ())
+        let nlen = min 15 (int (strByteLen name))
+        rtLock a
+        let mutable i = 1
+        while i < rtMaxPids do
+            let r = rtProcRec i
+            if Raw.rd64 r = rtProcReady && Raw.rd64 (r + 72L) = 0L then
+                let mutable eq = true
+                let mutable j = 0
+                while eq && j < nlen do
+                    if Raw.rd8 (r + 80L + int64 j) <> strByteAt name j then eq <- false
+                    j <- j + 1
+                if eq && (nlen = 15 || Raw.rd8 (r + 80L + int64 nlen) = 0) then
+                    let oldOff = rtAdmissionOff 0
+                    let newOff = rtAdmissionOff target
+                    kWr32 a oldOff (kRd32 a oldOff - 1)
+                    kWr32 a newOff (kRd32 a newOff + 1)
+                    rtSetResident 0 i false
+                    Raw.wr64 (r + 72L) (int64 target)
+                    if kRd8 (rtAreaGet ()) 24<bytes> <> 0 then
+                        kWrPtr (rtWaitCell (i * 1<pid>)) 24<bytes> (rtIdleDoorbell target)
+                    rtSetResident target i true
+                    if baseRaw <> kptrNull then
+                        putS "[SMP] pinned pid="; putd i; putS " name="; putS name; putS " -> cpu="; putd target; nl ()
+                    rtWakeIdleCpu target
+            i <- i + 1
+        rtUnlock a
+
 // ============================================================================
 // processes
 // ============================================================================

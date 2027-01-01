@@ -16,7 +16,18 @@ ENGINE_FILES = 0xc000000  # Beyond private VAD and session grants.
 ENGINE_FILES_END = 0x10000000
 ENGINE_IMAGE_START = 0x10200000  # Extended engine images, half-open; RBP7 only.
 ENGINE_IMAGE_END = 0x3fc00000
+FIXED_EXE_BASE = 0x140000000  # Fixed-base Win64 EXE window in PML4[0] PDPT[5].
+FIXED_EXE_RVA = 0x3fc00000    # Pseudo-RVA in RBP7 tags (2 MiB, fits in 18-bit page IDs).
+FIXED_EXE_END = 0x3fe00000
+FIXED_EXE_LIMIT = FIXED_EXE_BASE + (FIXED_EXE_END - FIXED_EXE_RVA)
 RBP7_MAX_PAGES = 131068  # Host decoder limit, even where one grant leaves room for 131069 tags.
+
+
+def page_offset(address, origin=BASE):
+    """Return the RBP page-map offset for virtual address `address`."""
+    if origin == BASE and FIXED_EXE_BASE <= address < FIXED_EXE_LIMIT:
+        return FIXED_EXE_RVA + (address - FIXED_EXE_BASE)
+    return address - origin
 MODULES = ('dll/ntdll/ntdll.dll', 'dll/win32/kernel32/kernel32.dll',
            'win32ss/win32k.sys', 'win32ss/user/user32/user32.dll',
            'win32ss/gdi/gdi32/gdi32.dll', 'win32ss/drivers/displays/framebuf/framebuf.dll',
@@ -43,7 +54,7 @@ def inventory():
 def layout(pe, base, limit, pages, *, origin=BASE, keep_init=False):
     """Map one PE into a sparse origin-relative page map, without initializing it."""
     opt = pe.OPTIONAL_HEADER
-    offset = base - origin
+    offset = page_offset(base, origin)
     if (pe.FILE_HEADER.Machine != 0x8664 or opt.Magic != 0x20b or
             opt.SectionAlignment != PAGE or offset < 0 or offset % PAGE or
             not 0 < opt.SizeOfHeaders <= len(pe.header) or
@@ -230,7 +241,7 @@ def emit(path, pages, entry, *, grants=(), engine=False):
         raise ValueError('engine requires explicit grants')
     # RBP7 is RBP6 with aligned u32 tags holding whole byte offsets, used only
     # when an image page lies beyond what a 14-bit page number can name.
-    wide = engine and any(ENGINE_IMAGE_START <= offset < ENGINE_IMAGE_END for offset in pages)
+    wide = engine and any(ENGINE_IMAGE_START <= offset < FIXED_EXE_END for offset in pages)
     if wide:
         tag_start = (tag_start + 3) & ~3
     tag_format, tag_size = ('<I', 4) if wide else ('<H', 2)
@@ -259,7 +270,7 @@ def emit(path, pages, entry, *, grants=(), engine=False):
     for i, (offset, (kind, data)) in enumerate(records):
         raw = engine and kind == 1 and ENGINE_FILES <= offset < ENGINE_FILES_END
         in_window = (raw or 0 <= offset <= 0x20000 or 0xe00000 <= offset < (0x4000000 if engine else 0x2000000) or
-                     (wide and ENGINE_IMAGE_START <= offset < ENGINE_IMAGE_END) or
+                     (wide and ENGINE_IMAGE_START <= offset < FIXED_EXE_END) or
                      (grant_count and kind == 1 and RAW_FILE_START <= offset < RAW_FILE_LIMIT))
         if offset % PAGE or not in_window or kind not in (1, 2, 3) or len(data) != PAGE:
             raise ValueError('invalid image page')

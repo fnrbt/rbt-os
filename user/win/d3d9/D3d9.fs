@@ -1884,10 +1884,8 @@ let fixedState (key: int64) : int64 =
          || key = 151L       // VERTEXBLEND
          || key = 152L       // CLIPPLANEENABLE
          || key = 167L       // INDEXEDVERTEXBLENDENABLE
-         || key = 175L       // SLOPESCALEDEPTHBIAS
          || key = 176L       // ANTIALIASEDLINEENABLE
          || key = 194L       // SRGBWRITEENABLE
-         || key = 195L       // DEPTHBIAS
          || key = 206L then 0L // SEPARATEALPHABLENDENABLE
     else -1L
 
@@ -1912,7 +1910,9 @@ let inertDefault (key: int64) : int64 =
        || key = 143L         // NORMALIZENORMALS
        || key = 147L         // AMBIENTMATERIALSOURCE
        || key = 148L         // EMISSIVEMATERIALSOURCE
-       || key = 185L then 0L // TWOSIDEDSTENCILMODE
+       || key = 175L         // SLOPESCALEDEPTHBIAS
+       || key = 185L         // TWOSIDEDSTENCILMODE
+       || key = 195L then 0L // DEPTHBIAS
     elif (key >= 53L && key <= 55L)     // STENCILFAIL, STENCILZFAIL, STENCILPASS: KEEP
          || (key >= 186L && key <= 188L) // The same, CCW
          || key = 141L                  // COLORVERTEX
@@ -2404,7 +2404,7 @@ let isTargetFormat (s: int64) (format: int64) : bool = isColorFormat s format ||
 
 let deviceType (s: int64) (adapter: int64) (kind: int64) (display: int64) (buffer: int64) (windowed: int64) : int =
     if adapter <> 0L then InvalidCall
-    elif kind = 1L && windowed <> 0L && display = 22L && (buffer = 0L || isColorFormat s buffer) then Ok
+    elif kind = 1L && (windowed <> 0L || isFull s) && display = 22L && (buffer = 0L || isColorFormat s buffer) then Ok
     else NotAvailable
 
 [<System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint="D3d9CheckType")>]
@@ -2426,7 +2426,7 @@ let checkSamples (s: int64) (adapter: int64) (kind: int64) (format: int64) (wind
     // Beyond D3DMULTISAMPLE_16_SAMPLES is not a sample type at all. The compact DLL does not
     // tell that from one it lacks.
     if adapter <> 0L || (isFull s && samples > 16L) then InvalidCall
-    elif kind <> 1L || windowed = 0L || samples <> 0L ||
+    elif kind <> 1L || (windowed = 0L && not (isFull s)) || samples <> 0L ||
          not (isTargetFormat s format || isQueryableDepth s format) then NotAvailable
     else
         if levels <> 0L then write32 levels 1L
@@ -2480,8 +2480,8 @@ let checkParameters (s: int64) (pp: int64) (window: int64) : int =
        read32 (pp + 24L) <> 1L ||                    // SwapEffect: DISCARD
        // Flags: DISCARD_DEPTHSTENCIL is a permission, which is not used.
        (read32 (pp + 52L) &&& 0xFFFFFFFDL) <> 0L ||
-       read32 (pp + 56L) <> 0L ||                    // FullScreen_RefreshRateInHz
-       (interval <> 0L && interval <> 0x80000000L) then InvalidCall
+       (read32 (pp + 56L) <> 0L && read32 (pp + 56L) <> 60L) || // FullScreen_RefreshRateInHz
+       (interval <> 0L && interval <> 1L && interval <> 0x80000000L) then InvalidCall
     else
         let supported = deviceType s 0L 1L 22L (read32 (pp + 8L)) (read32 (pp + 40L))
         if supported <> Ok then supported
@@ -2542,8 +2542,8 @@ let validCreation (s: int64) (flags: int64) : bool =
         // One of SOFTWARE_ and HARDWARE_VERTEXPROCESSING, optionally with FPU_PRESERVE and
         // NOWINDOWCHANGES. PUREDEVICE needs HARDWARE_VERTEXPROCESSING. Nothing here locks, so
         // MULTITHREADED would be a false promise.
-        let processing = flags &&& 0x70L
-        (processing = 0x20L || processing = 0x40L || processing = 0x50L) && (flags &&& 0x872L) = flags
+        let processing = flags &&& 0xF0L
+        (processing = 0x20L || processing = 0x40L || processing = 0x50L || processing = 0x80L) && (flags &&& 0x8F6L) = flags
     else
         // SOFTWARE_VERTEXPROCESSING, optionally with FPU_PRESERVE and MULTITHREADED,
         // which one thread and SSE arithmetic satisfy.

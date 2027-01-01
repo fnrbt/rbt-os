@@ -31,9 +31,24 @@ NTSTATUS RbtCowFault(ULONG_PTR va);
 #define RBT_SPARSE_END  0x8300000000ULL
 #define RBT_SPARSE_SIZE (RBT_SPARSE_END - RBT_SPARSE_BASE)
 
-FORCEINLINE BOOLEAN RbtSparseAddress(ULONG_PTR va)
+/* Sub-4 GiB private low-VA sparse window in PML4[0] (PDPT[2] PDE[8..511], 1008 MiB). */
+#define RBT_LOW_SPARSE_BASE 0x81000000ULL
+#define RBT_LOW_SPARSE_END  0xC0000000ULL
+#define RBT_LOW_SPARSE_SIZE (RBT_LOW_SPARSE_END - RBT_LOW_SPARSE_BASE)
+
+FORCEINLINE BOOLEAN RbtLowSparseAddress(ULONG_PTR va)
+{
+    return va >= RBT_LOW_SPARSE_BASE && va < RBT_LOW_SPARSE_END;
+}
+
+FORCEINLINE BOOLEAN RbtHighSparseAddress(ULONG_PTR va)
 {
     return va >= RBT_SPARSE_BASE && va < RBT_SPARSE_END;
+}
+
+FORCEINLINE BOOLEAN RbtSparseAddress(ULONG_PTR va)
+{
+    return RbtLowSparseAddress(va) || RbtHighSparseAddress(va);
 }
 
 /* Decided by address, not by RbtExternalProcess: a dying process loses its
@@ -43,15 +58,18 @@ FORCEINLINE BOOLEAN RbtSparse(PMMVAD vad)
     return vad->u.VadFlags.PrivateMemory && RbtSparseAddress(vad->StartingVpn << PAGE_SHIFT);
 }
 
-/* Does [start, end) touch the sparse range? */
+/* Does [start, end) touch either sparse range? */
 FORCEINLINE BOOLEAN RbtSparseOverlap(PVOID start, PVOID end)
 {
-    return (ULONG_PTR)start < RBT_SPARSE_END && (ULONG_PTR)end > RBT_SPARSE_BASE;
+    return ((ULONG_PTR)start < RBT_SPARSE_END && (ULONG_PTR)end > RBT_SPARSE_BASE) ||
+           ((ULONG_PTR)start < RBT_LOW_SPARSE_END && (ULONG_PTR)end > RBT_LOW_SPARSE_BASE);
 }
 
-/* Where to put a private VAD first, and whether to then try the other range. */
-#define RBT_PLACE_SPARSE   1u
-#define RBT_PLACE_FALLBACK 2u
+/* Where to put a private VAD first, and which fallback ranges to try next. */
+#define RBT_PLACE_SPARSE         1u
+#define RBT_PLACE_FALLBACK       2u
+#define RBT_PLACE_LOW            4u
+#define RBT_PLACE_APERTURE_FIRST 8u
 ULONG RbtPlacePrivate(PMMVAD vad, ULONG_PTR base, SIZE_T size, ULONG_PTR highest, ULONG_PTR alignment);
 
 /* The caller holds the address creation lock and is attached to the owner.

@@ -70,6 +70,14 @@ let drawBudget (samplers: int64) (attachments: int64) : int64 = 0L
 /// Whole triangles of vertices with this stride that fit; 0 if `bytes` is negative.
 [<CompilerIntrinsic("win64:EngineTriangles")>]
 let countTriangles (bytes: int64) (stride: int64) : int64 = 0L
+[<CompilerIntrinsic("win64:EngineProfReason")>]
+let profReason (r: int64) : int64 = 0L
+[<CompilerIntrinsic("win64:EngineProfFlushed")>]
+let profFlushed (draws: int64) (bytes: int64) (cold: int64) (slots: int64) (views: int64) : int64 = 0L
+[<CompilerIntrinsic("win64:EngineProfDraw")>]
+let profDraw (vsBytes: int64) (psBytes: int64) (vtxBytes: int64) (kept: int64) (flags: int64) : int64 = 0L
+[<CompilerIntrinsic("win64:EngineProfTick")>]
+let profTick (slot: int64) : int64 = 0L
 /// In programs.c: Programs.programVertexOutputs for the bound shader. A UINT, so the upper 32 bits of the
 /// result are undefined.
 [<CompilerIntrinsic("win64:ProgramVertexOutputs")>]
@@ -316,9 +324,9 @@ let BClip = 2744L
 let BViews = 2760L
 [<Literal>]
 let BSamplers = 2920L
-/// i64[MaxBatchDraws]: the bind groups to destroy
+/// i64[MaxBatchDraws]: the bind groups to destroy (batchGroupsEx)
 [<Literal>]
-let BGroups = 3080L
+let BGroups = 8808L
 /// Bytes that the textures and kept geometry of all pending draws leave for the shared buffer, before
 /// the limit of GrantCapacity. Every change of resources is charged in full, even for textures
 /// already counted.
@@ -340,17 +348,19 @@ let EGeometry = 3616L
 let BColdBytes = 3624L
 [<Literal>]
 let BColdCount = 3632L
-/// Mask of the cache slots that pending draws use, which must not be evicted
+/// Count of cache slots in BBatchLeases that pending draws use, which must not be evicted
 [<Literal>]
 let BLeases = 3640L
 /// The age of the cache slot used last
 [<Literal>]
 let EGeometryClock = 3648L
-/// i64[Programs.GeometrySlots] each
+/// i64[256] each (coldHandlesEx / coldSizesEx / batchLeases)
 [<Literal>]
-let BColdHandles = 3656L
+let BColdHandles = 17000L
 [<Literal>]
-let BColdSizes = 3720L
+let BColdSizes = 19048L
+[<Literal>]
+let BBatchLeases = 21096L
 // The pending clear: values only, as they were when it was issued
 /// D3DCLEAR flags, or 0 if no clear is pending
 [<Literal>]
@@ -418,6 +428,10 @@ let ELinkedCodeBytes = 4544L
 /// The attribute table for D3d9.fs, with room for the specular color and eight coordinate sets
 [<Literal>]
 let EAttributes = 4552L
+[<Literal>]
+let BViewCount = 4704L
+[<Literal>]
+let BUniqueViews = 4712L
 
 // struct Shader: i64[4]
 [<Literal>]
@@ -431,7 +445,7 @@ let ShaderHashA = 16L
 let ShaderHashB = 24L
 /// A power of two
 [<Literal>]
-let ShaderSlots = 64L
+let ShaderSlots = 2048L
 
 // struct EnginePipeline: i64[6]
 [<Literal>]
@@ -448,31 +462,31 @@ let EntryState = 32L
 let EntryInputs = 40L
 /// A power of two
 [<Literal>]
-let PipelineSlots = 64L
+let PipelineSlots = 2048L
 
 /// O(1) shader & pipeline hash indexes and fast caches (engine.c asserts every offset)
 [<Literal>]
-let EShaderIndex = 4704L
+let EShaderIndex = 23144L
 [<Literal>]
-let EPipelineIndex = 4712L
+let EPipelineIndex = 23152L
 [<Literal>]
-let EShaderFast = 4720L
+let EShaderFast = 23160L
 [<Literal>]
-let EShaderGen = 4728L
+let EShaderGen = 23168L
 [<Literal>]
-let ELastPipeVertex = 4736L
+let ELastPipeVertex = 23176L
 [<Literal>]
-let ELastPipePixel = 4744L
+let ELastPipePixel = 23184L
 [<Literal>]
-let ELastPipeState = 4752L
+let ELastPipeState = 23192L
 [<Literal>]
-let ELastPipeInputs = 4760L
+let ELastPipeInputs = 23200L
 [<Literal>]
-let ELastPipeEntry = 4768L
+let ELastPipeEntry = 23208L
 [<Literal>]
-let HashTableSlots = 256L
+let HashTableSlots = 8192L
 [<Literal>]
-let HashTableMask = 255L
+let HashTableMask = 8191L
 [<Literal>]
 let ShaderFastSlots = 64L
 [<Literal>]
@@ -571,7 +585,7 @@ let ResourceUnit = 56L
 // --- limits --------------------------------------------------------------------
 
 [<Literal>]
-let FrameCapacity = 131072L
+let FrameCapacity = 196608L
 /// Commands start after a header with one grant length. A batch without a grant is sent from
 /// offset 4, so its shorter header ends at the same place.
 [<Literal>]
@@ -582,13 +596,13 @@ let CommandsAt = 32L
 /// and instances, 256 KiB of indices and two sets of constants. The device takes buffers up to 4 MiB
 /// (RENDER_GPU1_MAX_BUFFER_BYTES). Very large textures can leave less: see BLimit and BHeadroom.
 [<Literal>]
-let GrantCapacity = 2097152L
+let GrantCapacity = 3145728L
 /// Bytes that Gpu/1 backs per submission: textures and the buffer, in whole pages
 [<Literal>]
 let UploadCapacity = 67108864L
 /// Resources per submission in Gpu/1: textures, attachments and the buffer
 [<Literal>]
-let MaxBatchSlots = 16L
+let MaxBatchSlots = 512L
 /// Samplers of a draw, numbered as in PSamplerMask and textures.c: those of the pixel shader, then
 /// from PixelSamplers on the four of the vertex shader
 [<Literal>]
@@ -614,7 +628,7 @@ let UniformAlignment = 256L
 /// - Work, 2^32 per submission: MaxBatchWork limits what the draws add, corners times instances, to
 ///   half of that. The rest is for uploads, attachments, shaders and the commands themselves.
 [<Literal>]
-let MaxBatchDraws = 64L
+let MaxBatchDraws = 1024L
 /// Largest BWork, and so the most corners times instances of one packet: 2^31
 [<Literal>]
 let MaxBatchWork = 2147483648L
@@ -629,7 +643,7 @@ let DrawCommandRoom = 4096L
 /// buffer and 36 to replace kept geometry. What is left has room for flushWith to write all of
 /// the new geometry, 22 bytes for each of at most 8.
 [<Literal>]
-let GroupCommandRoom = 1024L
+let GroupCommandRoom = 3072L
 /// Gpu/1 backs each resource with whole pages.
 [<Literal>]
 let PageBytes = 4096L
@@ -1008,8 +1022,8 @@ let sendBatch (e: int64) (pass: int64) (passBytes: int64) (waits: bool) (present
     let shared = flag (get e BBuffer <> 0L)
     if shared <> 0L then
         ptrWrite64 (get e BSizeAt) size
-        // CopyDst ||| Vertex ||| Uniform, and Index if used
-        write32 (get e BSizeAt + 8L) (if get e BIndexed <> 0L then 30L else 26L)
+        // CopyDst ||| Vertex ||| Index ||| Uniform (always 30L so VirtioHost reuses the kept buffer)
+        write32 (get e BSizeAt + 8L) 30L
     let cold = get e BColdBytes
     let coldCount = get e BColdCount
     let firstGrant = joinGrants e size cold
@@ -1053,6 +1067,9 @@ let sendBatch (e: int64) (pass: int64) (passBytes: int64) (waits: bool) (present
 let flushWith (e: int64) (waits: bool) (present: int64) : int =
     if get e BOpen = 0L then Ok
     else
+        if present <> 0L then profReason 11L |> ignore
+        profFlushed (get e BDraws) (get e BBytes) (get e BColdBytes) (get e BSlots) (get e BViewCount) |> ignore
+        profTick 0L |> ignore
         put e BOpen 0L
         writeGeometry e
         swapStreams e
@@ -1068,6 +1085,7 @@ let flushWith (e: int64) (waits: bool) (present: int64) : int =
         if get e EFailed <> 0L then abandon e OutOfVideoMemory
         else
             let result = sendBatch e pass passBytes waits present
+            profTick 5L |> ignore
             if result < 0L then abandon e (int result)
             else
                 start e
@@ -1091,6 +1109,8 @@ let beginClear (e: int64) (depth: int64) : unit =
 let flushClear (e: int64) (waits: bool) (present: int64) : int =
     if get e CFlags = 0L then Ok
     else
+        profReason 9L |> ignore
+        profFlushed 0L 0L 0L 0L 0L |> ignore
         let second = get e EPassSecond
         let format = read32 (e + EDepthFormat)
         start e
@@ -1267,10 +1287,11 @@ let prefixBytes (alpha: int64) : int64 =
 /// needs. Uses O(1) generation-checked pointer cache (0 bytecode hashes on steady-state hit),
 /// falling back to a single-pass dual-hash + 256-slot O(1) open-addressed table.
 let prepareShader (e: int64) (data: int64) (bytes: int64) (alpha: int64) (keep: int64) : int64 =
+    let inEngine = data >= e && data < e + 11760L
     let gen = get e EShaderGen + programShaderGen ()
     let fastSlot = (((data >>> 4) ^^^ (alpha * 17L) ^^^ (bytes >>> 2)) &&& ShaderFastMask)
     let fast = get e EShaderFast + fastSlot * ShaderFastStride
-    if get fast 0L = data && get fast 8L = bytes && get fast 16L = alpha && get fast 24L = gen && get fast 32L <> 0L then
+    if not inEngine && get fast 0L = data && get fast 8L = bytes && get fast 16L = alpha && get fast 24L = gen && get fast 32L <> 0L then
         get fast 32L
     else
         let size = bytes ||| (alpha <<< 32)
@@ -1301,14 +1322,16 @@ let prepareShader (e: int64) (data: int64) (bytes: int64) (alpha: int64) (keep: 
                 else
                     probe <- (probe + 1L) &&& HashTableMask
         if found <> 0L then
-            put fast 0L data
-            put fast 8L bytes
-            put fast 16L alpha
-            put fast 24L gen
-            put fast 32L found
+            if not inEngine then
+                put fast 0L data
+                put fast 8L bytes
+                put fast 16L alpha
+                put fast 24L gen
+                put fast 32L found
             found
         else
             let payload = prefixBytes alpha + bytes
+            profReason 8L |> ignore
             let flushed = flushBatch e
             let room = if flushed < 0 then flushed else ensureRoom e (payload + ShaderOverhead)
             if room < 0 then
@@ -1346,11 +1369,12 @@ let prepareShader (e: int64) (data: int64) (bytes: int64) (alpha: int64) (keep: 
                 else
                     insertShaderIndex idxTable a (slot + 1L)
                 let newGen = get e EShaderGen + programShaderGen ()
-                put fast 0L data
-                put fast 8L bytes
-                put fast 16L alpha
-                put fast 24L newGen
-                put fast 32L shader
+                if not inEngine then
+                    put fast 0L data
+                    put fast 8L bytes
+                    put fast 16L alpha
+                    put fast 24L newGen
+                    put fast 32L shader
                 shader
 
 // --- pipelines -----------------------------------------------------------------
@@ -1533,7 +1557,7 @@ let preparePipeline (e: int64) (vertex: int64) (pixel: int64) (state: int64) (in
                         doneProbe <- true
                     else
                         probe <- (probe + 1L) &&& HashTableMask
-        let flushed = if found = 0L then flushBatch e else Ok
+        let flushed = if found = 0L then (profReason 8L |> ignore; flushBatch e) else Ok
         let room = if found = 0L && flushed >= 0 then ensureRoom e DrawCommandRoom else flushed
         if room < 0 then room
         else
@@ -1543,6 +1567,7 @@ let preparePipeline (e: int64) (vertex: int64) (pixel: int64) (state: int64) (in
                 found <- table + slot * EntryStride
                 let old = get found 0L
                 if old <> 0L then
+                    put e ELastPipeEntry 0L
                     handleCommand e 0x0013 old // DestroyRenderPipeline
                     if get found EntryLayout <> 0L then
                         handleCommand e 0x000F (get found EntryLayout) // DestroyBindGroupLayout
@@ -1706,11 +1731,12 @@ let sameResources (e: int64) (resources: int64) : bool =
         i <- i + 1L
     same
 
-/// Do the pending draws have the pipeline, targets, sampler mask and number of attachments of the
-/// current one? Views and samplers may differ. The pipeline determines the inputs and the formats.
+/// Do the pending draws have the same render targets as the current one? Pipelines,
+/// layouts, views and samplers may switch inside one open render pass.
 let batchMatches (e: int64) (depth: int64) (resources: int64) : bool =
-    get e BPipeline = get e EPipeline && get e BColor = get e ETargetColor &&
-    get e BSecond = get e EPassSecond && get e BDepth = depth && get e BResources = resources
+    let _ = resources
+    get e BColor = get e ETargetColor &&
+    get e BSecond = get e EPassSecond && get e BDepth = depth
 
 /// Can a pass for the current draw do the pending clear? It must attach exactly the cleared color
 /// targets, and any cleared depth target. If the clear left depth alone, the pass may add it. The
@@ -1734,7 +1760,11 @@ let projectBytes (used: int64) (inputs: int64) (vertexBytes: int64) (indexBytes:
 /// and indices in the shared buffer and `coldBytes` in a new one. `headroom` is what BHeadroom would
 /// be with it.
 let batchFits (e: int64) (p: int64) (inputs: int64) (geometryBytes: int64) (coldBytes: int64) (headroom: int64) : bool =
-    let room = least (GrantCapacity - get e BColdBytes - coldBytes) headroom
+    // Cap multi-draw batches at 896 KiB payload and <= 32 cold leases so page-aligned
+    // VirtioHost vqAllocPages backing stays <= 256 pages (1 MiB contiguous).
+    let batchCap = 917504L
+    let room = least (batchCap - get e BColdBytes - coldBytes) headroom
+    (coldBytes = 0L || get e BColdCount < 128L) &&
     get e BDraws < MaxBatchDraws &&
     get e BWork + cornerCount p * get p PInstanceCount <= MaxBatchWork &&
     projectBytes (get e BBytes) inputs geometryBytes 0L <= room &&
@@ -1754,6 +1784,40 @@ let switchResources (e: int64) (budget: int64) (headroom: int64) (slots: int64) 
 let firstSlots (resources: int64) : int64 =
     (resources >>> int SamplerSlots) + 1L + countBits (resources &&& SamplerBits)
 
+let hasBatchView (e: int64) (view: int64) : bool =
+    let n = get e BViewCount
+    let mutable i = 0L
+    while i < n && get e (BUniqueViews + i * 8L) <> view do
+        i <- i + 1L
+    i < n
+
+let countExtraViews (e: int64) (resources: int64) : int64 =
+    let mutable extra = 0L
+    let mutable i = 0L
+    while i < SamplerSlots do
+        if bit resources i <> 0L then
+            let v = get e (EViews + i * 8L)
+            if not (hasBatchView e v) then
+                let mutable j = 0L
+                let mutable dup = false
+                while j < i && not dup do
+                    if bit resources j <> 0L && get e (EViews + j * 8L) = v then dup <- true
+                    j <- j + 1L
+                if not dup then extra <- extra + 1L
+        i <- i + 1L
+    extra
+
+let recordBatchViews (e: int64) (resources: int64) : unit =
+    let mutable i = 0L
+    while i < SamplerSlots do
+        if bit resources i <> 0L then
+            let v = get e (EViews + i * 8L)
+            let n = get e BViewCount
+            if n < MaxBatchSlots && not (hasBatchView e v) then
+                put e (BUniqueViews + n * 8L) v
+                put e BViewCount (n + 1L)
+        i <- i + 1L
+
 /// Start a batch for draws like the current one, whose drawBudget is `budget`, after what the frame
 /// may already create. Its pass does the pending clear, if any: drawPacket has sent one that does not
 /// match.
@@ -1767,9 +1831,10 @@ let beginBatch (e: int64) (depth: int64) (resources: int64) (budget: int64) : un
     put e BSecond (get e EPassSecond)
     put e BDepth depth
     put e BResources resources
-    // If textures repeat, the slots can exceed MaxBatchSlots although drawBudget, which counts
-    // them once, accepts the draw. Then no other resources join.
-    switchResources e budget budget (firstSlots resources)
+    put e BViewCount 0L
+    recordBatchViews e resources
+    let startSlots = (resources >>> int SamplerSlots) + 1L + get e BViewCount
+    switchResources e budget budget startSlots
     put e BBytes 0L
     put e BVertexAt (-1L)
     put e BPixelAt (-1L)
@@ -1841,7 +1906,7 @@ let uploadCorners (e: int64) (p: int64) (stride: int64) (first: int64) (count: i
 /// Upload constants unless they equal the last ones, whose offset is in `field`. Were they new?
 let uploadBank (e: int64) (field: int64) (source: int64) (size: int64) : bool =
     let last = get e field
-    if last >= 0L && sameBytes (get e EGrant + last) source size then false
+    if last >= 0L && last + size <= get e BBytes && sameBytes (get e EGrant + last) source size then false
     else
         put e field (upload e source size UniformAlignment)
         true
@@ -1919,6 +1984,10 @@ let emitVertexBuffer (e: int64) (slot: int64) (buffer: int64) (offset: int64) : 
 /// followed by its indices, or 0 to put them in the shared one.
 let appendDraw (e: int64) (p: int64) (inputs: int64) (first: int64) (corners: int64)
                (firstInstance: int64) (instances: int64) (kept: int64) : unit =
+    let pipeChanged = get e EPipeline <> get e BPipeline
+    if pipeChanged then
+        put e BPipeline (get e EPipeline)
+        put e BGroup 0L
     let vertexSize = vertexConstantSize inputs
     let newVertex = vertexSize <> 0L && uploadBank e BVertexAt (get p PVertexConstants) vertexSize
     let pixelSize = pixelConstantSize inputs
@@ -1930,6 +1999,10 @@ let appendDraw (e: int64) (p: int64) (inputs: int64) (first: int64) (corners: in
         if fogged then uploadFogBank e (get p PPixelConstants) (pixelSize - Model2PixelRegisters * RegisterBytes)
         else pixelSize <> 0L && uploadBank e BPixelAt (get p PPixelConstants) pixelSize
     let regroup = get e ELayout <> 0L && (get e BGroup = 0L || newVertex || newPixel)
+    let pflags = (if regroup then 1L else 0L) ||| (if newVertex then 2L else 0L) ||| (if newPixel then 4L else 0L)
+    profDraw (if newVertex then vertexSize else 0L) (if newPixel then pixelSize else 0L)
+             (if kept <> 0L then 0L else streamBytes p + get p PIndexCount * 4L)
+             (if kept <> 0L then 1L else 0L) pflags |> ignore
     if regroup then
         let group = createGroup e inputs
         let count = get e BGroupCount
@@ -1955,6 +2028,7 @@ let appendDraw (e: int64) (p: int64) (inputs: int64) (first: int64) (corners: in
         else upload e (get p PIndices) (indexCount * 4L) 4L
     let buffer = if kept <> 0L then kept else get e BBuffer
     swapStreams e
+    if pipeChanged then handleCommand e 0x0201 (get e BPipeline) // SetRenderPipeline
     if regroup then
         command e 0x0203 // SetBindGroup
         emit32 e 0L
@@ -2007,6 +2081,7 @@ let preparePrograms (e: int64) (p: int64) (renderState: int64) (usesDepth: bool)
     let targetState = if get e EPassSecond <> 0L then colorState ||| (1L <<< 25) else colorState
     let state = targetState ||| (get p PInstanceMask <<< 26)
     let fixedFunction = get p PVertexShader = 0L
+    profTick 0L |> ignore
     let fixedStatus = if fixedFunction then prepareFixedShaders e (alpha = 0L) else Ok
     if fixedStatus < 0 then put e EStatus (int64 fixedStatus)
     let vertex =
@@ -2019,11 +2094,13 @@ let preparePrograms (e: int64) (p: int64) (renderState: int64) (usesDepth: bool)
         elif alpha = 0L then get e EFixedPixel
         // The worker adds alpha tests to shader model 3 tokens only, not to RGIR.
         else prepareShader e (e + EPlainCode) PlainCodeBytes alpha 0L
+    profTick 1L |> ignore
     // Whatever fails below has sent the pending draws first. Forget what the frame would have
     // created, which was never sent.
     if vertex = 0L || pixel = 0L then abandon e (int (get e EStatus))
     else
         let prepared = preparePipeline e vertex pixel state inputs
+        profTick 2L |> ignore
         if prepared < 0 then abandon e prepared else Ok
 
 /// Send the pending draws, if any, and begin a batch. If that fails, a pending clear stays pending.
@@ -2079,21 +2156,32 @@ let splitInstances (p: int64) (inputs: int64) (room: int64) (chunk: int64) : int
 // knows which one has the geometry of a draw. Keeping geometry is optional: a draw that has no room
 // for a buffer more than the shared one puts its geometry there, like all others.
 
-/// The cache slot for new geometry: a free one, or else the one unused for longest, but none that
-/// pending draws use. -1 if they use all.
+/// Whether pending draws already reference geometry cache `slot`.
+let batchHasLease (e: int64) (slot: int64) : bool =
+    let n = get e BLeases
+    let mutable i = 0L
+    let mutable found = false
+    while i < n && not found do
+        if get e (BBatchLeases + i * 8L) = slot then found <- true
+        i <- i + 1L
+    found
+
+/// The cache slot for new geometry within its 16-slot hash bucket: a free one, or else the one
+/// unused for longest, but none that pending draws use. -1 if all 16 in the bucket are busy.
 let findGeometrySlot (e: int64) (lease: int64) : int64 =
-    let busy = get e BLeases
+    let bucket = Programs.geometryBucket (lease + Programs.PCandidate)
     let mutable best = -1L
     let mutable oldest = 0L
-    let mutable i = 0L
-    while i < Programs.GeometrySlots do
-        if bit busy i = 0L then
-            let entry = Programs.geometryAt lease i
+    let mutable k = 0L
+    while k < Programs.GeometryProbe do
+        let slot = (bucket + k) &&& (Programs.GeometrySlots - 1L)
+        if not (batchHasLease e slot) then
+            let entry = Programs.geometryAt lease slot
             let age = if get entry GeometryHandle = 0L then -1L else get entry GeometryAge
             if best < 0L || age < oldest then
-                best <- i
+                best <- slot
                 oldest <- age
-        i <- i + 1L
+        k <- k + 1L
     best
 
 /// Replace what a cache slot has with the packet's geometry, `bytes` in all. Pending draws do not use
@@ -2126,10 +2214,11 @@ let createGeometry (e: int64) (p: int64) (lease: int64) (slot: int64) (bytes: in
 let useGeometry (e: int64) (p: int64) (lease: int64) (hit: int64) (bytes: int64) (pages: int64) : int64 =
     let slot = if hit >= 0L then hit else findGeometrySlot e lease
     if hit < 0L then createGeometry e p lease slot bytes
-    let used = get e BLeases
-    if bit used slot = 0L then
-        put e BLeases (used ||| (1L <<< int slot))
-        put e BHeadroom (get e BHeadroom - pages)
+    if not (batchHasLease e slot) then
+        let n = get e BLeases
+        put e (BBatchLeases + n * 8L) slot
+        put e BLeases (n + 1L)
+        if hit < 0L then put e BHeadroom (get e BHeadroom - pages)
         put e BSlots (get e BSlots + 1L)
     let entry = Programs.geometryAt lease slot
     let clock = get e EGeometryClock + 1L
@@ -2149,17 +2238,18 @@ let placePacket (e: int64) (p: int64) (inputs: int64) (depth: int64) (resources:
     let hit = if lease = 0L then -1L else Programs.geometryHit lease
     let bytes = streamBytes p + get p PIndexCount * 4L
     let pages = alignUp bytes PageBytes
-    // Charge other views or samplers as if the batch had none of their textures yet.
-    let headroom = if same then get e BHeadroom else get e BHeadroom - (UploadCapacity - budget)
-    let slots = if same then get e BSlots else get e BSlots + countBits (resources &&& SamplerBits)
+    // Charge only views not already present in the current batch.
+    let extra = if same then 0L else countExtraViews e resources
+    let headroom = if same || extra = 0L then get e BHeadroom else get e BHeadroom - (UploadCapacity - budget)
+    let slots = get e BSlots + extra
     let matches =
         get e BOpen <> 0L && (same || slots <= MaxBatchSlots) && batchMatches e depth resources
     // Is the geometry already charged to the pending draws?
-    let charged = matches && hit >= 0L && bit (get e BLeases) hit <> 0L
+    let charged = matches && hit >= 0L && batchHasLease e hit
     let available = matches && lease <> 0L && (hit >= 0L || findGeometrySlot e lease >= 0L)
     let joinsKept =
-        available && (charged || slots + 1L <= MaxBatchSlots) &&
-        batchFits e p inputs 0L (if hit >= 0L then 0L else bytes) (if charged then headroom else headroom - pages)
+        available && (charged || (slots + 1L <= MaxBatchSlots && get e BLeases < 256L)) &&
+        batchFits e p inputs 0L (if hit >= 0L then 0L else bytes) (if charged || hit >= 0L then headroom else headroom - pages)
     let joins = joinsKept || (matches && batchFits e p inputs bytes 0L headroom)
     let kept =
         if joins then joinsKept
@@ -2170,11 +2260,27 @@ let placePacket (e: int64) (p: int64) (inputs: int64) (depth: int64) (resources:
     let packed = if kept || hit < 0L then Ok else Programs.packIndexed lease
     if packed < 0 then packed
     else
-        if joins && not same then switchResources e budget headroom slots
+        if joins && not same then
+            put e BResources resources
+            recordBatchViews e resources
+            switchResources e budget headroom slots
+        if not joins && get e BOpen <> 0L then
+            let reason =
+                if not (batchMatches e depth resources) then 1L
+                elif not same && slots > MaxBatchSlots then 2L
+                elif get e BDraws >= MaxBatchDraws then 6L
+                elif get e EUsed + GroupCommandRoom > FrameCapacity then 7L
+                elif available && hit < 0L && get e BColdCount >= 128L then 5L
+                elif available && (slots + 1L > MaxBatchSlots || get e BLeases >= 256L) then 2L
+                elif (GrantCapacity - get e BColdBytes - (if hit >= 0L then 0L else bytes)) < headroom then 3L
+                else 4L
+            profReason reason |> ignore
         let ready = if joins then Ok else nextBatch e depth resources budget
         if ready >= 0 then
+            profTick 0L |> ignore
             let buffer = if kept then useGeometry e p lease hit bytes pages else 0L
             appendDraw e p inputs 0L 0L 0L (get p PInstanceCount) buffer
+            profTick 4L |> ignore
         ready
 
 /// Draw a packet in chunks, which look up its indices and so need its data even after a hit.
@@ -2329,7 +2435,9 @@ let EdgeRight = 8L
 [<Literal>]
 let EdgeBottom = 12L
 
-let faceAt (first: int64) (face: int64) : int64 = first + face * Programs.SurfaceStride
+let faceAt (first: int64) (face: int64) : int64 =
+    let levels = read32 (get first Programs.SurfaceParent + Programs.ResourceLevels)
+    first + face * levels * Programs.SurfaceStride
 
 /// Bytes that Gpu/1 backs for this many square layers
 let layerPages (edge: int64) (layers: int64) : int64 = alignUp (layers * edge * edge * 4L) PageBytes
@@ -2717,9 +2825,11 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
                         let both = (get p PColorMask &&& 2L) <> 0L
                         // As drawPacket counts them: a draw always attaches a depth target if there is one.
                         let attachments = 1L + flag (get e ETargetDepth <> 0L) + flag both
+                        profTick 0L |> ignore
                         let cubeBudget = if cubes = 0L then 0L else cubesBudget e samplers cubes attachments
                         let textures = if cubeBudget < 0L then int cubeBudget else prepareTextures e samplers cubes
                         let filled = if textures > 0 then fillNull e samplers else textures
+                        profTick 3L |> ignore
                         // The draws of a clear do not take over a pending one.
                         let ready = if filled >= 0 && clearing then flushClear e false 0L else filled
                         if ready < 0 then ready
@@ -2733,9 +2843,7 @@ let renderPacket (e: int64) (d: int64) (p: int64) (alpha: int64) (clearing: bool
                             if both then put e EPassSecond (get e ETargetSecond)
                             // Two targets share their factors. Destination alpha is one for both or neither,
                             // depending on the format, whichever of them is the default target.
-                            let opaque =
-                                if both then read32 (e + EColorFormat) = FormatX8R8G8B8
-                                else get e ETargetColor = get e EColorView
+                            let opaque = read32 (e + EColorFormat) = FormatX8R8G8B8
                             let state = stateKey d depth opaque
                             let retained = not clearing && not depth && get e ETargetDepth <> 0L
                             let drawn =
@@ -3544,6 +3652,8 @@ let engineReset (e: int64) (width: int64) (height: int64) (depthFormat: int64) :
     if width < 1L || height < 1L || width > MaxTargetExtent || height > MaxTargetExtent then InvalidCall
     else
         start e
+        put e EShaderGen (get e EShaderGen + 1L)
+        put e ELastPipeEntry 0L
         put e EPassSecond 0L
         destroyGeometry e
         destroyTargets e

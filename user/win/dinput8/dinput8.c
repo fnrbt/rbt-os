@@ -577,7 +577,7 @@ static HRESULT WINAPI setLevel(Dev *self, HWND window, DWORD flags)
     if ((access != DISCL_EXCLUSIVE && access != DISCL_NONEXCLUSIVE) ||
         (place != DISCL_FOREGROUND && place != DISCL_BACKGROUND) ||
         (flags & ~(access | place | DISCL_NOWINKEY))) return DIERR_INVALIDPARAM;
-    if (flags != (DISCL_FOREGROUND | DISCL_NONEXCLUSIVE)) return DIERR_UNSUPPORTED;
+    if (place != DISCL_FOREGROUND) return DIERR_UNSUPPORTED;
     const DWORD thread = GetCurrentThreadId();
     if (!window || !IsWindow(window) || GetAncestor(window, GA_ROOT) != window ||
         GetWindowThreadProcessId(window, NULL) != thread) return E_HANDLE;

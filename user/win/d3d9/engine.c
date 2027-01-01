@@ -13,15 +13,15 @@ extern struct RbtDirectGpuDesc *g_rbtDirectGpu;
 int64_t ProgramShaderGen(void);
 
 enum {
-    ShaderSlots = 64, PipelineSlots = 64, FrameCapacity = 131072,
+    ShaderSlots = 2048, PipelineSlots = 2048, FrameCapacity = 196608,
     // Pending draws: the commands inside their pass, then the envelope. Its commands are put
     // together right before the grant, which draws have already filled.
-    PassCapacity = 16384, CommandSpace = 147712, GrantCapacity = 2 << 20, MaxBatchDraws = 64,
+    PassCapacity = 196608, CommandSpace = 395264, GrantCapacity = 3 << 20, MaxBatchDraws = 1024,
     SamplerSlots = 20, // As in ProgramPacket.samplerMask: 16 of the pixel shader, 4 of the vertex shader
-    GeometrySlots = 8  // As in programs.c: the most geometry that is kept, and so new in one batch
+    MaxBatchLeases = 256 // Most geometry leases that one batch can reference or create
 };
 // The header has four words and a length for each grant: the shared buffer and any new geometry.
-_Static_assert(CommandSpace >= FrameCapacity + PassCapacity + 16 + 4 * (1 + GeometrySlots) + 4 &&
+_Static_assert(CommandSpace >= FrameCapacity + PassCapacity + 16 + 4 * (1 + MaxBatchLeases) + 4 &&
                    CommandSpace % 256 == 0,
                "both streams, the envelope header and padding fit before the grant");
 _Static_assert(CommandSpace + GrantCapacity <= 4 << 20, "the transport takes a whole batch");
@@ -33,8 +33,8 @@ static _Alignas(16) BYTE batch[CommandSpace + GrantCapacity];
 static struct Shader { int64_t handle, bytes, hashA, hashB; } shaders[ShaderSlots];
 static struct EnginePipeline { int64_t handle, layout, vertex, pixel, state, inputs; } pipelines[PipelineSlots];
 // O(1) shader & pipeline lookup indexes + 64-slot zero-hash pointer cache
-static uint32_t shaderIndex[256];
-static uint32_t pipelineIndex[256];
+static uint32_t shaderIndex[8192];
+static uint32_t pipelineIndex[8192];
 static struct ShaderPtrCache { int64_t data, bytes, alpha, gen, handle; } shaderFast[64];
 
 // Everything Engine.fs keeps between calls. Its field literals are these offsets.
@@ -76,7 +76,7 @@ static struct Engine {
     int64_t resources, indexed, groupCount;
     uint32_t batchView[6], batchClip[4];
     uint64_t batchViews[SamplerSlots], batchSamplers[SamplerSlots];
-    int64_t groups[MaxBatchDraws];
+    int64_t groups[64];
     // Conservative totals for all pending draws; bufferLimit is for the resources of the last one.
     int64_t headroom, slots;
     int64_t work; // Corners times instances of all pending draws
@@ -85,7 +85,7 @@ static struct Engine {
     int64_t geometry, coldBytes, coldCount;
     int64_t leases; // Mask of the table's entries that pending draws use
     int64_t geometryClock;
-    int64_t coldHandles[GeometrySlots], coldSizes[GeometrySlots];
+    int64_t coldHandles[8], coldSizes[8];
     // The pending clear of whole targets, as it was issued: none if clearFlags is 0. The targets are
     // view handles.
     int64_t clearFlags, clearColor, clearSecond, clearDepth, clearDepthFormat;
@@ -103,7 +103,13 @@ static struct Engine {
         int64_t triangles; // That fit in one packet
         struct { int64_t offset, channels; } entries[9]; // Specular color and eight coordinate sets
     } attributes;
-    // O(1) shader & pipeline lookup caches (offsets >= 4704; existing offsets unchanged)
+    // Extended batch tracking (appended to preserve offsets 0..4703)
+    int64_t batchViewCount;
+    uint64_t batchUniqueViews[512];
+    int64_t batchGroupsEx[MaxBatchDraws];
+    int64_t coldHandlesEx[MaxBatchLeases], coldSizesEx[MaxBatchLeases];
+    int64_t batchLeases[MaxBatchLeases];
+    // O(1) shader & pipeline lookup caches (offsets >= 23144)
     uint32_t *shaderIndex;
     uint32_t *pipelineIndex;
     struct ShaderPtrCache *shaderFast;
@@ -263,17 +269,23 @@ AT(struct Engine, linkedCodeBytes, 4544);
 AT(struct Engine, attributes, 4552);
 AT(struct Attributes, entries, 8);
 _Static_assert(sizeof engine.attributes.entries == 9 * 16, "attribute entries");
-AT(struct Engine, shaderIndex, 4704);
-AT(struct Engine, pipelineIndex, 4712);
-AT(struct Engine, shaderFast, 4720);
-AT(struct Engine, engineShaderGen, 4728);
-AT(struct Engine, lastPipeVertex, 4736);
-AT(struct Engine, lastPipePixel, 4744);
-AT(struct Engine, lastPipeState, 4752);
-AT(struct Engine, lastPipeInputs, 4760);
-AT(struct Engine, lastPipeEntry, 4768);
+AT(struct Engine, batchViewCount, 4704);
+AT(struct Engine, batchUniqueViews, 4712);
+AT(struct Engine, batchGroupsEx, 8808);
+AT(struct Engine, coldHandlesEx, 17000);
+AT(struct Engine, coldSizesEx, 19048);
+AT(struct Engine, batchLeases, 21096);
+AT(struct Engine, shaderIndex, 23144);
+AT(struct Engine, pipelineIndex, 23152);
+AT(struct Engine, shaderFast, 23160);
+AT(struct Engine, engineShaderGen, 23168);
+AT(struct Engine, lastPipeVertex, 23176);
+AT(struct Engine, lastPipePixel, 23184);
+AT(struct Engine, lastPipeState, 23192);
+AT(struct Engine, lastPipeInputs, 23200);
+AT(struct Engine, lastPipeEntry, 23208);
 _Static_assert(sizeof(struct ShaderPtrCache) == 40, "ShaderPtrCache");
-_Static_assert(sizeof(struct Engine) == 4776, "struct Engine");
+_Static_assert(sizeof(struct Engine) == 23216, "struct Engine");
 // Version, input and output declarations, two M4X4, a MOV for all but the position, end, and for table
 // or vertex fog a declaration and at most a DP3, an RSQ and a MUL
 _Static_assert(COUNT(engine.stageCode) == 1 + 2 * 3 * COUNT(engine.linkedLocations) + 2 * 4 +
@@ -415,10 +427,83 @@ HRESULT EngineReset(UINT width, UINT height, D3DFORMAT depthFormat)
     return EngineCoreReset(E, width, height, (uint32_t)depthFormat);
 }
 void EngineShutdown(void) { EngineCoreShutdown(E); }
-HRESULT EngineFlush(void) { return EngineCoreFlush(E); }
+HRESULT EngineFlush(void) { extern void EngineProfMarkTexFlush(void); EngineProfMarkTexFlush(); return EngineCoreFlush(E); }
 HRESULT EngineDrain(void) { return EngineCoreDrain(E); }
 HRESULT EnginePresent(void) { return EngineCorePresent(E); }
 UINT64 EngineBackTexture(void) { return (UINT64)engine.color; }
+
+// --- Performance profiling counters (printed every 60 frames from d3d9.c) ---
+static inline uint64_t eng_tsc(void) {
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+// Flush reasons: 0=other,1=target,2=slots,3=cap896k,4=headroom,5=cold32,6=draws,7=frame,8=shpipe,9=clear,10=tex,11=pres
+static uint32_t ep_flush[12];
+static uint64_t ep_flush_draws, ep_flush_bytes, ep_flush_cold, ep_flush_slots, ep_flush_views;
+static uint32_t ep_next_reason = 0;
+static uint64_t ep_draw_n, ep_vs_bytes, ep_ps_bytes, ep_vtx_bytes, ep_kept_n, ep_regroup_n, ep_newv_n, ep_newp_n;
+static uint64_t ep_t_shader, ep_t_pipe, ep_t_tex, ep_t_append, ep_t_flush, ep_t_t0;
+void EngineProfMarkTexFlush(void) { if (engine.open || engine.clearFlags) ep_next_reason = 10; }
+int64_t EngineProfReason(int64_t r) { ep_next_reason = (uint32_t)r; return 0; }
+int64_t EngineProfFlushed(int64_t draws, int64_t bytes, int64_t cold, int64_t slots, int64_t views) {
+    uint32_t r = ep_next_reason < 12 ? ep_next_reason : 0;
+    ep_flush[r]++;
+    ep_flush_draws += (uint64_t)draws;
+    ep_flush_bytes += (uint64_t)bytes;
+    ep_flush_cold += (uint64_t)cold;
+    ep_flush_slots += (uint64_t)slots;
+    ep_flush_views += (uint64_t)views;
+    ep_next_reason = 0;
+    return 0;
+}
+int64_t EngineProfDraw(int64_t vsBytes, int64_t psBytes, int64_t vtxBytes, int64_t kept, int64_t flags) {
+    ep_draw_n++;
+    ep_vs_bytes += (uint64_t)vsBytes;
+    ep_ps_bytes += (uint64_t)psBytes;
+    ep_vtx_bytes += (uint64_t)vtxBytes;
+    if (kept) ep_kept_n++;
+    if (flags & 1) ep_regroup_n++;
+    if (flags & 2) ep_newv_n++;
+    if (flags & 4) ep_newp_n++;
+    return 0;
+}
+int64_t EngineProfTick(int64_t slot) {
+    uint64_t now = eng_tsc();
+    uint64_t dt = now - ep_t_t0;
+    if (slot == 1) ep_t_shader += dt;
+    else if (slot == 2) ep_t_pipe += dt;
+    else if (slot == 3) ep_t_tex += dt;
+    else if (slot == 4) ep_t_append += dt;
+    else if (slot == 5) ep_t_flush += dt;
+    ep_t_t0 = now;
+    return 0;
+}
+extern unsigned long __cdecl DbgPrint(const char *fmt, ...);
+void EngineProfDump(uint64_t totTsc, uint64_t winUs) {
+    uint64_t shUs = totTsc ? (ep_t_shader * winUs) / (totTsc * 60ULL) : 0;
+    uint64_t piUs = totTsc ? (ep_t_pipe * winUs) / (totTsc * 60ULL) : 0;
+    uint64_t txUs = totTsc ? (ep_t_tex * winUs) / (totTsc * 60ULL) : 0;
+    uint64_t apUs = totTsc ? (ep_t_append * winUs) / (totTsc * 60ULL) : 0;
+    uint64_t flUs = totTsc ? (ep_t_flush * winUs) / (totTsc * 60ULL) : 0;
+    DbgPrint("[ENG-PROF] flushes/fr: tot=%u [tgt=%u slt=%u cap=%u hdr=%u cld=%u drw=%u frm=%u shp=%u clr=%u tex=%u prs=%u oth=%u]\n",
+             (ep_flush[0]+ep_flush[1]+ep_flush[2]+ep_flush[3]+ep_flush[4]+ep_flush[5]+ep_flush[6]+ep_flush[7]+ep_flush[8]+ep_flush[9]+ep_flush[10]+ep_flush[11])/60,
+             ep_flush[1]/60, ep_flush[2]/60, ep_flush[3]/60, ep_flush[4]/60, ep_flush[5]/60,
+             ep_flush[6]/60, ep_flush[7]/60, ep_flush[8]/60, ep_flush[9]/60, ep_flush[10]/60, ep_flush[11]/60, ep_flush[0]/60);
+    DbgPrint("[ENG-PROF] payload/fr: draws=%llu BBytes=%lluKB cold=%lluKB | vsC=%lluKB psC=%lluKB vtx=%lluKB kept=%llu%% reg=%llu%% newV=%llu%% newP=%llu%% | sh=%llums pi=%llums tx=%llums ap=%llums fl=%llums\n",
+             (unsigned long long)(ep_draw_n/60), (unsigned long long)(ep_flush_bytes/(60*1024)), (unsigned long long)(ep_flush_cold/(60*1024)),
+             (unsigned long long)(ep_vs_bytes/(60*1024)), (unsigned long long)(ep_ps_bytes/(60*1024)), (unsigned long long)(ep_vtx_bytes/(60*1024)),
+             ep_draw_n ? (unsigned long long)(ep_kept_n*100/ep_draw_n) : 0ULL,
+             ep_draw_n ? (unsigned long long)(ep_regroup_n*100/ep_draw_n) : 0ULL,
+             ep_draw_n ? (unsigned long long)(ep_newv_n*100/ep_draw_n) : 0ULL,
+             ep_draw_n ? (unsigned long long)(ep_newp_n*100/ep_draw_n) : 0ULL,
+             (unsigned long long)(shUs/1000), (unsigned long long)(piUs/1000),
+             (unsigned long long)(txUs/1000), (unsigned long long)(apUs/1000), (unsigned long long)(flUs/1000));
+    for (int i = 0; i < 12; ++i) ep_flush[i] = 0;
+    ep_flush_draws = ep_flush_bytes = ep_flush_cold = ep_flush_slots = ep_flush_views = 0;
+    ep_draw_n = ep_vs_bytes = ep_ps_bytes = ep_vtx_bytes = ep_kept_n = ep_regroup_n = ep_newv_n = ep_newp_n = 0;
+    ep_t_shader = ep_t_pipe = ep_t_tex = ep_t_append = ep_t_flush = 0;
+}
 
 HRESULT EngineClear(DWORD flags, D3DCOLOR fill, float z, DWORD stencil)
 {

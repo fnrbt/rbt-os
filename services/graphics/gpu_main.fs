@@ -1032,8 +1032,9 @@ let private loadUiFonts (regBuf: FrozenBuf) (boldBuf: FrozenBuf) (wm2TitleBuf: F
         Some { DesktopHost.Regular = regFace; DesktopHost.Bold = boldFace; DesktopHost.Wm2Title = wm2Opt; DesktopHost.Menu = menuOpt }
 
 let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, firmware, demoA, demoB, presentation, outer, render: Render.Port option, scene: Render.Port option, proof, probeScene: byte[], deep, trace, renderEnv, uiRegFont, uiBoldFont, uiWm2TitleFont, uiMenuFont, desktopArt: FrozenBuf[], themeName, overlayFactory: (struct (int * int * DesktopHost.UiFonts option * string) -> HostedOverlay option) option) =
+    gcDisableIdle ()
     let audio = displayAudioState audioPort
-    DesktopArt.take desktopArt
+    if desktopArt.Length > 0 then DesktopArt.take desktopArt
     Composit.Shell.PrismSurface.setArtProvider DesktopArt.wallpaper
     let uiFonts = loadUiFonts uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont
     putS "[GPU-P] detect + bind in the GPU proc\n"
@@ -1221,7 +1222,8 @@ let gpuStartWithOverlay (overlayFactory: (struct (int * int * DesktopHost.UiFont
         | _ -> None
     // The process itself detects the display (up to 5K 5120x2880); wallpaper &
     // blurred atlases live off-heap in FrozenBuf so the copying heap stays 32 MiB.
-    let pid = spawnWithEndpointWiring "gpu" 0 (gpuDesktopHeap themeName 5120 2880) 524288L<bytes> wire gpuMain
+    let gpuCpu = if rtOnlineCpus > 2 then 2 elif rtOnlineCpus > 1 then 1 else 0
+    let pid = spawnWithEndpointWiring "gpu" gpuCpu (gpuDesktopHeap themeName 5120 2880) 524288L<bytes> wire gpuMain
     putS "[GPU] pid="
     putd (int (procIdentityPid pid))
     nl ()

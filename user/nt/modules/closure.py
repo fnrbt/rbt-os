@@ -315,7 +315,7 @@ class _Planner:
                     self.edges[name].add(target[0])
                     pending.append(target)
 
-    def assign(self, base, limit, placements, occupied):
+    def assign(self, base, limit, placements, occupied, fixed_windows=()):
         movable = []
         for name, image in sorted(self.images.items()):
             record = image.record
@@ -329,7 +329,10 @@ class _Planner:
                 movable.append(name)
                 continue
             end = start + record['size']
-            if ((fixed and start != preferred) or start < base or end > limit
+            in_bounds = ((base <= start and end <= limit)
+                         or (fixed and not unsupported
+                             and any(wlo <= start and end <= whi for wlo, whi in fixed_windows)))
+            if ((fixed and start != preferred) or not in_bounds
                     or any(start < hi and lo < end for lo, hi in occupied)):
                 kind = ('unsupported-relocation' if unsupported else
                         'fixed-base-unavailable' if fixed else 'requested-base-unavailable')
@@ -380,9 +383,9 @@ class _Planner:
                 return target
             module, symbol = target
 
-    def finish(self, roots, base, limit, placements, occupied):
+    def finish(self, roots, base, limit, placements, occupied, fixed_windows=()):
         self.discover(roots)
-        self.assign(base, limit, placements, occupied)
+        self.assign(base, limit, placements, occupied, fixed_windows)
         images = {name: image.record for name, image in sorted(self.images.items())}
         for name, record in images.items():
             for imports in _import_tables(record, self.bind_delay):
@@ -410,7 +413,7 @@ class _Planner:
 
 
 def plan_closure(out, roots, artifacts, *, base, limit, placements=None, bindings=None,
-                 bind_delay=False, eager_forwarders=True, reserved=()):
+                 bind_delay=False, eager_forwarders=True, reserved=(), fixed_windows=()):
     """Plan the eager imports and forwarders of explicitly granted AMD64 PEs.
 
     Set bind_delay to include delay imports as hard dependencies and resolve
@@ -441,7 +444,7 @@ def plan_closure(out, roots, artifacts, *, base, limit, placements=None, binding
         if name not in planner.artifacts or name in required or address % IMAGE_ALIGNMENT:
             raise ValueError(f'invalid placement for {name!r}')
         required[name] = address
-    return planner.finish(roots, base, limit, required, occupied)
+    return planner.finish(roots, base, limit, required, occupied, fixed_windows)
 
 
 def bind_iat(image, record, *, bind_delay=False):

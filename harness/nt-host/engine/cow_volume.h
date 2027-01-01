@@ -560,7 +560,9 @@ static NTSTATUS cow_transact_leased(const COW_OPEN *open, PIRP irp, BOOLEAN endi
     /* That may have taken a while. cow_post looks again, after the copy. */
     NTSTATUS status = cow_cancelled(irp, ending) ? STATUS_CANCELLED : STATUS_SUCCESS;
     if (NT_SUCCESS(status)) {
-        if (write) RtlCopyMemory(cow_bulk(lease), data, length);
+        if (write) {
+            RtlCopyMemory(cow_bulk(lease), data, length);
+        }
         status = cow_post(lease, &head, length, irp, ending);
     }
     if (NT_SUCCESS(status)) {
@@ -664,6 +666,10 @@ static NTSTATUS cow_create(ULONG volume, PIRP irp, PIO_STACK_LOCATION stack)
         access = (access & ~MAXIMUM_ALLOWED) | state->PreviouslyGrantedAccess;
 
     if (disposition > FILE_MAXIMUM_DISPOSITION) return STATUS_INVALID_PARAMETER;
+    {
+        static ULONG cow_cr = 0;
+        (void)cow_cr;
+    }
     if ((options & FILE_OPEN_BY_FILE_ID) || (stack->Flags & SL_OPEN_PAGING_FILE)) return STATUS_NOT_SUPPORTED;
     if ((options & FILE_DELETE_ON_CLOSE) && !(access & DELETE)) return STATUS_ACCESS_DENIED;
     if (name.Length % sizeof(WCHAR)) return STATUS_OBJECT_NAME_INVALID;

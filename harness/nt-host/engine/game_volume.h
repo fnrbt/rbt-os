@@ -476,7 +476,13 @@ static NTSTATUS game_create(GAME_VOLUME *volume, PIO_STACK_LOCATION stack, PULON
     if (disposition > FILE_MAXIMUM_DISPOSITION) return STATUS_INVALID_PARAMETER;
     if ((options & FILE_OPEN_BY_FILE_ID) || stack->Parameters.Create.EaLength ||
         (stack->Flags & SL_OPEN_TARGET_DIRECTORY)) return STATUS_NOT_SUPPORTED;
-    if (access & ~(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)) return STATUS_ACCESS_DENIED;
+    if (access & ~(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)) {
+        static ULONG g_den = 0;
+        if (g_den++ < 30)
+            DbgPrint("[G-DENY] acc=0x%08lx disp=%lu opt=0x%06lx name=%wZ\n",
+                     (ULONG)access, disposition, options & 0xffffff, &file->FileName);
+        return STATUS_ACCESS_DENIED;
+    }
     if (options & FILE_DELETE_ON_CLOSE) return STATUS_MEDIA_WRITE_PROTECTED;
     NTSTATUS status = game_path(volume, file, &base, &path);
     if (!NT_SUCCESS(status)) return status;
@@ -486,6 +492,7 @@ static NTSTATUS game_create(GAME_VOLUME *volume, PIO_STACK_LOCATION stack, PULON
     game_lock(&volume->Media);
     rgm_status walked = rgm_walk(&volume->Core, base, path.Buffer, path.Length / sizeof(WCHAR), &found, &last);
     game_unlock(&volume->Media);
+    /* quiet G-OPEN trace while reading CRYLOG */
     if (walked == RGM_NOT_FOUND && disposition != FILE_OPEN && disposition != FILE_OVERWRITE)
         return STATUS_MEDIA_WRITE_PROTECTED;
     if (walked != RGM_OK) return game_status(walked);
@@ -589,7 +596,13 @@ static NTSTATUS game_transfer(GAME_VOLUME *volume, PIRP irp, PIO_STACK_LOCATION 
             break;
         }
         if (NT_SUCCESS(status)) status = game_copy(buffer + done, volume->Bounce, moved, TRUE, probe);
-        if (!NT_SUCCESS(status)) return status;
+        if (!NT_SUCCESS(status)) {
+            static ULONG g_rfail = 0;
+            if (g_rfail++ < 15 && status != STATUS_END_OF_FILE)
+                DbgPrint("[G-READ-FAIL] st=0x%08lx slot=%lu off=%lld len=%lu done=%lu\n",
+                         (ULONG)status, (ULONG)fcb->File.slot, offset, length, done);
+            return status;
+        }
         done += moved;
         if (moved < part) break;
     }
@@ -691,6 +704,9 @@ static NTSTATUS game_enumerate(GAME_VOLUME *volume, PIRP irp, PIO_STACK_LOCATION
         if (pattern && pattern->Length > sizeof(open->Chars)) return STATUS_OBJECT_NAME_INVALID;
         RtlInitEmptyUnicodeString(&open->Pattern, open->Chars, sizeof(open->Chars));
         if (pattern && pattern->Length) {
+            static ULONG g_enum = 0;
+            if (g_enum++ < 40)
+                DbgPrint("[G-ENUM] slot=%lu pat=%wZ\n", (ULONG)fcb->File.slot, pattern);
             RtlCopyUnicodeString(&open->Pattern, pattern);
             open->Exact = !FsRtlDoesNameContainWildCards(&open->Pattern);
             /* The expression matcher folds only the name. */
@@ -905,6 +921,11 @@ BOOLEAN RbtInstallExtent(PFILE_OBJECT file, PLARGE_INTEGER size, PULONG lba)
     size->QuadPart = fcb->File.size;
     *lba = fcb->File.start;
     return TRUE;
+}
+
+BOOLEAN RbtGameFile(PFILE_OBJECT file)
+{
+    return game_readable(file) != NULL;
 }
 
 BOOLEAN RbtGameFileSize(PFILE_OBJECT file, PLARGE_INTEGER size)

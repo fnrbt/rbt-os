@@ -858,6 +858,14 @@ unsigned NTAPI RbtBoot(unsigned instance)
     SharedUserData->NtMinorVersion = 2;
     SharedUserData->ImageNumberLow = IMAGE_FILE_MACHINE_NATIVE;
     SharedUserData->ImageNumberHigh = IMAGE_FILE_MACHINE_NATIVE;
+    /* Seed SystemTime above the 1970 Unix epoch (2026-01-01T00:00:00Z in 100ns NT ticks)
+     * so CRT _time64()/_localtime64_s() never underflow unsigned subtraction from 1601. */
+    {
+        const ULONGLONG initSystemTime = 134116992000000000ULL;
+        SharedUserData->SystemTime.LowPart = (ULONG)initSystemTime;
+        SharedUserData->SystemTime.High1Time = (LONG)(initSystemTime >> 32);
+        SharedUserData->SystemTime.High2Time = (LONG)(initSystemTime >> 32);
+    }
     RtlInitEmptyUnicodeString(&NtSystemRoot, SharedUserData->NtSystemRoot, sizeof(SharedUserData->NtSystemRoot));
     if (!NT_SUCCESS(RtlAppendUnicodeToString(&NtSystemRoot, L"C:\\ReactOS"))) return 21;
     if (!ExInitSystem()) return 12;

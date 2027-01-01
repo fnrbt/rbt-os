@@ -164,14 +164,22 @@ static BOOLEAN fsctl_bulk(ULONG service, const ULONG64 *args, BOOLEAN cow, BOOLE
 
 /* The most that RbtCowReadBulk reads in one request. */
 #define FSCTL_BULK_READ_MOST 0x200000u
+/* Streaming bulk reads from immutable G: game media (e.g. Crysis Objects.pak CDR, level data). */
+#define FSCTL_BULK_READ_GAME_MOST 0x10000000u
 
 /* Is this a bulk read (split_borrow)? `source` is policy_bulk_source's answer. */
+static BOOLEAN fsctl_bulk_read_limit(ULONG service, const ULONG64 *args, BOOLEAN source, BOOLEAN synchronous,
+                                     ACCESS_MASK granted, ULONG limit)
+{
+    return service == SERVICE_ReadFile && (ULONG)args[6] > FSCTL_BULK_WRITE &&
+           (ULONG)args[6] <= limit && synchronous &&
+           fsctl_admit(service, args, source, granted) == STATUS_SUCCESS;
+}
+
 static BOOLEAN fsctl_bulk_read(ULONG service, const ULONG64 *args, BOOLEAN source, BOOLEAN synchronous,
                                ACCESS_MASK granted)
 {
-    return service == SERVICE_ReadFile && (ULONG)args[6] > FSCTL_BULK_WRITE &&
-           (ULONG)args[6] <= FSCTL_BULK_READ_MOST && synchronous &&
-           fsctl_admit(service, args, source, granted) == STATUS_SUCCESS;
+    return fsctl_bulk_read_limit(service, args, source, synchronous, granted, FSCTL_BULK_READ_MOST);
 }
 
 #define FSCTL_AT_END      (-1LL) /* FILE_WRITE_TO_END_OF_FILE */

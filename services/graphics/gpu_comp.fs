@@ -4841,6 +4841,9 @@ let private gpuLoopCheckpoint state started =
     // A perpetually ready input queue never enters syncUntil.
     procCheckpoint () |> ignore
 
+let mutable gpuScanoutOverlayFactory : (struct (int * int * DesktopHost.UiFonts option) -> HostedOverlay option) =
+    fun _ -> None
+
 // The same compositor loop serves a physical output or a parent's surface.
 let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop width height shell uiFonts themeName (overlay: HostedOverlay option) desktop =
     PrismSurface.setOffHeapArtProvider DesktopArt.wallpaperOffHeap
@@ -4851,6 +4854,10 @@ let private gpuRunBound display (ports: GpuServerPort[]) applicationDesktop widt
     putS "[GPU-P] theme="
     putS look.Base.Name
     nl ()
+    let overlay =
+        match overlay, display with
+        | None, Scanout _ -> gpuScanoutOverlayFactory (struct (width, height, uiFonts))
+        | _ -> overlay
     let surfaces = pageAllocK ()
     if not (kIsNull surfaces) then
         kZero surfaces pageBytes

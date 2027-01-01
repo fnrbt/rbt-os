@@ -175,6 +175,59 @@ static NTSTATUS update_probe(ULONG options)
 
 #if RBT_NT_TCP
 #include "catalog.h" /* Staged from user/win/winsock. Uses the helpers above. */
+#else
+/* Publish an empty volatile WinSock2 catalog so stock ws2_32.dll WSAStartup()
+ * succeeds under read-only external registry policy without needing NtCreateKey. */
+static BOOLEAN publish_empty_winsock_catalog(VOID)
+{
+    static const WCHAR version[] = L"2.2";
+    static const WCHAR protocolName[] = L"Protocol_Catalog9";
+    static const WCHAR namespaceName[] = L"NameSpace_Catalog5";
+    static const ULONG zero = 0, one = 1, nextId = 1001;
+    NTSTATUS st = make_key(CONTROL_SET L"\\Services", REG_OPTION_VOLATILE);
+    if (st != STATUS_OBJECT_NAME_COLLISION && !registry_status(CONTROL_SET L"\\Services", st)) return FALSE;
+    st = make_key(CONTROL_SET L"\\Services\\WinSock2", REG_OPTION_VOLATILE);
+    if (st != STATUS_OBJECT_NAME_COLLISION && !registry_status(CONTROL_SET L"\\Services\\WinSock2", st)) return FALSE;
+
+    HANDLE key;
+    st = create_key(&key, CONTROL_SET L"\\Services\\WinSock2\\Parameters", REG_OPTION_VOLATILE, KEY_SET_VALUE);
+    if (NT_SUCCESS(st)) {
+        UNICODE_STRING n1 = RTL_CONSTANT_STRING(L"WinSock_Registry_Version");
+        UNICODE_STRING n2 = RTL_CONSTANT_STRING(L"Current_Protocol_Catalog");
+        UNICODE_STRING n3 = RTL_CONSTANT_STRING(L"Current_NameSpace_Catalog");
+        ZwSetValueKey(key, &n1, 0, REG_SZ, (PVOID)version, sizeof(version));
+        ZwSetValueKey(key, &n2, 0, REG_SZ, (PVOID)protocolName, sizeof(protocolName));
+        ZwSetValueKey(key, &n3, 0, REG_SZ, (PVOID)namespaceName, sizeof(namespaceName));
+        ZwClose(key);
+    } else if (st != STATUS_OBJECT_NAME_COLLISION) return registry_status(L"WinSock2\\Parameters", st);
+
+    st = create_key(&key, CONTROL_SET L"\\Services\\WinSock2\\Parameters\\Protocol_Catalog9", REG_OPTION_VOLATILE, KEY_SET_VALUE);
+    if (NT_SUCCESS(st)) {
+        UNICODE_STRING n1 = RTL_CONSTANT_STRING(L"Num_Catalog_Entries");
+        UNICODE_STRING n2 = RTL_CONSTANT_STRING(L"Next_Catalog_Entry_ID");
+        UNICODE_STRING n3 = RTL_CONSTANT_STRING(L"Serial_Access_Num");
+        ZwSetValueKey(key, &n1, 0, REG_DWORD, (PVOID)&zero, sizeof(zero));
+        ZwSetValueKey(key, &n2, 0, REG_DWORD, (PVOID)&nextId, sizeof(nextId));
+        ZwSetValueKey(key, &n3, 0, REG_DWORD, (PVOID)&one, sizeof(one));
+        ZwClose(key);
+    } else if (st != STATUS_OBJECT_NAME_COLLISION) return registry_status(L"Protocol_Catalog9", st);
+
+    st = make_key(CONTROL_SET L"\\Services\\WinSock2\\Parameters\\Protocol_Catalog9\\Catalog_Entries", REG_OPTION_VOLATILE);
+    if (st != STATUS_OBJECT_NAME_COLLISION && !registry_status(L"Protocol_Catalog9\\Catalog_Entries", st)) return FALSE;
+
+    st = create_key(&key, CONTROL_SET L"\\Services\\WinSock2\\Parameters\\NameSpace_Catalog5", REG_OPTION_VOLATILE, KEY_SET_VALUE);
+    if (NT_SUCCESS(st)) {
+        UNICODE_STRING n1 = RTL_CONSTANT_STRING(L"Num_Catalog_Entries");
+        UNICODE_STRING n2 = RTL_CONSTANT_STRING(L"Serial_Access_Num");
+        ZwSetValueKey(key, &n1, 0, REG_DWORD, (PVOID)&zero, sizeof(zero));
+        ZwSetValueKey(key, &n2, 0, REG_DWORD, (PVOID)&one, sizeof(one));
+        ZwClose(key);
+    } else if (st != STATUS_OBJECT_NAME_COLLISION) return registry_status(L"NameSpace_Catalog5", st);
+
+    st = make_key(CONTROL_SET L"\\Services\\WinSock2\\Parameters\\NameSpace_Catalog5\\Catalog_Entries", REG_OPTION_VOLATILE);
+    if (st != STATUS_OBJECT_NAME_COLLISION && !registry_status(L"NameSpace_Catalog5\\Catalog_Entries", st)) return FALSE;
+    return TRUE;
+}
 #endif
 
 BOOLEAN NTAPI RbtInitRegistry(ULONG identity)
@@ -218,6 +271,8 @@ BOOLEAN NTAPI RbtInitRegistry(ULONG identity)
     }
 #if RBT_NT_TCP
     if (!publish_winsock_catalog()) return FALSE;
+#else
+    if (!publish_empty_winsock_catalog()) return FALSE;
 #endif
 
     if (hive_granted) {

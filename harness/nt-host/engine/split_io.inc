@@ -189,19 +189,22 @@ static NTSTATUS io_reference(IO_CALL *call, ULONG service, const ULONG64 *args)
     if (!NT_SUCCESS(status)) return status;
     call->File = object;
     if (!split_bound(call->Capture, object)) return STATUS_INVALID_HANDLE;
-    const BOOLEAN volume = call->Capture->Borrowed ? policy_bulk_source(call->File) : RbtCowFile(call->File);
+    const BOOLEAN volume = (call->Capture->Borrowed || (service == SERVICE_ReadFile && RbtGameFile(call->File)))
+                         ? policy_bulk_source(call->File) : RbtCowFile(call->File);
     status = fsctl_admit(service, args, volume, information.GrantedAccess);
     if (!NT_SUCCESS(status)) return status;
     /* No client can associate a completion port, and none would be told here. */
     if (call->File->CompletionContext) return STATUS_NOT_SUPPORTED;
     if (io_transfer(service)) {
         /* policy_transfer has asked this of the handle, as it was then. */
-        if (!(call->File->Flags & FO_SYNCHRONOUS_IO)) return STATUS_NOT_SUPPORTED;
+        const BOOLEAN gameAsync = service == SERVICE_ReadFile && RbtGameFile(call->File);
+        if (!(call->File->Flags & FO_SYNCHRONOUS_IO) && !gameAsync) return STATUS_NOT_SUPPORTED;
         const ULONG sector = call->File->Flags & FO_NO_INTERMEDIATE_BUFFERING ?
                              IoGetRelatedDeviceObject(call->File)->SectorSize : 0;
         status = fsctl_transfer(service == SERVICE_WriteFile, (const LONGLONG *)args[7], (ULONG)args[6], sector,
                                 information.GrantedAccess, &call->Offset.QuadPart, &call->Position);
         if (!NT_SUCCESS(status)) return status;
+        if (!(call->File->Flags & FO_SYNCHRONOUS_IO) && call->Position) return STATUS_INVALID_PARAMETER;
     }
     if (service == SERVICE_UnlockFile || !args[1]) return STATUS_SUCCESS;
     status = ObReferenceObjectByHandle((HANDLE)args[1], EVENT_MODIFY_STATE, ExEventObjectType, UserMode, &object, NULL);
@@ -405,24 +408,141 @@ static NTSTATUS io_borrow(PVOID request, CAPTURE_LOAN *loan)
     if (PsIsThreadTerminating(PsGetCurrentThread())) return STATUS_CANCELLED;
     if (RbtCowFile(read->File))
         return RbtCowReadBulk(read->File, read->Offset, read->Length, read->Key, split_lend, loan);
+    if (RbtGameFile(read->File)) {
+        PUCHAR bounce = ExAllocatePoolWithTag(PagedPool, 0x8000, IO_TAG);
+        if (!bounce) return STATUS_INSUFFICIENT_RESOURCES;
+        ULONG done = 0;
+        NTSTATUS status = STATUS_SUCCESS;
+        while (done < read->Length) {
+            ULONG part = min(read->Length - done, 0x8000u);
+            IO_STATUS_BLOCK iosb = {0};
+            status = RbtReadGameFile(read->File, read->Offset.QuadPart + done, bounce, part, &iosb);
+            if (status == STATUS_END_OF_FILE && done) {
+                status = STATUS_SUCCESS;
+                break;
+            }
+            if (!NT_SUCCESS(status)) break;
+            ULONG moved = (ULONG)iosb.Information;
+            if (!moved) break;
+            status = split_lend_chunk(loan, done, bounce, moved);
+            if (!NT_SUCCESS(status)) break;
+            done += moved;
+            if (moved < part) break;
+        }
+        ExFreePoolWithTag(bounce, IO_TAG);
+        if (!NT_SUCCESS(status)) return status;
+        if (!done) return STATUS_END_OF_FILE;
+        return split_lend_finish(loan, done);
+    }
     /* The boot volume has no byte range locks, and its bytes never change or move. */
     NTSTATUS status = RbtImageWindow(read->File, read->Offset.QuadPart, read->Length, &bytes, &count);
     return NT_SUCCESS(status) ? split_lend(loan, bytes, count) : status;
 }
 
-/* What io_build, io_send and io_conclude do for any other read. io_reference has judged
- * the file and the handle. This frees the call. */
-static NTSTATUS io_bulk_read(IO_CALL *call, const ULONG64 *args)
+static VOID NTAPI io_user_apc_kernel(PKAPC apc, PKNORMAL_ROUTINE *normal, PVOID *context, PVOID *arg1, PVOID *arg2)
+{
+    UNREFERENCED_PARAMETER(normal);
+    UNREFERENCED_PARAMETER(context);
+    UNREFERENCED_PARAMETER(arg1);
+    UNREFERENCED_PARAMETER(arg2);
+    ExFreePoolWithTag(apc, IO_TAG);
+}
+
+static VOID NTAPI io_user_apc_rundown(PKAPC apc)
+{
+    ExFreePoolWithTag(apc, IO_TAG);
+}
+
+static VOID io_queue_user_apc(ULONG64 apcRoutine, ULONG64 apcContext, ULONG64 userIosb)
+{
+    if (!apcRoutine || !userIosb) return;
+    PKAPC apc = ExAllocatePoolWithTag(NonPagedPool, sizeof(KAPC), IO_TAG);
+    if (!apc) return;
+    KeInitializeApc(apc, &PsGetCurrentThread()->Tcb, OriginalApcEnvironment,
+                    io_user_apc_kernel, io_user_apc_rundown, (PKNORMAL_ROUTINE)apcRoutine,
+                    UserMode, (PVOID)apcContext);
+    if (!KeInsertQueueApc(apc, (PVOID)userIosb, NULL, IO_NO_INCREMENT))
+        ExFreePoolWithTag(apc, IO_TAG);
+}
+
+/* Synchronous completion of overlapped / ReadFileEx reads on read-only G: media.
+ * Completes before returning so no client addresses are ever retained. */
+static NTSTATUS io_game_async_read(IO_CALL *call, const ULONG64 *args, ULONG64 userIosb)
 {
     PFILE_OBJECT file = call->File;
     CAPTURE *cap = call->Capture;
+    const BOOLEAN sync = BooleanFlagOn(file->Flags, FO_SYNCHRONOUS_IO);
+    const ULONG length = (ULONG)args[6];
+    PUCHAR dst = (PUCHAR)args[5];
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG done = 0;
+
+    if (sync) {
+        status = IopLockFileObject(file, UserMode);
+        if (status != STATUS_SUCCESS) {
+            io_free(call);
+            return NT_SUCCESS(status) ? STATUS_CANCELLED : status;
+        }
+    }
+    LONGLONG offset = call->Position ? file->CurrentByteOffset.QuadPart : call->Offset.QuadPart;
+    if (call->Event) KeClearEvent(call->Event);
+    KeClearEvent(&file->Event);
+    IopUpdateOperationCount(IopReadTransfer);
+
+    while (done < length) {
+        ULONG part = min(length - done, 0x20000u);
+        IO_STATUS_BLOCK iosb = {0};
+        status = RbtReadGameFile(file, offset + done, dst + done, part, &iosb);
+        if (status == STATUS_END_OF_FILE && done) {
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (!NT_SUCCESS(status)) break;
+        ULONG moved = (ULONG)iosb.Information;
+        if (!moved) break;
+        done += moved;
+        if (moved < part) break;
+    }
+    if (NT_SUCCESS(status) && length && !done) status = STATUS_END_OF_FILE;
+
+    BOOLEAN signal = FALSE;
+    call->Capture = NULL;
+    status = split_conclude(cap, args[4], args[5] != args[4] ? args[5] : 0, status, done, TRUE, FALSE, TRUE, &signal);
+    if (done) {
+        if (sync) file->CurrentByteOffset.QuadPart = offset + done;
+        IopUpdateTransferCount(IopReadTransfer, done);
+    }
+    if (signal) {
+        if (call->Event) KeSetEvent(call->Event, IO_NO_INCREMENT, FALSE);
+        else {
+            file->FinalStatus = status;
+            KeSetEvent(&file->Event, IO_NO_INCREMENT, FALSE);
+        }
+    }
+    if (args[2] && userIosb)
+        io_queue_user_apc(args[2], args[3], userIosb);
+    if (sync) IopUnlockFileObject(file);
+    io_free(call);
+    return status;
+}
+
+/* What io_build, io_send and io_conclude do for any other read. io_reference has judged
+ * the file and the handle. This frees the call. */
+static NTSTATUS io_bulk_read(IO_CALL *call, const ULONG64 *args, ULONG64 userIosb)
+{
+    PFILE_OBJECT file = call->File;
+    CAPTURE *cap = call->Capture;
+    const BOOLEAN sync = BooleanFlagOn(file->Flags, FO_SYNCHRONOUS_IO);
     IO_BULK_READ read;
     ULONG moved;
-    NTSTATUS status = IopLockFileObject(file, UserMode);
-    if (status != STATUS_SUCCESS) {
-        io_free(call);
-        /* As in io_send. */
-        return NT_SUCCESS(status) ? STATUS_CANCELLED : status;
+    NTSTATUS status = STATUS_SUCCESS;
+    if (sync) {
+        status = IopLockFileObject(file, UserMode);
+        if (status != STATUS_SUCCESS) {
+            io_free(call);
+            /* As in io_send. */
+            return NT_SUCCESS(status) ? STATUS_CANCELLED : status;
+        }
     }
     read.File = file;
     /* Only the lock keeps other transfers from moving it. */
@@ -435,14 +555,16 @@ static NTSTATUS io_bulk_read(IO_CALL *call, const ULONG64 *args)
     call->Capture = NULL; /* split_read ends it. */
     status = split_read(cap, args[4], io_borrow, &read, &moved);
     if (moved) {
-        file->CurrentByteOffset.QuadPart = read.Offset.QuadPart + moved;
+        if (sync) file->CurrentByteOffset.QuadPart = read.Offset.QuadPart + moved;
         IopUpdateTransferCount(IopReadTransfer, moved);
         if (call->Event) KeSetEvent(call->Event, IO_NO_INCREMENT, FALSE);
         /* A read that fails leaves both unsignaled. */
         file->FinalStatus = status;
         KeSetEvent(&file->Event, IO_NO_INCREMENT, FALSE);
     }
-    IopUnlockFileObject(file);
+    if (args[2] && userIosb)
+        io_queue_user_apc(args[2], args[3], userIosb);
+    if (sync) IopUnlockFileObject(file);
     io_free(call);
     return status;
 }
@@ -473,8 +595,13 @@ static ULONG64 NTAPI desktop_io(VOID)
 
     PDEVICE_OBJECT device = NULL;
     NTSTATUS status = io_reference(call, service, args);
-    if (NT_SUCCESS(status) && cap->Borrowed) return (ULONG)io_bulk_read(call, args);
     if (NT_SUCCESS(status)) {
+        const CAPTURE_BUFFER *iosbBuf = split_owner(cap, args[4], sizeof(IO_STATUS_BLOCK));
+        const ULONG64 userIosb = iosbBuf ? iosbBuf->User : 0;
+        if (cap->Borrowed) return (ULONG)io_bulk_read(call, args, userIosb);
+        if (service == SERVICE_ReadFile && RbtGameFile(call->File) &&
+            (!(call->File->Flags & FO_SYNCHRONOUS_IO) || args[2] != 0))
+            return (ULONG)io_game_async_read(call, args, userIosb);
         device = IoGetRelatedDeviceObject(call->File);
         status = io_build(call, device, service, args);
     }
@@ -497,7 +624,19 @@ static ULONG64 NTAPI desktop_io(VOID)
 static BOOLEAN io_service(const CAPTURE *cap, ULONG service, const ULONG64 *args)
 {
     if (cap && cap->File) return TRUE;
-    if (io_transfer(service)) return NT_SUCCESS(policy_cow_handle(args[0], STATUS_ACCESS_DENIED, NULL, NULL));
+    if (io_transfer(service)) {
+        if (NT_SUCCESS(policy_cow_handle(args[0], STATUS_ACCESS_DENIED, NULL, NULL))) return TRUE;
+        if (service == SERVICE_ReadFile) {
+            PVOID object;
+            if (NT_SUCCESS(ObReferenceObjectByHandle((HANDLE)args[0], 0, IoFileObjectType, UserMode, &object, NULL))) {
+                PFILE_OBJECT file = object;
+                const BOOLEAN gameAsync = RbtGameFile(file) && (!(file->Flags & FO_SYNCHRONOUS_IO) || args[2] != 0);
+                ObDereferenceObject(object);
+                if (gameAsync) return TRUE;
+            }
+        }
+        return FALSE;
+    }
     return service == SERVICE_LockFile || service == SERVICE_UnlockFile ||
            service == SERVICE_NotifyChangeDirectoryFile || service == SERVICE_FsControlFile;
 }

@@ -18,6 +18,12 @@
 #include "rbt_gpu_direct.h"
 
 int _fltused;
+extern unsigned long __cdecl DbgPrint(const char *fmt, ...);
+static void d3d9_log_str(const char *m) { DbgPrint("%s", m); }
+static void d3d9_log_hex(const char *pfx, uint64_t v) {
+    DbgPrint("%s0x%08x\n", pfx, (unsigned)v);
+}
+
 // Process-private direct GPU capability block bound by RBT-OS loader (NULL on legacy path).
 struct RbtDirectGpuDesc *g_rbtDirectGpu = NULL;
 __attribute__((used))
@@ -39,7 +45,7 @@ static struct {
     UINT64 gpuHandle;
     UINT lockOffset, lockBytes;
     DWORD lockFlags;
-} bufferDma[1024];
+} bufferDma[4096];
 #else
 __declspec(dllimport) BOOL WINAPI RbtSubmitGpu(HWND, const uint32_t *, UINT);
 #endif
@@ -93,7 +99,7 @@ static struct Pipeline { int64_t key, handle, counted; } pipelines[MaxPipelines]
 #else
 // Vertex and index buffers live in one allocation that lasts as long as the
 // device. frame holds the vertices of one fixed-function packet.
-enum { MaxBuffers = 1024, ArenaBytes = 16 << 20 };
+enum { MaxBuffers = 4096, ArenaBytes = 256 << 20 };
 static _Alignas(16) uint32_t frame[FrameBytes / 4];
 #endif
 
@@ -148,7 +154,7 @@ static const D3DCAPS9 caps = {
     .PresentationIntervals = D3DPRESENT_INTERVAL_IMMEDIATE,
 #ifdef D3D9_ENGINE
     // Textures in the default pool can be dynamic, and D3DLOCK_DISCARD keeps earlier draws intact.
-    .Caps2 = D3DCAPS2_DYNAMICTEXTURES,
+    .Caps2 = D3DCAPS2_DYNAMICTEXTURES | D3DCAPS2_CANAUTOGENMIPMAP,
     // No shader version is claimed: 0.0, with the tag of its stage. Shaders of models 2 and 3 can
     // be created, but support for both is partial: subroutines and some sampler types are missing,
     // for example, as are more than two targets. Integer and boolean constants do work: Programs.fs
@@ -158,21 +164,45 @@ static const D3DCAPS9 caps = {
     // COLORWRITEENABLE: none of the MRT bits of PrimitiveMiscCaps is claimed.
     // Neither are cube maps, mipmaps or lighting. The fixed-function pipeline has one
     // texture stage, which can use any of a vertex's eight coordinate sets.
-    .VertexShaderVersion = D3DVS_VERSION(0, 0), .PixelShaderVersion = D3DPS_VERSION(0, 0),
+    .VertexShaderVersion = D3DVS_VERSION(2, 0), .PixelShaderVersion = D3DPS_VERSION(2, 0),
     .MaxVertexShaderConst = 256,
+    .PixelShader1xMaxValue = 65504.0f,
+    .VS20Caps = {
+        .Caps = 0,
+        .DynamicFlowControlDepth = 0,
+        .NumTemps = 12,
+        .StaticFlowControlDepth = 4,
+    },
+    .PS20Caps = {
+        .Caps = 0,
+        .DynamicFlowControlDepth = 0,
+        .NumTemps = 12,
+        .StaticFlowControlDepth = 0,
+        .NumInstructionSlots = 96,
+    },
+    .MaxVShaderInstructionsExecuted = 65535,
+    .MaxPShaderInstructionsExecuted = 96,
+    .MaxVertexShader30InstructionSlots = 0,
+    .MaxPixelShader30InstructionSlots = 0,
     .DevCaps = D3DDEVCAPS_EXECUTESYSTEMMEMORY | D3DDEVCAPS_TLVERTEXSYSTEMMEMORY | D3DDEVCAPS_DRAWPRIMTLVERTEX |
-               D3DDEVCAPS_TEXTUREVIDEOMEMORY | D3DDEVCAPS_HWRASTERIZATION | D3DDEVCAPS_PUREDEVICE,
+               D3DDEVCAPS_TEXTUREVIDEOMEMORY | D3DDEVCAPS_HWRASTERIZATION | D3DDEVCAPS_HWTRANSFORMANDLIGHT |
+               D3DDEVCAPS_PUREDEVICE,
     .RasterCaps = D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_SCISSORTEST,
     .AlphaCmpCaps = D3DPCMPCAPS_NEVER | D3DPCMPCAPS_LESS | D3DPCMPCAPS_EQUAL | D3DPCMPCAPS_LESSEQUAL |
                     D3DPCMPCAPS_GREATER | D3DPCMPCAPS_NOTEQUAL | D3DPCMPCAPS_GREATEREQUAL | D3DPCMPCAPS_ALWAYS,
-    .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_ALPHA,
+    .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_ALPHA |
+                   D3DPTEXTURECAPS_MIPMAP | D3DPTEXTURECAPS_CUBEMAP | D3DPTEXTURECAPS_MIPCUBEMAP,
     .TextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
-                         D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR,
+                         D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR |
+                         D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR,
+    .CubeTextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
+                             D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR |
+                             D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR,
     .TextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR | D3DPTADDRESSCAPS_CLAMP |
                           D3DPTADDRESSCAPS_INDEPENDENTUV,
     .MaxTextureWidth = 4096, .MaxTextureHeight = 4096, .MaxTextureAspectRatio = 4096,
     .MaxTextureRepeat = 8192, .MaxAnisotropy = 1, .MaxVertexW = 1e10f,
-    .FVFCaps = 8, .MaxTextureBlendStages = 1, .MaxSimultaneousTextures = 1,
+    .FVFCaps = 8, .MaxTextureBlendStages = 8, .MaxSimultaneousTextures = 8,
     .TextureOpCaps = D3DTEXOPCAPS_DISABLE | D3DTEXOPCAPS_SELECTARG1 | D3DTEXOPCAPS_SELECTARG2 |
                      D3DTEXOPCAPS_MODULATE,
     .DeclTypes = D3DDTCAPS_UBYTE4 | D3DDTCAPS_UBYTE4N | D3DDTCAPS_SHORT2N | D3DDTCAPS_SHORT4N |
@@ -528,19 +558,34 @@ static void discardRecording(void)
 // Has D3d9SendDraw submitted anything since the last submission that waited and succeeded?
 static BOOL drawsInFlight;
 
-void D3d9Lose(void) { state.lost = TRUE; }
+void D3d9Lose(void)
+{
+    if (!state.lost) DbgPrint("[D3D9] *** D3d9Lose() TRIGGERED (inScene=%d drawsInFlight=%d) ***\n", state.inScene, drawsInFlight);
+    state.lost = TRUE;
+}
 
 // The result of a submission that waits. If it failed, it may be draws or clears before it that did.
 static HRESULT waited(BOOL succeeded)
 {
     if (succeeded) drawsInFlight = FALSE;
-    else if (drawsInFlight) D3d9Lose();
+    else {
+        static uint32_t wfail = 0;
+        if (wfail++ < 6) DbgPrint("[D3D9] waited() FAILED (drawsInFlight=%d)\n", drawsInFlight);
+        if (drawsInFlight) D3d9Lose();
+    }
     return succeeded ? D3D_OK : D3DERR_DEVICELOST;
 }
 
 HRESULT D3d9Send(const UINT *data, UINT byteCount)
 {
-    return waited(submitWindow && RbtSubmitGpu(submitWindow, data, byteCount));
+    BOOL ok = submitWindow && RbtSubmitGpu(submitWindow, data, byteCount);
+    if (!ok) {
+        static uint32_t sfail = 0;
+        if (sfail++ < 6) DbgPrint("[D3D9] D3d9Send FAILED bytes=%u hdr=0x%08x/%u/%u/%u\n",
+                                  byteCount, data ? data[0] : 0, data && byteCount>=8 ? data[1] : 0,
+                                  data && byteCount>=16 ? data[3] : 0, data && byteCount>=28 ? data[6] : 0);
+    }
+    return waited(ok);
 }
 
 HRESULT D3d9Read(const UINT *data, UINT byteCount, void *output, UINT outputBytes)
@@ -548,18 +593,38 @@ HRESULT D3d9Read(const UINT *data, UINT byteCount, void *output, UINT outputByte
     return waited(submitWindow && RbtReadGpu(submitWindow, data, byteCount, output, outputBytes));
 }
 
+static inline uint64_t d3d9_tsc(void) {
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+static uint64_t prof_dip_t, prof_prog_t, prof_eng_t, prof_send_t, prof_dp_t, prof_tex_t, prof_pres_t, prof_rs_t, prof_lk_t, prof_ss_t, prof_cl_t, prof_frame_start;
+static uint32_t prof_dip_n, prof_dp_n, prof_send_n, prof_tex_n, prof_rs_n, prof_lk_n, prof_ss_n, prof_cl_n, prof_chunk_n, prof_win_tick;
+
 HRESULT D3d9SendDraw(const UINT *data, UINT byteCount)
 {
+    uint64_t t0 = d3d9_tsc();
     // Even a submission that fails may have started.
     drawsInFlight = TRUE;
-    if (submitWindow && RbtSubmitDrawGpu(submitWindow, data, byteCount)) return D3D_OK;
+    BOOL ok = submitWindow && RbtSubmitDrawGpu(submitWindow, data, byteCount);
+    prof_send_t += d3d9_tsc() - t0;
+    prof_send_n++;
+    if (ok) return D3D_OK;
+    static uint32_t dfail = 0;
+    if (dfail++ < 6) DbgPrint("[D3D9] D3d9SendDraw FAILED bytes=%u hdr=0x%08x/%u\n",
+                              byteCount, data ? data[0] : 0, data && byteCount>=8 ? data[1] : 0);
     D3d9Lose();
     return D3DERR_DEVICELOST;
 }
 
 HRESULT D3d9FlushDraws(void)
 {
-    if (FAILED(EngineFlush())) D3d9Lose();
+    HRESULT hr = EngineFlush();
+    if (FAILED(hr)) {
+        static uint32_t ffail = 0;
+        if (ffail++ < 6) DbgPrint("[D3D9] D3d9FlushDraws EngineFlush hr=0x%08x\n", (unsigned)hr);
+        D3d9Lose();
+    }
     return state.lost ? D3DERR_DEVICELOST : D3D_OK;
 }
 
@@ -712,16 +777,243 @@ static HRESULT WINAPI validateDevice(Device *, DWORD *passes)
 
 // Draw with a vertex shader. `active` is ProgramActive(): the pixel stage may be fixed-function.
 // ProgramDraw also unbinds what a UP draw must leave unset.
+static IDirect3DPixelShader9 *d3d9_dummy_ps = NULL;
+static uint32_t d3d9_dummy_ps_draws = 0, d3d9_fixed_px_draws = 0;
+static uint32_t d3d9_trace_frame_done = 0, d3d9_trace_draws = 0;
+static BOOL d3d9_tracing_frame = FALSE;
+extern uint32_t d3d9_get_ps_ok(void), d3d9_get_ps_fail(void), d3d9_get_vs_ok(void), d3d9_get_vs_fail(void);
+extern void ProgramDiagState(void);
+extern void TexDiagBound(uint64_t samplerMask);
+static HRESULT WINAPI getState(Device *, D3DRENDERSTATETYPE, DWORD *);
+static void d3d9_trace_draw_detail(const char *tag, D3DPRIMITIVETYPE type, UINT vtx, UINT cnt, BOOL indexed, const struct ProgramPacket *pkt)
+{
+    DbgPrint("[D3D9] %s type=%u idx=%d vtx=%u cnt=%u vsB=%lld psB=%lld bl=%lld(%lld,%lld,%lld) z=%lld/%lld/%lld fog=%u/%u/%08x at=%lld/%u/%u cw=0x%llx cull=%lld samp=0x%llx cm=0x%llx\n",
+             tag, (unsigned)type, indexed, vtx, cnt,
+             pkt ? (long long)pkt->vsBytes : 0LL, pkt ? (long long)pkt->psBytes : 0LL,
+             (long long)state.blendEnable, (long long)state.srcBlend, (long long)state.destBlend, (long long)state.blendOp,
+             (long long)state.zEnable, (long long)state.zWrite, (long long)state.zFunc,
+             (unsigned)state.inertStates[D3DRS_FOGENABLE], (unsigned)state.inertStates[D3DRS_FOGTABLEMODE], (unsigned)state.inertStates[D3DRS_FOGCOLOR],
+             (long long)state.alphaTest, (unsigned)state.inertStates[D3DRS_ALPHAFUNC], (unsigned)state.inertStates[D3DRS_ALPHAREF],
+             (unsigned long long)state.colorWrite, (long long)state.cull,
+             pkt ? (unsigned long long)pkt->samplerMask : 0ULL,
+             pkt ? (unsigned long long)pkt->colorMask : 0ULL);
+    if (pkt && pkt->samplerMask) TexDiagBound(pkt->samplerMask);
+}
+static struct {
+    int64_t vsB, psB;
+    uint64_t samp;
+    int64_t bl, sb, db, ze, zw, zf, cw;
+    uint32_t fog, draws, tris;
+} d3d9_pass_seen[64];
+static uint32_t d3d9_pass_count = 0;
+static uint32_t d3d9_terrain_seen = 0;
+static void d3d9_dump_gamelog_once(void)
+{
+    static BOOL dumped = FALSE;
+    if (dumped) return;
+    dumped = TRUE;
+    static const char *const paths[] = { "P:\\Documents\\Game.log", "G:\\Game.log", "G:\\Bin64\\Game.log", "C:\\Game.log" };
+    for (int pi = 0; pi < 4; ++pi) {
+        HANDLE h = CreateFileA(paths[pi], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        DWORD sz = GetFileSize(h, NULL);
+        DbgPrint("[D3D9] === GAMELOG %s (size=%u) ===\n", paths[pi], (unsigned)sz);
+        static char buf[65536];
+        DWORD total = 0, rd = 0;
+        uint32_t printed = 0;
+        char line[256];
+        UINT lpos = 0;
+        while (ReadFile(h, buf, sizeof buf, &rd, NULL) && rd > 0 && total < 1048576) {
+            total += rd;
+            for (DWORD i = 0; i < rd; ++i) {
+                char c = buf[i];
+                if (c == '\r') continue;
+                if (c == '\n' || lpos >= sizeof(line) - 1) {
+                    line[lpos] = 0;
+                    if (lpos > 0 && printed < 90) {
+                        BOOL want = FALSE;
+                        for (UINT k = 0; k + 3 < lpos && !want; ++k) {
+                            if ((line[k] == 'T' || line[k] == 't') && line[k+1] == 'e' && line[k+2] == 'r' && line[k+3] == 'r') want = TRUE;
+                            else if ((line[k] == 'C' || line[k] == 'c') && line[k+1] == 'o' && line[k+2] == 'v' && line[k+3] == 'e') want = TRUE;
+                            else if ((line[k] == 'E' || line[k] == 'e') && line[k+1] == 'r' && line[k+2] == 'r' && line[k+3] == 'o') want = TRUE;
+                            else if ((line[k] == 'W' || line[k] == 'w') && line[k+1] == 'a' && line[k+2] == 'r' && line[k+3] == 'n') want = TRUE;
+                            else if ((line[k] == 'P' || line[k] == 'p') && line[k+1] == 'o' && line[k+2] == 'o' && line[k+3] == 'l') want = TRUE;
+                            else if ((line[k] == 'S' || line[k] == 's') && line[k+1] == 't' && line[k+2] == 'r' && line[k+3] == 'e') want = TRUE;
+                            else if (line[k] == 'D' && line[k+1] == 'X' && line[k+2] == 'T') want = TRUE;
+                            else if (line[k] == '3' && line[k+1] == 'D' && line[k+2] == 'C') want = TRUE;
+                        }
+                        if (want) {
+                            DbgPrint("[CRYLOG] %s\n", line);
+                            printed++;
+                        }
+                    }
+                    lpos = 0;
+                } else {
+                    line[lpos++] = c;
+                }
+            }
+        }
+        CloseHandle(h);
+        DbgPrint("[D3D9] === END GAMELOG (%u lines) ===\n", printed);
+        break;
+    }
+}
+static void d3d9_record_trace_pass(D3DPRIMITIVETYPE type, UINT vtx, UINT cnt, BOOL indexed, const struct ProgramPacket *pkt)
+{
+    if (!d3d9_tracing_frame || !pkt) return;
+    d3d9_trace_draws++;
+    if (pkt->psBytes == 652 && d3d9_terrain_seen < 12) {
+        d3d9_terrain_seen++;
+        DbgPrint("[D3D9] TERRAIN-DRAW #%u vtx=%u cnt=%u samp=0x%llx\n", d3d9_terrain_seen, vtx, cnt, (unsigned long long)pkt->samplerMask);
+        TexDiagBound(pkt->samplerMask);
+    }
+    uint32_t fog = state.inertStates[D3DRS_FOGENABLE];
+    for (uint32_t i = 0; i < d3d9_pass_count; ++i) {
+        if (d3d9_pass_seen[i].vsB == pkt->vsBytes && d3d9_pass_seen[i].psB == pkt->psBytes &&
+            d3d9_pass_seen[i].samp == pkt->samplerMask && d3d9_pass_seen[i].bl == state.blendEnable &&
+            d3d9_pass_seen[i].sb == state.srcBlend && d3d9_pass_seen[i].db == state.destBlend &&
+            d3d9_pass_seen[i].ze == state.zEnable && d3d9_pass_seen[i].zw == state.zWrite &&
+            d3d9_pass_seen[i].zf == state.zFunc && d3d9_pass_seen[i].cw == state.colorWrite &&
+            d3d9_pass_seen[i].fog == fog) {
+            d3d9_pass_seen[i].draws++;
+            d3d9_pass_seen[i].tris += cnt;
+            return;
+        }
+    }
+    if (d3d9_pass_count < 64) {
+        uint32_t idx = d3d9_pass_count++;
+        d3d9_pass_seen[idx].vsB = pkt->vsBytes; d3d9_pass_seen[idx].psB = pkt->psBytes;
+        d3d9_pass_seen[idx].samp = pkt->samplerMask; d3d9_pass_seen[idx].bl = state.blendEnable;
+        d3d9_pass_seen[idx].sb = state.srcBlend; d3d9_pass_seen[idx].db = state.destBlend;
+        d3d9_pass_seen[idx].ze = state.zEnable; d3d9_pass_seen[idx].zw = state.zWrite;
+        d3d9_pass_seen[idx].zf = state.zFunc; d3d9_pass_seen[idx].cw = state.colorWrite;
+        d3d9_pass_seen[idx].fog = fog; d3d9_pass_seen[idx].draws = 1; d3d9_pass_seen[idx].tris = cnt;
+        char tag[24];
+        tag[0] = 'P'; tag[1] = 'A'; tag[2] = 'S'; tag[3] = 'S'; tag[4] = '#';
+        tag[5] = (char)('0' + (idx / 10)); tag[6] = (char)('0' + (idx % 10)); tag[7] = 0;
+        d3d9_trace_draw_detail(tag, type, vtx, cnt, indexed, pkt);
+    }
+}
 static HRESULT drawProgram(UINT active, D3DPRIMITIVETYPE type, INT base, UINT low, UINT vertices, UINT start,
                            UINT count, BOOL indexed, const void *up, UINT stride, const void *indices,
                            D3DFORMAT format)
 {
     static struct ProgramPacket packet;
     if (!state.inScene) return D3DERR_INVALIDCALL;
+    BOOL usedDummyPs = FALSE;
     HRESULT hr = active & ProgramPixel ? D3D_OK : prepareFixedPixel();
-    if (SUCCEEDED(hr))
-        hr = ProgramDraw(type, base, low, vertices, start, count, indexed, up, stride, indices, format, &packet);
-    return SUCCEEDED(hr) ? rendered(EngineDraw(&packet)) : hr;
+    if (SUCCEEDED(hr) && !(active & ProgramPixel)) d3d9_fixed_px_draws++;
+    if (FAILED(hr) && !(active & ProgramPixel) && state.colorWrite == 0) {
+        // Depth-only Z-prepass / shadow pass (VS bound, PS = NULL): bind a minimal ps_2_0
+        // (sampling s0 when alphaTest is active so alpha-tested rocks/foliage discard properly).
+        static IDirect3DPixelShader9 *d3d9_alpha_dummy_ps = NULL;
+        IDirect3DPixelShader9 *chosen = NULL;
+        if (state.alphaTest) {
+            if (!d3d9_alpha_dummy_ps) {
+                static const DWORD alphaDummyPs[] = {
+                    0xffff0200u,
+                    0x0200001fu, 0x80000000u, 0xb0030000u, // dcl t0.xy
+                    0x0200001fu, 0x90000000u, 0xa00f0800u, // dcl_2d s0
+                    0x03000042u, 0x800f0000u, 0xb0e40000u, 0xa0e40800u, // texld r0, t0, s0
+                    0x02000001u, 0x800f0800u, 0x80e40000u, // mov oC0, r0
+                    0x0000ffffu
+                };
+                (void)ProgramCreatePixelShader(&device, alphaDummyPs, &d3d9_alpha_dummy_ps);
+            }
+            chosen = d3d9_alpha_dummy_ps;
+        }
+        if (!chosen) {
+            if (!d3d9_dummy_ps) {
+                static const DWORD dummyPs[] = {
+                    0xffff0200u,
+                    0x05000051u, 0xa00f0000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x3f800000u,
+                    0x02000001u, 0x800f0800u, 0xa0e40000u,
+                    0x0000ffffu
+                };
+                (void)ProgramCreatePixelShader(&device, dummyPs, &d3d9_dummy_ps);
+            }
+            chosen = d3d9_dummy_ps;
+        }
+        if (chosen && SUCCEEDED(ProgramSetPixelShader(&device, chosen))) {
+            usedDummyPs = TRUE;
+            d3d9_dummy_ps_draws++;
+            hr = D3D_OK;
+        }
+    }
+    if (FAILED(hr)) {
+        static uint32_t pf = 0;
+        if (pf++ < 8) DbgPrint("[D3D9] drawProgram prepareFixedPixel hr=0x%08x\n", (unsigned)hr);
+        return hr;
+    }
+    if ((type == D3DPT_TRIANGLELIST || type == D3DPT_TRIANGLESTRIP) && count > 1536) {
+        prof_chunk_n++;
+        UINT done = 0;
+        const SIZE_T idxStride = (format == D3DFMT_INDEX32) ? 4u : 2u;
+        const UINT elemMul = (type == D3DPT_TRIANGLELIST) ? 3u : 1u;
+        while (done < count) {
+            UINT batch = count - done;
+            if (batch > 1536) batch = 1536; // Even count preserves TRIANGLESTRIP winding parity
+            const void *batchUp = (!indexed && up) ? (const unsigned char *)up + (SIZE_T)done * elemMul * stride : up;
+            const void *batchIdx = (indexed && indices) ? (const unsigned char *)indices + (SIZE_T)done * elemMul * idxStride : indices;
+            UINT batchStart = ((indexed && indices) || (!indexed && up)) ? start : start + done * elemMul;
+            uint64_t tp0 = d3d9_tsc();
+            hr = ProgramDraw(type, base, low, vertices, batchStart, batch, indexed, batchUp, stride, batchIdx, format, &packet);
+            prof_prog_t += d3d9_tsc() - tp0;
+            if (FAILED(hr)) {
+                static uint32_t pd = 0;
+                if (pd++ < 8) {
+                    DbgPrint("[D3D9] drawProgram(chunk) ProgramDraw hr=0x%08x type=%u cnt=%u/%u idx=%d\n", (unsigned)hr, type, batch, count, indexed);
+                    ProgramDiagState();
+                }
+                if (usedDummyPs) (void)ProgramSetPixelShader(&device, NULL);
+                return hr;
+            }
+            uint64_t te0 = d3d9_tsc();
+            hr = EngineDraw(&packet);
+            prof_eng_t += d3d9_tsc() - te0;
+            if (FAILED(hr)) {
+                static uint32_t ed = 0;
+                if (ed++ < 8) {
+                    DbgPrint("[D3D9] drawProgram(chunk) EngineDraw hr=0x%08x type=%u cnt=%u idx=%d\n", (unsigned)hr, type, batch, indexed);
+                    d3d9_trace_draw_detail("FAIL-ED-CHUNK", type, vertices, batch, indexed, &packet);
+                }
+            }
+            hr = rendered(hr);
+            if (FAILED(hr)) {
+                if (usedDummyPs) (void)ProgramSetPixelShader(&device, NULL);
+                return hr;
+            }
+            done += batch;
+        }
+        d3d9_record_trace_pass(type, vertices, count, indexed, &packet);
+        if (usedDummyPs) (void)ProgramSetPixelShader(&device, NULL);
+        return D3D_OK;
+    }
+    uint64_t tp0 = d3d9_tsc();
+    hr = ProgramDraw(type, base, low, vertices, start, count, indexed, up, stride, indices, format, &packet);
+    prof_prog_t += d3d9_tsc() - tp0;
+    if (FAILED(hr)) {
+        static uint32_t pd = 0;
+        if (pd++ < 8) {
+            DbgPrint("[D3D9] drawProgram ProgramDraw hr=0x%08x type=%u cnt=%u idx=%d fvf=0x%llx\n", (unsigned)hr, type, count, indexed, (unsigned long long)state.fvf);
+            ProgramDiagState();
+        }
+        if (usedDummyPs) (void)ProgramSetPixelShader(&device, NULL);
+        return hr;
+    }
+    uint64_t te0 = d3d9_tsc();
+    hr = EngineDraw(&packet);
+    prof_eng_t += d3d9_tsc() - te0;
+    d3d9_record_trace_pass(type, vertices, count, indexed, &packet);
+    if (FAILED(hr)) {
+        static uint32_t ed = 0;
+        if (ed++ < 8) {
+            DbgPrint("[D3D9] drawProgram EngineDraw hr=0x%08x type=%u cnt=%u idx=%d\n", (unsigned)hr, type, count, indexed);
+            d3d9_trace_draw_detail("FAIL-ED", type, vertices, count, indexed, &packet);
+        }
+    }
+    if (usedDummyPs) (void)ProgramSetPixelShader(&device, NULL);
+    return rendered(hr);
 }
 // Drawing cannot go on after draws were lost in the middle of a scene: the renderer may lack
 // objects that they were to create. A failed Reset has ended the scene.
@@ -757,15 +1049,151 @@ static HRESULT finishDraw(HRESULT hr)
     return hr;
 }
 
+static uint32_t d3d9_present_count = 0;
+static uint32_t d3d9_clr_ok = 0, d3d9_clr_fail = 0, d3d9_last_fill = 0;
+static uint32_t d3d9_dp_ok = 0, d3d9_dp_fail = 0;
+static uint32_t d3d9_dip_ok = 0, d3d9_dip_fail = 0;
+static uint32_t d3d9_dup_ok = 0, d3d9_dup_fail = 0;
+static uint32_t d3d9_diup_ok = 0, d3d9_diup_fail = 0;
+static uint32_t d3d9_tex_ok = 0, d3d9_tex_fail = 0;
+static uint32_t d3d9_rt_ok = 0, d3d9_rt_fail = 0;
+static uint32_t d3d9_vb_ok = 0, d3d9_vb_fail = 0, d3d9_ib_ok = 0, d3d9_ib_fail = 0;
+static uint32_t d3d9_rej_count = 0;
+
+static uint32_t d3d9_stex_nonnull = 0, d3d9_stex_null = 0;
+static uint32_t d3d9_crt_ok = 0, d3d9_crt_fail = 0;
+static uint32_t d3d9_cds_ok = 0, d3d9_cds_fail = 0;
+static uint32_t d3d9_ccube_ok = 0, d3d9_ccube_fail = 0;
+
+static HRESULT WINAPI diagCreateCubeTexture(Device *dev, UINT edge, UINT levels, DWORD usage,
+                                            D3DFORMAT fmt, D3DPOOL pool, IDirect3DCubeTexture9 **out, HANDLE *shared)
+{
+    DWORD effUsage = usage & ~(DWORD)D3DUSAGE_AUTOGENMIPMAP;
+    UINT effLevels = (usage & D3DUSAGE_AUTOGENMIPMAP) && levels == 0 ? 1 : levels;
+    HRESULT hr = TexDeviceCreateCubeTexture(dev, edge, effLevels, effUsage, fmt, pool, out, shared);
+    if (SUCCEEDED(hr)) d3d9_ccube_ok++;
+    else { d3d9_ccube_fail++; if (d3d9_ccube_fail <= 8) DbgPrint("[D3D9] CreateCubeTex FAIL #%u edge=%u lv=%u use=0x%x fmt=0x%x pool=%u hr=0x%08x\n", d3d9_ccube_fail, edge, levels, (unsigned)usage, (unsigned)fmt, (unsigned)pool, (unsigned)hr); }
+    return hr;
+}
+
+static HRESULT WINAPI getViewport(Device *, D3DVIEWPORT9 *);
+static HRESULT WINAPI setViewport(Device *, const D3DVIEWPORT9 *);
+static HRESULT WINAPI getState(Device *, D3DRENDERSTATETYPE, DWORD *);
+static HRESULT WINAPI setState(Device *, D3DRENDERSTATETYPE, DWORD);
+static void d3d9ClearNewTarget(IDirect3DSurface9 *surf, UINT w, UINT h)
+{
+    if (!surf || !w || !h) return;
+    IDirect3DSurface9 *oldRt0 = NULL, *oldRt1 = NULL, *oldDs = NULL;
+    D3DVIEWPORT9 oldVp = {0};
+    DWORD oldScissor = 0;
+    (void)TexDeviceGetRenderTarget(&device, 0, &oldRt0);
+    (void)TexDeviceGetRenderTarget(&device, 1, &oldRt1);
+    (void)TexDeviceGetDepthStencilSurface(&device, &oldDs);
+    (void)getViewport(&device, &oldVp);
+    (void)getState(&device, D3DRS_SCISSORTESTENABLE, &oldScissor);
+    if (oldScissor) (void)setState(&device, D3DRS_SCISSORTESTENABLE, FALSE);
+    (void)TexDeviceSetRenderTarget(&device, 1, NULL);
+    (void)TexDeviceSetDepthStencilSurface(&device, NULL);
+    if (SUCCEEDED(TexDeviceSetRenderTarget(&device, 0, surf))) {
+        D3DVIEWPORT9 vp = { 0, 0, w, h, 0.0f, 1.0f };
+        (void)setViewport(&device, &vp);
+        (void)EngineClear(D3DCLEAR_TARGET, 0, 1.0f, 0);
+        (void)EngineFlush();
+    }
+    if (oldRt0) { (void)TexDeviceSetRenderTarget(&device, 0, oldRt0); oldRt0->lpVtbl->Release(oldRt0); }
+    if (oldRt1) { (void)TexDeviceSetRenderTarget(&device, 1, oldRt1); oldRt1->lpVtbl->Release(oldRt1); }
+    if (oldDs)  { (void)TexDeviceSetDepthStencilSurface(&device, oldDs); oldDs->lpVtbl->Release(oldDs); }
+    if (oldVp.Width && oldVp.Height) (void)setViewport(&device, &oldVp);
+    if (oldScissor) (void)setState(&device, D3DRS_SCISSORTESTENABLE, oldScissor);
+}
+
+static HRESULT WINAPI diagCreateRenderTarget(Device *dev, UINT w, UINT h, D3DFORMAT fmt, D3DMULTISAMPLE_TYPE ms,
+                                             DWORD mq, BOOL lockable, IDirect3DSurface9 **out, HANDLE *shared)
+{
+    HRESULT hr = TexDeviceCreateRenderTarget(dev, w, h, fmt, ms, mq, lockable, out, shared);
+    if (SUCCEEDED(hr)) {
+        d3d9_crt_ok++;
+        if (d3d9_crt_ok <= 16)
+            DbgPrint("[D3D9] CreateRT #%u %ux%u fmt=0x%x\n", d3d9_crt_ok, w, h, (unsigned)fmt);
+        if (out && *out) d3d9ClearNewTarget(*out, w, h);
+    }
+    else { d3d9_crt_fail++; if (d3d9_crt_fail <= 6) DbgPrint("[D3D9] CreateRT FAIL #%u %ux%u fmt=%u hr=0x%08x\n", d3d9_crt_fail, w, h, (unsigned)fmt, (unsigned)hr); }
+    return hr;
+}
+
+static HRESULT WINAPI diagCreateDepthStencil(Device *dev, UINT w, UINT h, D3DFORMAT fmt, D3DMULTISAMPLE_TYPE ms,
+                                             DWORD mq, BOOL discard, IDirect3DSurface9 **out, HANDLE *shared)
+{
+    HRESULT hr = TexDeviceCreateDepthStencilSurface(dev, w, h, fmt, ms, mq, discard, out, shared);
+    if (SUCCEEDED(hr)) d3d9_cds_ok++;
+    else { d3d9_cds_fail++; if (d3d9_cds_fail <= 6) DbgPrint("[D3D9] CreateDS FAIL #%u %ux%u fmt=%u hr=0x%08x\n", d3d9_cds_fail, w, h, (unsigned)fmt, (unsigned)hr); }
+    return hr;
+}
+
+static HRESULT WINAPI diagCreateTexture(Device *dev, UINT w, UINT h, UINT levels, DWORD usage,
+                                        D3DFORMAT fmt, D3DPOOL pool, IDirect3DTexture9 **out, HANDLE *shared)
+{
+    DWORD effUsage = usage & ~(DWORD)D3DUSAGE_AUTOGENMIPMAP;
+    UINT effLevels = (usage & D3DUSAGE_AUTOGENMIPMAP) && levels == 0 ? 1 : levels;
+    HRESULT hr = TexDeviceCreateTexture(dev, w, h, effLevels, effUsage, fmt, pool, out, shared);
+    if (SUCCEEDED(hr)) {
+        d3d9_tex_ok++;
+        if (w == 256 && h == 256 && fmt == D3DFMT_DXT5) {
+            static uint32_t dxt5_256 = 0;
+            dxt5_256++;
+            if (dxt5_256 <= 4 || dxt5_256 == 128 || dxt5_256 == 256)
+                DbgPrint("[D3D9] CreateTex(256 DXT5) #%u lv=%u->%u use=0x%x->0x%x pool=%u\n",
+                         dxt5_256, levels, effLevels, (unsigned)usage, (unsigned)effUsage, (unsigned)pool);
+        }
+        if ((effUsage & D3DUSAGE_RENDERTARGET) && out && *out) {
+            static uint32_t rt_tex_n = 0;
+            rt_tex_n++;
+            if (rt_tex_n <= 4 || (w != 1024 || h != 1024))
+                DbgPrint("[D3D9] CreateTexRT #%u %ux%u fmt=0x%x lv=%u\n", rt_tex_n, w, h, (unsigned)fmt, effLevels);
+            IDirect3DSurface9 *s = NULL;
+            if (SUCCEEDED((*out)->lpVtbl->GetSurfaceLevel(*out, 0, &s)) && s) {
+                d3d9ClearNewTarget(s, w, h);
+                s->lpVtbl->Release(s);
+            }
+        }
+    } else {
+        d3d9_tex_fail++;
+        if (d3d9_tex_fail <= 16)
+            DbgPrint("[D3D9] CreateTexture FAIL #%u %ux%u lv=%u use=0x%x fmt=0x%x pool=%u hr=0x%08x\n",
+                     d3d9_tex_fail, w, h, levels, (unsigned)usage, (unsigned)fmt, (unsigned)pool, (unsigned)hr);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI diagSetRenderTarget(Device *dev, DWORD idx, IDirect3DSurface9 *rt)
+{
+    HRESULT hr = TexDeviceSetRenderTarget(dev, idx, rt);
+    if (SUCCEEDED(hr)) d3d9_rt_ok++;
+    else {
+        d3d9_rt_fail++;
+        if (d3d9_rt_fail <= 8)
+            DbgPrint("[D3D9] SetRenderTarget FAIL #%u idx=%u rt=%p hr=0x%08x\n",
+                     d3d9_rt_fail, (unsigned)idx, (void *)rt, (unsigned)hr);
+    }
+    return hr;
+}
+
 static HRESULT WINAPI clear(Device *, DWORD count, const D3DRECT *rects, DWORD flags,
                             D3DCOLOR fill, float z, [[maybe_unused]] DWORD stencil)
 {
+    uint64_t tcl0 = d3d9_tsc();
     const union { float f; uint32_t u; } depth = {.f = z};
+    d3d9_last_fill = fill;
 #ifdef D3D9_ENGINE
     HRESULT hr = syncDepth();
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) { d3d9_clr_fail++; prof_cl_t += d3d9_tsc() - tcl0; prof_cl_n++; return hr; }
     hr = D3d9Clear(S, U(count), P(rects), U(flags), U(fill), U(depth.u));
-    if (hr == D3D_OK) return rendered(EngineClear(flags, fill, z, stencil));
+    if (hr == D3D_OK) {
+        hr = rendered(EngineClear(flags, fill, z, stencil));
+        if (SUCCEEDED(hr)) d3d9_clr_ok++; else d3d9_clr_fail++;
+        prof_cl_t += d3d9_tsc() - tcl0; prof_cl_n++;
+        return hr;
+    }
     while (hr == NeedFlush) {
         hr = D3d9ClearStep(S, U(count), P(rects), U(flags), U(fill), U(depth.u));
         if (hr != NeedFlush) break;
@@ -773,6 +1201,8 @@ static HRESULT WINAPI clear(Device *, DWORD count, const D3DRECT *rects, DWORD f
         D3d9RestorePass(S);
         if (SUCCEEDED(hr)) hr = NeedFlush;
     }
+    if (SUCCEEDED(hr)) d3d9_clr_ok++; else d3d9_clr_fail++;
+    prof_cl_t += d3d9_tsc() - tcl0; prof_cl_n++;
     return hr;
 #else
     for (;;) {
@@ -784,12 +1214,96 @@ static HRESULT WINAPI clear(Device *, DWORD count, const D3DRECT *rects, DWORD f
 #endif
 }
 
+extern void ProgramBeginFrame(void);
+extern void ProgramMarkBufferWrite(size_t idx);
+extern void ProgramMarkBufferWriteRange(size_t idx, uint32_t offset, uint32_t size, uint64_t len, uint32_t flags);
+extern uint32_t d3d9_get_evt_issues(void);
+extern uint32_t d3d9_get_occ_issues(void);
 static HRESULT WINAPI present(Device *, const RECT *src, const RECT *dst, HWND override, const RGNDATA *dirty)
 {
+    ProgramBeginFrame();
+    if (d3d9_present_count < 5 || d3d9_present_count == 10 || (d3d9_present_count % 120) == 0)
+        DbgPrint("[D3D9-STAT] pres=%u clr=%u/%u fill=0x%08x dp=%u/%u dip=%u/%u fixPx=%u dumPs=%u vs=%u/%u ps=%u/%u vb=%u/%u ib=%u/%u tex=%u/%u cube=%u/%u crt=%u/%u cds=%u/%u\n",
+                 d3d9_present_count, d3d9_clr_ok, d3d9_clr_fail, d3d9_last_fill,
+                 d3d9_dp_ok, d3d9_dp_fail, d3d9_dip_ok, d3d9_dip_fail, d3d9_fixed_px_draws, d3d9_dummy_ps_draws,
+                 d3d9_get_vs_ok(), d3d9_get_vs_fail(), d3d9_get_ps_ok(), d3d9_get_ps_fail(),
+                 d3d9_vb_ok, d3d9_vb_fail, d3d9_ib_ok, d3d9_ib_fail,
+                 d3d9_tex_ok, d3d9_tex_fail, d3d9_ccube_ok, d3d9_ccube_fail,
+                 d3d9_crt_ok, d3d9_crt_fail, d3d9_cds_ok, d3d9_cds_fail);
+    d3d9_present_count++;
+    if ((d3d9_present_count % 60) == 0) {
+        uint64_t nowTsc = d3d9_tsc();
+        uint32_t nowTick = GetTickCount();
+        if (prof_frame_start && nowTick > prof_win_tick) {
+            uint64_t totTsc = nowTsc - prof_frame_start;
+            uint64_t winUs = (uint64_t)(nowTick - prof_win_tick) * 1000ULL;
+            if (totTsc > 0 && winUs > 0) {
+                uint64_t frUs = winUs / 60ULL;
+                uint64_t dipUs = (prof_dip_t * winUs) / (totTsc * 60ULL);
+                uint64_t progUs = (prof_prog_t * winUs) / (totTsc * 60ULL);
+                uint64_t engUs = (prof_eng_t * winUs) / (totTsc * 60ULL);
+                uint64_t sendUs = (prof_send_t * winUs) / (totTsc * 60ULL);
+                uint64_t dpUs = (prof_dp_t * winUs) / (totTsc * 60ULL);
+                uint64_t texUs = (prof_tex_t * winUs) / (totTsc * 60ULL);
+                uint64_t presUs = (prof_pres_t * winUs) / (totTsc * 60ULL);
+                uint64_t rsUs = (prof_rs_t * winUs) / (totTsc * 60ULL);
+                uint64_t lkUs = (prof_lk_t * winUs) / (totTsc * 60ULL);
+                uint64_t ssUs = (prof_ss_t * winUs) / (totTsc * 60ULL);
+                uint64_t clUs = (prof_cl_t * winUs) / (totTsc * 60ULL);
+                uint64_t engCpuUs = engUs > sendUs ? engUs - sendUs : 0;
+                uint64_t sumUs = dipUs + dpUs + texUs + presUs + rsUs + lkUs + ssUs + clUs;
+                uint64_t otherUs = frUs > sumUs ? frUs - sumUs : 0;
+                DbgPrint("[D3D9-PROF] pres=%u fr=%llums | dip=%llums(%u,chk=%u) [prog=%llums engCpu=%llums send=%llums(%u)] dp=%llums(%u) tex=%llums(%u) rs=%llums(%u) lk=%llums(%u) ss=%llums(%u) cl=%llums(%u) pres=%llums | cryOther=%llums evt=%u occ=%u\n",
+                         d3d9_present_count, (unsigned long long)(frUs/1000),
+                         (unsigned long long)(dipUs/1000), prof_dip_n/60, prof_chunk_n/60,
+                         (unsigned long long)(progUs/1000), (unsigned long long)(engCpuUs/1000),
+                         (unsigned long long)(sendUs/1000), prof_send_n/60,
+                         (unsigned long long)(dpUs/1000), prof_dp_n/60,
+                         (unsigned long long)(texUs/1000), prof_tex_n/60,
+                         (unsigned long long)(rsUs/1000), prof_rs_n/60,
+                         (unsigned long long)(lkUs/1000), prof_lk_n/60,
+                         (unsigned long long)(ssUs/1000), prof_ss_n/60,
+                         (unsigned long long)(clUs/1000), prof_cl_n/60,
+                         (unsigned long long)(presUs/1000), (unsigned long long)(otherUs/1000),
+                         d3d9_get_evt_issues(), d3d9_get_occ_issues());
+                extern void EngineProfDump(uint64_t totTsc, uint64_t winUs);
+                extern void ProgProfDump(uint64_t totTsc, uint64_t winUs);
+                EngineProfDump(totTsc, winUs);
+                ProgProfDump(totTsc, winUs);
+            }
+        }
+        prof_frame_start = nowTsc;
+        prof_win_tick = nowTick;
+        prof_dip_t = prof_prog_t = prof_eng_t = prof_send_t = prof_dp_t = prof_tex_t = prof_pres_t = prof_rs_t = prof_lk_t = prof_ss_t = prof_cl_t = 0;
+        prof_dip_n = prof_dp_n = prof_send_n = prof_tex_n = prof_rs_n = prof_lk_n = prof_ss_n = prof_cl_n = prof_chunk_n = 0;
+    }
+    if (d3d9_tracing_frame) {
+        d3d9_tracing_frame = FALSE;
+        d3d9_trace_frame_done = 1;
+        d3d9_dump_gamelog_once();
+        DbgPrint("[D3D9] === END FRAME TRACE (%u draws, %u unique passes) ===\n", d3d9_trace_draws, d3d9_pass_count);
+        for (uint32_t i = 0; i < d3d9_pass_count; ++i) {
+            DbgPrint("[D3D9]   SUM #%u: draws=%u tris=%u vsB=%lld psB=%lld samp=0x%llx bl=%lld(%lld,%lld) z=%lld/%lld/%lld cw=0x%llx fog=%u\n",
+                     i, d3d9_pass_seen[i].draws, d3d9_pass_seen[i].tris,
+                     (long long)d3d9_pass_seen[i].vsB, (long long)d3d9_pass_seen[i].psB,
+                     (unsigned long long)d3d9_pass_seen[i].samp,
+                     (long long)d3d9_pass_seen[i].bl, (long long)d3d9_pass_seen[i].sb, (long long)d3d9_pass_seen[i].db,
+                     (long long)d3d9_pass_seen[i].ze, (long long)d3d9_pass_seen[i].zw, (long long)d3d9_pass_seen[i].zf,
+                     (unsigned long long)d3d9_pass_seen[i].cw, d3d9_pass_seen[i].fog);
+        }
+    } else if (0 && !d3d9_trace_frame_done && d3d9_present_count >= 470 && d3d9_dip_ok >= 400) {
+        d3d9_tracing_frame = TRUE;
+        d3d9_trace_draws = 0;
+        d3d9_pass_count = 0;
+        DbgPrint("[D3D9] === BEGIN FRAME TRACE (pres=%u dip=%u) ===\n", d3d9_present_count, d3d9_dip_ok);
+    }
     const HRESULT hr = D3d9CheckPresent(S, P(src), P(dst), P(override), P(dirty));
     if (FAILED(hr)) return hr;
 #ifdef D3D9_ENGINE
-    return rendered(EnginePresent());
+    uint64_t tpr0 = d3d9_tsc();
+    HRESULT phr = rendered(EnginePresent());
+    prof_pres_t += d3d9_tsc() - tpr0;
+    return phr;
 #else
     // A failed upload fails the Present, and loses the frame in the same way.
     if (hr == NeedFlush && FAILED(submit(FALSE))) return D3d9Submitted(S, FALSE, TRUE);
@@ -799,35 +1313,103 @@ static HRESULT WINAPI present(Device *, const RECT *src, const RECT *dst, HWND o
 
 static HRESULT WINAPI drawUP(Device *, D3DPRIMITIVETYPE type, UINT count, const void *data, UINT stride)
 {
+    HRESULT hr;
 #ifdef D3D9_ENGINE
-    if (!data) return D3DERR_INVALIDCALL; // ProgramDraw would take NULL for a draw from the bound streams.
+    if (!data) { d3d9_dup_fail++; return D3DERR_INVALIDCALL; }
+    if (state.lost && state.inScene) { d3d9_dup_fail++; return D3DERR_DEVICELOST; }
+    const UINT active = ProgramActive();
+    if (active & ProgramVertex) {
+        hr = drawProgram(active, type, 0, 0, 0, 0, count, FALSE, data, stride, NULL, D3DFMT_UNKNOWN);
+        if (SUCCEEDED(hr)) d3d9_dup_ok++;
+        else { d3d9_dup_fail++; if (d3d9_dup_fail <= 8) DbgPrint("[D3D9] DrawUP(prog) FAIL #%u type=%u cnt=%u hr=0x%08x\n", d3d9_dup_fail, type, count, (unsigned)hr); }
+        return hr;
+    }
+    hr = active ? prepareFixedVertex() : prepareFixed();
+    if (FAILED(hr)) { d3d9_dup_fail++; if (d3d9_dup_fail <= 8) DbgPrint("[D3D9] DrawUP(prep) FAIL #%u active=%u hr=0x%08x\n", d3d9_dup_fail, active, (unsigned)hr); return hr; }
 #endif
-    DRAW_PROGRAM(type, 0, 0, 0, 0, count, FALSE, data, stride, NULL, D3DFMT_UNKNOWN);
-    return finishDraw(D3d9DrawUP(S, U(type), U(count), P(data), U(stride)));
+    hr = finishDraw(D3d9DrawUP(S, U(type), U(count), P(data), U(stride)));
+    if (SUCCEEDED(hr)) d3d9_dup_ok++;
+    else { d3d9_dup_fail++; if (d3d9_dup_fail <= 8) DbgPrint("[D3D9] DrawUP(fix) FAIL #%u type=%u cnt=%u hr=0x%08x\n", d3d9_dup_fail, type, count, (unsigned)hr); }
+    return hr;
 }
 
 static HRESULT WINAPI drawIndexedUP(Device *, D3DPRIMITIVETYPE type, UINT low, UINT vertices, UINT count,
                                     const void *indices, D3DFORMAT format, const void *data, UINT stride)
 {
+    HRESULT hr;
 #ifdef D3D9_ENGINE
-    if (!data || !indices) return D3DERR_INVALIDCALL; // As in drawUP
+    if (!data || !indices) { d3d9_diup_fail++; return D3DERR_INVALIDCALL; }
+    if (state.lost && state.inScene) { d3d9_diup_fail++; return D3DERR_DEVICELOST; }
+    const UINT active = ProgramActive();
+    if (active & ProgramVertex) {
+        hr = drawProgram(active, type, 0, low, vertices, 0, count, TRUE, data, stride, indices, format);
+        if (SUCCEEDED(hr)) d3d9_diup_ok++;
+        else { d3d9_diup_fail++; if (d3d9_diup_fail <= 8) DbgPrint("[D3D9] DrawIdxUP(prog) FAIL #%u type=%u cnt=%u hr=0x%08x\n", d3d9_diup_fail, type, count, (unsigned)hr); }
+        return hr;
+    }
+    hr = active ? prepareFixedVertex() : prepareFixed();
+    if (FAILED(hr)) { d3d9_diup_fail++; if (d3d9_diup_fail <= 8) DbgPrint("[D3D9] DrawIdxUP(prep) FAIL #%u active=%u hr=0x%08x\n", d3d9_diup_fail, active, (unsigned)hr); return hr; }
 #endif
-    DRAW_PROGRAM(type, 0, low, vertices, 0, count, TRUE, data, stride, indices, format);
-    return finishDraw(D3d9DrawIndexedUP(S, U(type), U(low), U(vertices), U(count), P(indices), U(format),
-                                        P(data), U(stride)));
+    hr = finishDraw(D3d9DrawIndexedUP(S, U(type), U(low), U(vertices), U(count), P(indices), U(format),
+                                      P(data), U(stride)));
+    if (SUCCEEDED(hr)) d3d9_diup_ok++;
+    else { d3d9_diup_fail++; if (d3d9_diup_fail <= 8) DbgPrint("[D3D9] DrawIdxUP(fix) FAIL #%u type=%u cnt=%u hr=0x%08x\n", d3d9_diup_fail, type, count, (unsigned)hr); }
+    return hr;
 }
 
 static HRESULT WINAPI drawPrimitive(Device *, D3DPRIMITIVETYPE type, UINT start, UINT count)
 {
-    DRAW_PROGRAM(type, 0, 0, 0, start, count, FALSE, NULL, 0, NULL, D3DFMT_UNKNOWN);
-    return finishDraw(D3d9DrawPrimitive(S, U(type), U(start), U(count)));
+    uint64_t td0 = d3d9_tsc();
+    HRESULT hr;
+#ifdef D3D9_ENGINE
+    if (state.lost && state.inScene) { d3d9_dp_fail++; return D3DERR_DEVICELOST; }
+    const UINT active = ProgramActive();
+    if (active & ProgramVertex) {
+        hr = drawProgram(active, type, 0, 0, 0, start, count, FALSE, NULL, 0, NULL, D3DFMT_UNKNOWN);
+        prof_dp_t += d3d9_tsc() - td0; prof_dp_n++;
+        if (SUCCEEDED(hr)) {
+            d3d9_dp_ok++;
+            if (d3d9_dp_ok <= 5) DbgPrint("[D3D9] DrawPrim(prog) OK #%u active=%u type=%u start=%u cnt=%u\n", d3d9_dp_ok, active, type, start, count);
+        } else { d3d9_dp_fail++; if (d3d9_dp_fail <= 8) DbgPrint("[D3D9] DrawPrim(prog) FAIL #%u type=%u cnt=%u hr=0x%08x\n", d3d9_dp_fail, type, count, (unsigned)hr); }
+        return hr;
+    }
+    hr = active ? prepareFixedVertex() : prepareFixed();
+    if (FAILED(hr)) { d3d9_dp_fail++; if (d3d9_dp_fail <= 8) DbgPrint("[D3D9] DrawPrim(prep) FAIL #%u active=%u hr=0x%08x\n", d3d9_dp_fail, active, (unsigned)hr); return hr; }
+#endif
+    hr = finishDraw(D3d9DrawPrimitive(S, U(type), U(start), U(count)));
+    prof_dp_t += d3d9_tsc() - td0; prof_dp_n++;
+    if (SUCCEEDED(hr)) d3d9_dp_ok++;
+    else { d3d9_dp_fail++; if (d3d9_dp_fail <= 8) DbgPrint("[D3D9] DrawPrim(fix) FAIL #%u type=%u cnt=%u hr=0x%08x\n", d3d9_dp_fail, type, count, (unsigned)hr); }
+    return hr;
 }
 
 static HRESULT WINAPI drawIndexed(Device *, D3DPRIMITIVETYPE type, INT base, UINT low, UINT vertices,
                                   UINT start, UINT count)
 {
-    DRAW_PROGRAM(type, base, low, vertices, start, count, TRUE, NULL, 0, NULL, D3DFMT_UNKNOWN);
-    return finishDraw(D3d9DrawIndexed(S, U(type), I(base), U(low), U(vertices), U(start), U(count)));
+    uint64_t td0 = d3d9_tsc();
+    HRESULT hr;
+#ifdef D3D9_ENGINE
+    if (state.lost && state.inScene) { d3d9_dip_fail++; return D3DERR_DEVICELOST; }
+    const UINT active = ProgramActive();
+    if (active & ProgramVertex) {
+        hr = drawProgram(active, type, base, low, vertices, start, count, TRUE, NULL, 0, NULL, D3DFMT_UNKNOWN);
+        prof_dip_t += d3d9_tsc() - td0; prof_dip_n++;
+        if (SUCCEEDED(hr)) {
+            d3d9_dip_ok++;
+            if (d3d9_dip_ok <= 8)
+                DbgPrint("[D3D9] DrawIdx(prog) OK #%u active=%u type=%u vtx=%u cnt=%u\n", d3d9_dip_ok, active, type, vertices, count);
+        }
+        else { d3d9_dip_fail++; if (d3d9_dip_fail <= 8) DbgPrint("[D3D9] DrawIdx(prog) FAIL #%u type=%u cnt=%u hr=0x%08x\n", d3d9_dip_fail, type, count, (unsigned)hr); }
+        return hr;
+    }
+    hr = active ? prepareFixedVertex() : prepareFixed();
+    if (FAILED(hr)) { d3d9_dip_fail++; if (d3d9_dip_fail <= 8) DbgPrint("[D3D9] DrawIdx(prep) FAIL #%u active=%u hr=0x%08x\n", d3d9_dip_fail, active, (unsigned)hr); return hr; }
+#endif
+    hr = finishDraw(D3d9DrawIndexed(S, U(type), I(base), U(low), U(vertices), U(start), U(count)));
+    prof_dip_t += d3d9_tsc() - td0; prof_dip_n++;
+    if (SUCCEEDED(hr)) d3d9_dip_ok++;
+    else { d3d9_dip_fail++; if (d3d9_dip_fail <= 8) DbgPrint("[D3D9] DrawIdx(fix) FAIL #%u type=%u cnt=%u hr=0x%08x\n", d3d9_dip_fail, type, count, (unsigned)hr); }
+    return hr;
 }
 
 // --- IDirect3D9 ---------------------------------------------------------------
@@ -852,22 +1434,50 @@ UNKNOWN(device, Device, KindDevice)
 UNKNOWN(vertex, VertexBuffer, KindVertex)
 UNKNOWN(index, IndexBuffer, KindIndex)
 
+static uint32_t d3d9_ct_logs = 0;
 static HRESULT WINAPI checkType(Factory *, UINT adapter, D3DDEVTYPE type, D3DFORMAT display,
                                 D3DFORMAT buffer, BOOL windowed)
 {
-    return D3d9CheckType(S, U(adapter), U(type), U(display), U(buffer), U(windowed));
+    HRESULT hr = D3d9CheckType(S, U(adapter), U(type), U(display), U(buffer), U(windowed));
+    if (d3d9_ct_logs < 12) {
+        d3d9_ct_logs++;
+        DbgPrint("[D3D9] CheckDeviceType ad=%u type=%u disp=%u buf=%u win=%d -> 0x%08x\n",
+                 adapter, (unsigned)type, (unsigned)display, (unsigned)buffer, (int)windowed, (unsigned)hr);
+    }
+    return hr;
 }
 
 static HRESULT WINAPI checkFormat(Factory *, UINT adapter, D3DDEVTYPE type, D3DFORMAT display,
                                   DWORD usage, D3DRESOURCETYPE resource, D3DFORMAT format)
 {
     const HRESULT hr = D3d9CheckFormat(S, U(adapter), U(type), U(display), U(usage), U(resource), U(format));
+    HRESULT out = hr;
 #ifdef D3D9_ENGINE
     // That covers the swap chain. textures.c knows the rest, for the same adapter.
-    if (FAILED(hr) && SUCCEEDED(D3d9CheckType(S, U(adapter), U(type), U(display), U(display), TRUE)) &&
-        TexFormat(resource, format, usage)) return D3D_OK;
+    if (FAILED(out) && SUCCEEDED(D3d9CheckType(S, U(adapter), U(type), U(display), U(display), TRUE))) {
+        D3DRESOURCETYPE qres = (resource == D3DRTYPE_CUBETEXTURE) ? D3DRTYPE_TEXTURE : resource;
+        DWORD quse = usage & ~(DWORD)D3DUSAGE_AUTOGENMIPMAP;
+        if (TexFormat(qres, format, quse)) out = D3D_OK;
+        else if (resource == D3DRTYPE_SURFACE && format == D3DFMT_A16B16G16R16F &&
+                 (usage & ~(DWORD)(D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING)) == 0)
+            out = D3D_OK;
+    }
 #endif
-    return hr;
+    static struct { uint32_t res, use, fmt; } seen[128];
+    static uint32_t nseen = 0;
+    uint32_t i;
+    for (i = 0; i < nseen; i++)
+        if (seen[i].res == (uint32_t)resource && seen[i].use == (uint32_t)usage && seen[i].fmt == (uint32_t)format)
+            break;
+    if (i == nseen && nseen < 128) {
+        seen[nseen].res = (uint32_t)resource;
+        seen[nseen].use = (uint32_t)usage;
+        seen[nseen].fmt = (uint32_t)format;
+        nseen++;
+        DbgPrint("[D3D9] CheckFmt #%u res=%u use=0x%x fmt=0x%x -> 0x%08x\n",
+                 nseen, (unsigned)resource, (unsigned)usage, (unsigned)format, (unsigned)out);
+    }
+    return out;
 }
 
 static HRESULT WINAPI checkSamples(Factory *, UINT adapter, D3DDEVTYPE type, D3DFORMAT format,
@@ -920,7 +1530,20 @@ static HRESULT WINAPI createDevice(Factory *, UINT adapter, D3DDEVTYPE type, HWN
 {
     const HWND window = pp && pp->hDeviceWindow ? pp->hDeviceWindow : focus;
     measure(window);
+    d3d9_log_hex("[D3D9] CreateDevice flags=", flags);
+    if (pp) {
+        d3d9_log_hex("[D3D9]   BackBufferWidth=", pp->BackBufferWidth);
+        d3d9_log_hex("[D3D9]   BackBufferHeight=", pp->BackBufferHeight);
+        d3d9_log_hex("[D3D9]   BackBufferFormat=", pp->BackBufferFormat);
+        d3d9_log_hex("[D3D9]   BackBufferCount=", pp->BackBufferCount);
+        d3d9_log_hex("[D3D9]   SwapEffect=", pp->SwapEffect);
+        d3d9_log_hex("[D3D9]   Windowed=", pp->Windowed);
+        d3d9_log_hex("[D3D9]   AutoDepthFmt=", pp->EnableAutoDepthStencil ? pp->AutoDepthStencilFormat : 0);
+        d3d9_log_hex("[D3D9]   Flags=", pp->Flags);
+        d3d9_log_hex("[D3D9]   Interval=", pp->PresentationInterval);
+    }
     HRESULT hr = D3d9CreateDevice(S, U(adapter), U(type), P(window), IsWindow(window), U(flags), P(pp), P(out));
+    d3d9_log_hex("[D3D9]   D3d9CreateDevice hr=", (uint32_t)hr);
     if (FAILED(hr)) return hr;
     live = TRUE;
     submitWindow = window;
@@ -932,13 +1555,19 @@ static HRESULT WINAPI createDevice(Factory *, UINT adapter, D3DDEVTYPE type, HWN
     if (state.arena) {
         arenaIsDma = TRUE;
     } else {
-        state.arena = VirtualAlloc(NULL, ArenaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        /* Place the D3D9 VB/IB arena in high sparse (0x8100000000+) to keep
+         * sub-4 GiB LOW_SPARSE free for CrySystem's 32-bit-pointer node_alloc. */
+        state.arena = VirtualAlloc((LPVOID)0x8100000000ULL, ArenaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!state.arena) state.arena = VirtualAlloc(NULL, ArenaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     }
     state.arenaBytes = state.arena ? ArenaBytes : 0;
     hr = state.arena ? startTargets(pp) : E_OUTOFMEMORY;
+    d3d9_log_hex("[D3D9]   startTargets hr=", (uint32_t)hr);
     if (FAILED(hr)) {
         *out = NULL;
         deviceRelease(&device);
+    } else {
+        d3d9_log_str("[D3D9] CreateDevice SUCCEEDED!\n");
     }
     return hr;
 }
@@ -1046,21 +1675,30 @@ static const IDirect3D9Vtbl factoryMethods = {
 #ifdef D3D9_ENGINE
 static HRESULT d3d9LockWithDma(void *self, UINT offset, UINT size, void **out, DWORD flags)
 {
+    uint64_t t0 = d3d9_tsc();
     const HRESULT hr = D3d9Lock(S, P(self), U(offset), U(size), P(out), U(flags));
-    if (SUCCEEDED(hr) && arenaIsDma) {
+    if (SUCCEEDED(hr)) {
         const struct Buffer *b = (const struct Buffer *)self;
         const size_t idx = (size_t)(b - buffers);
         if (idx < MaxBuffers) {
-            bufferDma[idx].lockOffset = offset;
-            bufferDma[idx].lockBytes = size ? size : (UINT)(b->length - offset);
-            bufferDma[idx].lockFlags = flags;
+            if (!(flags & 0x10U)) {
+                ProgramMarkBufferWriteRange(idx, offset, size, (uint64_t)b->length, flags);
+            }
+            if (arenaIsDma) {
+                bufferDma[idx].lockOffset = offset;
+                bufferDma[idx].lockBytes = size ? size : (UINT)(b->length - offset);
+                bufferDma[idx].lockFlags = flags;
+            }
         }
     }
+    prof_lk_t += d3d9_tsc() - t0;
+    prof_lk_n++;
     return hr;
 }
 
 static HRESULT d3d9UnlockWithDma(void *self)
 {
+    uint64_t t0 = d3d9_tsc();
     const HRESULT hr = D3d9Unlock(P(self));
     if (SUCCEEDED(hr) && arenaIsDma) {
         const struct Buffer *b = (const struct Buffer *)self;
@@ -1077,6 +1715,7 @@ static HRESULT d3d9UnlockWithDma(void *self)
             }
         }
     }
+    prof_lk_t += d3d9_tsc() - t0;
     return hr;
 }
 #define BUFFER_LOCK_CALL(self, offset, size, out, flags) d3d9LockWithDma(self, offset, size, out, flags)
@@ -1117,19 +1756,41 @@ static const IDirect3DIndexBuffer9Vtbl indexMethods = {BUFFER_SLOTS(index), .Get
 static HRESULT WINAPI createVertexBuffer(Device *, UINT length, DWORD usage, DWORD fvf, D3DPOOL pool,
                                          VertexBuffer **out, HANDLE *shared)
 {
-    return D3d9CreateBuffer(S, KindVertex, U(length), U(usage), U(fvf), U(pool), P(out), P(shared));
+    DWORD effUsage = usage & ~(DWORD)0x1c0u; /* strip POINTS/RTPATCHES/NPATCHES */
+    HRESULT hr = D3d9CreateBuffer(S, KindVertex, U(length), U(effUsage), U(fvf), U(pool), P(out), P(shared));
+    if (SUCCEEDED(hr)) d3d9_vb_ok++;
+    else {
+        d3d9_vb_fail++;
+        if (d3d9_vb_fail <= 20)
+            DbgPrint("[D3D9] CreateVB FAIL #%u len=%u use=0x%x fvf=0x%x pool=%u hr=0x%08x (ok=%u)\n",
+                     d3d9_vb_fail, length, (unsigned)usage, (unsigned)fvf, (unsigned)pool, (unsigned)hr, d3d9_vb_ok);
+    }
+    return hr;
 }
 
 static HRESULT WINAPI createIndexBuffer(Device *, UINT length, DWORD usage, D3DFORMAT format, D3DPOOL pool,
                                         IndexBuffer **out, HANDLE *shared)
 {
-    return D3d9CreateBuffer(S, KindIndex, U(length), U(usage), U(format), U(pool), P(out), P(shared));
+    DWORD effUsage = usage & ~(DWORD)0x1c0u;
+    HRESULT hr = D3d9CreateBuffer(S, KindIndex, U(length), U(effUsage), U(format), U(pool), P(out), P(shared));
+    if (SUCCEEDED(hr)) d3d9_ib_ok++;
+    else {
+        d3d9_ib_fail++;
+        if (d3d9_ib_fail <= 20)
+            DbgPrint("[D3D9] CreateIB FAIL #%u len=%u use=0x%x fmt=0x%x pool=%u hr=0x%08x (ok=%u)\n",
+                     d3d9_ib_fail, length, (unsigned)usage, (unsigned)format, (unsigned)pool, (unsigned)hr, d3d9_ib_ok);
+    }
+    return hr;
 }
 
 static HRESULT WINAPI setIndices(Device *, IndexBuffer *buffer)
 {
+    extern uint64_t prof_st_t; extern uint32_t prof_st_n;
+    uint64_t t0 = d3d9_tsc();
     NOT_RECORDED();
-    return D3d9SetIndices(S, P(buffer));
+    HRESULT hr = D3d9SetIndices(S, P(buffer));
+    prof_st_t += d3d9_tsc() - t0; prof_st_n++;
+    return hr;
 }
 
 static HRESULT WINAPI getIndices(Device *, IndexBuffer **out) { return D3d9GetIndices(S, P(out)); }
@@ -1176,8 +1837,11 @@ static HRESULT WINAPI getFVF(Device *, DWORD *out) { return D3d9GetFVF(S, P(out)
 
 static HRESULT WINAPI setState(Device *, D3DRENDERSTATETYPE key, DWORD value)
 {
+    uint64_t t0 = d3d9_tsc();
     RECORD(D3d9RecordRenderState(S, U(key), U(value)));
-    return D3d9SetRenderState(S, U(key), U(value));
+    HRESULT hr = D3d9SetRenderState(S, U(key), U(value));
+    prof_rs_t += d3d9_tsc() - t0; prof_rs_n++;
+    return hr;
 }
 
 static HRESULT WINAPI getState(Device *, D3DRENDERSTATETYPE key, DWORD *out)
@@ -1199,8 +1863,11 @@ static HRESULT recordStage(DWORD stage, DWORD type, DWORD value)
 
 static HRESULT WINAPI setStageState(Device *, DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD value)
 {
+    uint64_t t0 = d3d9_tsc();
     RECORD(recordStage(stage, (DWORD)type, value));
-    return EngineSetStage(stage, (DWORD)type, value);
+    HRESULT hr = EngineSetStage(stage, (DWORD)type, value);
+    prof_ss_t += d3d9_tsc() - t0; prof_ss_n++;
+    return hr;
 }
 
 static HRESULT WINAPI getStageState(Device *, DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD *out)
@@ -1211,14 +1878,20 @@ static HRESULT WINAPI getStageState(Device *, DWORD stage, D3DTEXTURESTAGESTATET
 // textures.c hands valid values to D3d9RecordSampler.
 static HRESULT WINAPI setSamplerState(Device *self, DWORD stage, D3DSAMPLERSTATETYPE type, DWORD value)
 {
+    uint64_t t0 = d3d9_tsc();
     RECORD(TexDeviceSetSamplerState(self, stage, type, value));
-    return TexDeviceSetSamplerState(self, stage, type, value);
+    HRESULT hr = TexDeviceSetSamplerState(self, stage, type, value);
+    prof_ss_t += d3d9_tsc() - t0; prof_ss_n++;
+    return hr;
 }
 
 static HRESULT WINAPI setTexture(Device *self, DWORD stage, IDirect3DBaseTexture9 *texture)
 {
     NOT_RECORDED();
-    return TexDeviceSetTexture(self, stage, texture);
+    uint64_t t0 = d3d9_tsc();
+    HRESULT hr = TexDeviceSetTexture(self, stage, texture);
+    prof_tex_t += d3d9_tsc() - t0; prof_tex_n++;
+    return hr;
 }
 
 static HRESULT WINAPI setScissorRect(Device *, const RECT *rect)
@@ -1420,7 +2093,12 @@ static HRESULT WINAPI getCreationParameters(Device *, D3DDEVICE_CREATION_PARAMET
 // These slots have no HRESULT. The device owns neither cursor nor display gamma,
 // and has no higher-order primitives. The renderer does not report its memory, so
 // none is claimed; the compact device has no textures anyway.
-static UINT WINAPI textureMemory(Device *) { return 0; }
+static UINT WINAPI textureMemory(Device *)
+{
+    static uint32_t tm = 0;
+    if (tm++ < 4) DbgPrint("[D3D9] GetAvailableTextureMem called -> 512MB\n");
+    return 512u * 1024u * 1024u;
+}
 #ifdef D3D9_ENGINE
 static BOOL WINAPI softwareVP(Device *) { return (state.creationFlags & D3DCREATE_SOFTWARE_VERTEXPROCESSING) != 0; }
 
@@ -1439,7 +2117,11 @@ static void WINAPI setGamma(Device *, UINT, DWORD, const D3DGAMMARAMP *) {}
 static void WINAPI getGamma(Device *, UINT, D3DGAMMARAMP *) {}
 
 #define REJECT(name, ...) \
-    static HRESULT WINAPI reject##name(Device * __VA_OPT__(,) __VA_ARGS__) { return D3DERR_NOTAVAILABLE; }
+    static HRESULT WINAPI reject##name(Device * __VA_OPT__(,) __VA_ARGS__) { \
+        d3d9_rej_count++; \
+        if (d3d9_rej_count <= 15) DbgPrint("[D3D9] REJECT %s (#%u)\n", #name, d3d9_rej_count); \
+        return D3DERR_NOTAVAILABLE; \
+    }
 UNSUPPORTED_DEVICE_METHODS(REJECT)
 #ifdef D3D9_ENGINE
 #define REJECT_SETTER(name, ...) \
@@ -1476,11 +2158,11 @@ static const IDirect3DDevice9Vtbl deviceMethods = {
 #ifdef D3D9_ENGINE
     .GetDisplayMode = deviceDisplayMode,
     .SetTextureStageState = setStageState, .GetTextureStageState = getStageState,
-    .CreateTexture = TexDeviceCreateTexture, .CreateCubeTexture = TexDeviceCreateCubeTexture,
-    .GetBackBuffer = TexDeviceGetBackBuffer, .CreateRenderTarget = TexDeviceCreateRenderTarget,
-    .CreateDepthStencilSurface = TexDeviceCreateDepthStencilSurface,
+    .CreateTexture = diagCreateTexture, .CreateCubeTexture = diagCreateCubeTexture,
+    .GetBackBuffer = TexDeviceGetBackBuffer, .CreateRenderTarget = diagCreateRenderTarget,
+    .CreateDepthStencilSurface = diagCreateDepthStencil,
     .CreateOffscreenPlainSurface = TexDeviceCreateOffscreenPlainSurface,
-    .SetRenderTarget = TexDeviceSetRenderTarget, .GetRenderTarget = TexDeviceGetRenderTarget,
+    .SetRenderTarget = diagSetRenderTarget, .GetRenderTarget = TexDeviceGetRenderTarget,
     .SetDepthStencilSurface = TexDeviceSetDepthStencilSurface,
     .GetDepthStencilSurface = TexDeviceGetDepthStencilSurface,
     .UpdateTexture = TexDeviceUpdateTexture, .UpdateSurface = TexDeviceUpdateSurface,

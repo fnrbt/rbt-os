@@ -39,17 +39,101 @@ let private word (bytes: byte[]) (offset: int) : uint32 =
     ||| (uint32 bytes.[offset + 2] <<< 16)
     ||| (uint32 bytes.[offset + 3] <<< 24)
 
-/// Raw D3D9 bytecode starts with a little-endian version token: vs_2_0, vs_3_0,
-/// ps_2_0 or ps_3_0. Must match the tokens Render.Codec routes to decode.
+/// Raw D3D9 bytecode starts with a little-endian version token: vs_2_0, vs_2_x,
+/// vs_3_0, ps_2_0, ps_2_x or ps_3_0.
 let private isD3D9 (bytes: byte[]) : bool =
     not (isNull bytes)
     && bytes.Length >= 4
     && match word bytes 0 with
        | 0xFFFE0200u
+       | 0xFFFE0201u
        | 0xFFFE0300u
        | 0xFFFF0200u
+       | 0xFFFF0201u
        | 0xFFFF0300u -> true
        | _ -> false
+
+/// Normalize Crysis D3D9 bytecode before handing to strict D3D9Reader:
+///  1. Strip bit 22 (_centroid) on DCL destination tokens (pure no-op on 1-sample non-MSAA).
+///  2. Promote non-fog ps_2_0 shaders that use ps_2_x registers (r12..r31 or def c32..c223)
+///     to ps_2_x (0xFFFF0201u).
+let private normalizeD3D9 (allowPromotePs2x: bool) (bytes: byte[]) : byte[] =
+    if isNull bytes || bytes.Length < 8 || (bytes.Length &&& 3) <> 0 then bytes
+    else
+        let ver = word bytes 0
+        let isPs20 = allowPromotePs2x && ver = 0xFFFF0200u
+        let words = bytes.Length / 4
+        let mutable needCopy = false
+        let mutable promotePs2x = false
+        let mutable i = 1
+        while i < words do
+            let tok = word bytes (i * 4)
+            let op = tok &&& 0xFFFFu
+            if op = 0xFFFFu then
+                i <- words
+            elif op = 0xFFFEu then
+                let commentWords = int ((tok >>> 16) &&& 0x7FFFu)
+                i <- i + 1 + commentWords
+            else
+                let len =
+                    let explicit = int ((tok >>> 24) &&& 0xFu)
+                    if explicit > 0 then explicit
+                    elif op = 0x001Fu then 2
+                    elif op = 0x0051u then 5
+                    else 0
+                if op = 0x001Fu && i + 2 < words then
+                    let dst = word bytes ((i + 2) * 4)
+                    if (dst &&& (1u <<< 22)) <> 0u then needCopy <- true
+                elif isPs20 && op = 0x0051u && i + 1 < words then
+                    let dst = word bytes ((i + 1) * 4)
+                    let regNum = dst &&& 0x7FFu
+                    if regNum >= 32u then
+                        promotePs2x <- true
+                        needCopy <- true
+                if isPs20 && len > 0 then
+                    let mutable k = 1
+                    while k <= len && i + k < words do
+                        let param = word bytes ((i + k) * 4)
+                        if (param &&& 0x80000000u) <> 0u then
+                            let regType = ((param >>> 28) &&& 0x7u) ||| ((param >>> 8) &&& 0x18u)
+                            let regNum = param &&& 0x7FFu
+                            if regType = 0u && regNum >= 12u then
+                                promotePs2x <- true
+                                needCopy <- true
+                        k <- k + 1
+                i <- i + 1 + len
+        if not needCopy then bytes
+        else
+            let copy = Array.copy bytes
+            let writeWord idx (v: uint32) =
+                let off = idx * 4
+                copy.[off] <- byte v
+                copy.[off + 1] <- byte (v >>> 8)
+                copy.[off + 2] <- byte (v >>> 16)
+                copy.[off + 3] <- byte (v >>> 24)
+            if promotePs2x then writeWord 0 0xFFFF0201u
+            let mutable j = 1
+            while j < words do
+                let tok = word copy (j * 4)
+                let op = tok &&& 0xFFFFu
+                if op = 0xFFFFu then
+                    j <- words
+                elif op = 0xFFFEu then
+                    let commentWords = int ((tok >>> 16) &&& 0x7FFFu)
+                    j <- j + 1 + commentWords
+                else
+                    let len =
+                        let explicit = int ((tok >>> 24) &&& 0xFu)
+                        if explicit > 0 then explicit
+                        elif op = 0x001Fu then 2
+                        elif op = 0x0051u then 5
+                        else 0
+                    if op = 0x001Fu && j + 2 < words then
+                        let dst = word copy ((j + 2) * 4)
+                        if (dst &&& (1u <<< 22)) <> 0u then
+                            writeWord (j + 2) (dst &&& ~~~(1u <<< 22))
+                    j <- j + 1 + len
+            copy
 
 /// "RD9A" as a little-endian uint32. The private prefix is this magic, ALPHAFUNC
 /// (D3DCMPFUNC, 1..8) and ALPHAREF (0..255), followed by either:
@@ -116,6 +200,7 @@ let private isFogVertex (bytes: byte[]) : bool =
     && word bytes AlphaTestBytes = LinearFogSelector
     && match word bytes (AlphaTestBytes + 4) with
        | 0xFFFE0200u
+       | 0xFFFE0201u
        | 0xFFFE0300u -> true
        | _ -> false
 
@@ -123,7 +208,7 @@ let private decodePrefixed (bytes: byte[]) : Result<Kernel, string> =
     if bytes.Length < AlphaTestBytes + 4 then Error "RD9A: truncated alpha test prefix"
     elif isFogVertex bytes then
         let offset = AlphaTestBytes + 4
-        Gpu.D3D9Reader.decodeFogVertex (Array.sub bytes offset (bytes.Length - offset))
+        Gpu.D3D9Reader.decodeFogVertex (normalizeD3D9 false (Array.sub bytes offset (bytes.Length - offset)))
     else
         let func = word bytes 4
         let reference = word bytes 8
@@ -138,10 +223,10 @@ let private decodePrefixed (bytes: byte[]) : Result<Kernel, string> =
                     let offset = AlphaTestBytes + 4
                     if bytes.Length < offset + 4 then Error "RD9A: truncated fog shader"
                     elif word bytes offset <> 0xFFFF0200u then Error "RD9A: fog requires ps_2_0"
-                    else Gpu.D3D9Reader.decodeWithFog source (shaderAt offset)
-                | None when first = 0xFFFF0200u || first = 0xFFFF0300u ->
-                    Gpu.D3D9Reader.decodeBytes (shaderAt AlphaTestBytes)
-                | None -> Error "RD9A: expected ps_2_0, ps_3_0 or a fog selector"
+                    else Gpu.D3D9Reader.decodeWithFog source (normalizeD3D9 false (shaderAt offset))
+                | None when first = 0xFFFF0200u || first = 0xFFFF0201u || first = 0xFFFF0300u ->
+                    Gpu.D3D9Reader.decodeBytes (normalizeD3D9 true (shaderAt AlphaTestBytes))
+                | None -> Error "RD9A: expected ps_2_0, ps_2_x, ps_3_0 or a fog selector"
         match decoded with
         | Error e -> Error e
         | Ok kernel ->
@@ -159,7 +244,7 @@ let private decodePrefixed (bytes: byte[]) : Result<Kernel, string> =
 let decode (bytes: byte[]) : Result<Kernel, string> =
     let decoded =
         if hasAlphaTest bytes then decodePrefixed bytes
-        elif isD3D9 bytes then Gpu.D3D9Reader.decodeBytes bytes
+        elif isD3D9 bytes then Gpu.D3D9Reader.decodeBytes (normalizeD3D9 true bytes)
         else Gpu.DxbcReader.decodeBytes bytes
     match decoded with
     | Ok kernel when kernel.Stage = Stage.Vertex ->

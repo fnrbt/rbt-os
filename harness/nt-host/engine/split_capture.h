@@ -705,6 +705,58 @@ static NTSTATUS split_lend(PVOID context, const UCHAR *bytes, ULONG actual)
     return STATUS_SUCCESS;
 }
 
+/* Streaming variant for large immutable G: game media reads (no multi-MiB kernel
+ * bounce buffer): copies one chunk directly into the sealed Borrowed destination
+ * after verifying the chunk's pages are admitted and not revoked. */
+static NTSTATUS split_lend_chunk(CAPTURE_LOAN *loan, ULONG offset, const UCHAR *bytes, ULONG count)
+{
+    CAPTURE *cap = loan->Capture;
+    const CAPTURE_BUFFER *output = cap->Borrowed;
+    if (loan->Moved || !output || !(output->Flags & CAP_OUT) || !cap->Sealed || !bytes || !count ||
+        offset > output->Bytes || count > output->Bytes - offset ||
+        cap->Thread != PsGetCurrentThread() || cap->Process != PsGetCurrentProcess())
+        return STATUS_DRIVER_INTERNAL_ERROR;
+    BOOLEAN ok = FALSE;
+    for (ULONG attempt = 0; attempt < CAPTURE_ATTEMPTS; ++attempt) {
+        ULONG before = split_switches();
+        if (output->Revoked || !admit(cap->Guest, output->User + offset, count, TRUE) || output->Revoked) {
+            loan->Refused = TRUE;
+            return STATUS_ACCESS_VIOLATION;
+        }
+        if (split_switches() == before) {
+            ok = TRUE;
+            break;
+        }
+    }
+    if (!ok) {
+        loan->Refused = TRUE;
+        return STATUS_ACCESS_VIOLATION;
+    }
+    RtlCopyMemory((PUCHAR)output->User + offset, bytes, count);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS split_lend_finish(CAPTURE_LOAN *loan, ULONG actual)
+{
+    CAPTURE *cap = loan->Capture;
+    const CAPTURE_BUFFER *output = cap->Borrowed;
+    if (loan->Moved || !output || !(output->Flags & CAP_OUT) || !cap->Sealed || !actual ||
+        actual > output->Bytes || !split_owner(cap, loan->Block, sizeof(IO_STATUS_BLOCK)) ||
+        cap->Thread != PsGetCurrentThread() || cap->Process != PsGetCurrentProcess())
+        return STATUS_DRIVER_INTERNAL_ERROR;
+    IO_STATUS_BLOCK *result = (PVOID)loan->Block;
+    result->Pointer = (PVOID)(ULONG64)(ULONG)STATUS_SUCCESS;
+    result->Information = actual;
+    cap->Window = NULL;
+    cap->Lent = 0;
+    if (!split_publish(cap, TRUE, FALSE)) {
+        loan->Refused = TRUE;
+        return STATUS_ACCESS_VIOLATION;
+    }
+    loan->Moved = actual;
+    return STATUS_SUCCESS;
+}
+
 /* Reads once, and has split_lend called with this loan if there is any data. */
 typedef NTSTATUS CAPTURE_SOURCE(PVOID request, CAPTURE_LOAN *loan);
 

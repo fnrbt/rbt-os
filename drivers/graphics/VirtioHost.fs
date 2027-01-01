@@ -10,13 +10,11 @@ let mutable private vgpuDevice : MmioBase = mmioOf 0L
 let mutable private vgpuNotify : MmioBase = mmioOf 0L
 let mutable private vgpuNotifyMul = 0
 let private vgpuQI = 4
-let private vgpuCmdBufPages = 23<pages>   // 64 KiB request buffer + 4 KiB each: response, lock, retained images, contexts + 12 KiB cache tables
-let private vgpuCmdRespOff = 65536<bytes>
-let private vgpuLockOff = 69632<bytes>
-let private vgpuExportOff = 73728<bytes>  // never part of a DMA descriptor
-let private vgpuContextOff = 77824<bytes> // nor is this
-let private vgpuCacheOff = 81920<bytes>   // 1024 * 8 bytes (2 pages)
-let private vgpuCacheContextOff = 90112<bytes> // 1024 * 4 bytes (1 page)
+let private vgpuCmdBufPages = 108<pages>  // 256 KiB request + 4 KiB resp + 4 KiB lock + 100 KiB retained/cache + 56 KiB contexts
+let private vgpuCmdRespOff = 262144<bytes>
+let private vgpuLockOff = 266240<bytes>
+let private vgpuExportOff = 270336<bytes>  // never part of a DMA descriptor
+let private vgpuContextOff = 372736<bytes> // nor is this
 let mutable private vgpuCmdBuf : KPtr = kptrNull
 let mutable private vgpuControlLive = false
 let mutable private vgpuVirgl = false
@@ -200,11 +198,16 @@ let private vgpuPrepare operation a b c d e f =
             elif op = 0x109 then valid <- valid && id = a && second = b
             elif op = 0x200 then valid <- valid && second = b && id >= 0 && id <= 64
             elif op = 0x204 then
+                let lastLvl = kRd32 cmd 56<bytes>
+                let lvlOk =
+                    lastLvl = 0 ||
+                    (b = RENDER_TARGET_TEX2D && (c = 1 || c = 67) && (d &&& 0xA) = 0xA &&
+                     e >= 2 && f >= 2 && (e &&& (e - 1)) = 0 && (f &&& (f - 1)) = 0 && lastLvl > 0 && lastLvl <= 12)
                 valid <- valid && id = a && second = b && kRd32 cmd 32<bytes> = c && kRd32 cmd 36<bytes> = d &&
                          kRd32 cmd 40<bytes> = e && kRd32 cmd 44<bytes> = f && kRd32 cmd 48<bytes> = 1 &&
                          kRd32 cmd 52<bytes> = (if b = RENDER_TARGET_CUBE then 6 else 1) &&
                          (b <> RENDER_TARGET_CUBE || e = f) &&
-                         kRd64 cmd 56<bytes> = 0L && kRd32 cmd 64<bytes> = 0
+                         lvlOk && kRd32 cmd 60<bytes> = 0 && kRd32 cmd 64<bytes> = 0
             elif operation = V.readback && b = RENDER_TARGET_CUBE then valid <- false
             elif operation = V.upload && b = RENDER_TARGET_CUBE then
                 // One face of a packed cube: c = side, d = face, e = bytes of one face.
@@ -344,7 +347,7 @@ let private vgpuWait respLen =
         let mutable status = vgpuPoll respLen
         // Fast spin-poll before parking in syncUntil:
         // - Unfenced ctrl commands (CREATE_3D, ATTACH, BIND, UPLOAD, UNBIND, UNREF) complete
-        //   in ~5-20 us on QEMU's ctrl thread; tight cpuPause avoids a 25 us floor per cmd.
+        //   in ~5-20 us on QEMU's ctrl thread; tight cpuPause + 5us spin avoids scheduler wakeup overhead.
         // - Fenced SUBMIT_3D polls up to ~960 us with progressive kicks to catch GPU completions
         //   without paying ~1.0-1.3 ms of scheduler/timer wakeup latency.
         if status < 0 then
@@ -372,7 +375,7 @@ let private vgpuWait respLen =
         // QEMU's VirGL backend polls GL fences only on a queue notification or
         // a 10 ms timer. Progressive microsecond nudges collect remaining completions.
         let mutable nudgeDelayUs =
-            if status < 0 && vgpuUsesVirgl () && (kRd32 vgpuCmdBuf 4<bytes> &&& 1) <> 0 then 250L<us> else 0L<us>
+            if status < 0 && vgpuUsesVirgl () && isFenced then 250L<us> else 0L<us>
         let mutable nudgeAt = if nudgeDelayUs > 0L<us> then deadlineInUs nudgeDelayUs else deadlineNever
         while status < 0 do
             syncUntil (WaitIrq vgpuCommandWake) (deadlineEarliest nudgeAt vgpuExpires) |> ignore
@@ -789,7 +792,10 @@ let private vgpuCopyGrant upload buf start staging (bytes: int<bytes>) =
 // Every change happens under vgpuLock.
 //   record: 0 device ID (0 = free, -1 = release failed, never reuse the record),
 //           4 owner (-1 = expired, not yet released)
-let private vgpuCacheSlots = 1024
+let private vgpuCacheOff = vgpuExportOff + 2112<bytes> // 64 + 32 * 64
+let private vgpuCacheSlots = 12288                     // fits in 100 KiB export+cache region
+let mutable private vgpuCacheFreeCount = vgpuCacheSlots
+let mutable private vgpuCacheNeedsReap = false
 
 let private vgpuCacheRec i = kAdd vgpuCmdBuf (vgpuCacheOff + i * 8<bytes>)
 
@@ -807,11 +813,7 @@ let private vgpuCacheSeek (id: int) (wanted: int) =
 
 let private vgpuCacheFind (id: int) = if id > 0 then vgpuCacheSeek id id else -1
 
-let private vgpuCacheFree () =
-    let mutable free = 0
-    for i = 0 to vgpuCacheSlots - 1 do
-        if kRd32 (vgpuCacheRec i) 0<bytes> = 0 then free <- free + 1
-    free
+let private vgpuCacheFree () = vgpuCacheFreeCount
 
 // Host contexts kept across the submissions of one granted render client. Raw
 // memory shared by all procs, in its own page; every change is under vgpuLock.
@@ -830,7 +832,7 @@ let mutable private vgpuContextCount = 0   // records that are not free
 
 let private vgpuContextRec i = kAdd vgpuCmdBuf (vgpuContextOff + i * 16<bytes>)
 let private vgpuCacheContext i =
-    kAdd vgpuCmdBuf (vgpuCacheContextOff + i * 4<bytes>)
+    kAdd vgpuCmdBuf (vgpuContextOff + V.contextSlots * 16<bytes> + i * 4<bytes>)
 
 // Does this client still own the live context it names?
 let private vgpuContextValid (conn: RenderClientTable) =
@@ -874,7 +876,7 @@ let private vgpuContextOpen (conn: RenderClientTable) id =
 //   record: 0 device ID (0 = none, -1 = release failed: its pages stay allocated),
 //           4 bytes, 8 bind mask, 16 backing, 24 context serial (i64)
 // The record owns the pages from the resource's creation until its confirmed unref.
-let private vgpuBufferOff = vgpuContextOff + V.contextSlots * 16<bytes>
+let private vgpuBufferOff = vgpuContextOff + V.contextSlots * 16<bytes> + vgpuCacheSlots * 4<bytes>
 let private vgpuBufferTotal = 16 * 1024 * 1024 // DMA bytes, over all contexts
 
 let private vgpuBufferRec context = kAdd vgpuCmdBuf (vgpuBufferOff + (context - V.firstContext) * 32<bytes>)
@@ -902,10 +904,10 @@ let private vgpuBufferPick (resources: RenderUser3dResource[]) (sliceOff: int[])
            r.Width = r.ByteSize && r.UploadBytes = r.ByteSize && r.ByteSize <= RENDER_GPU1_MAX_BUFFER_BYTES then found
         else -1
 
-// Does the client's valid context hold a buffer of exactly this shape?
+// Does the client's valid context hold a buffer big enough for this upload?
 let private vgpuBufferMatches (conn: RenderClientTable) (r: RenderUser3dResource) =
     let e = vgpuBufferRec conn.ContextId
-    kRd32 e 0<bytes> > 0 && kRd32 e 4<bytes> = r.ByteSize && kRd32 e 8<bytes> = r.Bind &&
+    kRd32 e 0<bytes> > 0 && kRd32 e 4<bytes> >= r.ByteSize && (kRd32 e 8<bytes> &&& r.Bind) = r.Bind &&
     kRd64 e 24<bytes> = conn.ContextSerial
 
 // May this context keep a new buffer, in place of any it has now?
@@ -915,10 +917,10 @@ let private vgpuBufferFits context (bytes: int) =
         if other <> context then total <- total + vgpuBufferHeld other
     kRd32 (vgpuBufferRec context) 0<bytes> >= 0 && total <= vgpuBufferTotal
 
-let private vgpuBufferStore (conn: RenderClientTable) id (r: RenderUser3dResource) (backing: KPtr) =
+let private vgpuBufferStore (conn: RenderClientTable) id (allocBytes: int) (allocBind: int) (backing: KPtr) =
     let e = vgpuBufferRec conn.ContextId
-    kWr32 e 4<bytes> r.ByteSize
-    kWr32 e 8<bytes> r.Bind
+    kWr32 e 4<bytes> allocBytes
+    kWr32 e 8<bytes> allocBind
     kWrPtr e 16<bytes> backing
     kWr64 e 24<bytes> conn.ContextSerial
     kWr32 e 0<bytes> id
@@ -958,6 +960,8 @@ let private vgpuFreeAfterReset () =
     vgpuDesktopState <- 0
     vgpuDesktopBound <- 0
     vgpuContextCount <- 0
+    vgpuCacheFreeCount <- vgpuCacheSlots
+    vgpuCacheNeedsReap <- false
     if not (kIsNull vgpuQuarantineBacking) then
         let backing = vgpuQuarantineBacking
         let pages = vgpuQuarantinePages
@@ -1021,13 +1025,16 @@ let private vgpuCacheRecord id =
         kWr32 (vgpuCacheContext i) 0<bytes> 0
         kWr32 (vgpuCacheRec i) 4<bytes> (bufMe ())
         kWr32 (vgpuCacheRec i) 0<bytes> id
+        vgpuCacheFreeCount <- vgpuCacheFreeCount - 1
     i >= 0
 
 // Expire a texture. vgpuCacheReapLocked releases it when the queue is available.
 let private vgpuCacheRetire (id: int) : unit =
     if id > 0 && not (kIsNull vgpuCmdBuf) then
         let i = vgpuCacheFind id
-        if i >= 0 then kWr32 (vgpuCacheRec i) 4<bytes> (-1)
+        if i >= 0 then
+            kWr32 (vgpuCacheRec i) 4<bytes> (-1)
+            vgpuCacheNeedsReap <- true
 
 // An immutable vertex or index buffer named by a key. Its first submission uploads
 // all of it and detaches its guest pages; later ones upload nothing.
@@ -1060,6 +1067,7 @@ let private vgpuLeaseAbandon id =
         if freed then
             kWr32 (vgpuCacheContext slot) 0<bytes> 0
             kWr32 (vgpuCacheRec slot) 4<bytes> 0
+            vgpuCacheFreeCount <- vgpuCacheFreeCount + 1
         kWr32 (vgpuCacheRec slot) 0<bytes> (if freed then 0 else -1)
     freed
 
@@ -1203,7 +1211,8 @@ let private vgpuContextReapLocked () =
 // Release expired persistent textures, and those whose worker exited without
 // cleanup. Records of one worker are mostly adjacent, so look it up only once.
 let private vgpuCacheReapLocked () =
-    if not (kIsNull vgpuCmdBuf) then
+    if vgpuCacheNeedsReap && not (kIsNull vgpuCmdBuf) then
+        vgpuCacheNeedsReap <- false
         let mutable lastOwner = 0
         let mutable lastGone = false
         for i = 0 to vgpuCacheSlots - 1 do
@@ -1218,6 +1227,7 @@ let private vgpuCacheReapLocked () =
                     if vgpuCacheDetach i id && vgpuReleaseResource id kptrNull 0<pages> then
                         kWr32 r 4<bytes> 0
                         kWr32 r 0<bytes> 0
+                        vgpuCacheFreeCount <- vgpuCacheFreeCount + 1
                     else
                         kWr32 r 0<bytes> (-1)
                         vgpuVirgl <- false
@@ -1323,6 +1333,12 @@ let private vgpuImageLookupLocked (buf: int) : struct (int * int * int * int) =
 // successful submission and no failed one. All others get a new context each time.
 // That context also keeps the last vertex buffer that was its submission's only backed
 // resource. A later one of the same shape skips its setup and release, not its upload.
+let mutable private vgpuProfN = 0
+let mutable private vgpuProfValUs = 0L
+let mutable private vgpuProfRepUs = 0L
+let mutable private vgpuProfDevUs = 0L
+let mutable private vgpuProfSubUs = 0L
+
 let private vgpuSubmitUser3dForUnlocked
     (seam: RenderTable)
     (client: int)
@@ -1337,7 +1353,7 @@ let private vgpuSubmitUser3dForUnlocked
     let nRes = resources.Length
     if not vgpuVirgl || not (vgpuTakeControl ()) then RENDER_ERR_RETIRED
     elif nRes < 1 || nRes > renderUser3dLimit seam client then RENDER_ERR_BAD_ARG
-    elif words.Length < 1 || words.Length > RENDER_MAX_SUBMIT_BYTES / 4 then RENDER_ERR_BAD_BOUNDS
+    elif words.Length < 1 || words.Length > RENDER_MAX_STREAM_BYTES / 4 then RENDER_ERR_BAD_BOUNDS
     else
         let uploadLen = if uploadBuf <> 0 && bufRefs uploadBuf > 0 then bufLen uploadBuf else 0
         let rbLen = if readbackBuf <> 0 then bufLen readbackBuf else 0
@@ -1396,6 +1412,7 @@ let private vgpuSubmitUser3dForUnlocked
                 k <- k + 1
             // The lock is held, so these records are still free when needed.
             if valid && freshCount > 0 && freshCount > vgpuCacheFree () then
+                putS "[VIRGL-ERR] TABLE_FULL: vgpuCacheFree fresh="; putd freshCount; nl ()
                 valid <- false; err <- RENDER_ERR_TABLE_FULL
             let destroyHandles () =
                 // Visit every entry: those without a handle may lie between the others.
@@ -1418,14 +1435,18 @@ let private vgpuSubmitUser3dForUnlocked
                 let candidate = if offered <> 0 then vgpuBufferPick resources sliceOff else -1
                 let reused = candidate >= 0 && warm && vgpuBufferMatches conn resources.[candidate]
                 let mutable slotted = if reused then candidate else -1
+                let mutable slottedBytes = if candidate >= 0 then max resources.[candidate].ByteSize 2097152 else 0
                 if reused then deviceIds.[candidate] <- kRd32 (vgpuBufferRec offered) 0<bytes>
-                elif candidate >= 0 && vgpuBufferFits offered resources.[candidate].ByteSize then
+                elif candidate >= 0 && vgpuBufferFits offered slottedBytes then
                     let id = vgpuExportNextDevice ()
                     if id <> 0 then
                         deviceIds.[candidate] <- id
                         slotted <- candidate
+                let tVal0 = int64 (nowUs ())
                 let rewritten = Array.zeroCreate<int> words.Length
                 let mutable vrc = renderValidateAndRewriteStream words resources deviceIds rewritten
+                let tVal1 = int64 (nowUs ())
+                vgpuProfValUs <- vgpuProfValUs + (tVal1 - tVal0)
                 // Choose the context and its stream now: a rejection here has sent
                 // nothing to the device and leaves the client's context as it was.
                 let mutable stream = rewritten
@@ -1442,6 +1463,8 @@ let private vgpuSubmitUser3dForUnlocked
                         contextId <- offered
                         stream <- packed // may take several commands
                         replay <- next
+                let tRep1 = int64 (nowUs ())
+                vgpuProfRepUs <- vgpuProfRepUs + (tRep1 - tVal1)
                 let retained = contextId <> V.legacyContext
                 // A buffer of another shape makes way, and an idle one must not add to
                 // what one client may back.
@@ -1450,6 +1473,14 @@ let private vgpuSubmitUser3dForUnlocked
                     idle > 0 &&
                     ((retained && candidate >= 0) || int64 idle + backingBytes > int64 RENDER_GPU1_MAX_BACKED_BYTES)
                 if vrc <> RENDER_OK then
+                    let mutable maxPkt = 0
+                    let mutable pp = 0
+                    while pp < words.Length do
+                        let l = ((words.[pp] >>> 16) &&& 0xFFFF) + 1
+                        if l > maxPkt then maxPkt <- l
+                        pp <- pp + l
+                    putS "[VIRGL-VRC] vrc="; putd vrc; putS " words="; putd words.Length
+                    putS " maxPkt="; putd maxPkt; putS " nRes="; putd nRes; nl ()
                     destroyHandles ()
                     vrc
                 elif evict && not (vgpuBufferEvict conn.ContextId) then
@@ -1460,13 +1491,15 @@ let private vgpuSubmitUser3dForUnlocked
                 else
                     // Pages that this submission must free. A kept buffer's are not.
                     let mutable pages =
-                        if backingBytes > 0L && not reused then bytesToPagesCeil (backingBytes * 1L<bytes>)
+                        if slotted >= 0 && not reused then bytesToPagesCeil (int64 slottedBytes * 1L<bytes>)
+                        elif backingBytes > 0L && not reused then bytesToPagesCeil (backingBytes * 1L<bytes>)
                         else 0<pages>
                     let backing =
                         if reused then kRdPtr (vgpuBufferRec contextId) 16<bytes>
                         elif pages > 0<pages> then vqAllocPages pages
                         else kptrNull
                     if pages > 0<pages> && kIsNull backing then
+                        putS "[VIRGL-ERR] TABLE_FULL: vqAllocPages pages="; putd (int pages); nl ()
                         destroyHandles ()
                         RENDER_ERR_TABLE_FULL
                     else
@@ -1552,13 +1585,14 @@ let private vgpuSubmitUser3dForUnlocked
                                     if idx = outputIdx then r.Bind ||| RENDER_BIND_SAMPLER_VIEW
                                     elif cached.[idx] && r.Target = RENDER_TARGET_CUBE then r.Bind ||| RENDER_BIND_RENDER_TARGET
                                     else r.Bind
+                                let createW = if idx = slotted && not reused then slottedBytes else r.Width
                                 success <-
                                     (cached.[idx] && not fresh.[idx]) || (reused && idx = slotted) ||
-                                    vgpu3dResource deviceIds.[idx] r.Target (renderVirglFormat r.Format) bind r.Width r.Height
+                                    vgpu3dResource deviceIds.[idx] r.Target (renderVirglFormat r.Format) bind createW r.Height
                                 if success && idx = slotted && not reused then
                                     // Before the device learns of the pages: from here on
                                     // they live and die with the context.
-                                    vgpuBufferStore conn deviceIds.[idx] r backing
+                                    vgpuBufferStore conn deviceIds.[idx] slottedBytes (bind ||| RENDER_BIND_BUFFER_MASK) backing
                                     pages <- 0<pages>
                                 if success && fresh.[idx] then
                                     made.[idx] <- true
@@ -1573,9 +1607,10 @@ let private vgpuSubmitUser3dForUnlocked
                                 let ptr = kAdd backing (sliceOff.[idx] * 1<bytes>)
                                 // Even a failed command may have attached them.
                                 if cached.[idx] then leaseBacked <- idx
+                                let attachBytes = if idx = slotted && not reused then slottedBytes else resources.[idx].ByteSize
                                 attached <-
                                     (reused && idx = slotted) ||
-                                    vgpuAttach deviceIds.[idx] ptr (resources.[idx].ByteSize * 1<bytes>)
+                                    vgpuAttach deviceIds.[idx] ptr (attachBytes * 1<bytes>)
                                 success <- attached
                             elif op = V.bind && idx = ready && idx < created && not bound && (attached || sliceOff.[idx] < 0) then
                                 if retained && cached.[idx] then
@@ -1635,7 +1670,9 @@ let private vgpuSubmitUser3dForUnlocked
                                         else cleared <- vgpu3dSubmit contextId clear
                                 let st0 = nowUs ()
                                 submitted <- cleared && vgpu3dSubmitStream contextId stream
-                                profVhostSubmitUs <- profVhostSubmitUs + int64 (nowUs () - st0)
+                                let dtSub = int64 (nowUs () - st0)
+                                profVhostSubmitUs <- profVhostSubmitUs + dtSub
+                                vgpuProfSubUs <- vgpuProfSubUs + dtSub
                                 success <- submitted
                             elif op = V.readback && idx = readbackResIdx && submitted && not copied then
                                 let rb = resources.[idx]
@@ -1696,6 +1733,24 @@ let private vgpuSubmitUser3dForUnlocked
                         // A later teardown step can still fail after the target was kept.
                         if kept && not complete && not (vgpuReleaseResource outputId kptrNull 0<pages>) then
                             vgpuVirgl <- false
+                        if not complete then
+                            putS "[VIRGL-FAIL] live="; putd (if vgpuControlLive then 1 else 0)
+                            putS " failed="; putd (if failed then 1 else 0)
+                            putS " sub="; putd (if submitted then 1 else 0)
+                            putS " words="; putd stream.Length
+                            putS " nRes="; putd nRes; nl ()
+                        vgpuProfDevUs <- vgpuProfDevUs + (int64 (nowUs ()) - tRep1)
+                        vgpuProfN <- vgpuProfN + 1
+                        if vgpuProfN % 250 = 0 then
+                            putS "[VGPU-PROF] n="; putd vgpuProfN
+                            putS " valMs="; putd (int (vgpuProfValUs / 1000L))
+                            putS " repMs="; putd (int (vgpuProfRepUs / 1000L))
+                            putS " devMs="; putd (int (vgpuProfDevUs / 1000L))
+                            putS " subMs="; putd (int (vgpuProfSubUs / 1000L)); nl ()
+                            vgpuProfValUs <- 0L
+                            vgpuProfRepUs <- 0L
+                            vgpuProfDevUs <- 0L
+                            vgpuProfSubUs <- 0L
                         if complete then RENDER_OK else RENDER_ERR_BAD_STREAM
 
 let vgpuSubmitUser3dFor
@@ -2196,8 +2251,8 @@ let private vgpuBackendInit () : int =
     if vgpuCmdBuf = kptrNull then 0
     else
     kZero (kAdd vgpuCmdBuf vgpuLockOff) 64<bytes>
-    kZero (vgpuExportWatch ()) vgpuExportWatchMax
-    kZero (kAdd vgpuCmdBuf vgpuContextOff) (4 * 4096<bytes>)
+    kZero (kAdd vgpuCmdBuf vgpuExportOff) 102400<bytes>
+    kZero (kAdd vgpuCmdBuf vgpuContextOff) 57344<bytes>
     let mutable cfg = regStruct<VirtioCommonCfg> vgpuCommon
     cfg.deviceStatus <- 0uy
     let bdf = bdfOf bus dev func

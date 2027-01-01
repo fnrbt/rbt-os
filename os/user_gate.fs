@@ -43,10 +43,27 @@ let umMapProcStatusPage (root: KPtr) (statusPage: KPtr) : bool =
             let slot = umLeafSlot root va
             slot <> kptrNull && ClockPage.isStrictReadOnlyUserNxPte (kRd64 slot 0<bytes>)
 
+let internal umAddressSpacePages () : int =
+    2 + (if pageLowWindowActive () then 1 else 0) + (if pageLowActive () then 1 else 0)
+
+let private umSyncLowPd2 (kpd2: KPtr) (upd2: KPtr) : unit =
+    for j in 0 .. pageLowFirstPde - 1 do
+        let off = (j * 8) * 1<bytes>
+        if kRd64 upd2 off &&& 4L = 0L then
+            kWr64 upd2 off (kRd64 kpd2 off &&& ~~~4L)
+
+let private umSyncLowPd2Split (kpd2Entry: int64) (upd2: KPtr) : unit =
+    let physBase = kpd2Entry &&& 0x000FFFFFC0000000L
+    let flags = (kpd2Entry &&& 0xFFF000000000007BL) ||| 0x80L
+    for j in 0 .. pageLowFirstPde - 1 do
+        let off = (j * 8) * 1<bytes>
+        if kRd64 upd2 off &&& 4L = 0L then
+            kWr64 upd2 off ((physBase + (int64 j <<< 21)) ||| flags)
+
 // Copy only supervisor mappings. PML4[1] remains private, so its user
 // entries can coexist with kernel mappings in the rest of that PDPT.
-// Fixed-address images can also own previously vacant PML4 slots. Never
-// discard a private subtree (or expose a supervisor tree to user mode).
+// When PML4[0] low-VA windows are active, PML4[0] also owns a private PDPT
+// (and PDPT[2] owns a private PD) so user mappings stay out of supervisor slots.
 let umSyncSupervisorMappings (kernel: KPtr) (user: KPtr) : unit =
     if not ArchHw.isArm64 then
         for i in 2 .. 255 do
@@ -54,6 +71,22 @@ let umSyncSupervisorMappings (kernel: KPtr) (user: KPtr) : unit =
             let supervisor = kRd64 kernel off &&& ~~~4L
             if kRd64 user off &&& 4L = 0L then kWr64 user off supervisor
             elif supervisor &&& 1L <> 0L then kernelPanic "ring-3 mapping conflicts with supervisor"
+        let ke0 = kRd64 kernel 0<bytes>
+        let ue0 = kRd64 user 0<bytes>
+        if ke0 &&& 1L <> 0L && ue0 &&& (0x87L ||| umLoan) = 7L then
+            let kp0 = kvaOfPaddr (paddrOf (ke0 &&& umPageAddressMask))
+            let up0 = kvaOfPaddr (paddrOf (ue0 &&& umPageAddressMask))
+            for i in 0 .. 511 do
+                let off = (i * 8) * 1<bytes>
+                if i = 2 && pageLowActive () then
+                    let k2 = kRd64 kp0 off
+                    let u2 = kRd64 up0 off
+                    if k2 &&& 1L <> 0L && u2 &&& (0x87L ||| umLoan) = 7L then
+                        let upd2 = kvaOfPaddr (paddrOf (u2 &&& umPageAddressMask))
+                        if k2 &&& 0x80L <> 0L then umSyncLowPd2Split k2 upd2
+                        else umSyncLowPd2 (kvaOfPaddr (paddrOf (k2 &&& umPageAddressMask))) upd2
+                elif not (pageFixedExePdpt i) && kRd64 up0 off &&& 4L = 0L then
+                    kWr64 up0 off (kRd64 kp0 off &&& ~~~4L)
         let ke = kRd64 kernel 8<bytes>
         let ue = kRd64 user 8<bytes>
         if ke &&& 1L <> 0L && ue &&& 1L <> 0L then
@@ -79,10 +112,35 @@ let internal umTryCreateAddressSpace () : KPtr =
             root
         else
             let kernel = kvaOfPaddr (addressSpaceCurrent ())
-            kWr64 root 0<bytes> (kRd64 kernel 0<bytes> &&& ~~~4L)
-            kWr64 root 8<bytes> (int64 (paddrOfKva pdpt) ||| 7L)
-            umSyncSupervisorMappings kernel root
-            root
+            if pageLowWindowActive () then
+                let pdpt0 = umTryNewPage ()
+                if pdpt0 = kptrNull then
+                    pageFreeK pdpt
+                    pageFreeK root
+                    kptrNull
+                elif pageLowActive () then
+                    let pd2 = umTryNewPage ()
+                    if pd2 = kptrNull then
+                        pageFreeK pdpt0
+                        pageFreeK pdpt
+                        pageFreeK root
+                        kptrNull
+                    else
+                        kWr64 pdpt0 16<bytes> (int64 (paddrOfKva pd2) ||| 7L)
+                        kWr64 root 0<bytes> (int64 (paddrOfKva pdpt0) ||| 7L)
+                        kWr64 root 8<bytes> (int64 (paddrOfKva pdpt) ||| 7L)
+                        umSyncSupervisorMappings kernel root
+                        root
+                else
+                    kWr64 root 0<bytes> (int64 (paddrOfKva pdpt0) ||| 7L)
+                    kWr64 root 8<bytes> (int64 (paddrOfKva pdpt) ||| 7L)
+                    umSyncSupervisorMappings kernel root
+                    root
+            else
+                kWr64 root 0<bytes> (kRd64 kernel 0<bytes> &&& ~~~4L)
+                kWr64 root 8<bytes> (int64 (paddrOfKva pdpt) ||| 7L)
+                umSyncSupervisorMappings kernel root
+                root
 
 let umCreateAddressSpace () : KPtr =
     let root = umTryCreateAddressSpace ()
@@ -143,7 +201,7 @@ let umFreeUserTable table level = releaseUserPages table level |> ignore
 let private umPairEntry (entry: int64) (flags: int64) : bool =
     entry &&& (0x87L ||| umLoan) = flags && entry &&& umPageAddressMask <> 0L
 
-/// Free the two private pages, and no loan. Only after quiescence.
+/// Free the private pages, and no loan. Only after quiescence.
 let internal umReleasePairRoot (borrow: KPtr) : unit =
     let upper = if borrow = kptrNull then 0L else kRd64 borrow 8<bytes>
     if not (umPairEntry upper 7L) then kernelPanic "ring-3 pair root changed"
@@ -151,6 +209,14 @@ let internal umReleasePairRoot (borrow: KPtr) : unit =
     pcidFreeSpace phys
     if ArchHw.isArm64 then ring3NotifyFreeSpace phys
     let pdpt = kvaOfPaddr (paddrOf (upper &&& umPageAddressMask))
+    let lower = kRd64 borrow 0<bytes>
+    if umPairEntry lower 7L then
+        let pdpt0 = kvaOfPaddr (paddrOf (lower &&& umPageAddressMask))
+        let pd2e = kRd64 pdpt0 16<bytes>
+        if umPairEntry pd2e 7L then
+            if not (pageTryFreeK (kvaOfPaddr (paddrOf (pd2e &&& umPageAddressMask)))) then
+                kernelPanic "ring-3 pair root ownership"
+        if not (pageTryFreeK pdpt0) then kernelPanic "ring-3 pair root ownership"
     if not (pageTryFreeK pdpt) || not (pageTryFreeK borrow) then kernelPanic "ring-3 pair root ownership"
 
 /// Null, with nothing allocated, if memory is short or the source is malformed.
@@ -160,19 +226,48 @@ let internal umTryBorrowPairRoot (root: KPtr) : KPtr =
     else
         let source = kvaOfPaddr (paddrOf (upper &&& umPageAddressMask))
         let directory = kRd64 source 0<bytes>
-        // KUSER_SHARED_DATA. It may be read-only at this level. A supervisor
-        // entry is not borrowed: the new root has the kernel's own.
+        // KUSER_SHARED_DATA or private PML4[0] PDPT. A supervisor entry is not
+        // borrowed: the new root has the kernel's own.
         let shared = kRd64 root 0<bytes>
-        let lent = shared &&& 5L = 5L
+        let lowOwned = pageLowWindowActive () && umPairEntry shared 7L
+        let lent = not lowOwned && shared &&& 5L = 5L
         if not (umPairEntry directory 7L) || (lent && not (umPairEntry (shared ||| 2L) (umLoan ||| 7L))) then kptrNull
         else
             let borrow = umTryCreateAddressSpace ()
             if borrow = kptrNull then kptrNull
             else
                 let pdpt = kvaOfPaddr (paddrOf (kRd64 borrow 8<bytes> &&& umPageAddressMask))
-                if lent then kWr64 borrow 0<bytes> shared
-                kWr64 pdpt 0<bytes> (directory ||| umLoan)
                 let mutable ok = true
+                if lowOwned then
+                    let b0 = kRd64 borrow 0<bytes>
+                    if not (umPairEntry b0 7L) then ok <- false
+                    else
+                        let src0 = kvaOfPaddr (paddrOf (shared &&& umPageAddressMask))
+                        let dst0 = kvaOfPaddr (paddrOf (b0 &&& umPageAddressMask))
+                        let ksd = kRd64 src0 8<bytes>
+                        if ksd &&& 5L = 5L then
+                            if umPairEntry (ksd ||| 2L) (umLoan ||| 7L) then kWr64 dst0 8<bytes> ksd
+                            else ok <- false
+                        if ok && pageLowActive () then
+                            let src2 = kRd64 src0 16<bytes>
+                            let dst2 = kRd64 dst0 16<bytes>
+                            if not (umPairEntry src2 7L && umPairEntry dst2 7L) then ok <- false
+                            else
+                                let spd = kvaOfPaddr (paddrOf (src2 &&& umPageAddressMask))
+                                let dpd = kvaOfPaddr (paddrOf (dst2 &&& umPageAddressMask))
+                                for j in pageLowFirstPde .. pageLowFirstPde + pageLowPdeCount - 1 do
+                                    let off = (j * 8) * 1<bytes>
+                                    let e = kRd64 spd off
+                                    if umPairEntry e (umLoan ||| 7L) then kWr64 dpd off e
+                                    elif e <> 0L then ok <- false
+                        if ok && pageFixedExeActive () then
+                            let src5 = kRd64 src0 40<bytes>
+                            if umPairEntry src5 (umLoan ||| 7L) then kWr64 dst0 40<bytes> src5
+                            elif src5 <> 0L then ok <- false
+                elif lent then
+                    if umPairEntry (kRd64 borrow 0<bytes>) 7L then ok <- false
+                    else kWr64 borrow 0<bytes> shared
+                kWr64 pdpt 0<bytes> (directory ||| umLoan)
                 for i in int ((pageSparseBase >>> 30) &&& 511L) .. int (((pageSparseLimit - 1L) >>> 30) &&& 511L) do
                     // Inactive slots hold supervisor mappings, not loans.
                     if pageSparsePdpt i then

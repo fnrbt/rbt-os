@@ -21,7 +21,7 @@ open Rbt.Gpu.Render
 
 let maxLanes = 8
 let private fixedLanes = 2
-let private maxLiveBytes = 268435456UL
+let private maxLiveBytes = 1073741824UL
 let private maxReadback = 64 * 1024 * 1024
 
 // Optional signed pure-code Rbt.Gpu.rbo validation on installed desktop boot.
@@ -35,22 +35,25 @@ let private rboMagic1 = 0x314D544F // "OTM1"
 
 let private unpackDescriptors (descriptors: uint32[]) : RenderUser3dResource[] =
     let count = descriptors.Length / 9
-    Array.init count (fun i ->
+    let out = Array.zeroCreate<RenderUser3dResource> count
+    for i = 0 to count - 1 do
         let p = i * 9
-        { ClientResId = int descriptors.[p]
-          Target = int descriptors.[p + 1]
-          Format = int descriptors.[p + 2]
-          Bind = int descriptors.[p + 3]
-          Width = int descriptors.[p + 4]
-          Height = int descriptors.[p + 5]
-          ByteSize = int descriptors.[p + 6]
-          UploadOffset = int descriptors.[p + 7]
-          UploadBytes = int descriptors.[p + 8] })
+        out.[i] <-
+            { ClientResId = int descriptors.[p]
+              Target = int descriptors.[p + 1]
+              Format = int descriptors.[p + 2]
+              Bind = int descriptors.[p + 3]
+              Width = int descriptors.[p + 4]
+              Height = int descriptors.[p + 5]
+              ByteSize = int descriptors.[p + 6]
+              UploadOffset = int descriptors.[p + 7]
+              UploadBytes = int descriptors.[p + 8] }
+    out
 
-let private packUploads (uploads: byte[][]) : int =
+let private packUploadsSlice (uploads: byte[][]) (uploadOffs: int[]) (uploadLens: int[]) : int =
     let mutable total = 0
     for i = 0 to uploads.Length - 1 do
-        total <- total + uploads.[i].Length
+        total <- total + uploadLens.[i]
     if total = 0 then 0
     else
         let h = bufAllocTry total
@@ -60,15 +63,17 @@ let private packUploads (uploads: byte[][]) : int =
             let mutable ok = true
             for i = 0 to uploads.Length - 1 do
                 let u = uploads.[i]
+                let uBase = uploadOffs.[i]
+                let uLen = uploadLens.[i]
                 let mutable copied = 0
-                while ok && copied < u.Length do
-                    let chunk = min (u.Length - copied) (bufSpan h (off + copied))
+                while ok && copied < uLen do
+                    let chunk = min (uLen - copied) (bufSpan h (off + copied))
                     let dst = if chunk > 0 then bufAtPtr h (off + copied) chunk else kptrNull
                     if kIsNull dst then ok <- false
                     else
-                        kCopyArrayBytes dst u copied chunk
+                        kCopyArrayBytes dst u (uBase + copied) chunk
                         copied <- copied + chunk
-                off <- off + u.Length
+                off <- off + uLen
             if ok then h
             else
                 bufRelease h
@@ -107,8 +112,10 @@ let private copyBytesToBuf (src: byte[]) : int =
                 bufRelease h
                 0
 
-let private u32ToI32 (words: uint32[]) : int[] =
-    Array.init words.Length (fun i -> int words.[i])
+let private u32ToI32N (words: uint32[]) (n: int) : int[] =
+    let out = Array.zeroCreate<int> n
+    for i = 0 to n - 1 do out.[i] <- int words.[i]
+    out
 
 /// Direct in-process VirtIO-GPU VirGL device backed straight by `VirtioHost`
 /// (`vgpuSubmitImageFor`, `vgpuSubmitUser3dFor`, `vgpuReleaseTexture`, `vgpuTakeImage`).
@@ -118,6 +125,13 @@ type DirectVirglHandle =
       Device: VirglDevice
       mutable Closed: bool }
 
+let mutable private profEnvCount = 0
+let mutable private profEnvUs = 0L
+let mutable private profPackUs = 0L
+let mutable private profVgpuUs = 0L
+let mutable private profSub3dN = 0
+let mutable private profGcBase = 0
+
 let createDirectVirglDevice () : DirectVirglHandle option =
     if not (vgpuIsVirglReady ()) then None
     else
@@ -125,10 +139,14 @@ let createDirectVirglDevice () : DirectVirglHandle option =
         if renderGrantCache seam 0 <> RENDER_OK || renderGrantContext seam 0 <> RENDER_OK then
             None
         else
-            let submit (descriptors: uint32[]) (commands: uint32[]) (uploads: byte[][]) (index: int) (readback: byte[]) : int =
+            let submitSlice (descriptors: uint32[]) (commands: uint32[]) (cmdLen: int) (uploads: byte[][]) (uploadOffs: int[]) (uploadLens: int[]) (index: int) (readback: byte[]) : int =
+                let t0 = int64 (nowUs ())
                 let res = unpackDescriptors descriptors
-                let cmds = u32ToI32 commands
-                let upBuf = packUploads uploads
+                let cmds = u32ToI32N commands cmdLen
+                let upBuf = packUploadsSlice uploads uploadOffs uploadLens
+                let t1 = int64 (nowUs ())
+                profPackUs <- profPackUs + (t1 - t0)
+                profSub3dN <- profSub3dN + 1
                 if upBuf < 0 then RENDER_ERR_BAD_BOUNDS
                 elif readback.Length > 0 then
                     let rbBuf = bufAllocTry readback.Length
@@ -138,6 +156,7 @@ let createDirectVirglDevice () : DirectVirglHandle option =
                     else
                         try
                             let rc = vgpuSubmitUser3dFor seam 0 res cmds upBuf rbBuf index
+                            profVgpuUs <- profVgpuUs + (int64 (nowUs ()) - t1)
                             if rc <> RENDER_OK then rc
                             elif not (copyBufToBytes rbBuf readback) then RENDER_ERR_BAD_BOUNDS
                             else RENDER_OK
@@ -146,18 +165,27 @@ let createDirectVirglDevice () : DirectVirglHandle option =
                             bufRelease rbBuf
                 else
                     try
-                        if index >= 0 then vgpuSubmitImageFor seam res cmds upBuf index
-                        else vgpuSubmitUser3dFor seam 0 res cmds upBuf 0 -1
+                        let rc =
+                            if index >= 0 then vgpuSubmitImageFor seam res cmds upBuf index
+                            else vgpuSubmitUser3dFor seam 0 res cmds upBuf 0 -1
+                        profVgpuUs <- profVgpuUs + (int64 (nowUs ()) - t1)
+                        rc
                     finally
                         if upBuf > 0 then bufRelease upBuf
+            let submit (descriptors: uint32[]) (commands: uint32[]) (uploads: byte[][]) (index: int) (readback: byte[]) : int =
+                let offs = Array.zeroCreate<int> uploads.Length
+                let lens = Array.init uploads.Length (fun i -> uploads.[i].Length)
+                submitSlice descriptors commands commands.Length uploads offs lens index readback
             let releaseTex (key: uint32) : int = vgpuReleaseTexture seam (int key)
             let transport = Gpu1Transport.CreateDirect(submit, releaseTex, true)
+            transport.SetSliceSubmit(submitSlice)
             let device =
                 VirglDevice.CreateDirect(
                     transport,
                     Some (transport :> IVirglImageTransport),
                     Some (transport :> IVirglLayerTransport),
                     Some (transport :> IVirglGeometryTransport))
+            device.SetSliceExtension(Some (transport :> IVirglSliceTransport))
             Some { Seam = seam; Transport = transport; Device = device; Closed = false }
 
 let closeDirectVirglDevice (h: DirectVirglHandle) : unit =
@@ -191,6 +219,7 @@ let openDirectSession (ctrl: GpuDriverControl) (label: string) (requireVirgl: bo
                     decodeDxbc = DirectDxbc.decode,
                     decodeSpirV = DirectSpirV.decode,
                     maxLiveBytes = maxLiveBytes)
+            session.SetSliceTransferRbt(Some (vh.Device :> Rbt.Gpu.Device.ISliceTransferRbt))
             Some { Session = session; Virgl = Some vh; Cap = cap; Backend = 2; Closed = false }
         with _ ->
             closeDirectVirglDevice vh
@@ -294,8 +323,9 @@ let private deliver scratch (lane: Lane) =
     kWr32 scratch 0<bytes> lane.Serial
     kWr32 scratch 4<bytes> lane.Kind
     let room = endpointSendRoom lane.Replies
+    let need = if lane.Handle > 0 then lane.ReplyWords else Render.completionWords
     let sent =
-        if room >= 0 && room < lane.ReplyWords then 0
+        if room >= 0 && room < need then 0
         else
             endpointTrySendRecordBufTo lane.Replies (endpointSenderForRecv lane.Requests)
                 scratch Render.completionBytes lane.Handle
@@ -314,10 +344,56 @@ let private executeEnvelope (ctrl: GpuDriverControl) (lane: Lane) (frame: byte[]
     match ensureSession ctrl lane with
     | None -> struct (Render.failed, 0)
     | Some ds ->
-        match ds.Session.SubmitWithExtent(uint64 lane.Serial, frame, frame.Length) with
-        | Error _ ->
+        let tEnv0 = int64 (nowUs ())
+        let res = ds.Session.SubmitWithExtent(uint64 lane.Serial, frame, frame.Length)
+        let dtEnv = int64 (nowUs ()) - tEnv0
+        profEnvCount <- profEnvCount + 1
+        profEnvUs <- profEnvUs + dtEnv
+        if profEnvCount % 250 = 0 then
+            let totMs = int (profEnvUs / 1000L)
+            let packMs = int (profPackUs / 1000L)
+            let vgpuMs = int (profVgpuUs / 1000L)
+            let gpuCpuMs = totMs - packMs - vgpuMs
+            let gcNow = gcCollections ()
+            let gcDelta = gcNow - profGcBase
+            profGcBase <- gcNow
+            let tpm = if lyrTimeTscPerUs > 0L then lyrTimeTscPerUs * 1000L else 3000000L
+            let decMs = int (Gpu.RbtCompat.profDecTicks / tpm)
+            let planMs = int (Gpu.RbtCompat.profPlanTicks / tpm)
+            let execTotMs = int (Gpu.RbtCompat.profExecTicks / tpm)
+            let devSubMs = int (Gpu.RbtCompat.profDevSubTicks / tpm)
+            let g1CpuMs = int ((Gpu.RbtCompat.profG1Ticks - Gpu.RbtCompat.profG1SubmitTicks) / tpm)
+            let execOwnMs = execTotMs - devSubMs - int (Gpu.RbtCompat.profG1Ticks / tpm)
+            let bufMs = int (Gpu.RbtCompat.profBufTicks / tpm)
+            let bgMs = int (Gpu.RbtCompat.profBgTicks / tpm)
+            let liveMb = int (int64 (gcLiveBytes ()) / 1048576L)
+            let semiMb = int (int64 (gcSemispaceBytes ()) / 1048576L)
+            putS "[DIRECT-GPU-PROF] env="; putd profEnvCount
+            putS " sub3d="; putd profSub3dN
+            putS " totMs="; putd totMs
+            putS " rbtGpuMs="; putd gpuCpuMs
+            putS " [dec="; putd decMs
+            putS " plan="; putd planMs
+            putS " ex="; putd execOwnMs
+            putS "(buf="; putd bufMs
+            putS ",bg="; putd bgMs
+            putS ") dev="; putd devSubMs
+            putS " g1="; putd g1CpuMs
+            putS "] packMs="; putd packMs
+            putS " vgpuMs="; putd vgpuMs
+            putS " gc="; putd gcDelta
+            putS " live="; putd liveMb
+            putS "/"; putd semiMb; putS "MB"; nl ()
+            Gpu.RbtCompat.profReset ()
+            profEnvUs <- 0L
+            profPackUs <- 0L
+            profVgpuUs <- 0L
+            profSub3dN <- 0
+        match res with
+        | Error err ->
             putS "[DIRECT-GPU] render failed lane="; putd (int lane.Tag)
-            putS " serial="; putd lane.Serial; nl ()
+            putS " serial="; putd lane.Serial
+            putS " err="; putS err; nl ()
             struct (Render.failed, 0)
         | Ok (struct (output, width, height)) ->
             if ds.Backend <> lane.Backend then
@@ -375,7 +451,9 @@ let private serve (ctrl: GpuDriverControl) scratch (lane: Lane) : bool =
 
 let private laneReady (lane: Lane) =
     if not lane.Open then Never
-    elif lane.Owed then EndpointWritable (lane.Replies, lane.ReplyWords)
+    elif lane.Owed then
+        let need = if lane.Handle > 0 then lane.ReplyWords else Render.completionWords
+        EndpointWritable (lane.Replies, need)
     else EndpointReadable lane.Requests
 
 // ---- Minted lanes (Render.Factory) ------------------------------------------
@@ -408,13 +486,13 @@ let private admit (issuer: Issuer) (lanes: Lane[]) : bool =
         let valid =
             sender > 0 && not (inUse issuer lanes request reply) &&
             endpointSenderForRecv requests = sender && endpointReceiverForSend replies = sender &&
-            endpointSendRoom replies = Render.completionWords
+            endpointSendRoom replies = Render.completionEmptyWords
         if not valid then false
         else
             let mutable slot = 0
             while slot < lanes.Length && not lanes.[slot].Spare do slot <- slot + 1
             if slot < lanes.Length && endpointTrySend replies Render.mintAccepted = 1 then
-                lanes.[slot] <- newLane slot requests replies Render.completionWords
+                lanes.[slot] <- newLane slot requests replies Render.completionEmptyWords
                 true
             else
                 endpointCloseSend replies |> ignore
@@ -500,6 +578,7 @@ let private announce (ctrl: GpuDriverControl) (source: Source) (lanes: Lane[]) :
 
 let private run (source, wired: Lane[]) =
     bufCapStrict ()
+    gcDisableIdle ()
     let ctrl = GpuDriverControl()
     let ready =
         match source with
@@ -538,7 +617,7 @@ let private wireLane announced index =
     let struct (resultCtl, replies, result) =
         endpointCreate (if announced then Render.installedRingWords else Render.completionRingWords)
     let lane =
-        newLane index requests replies (if announced then Render.installedReplyWords else Render.completionWords)
+        newLane index requests replies (if announced then Render.installedReplyWords else Render.completionEmptyWords)
     let port =
         if announced then Render.createInstalled submit result
         else Render.create submit result
@@ -558,8 +637,11 @@ let private launch (wired: struct (Render.Port * Lane * EndpointCtl * EndpointCt
             match bind child with
             | None -> None
             | Some source -> Some (source, bound)
-    // Isolated 256 MiB moving-GC heap sharing immutable `.text` with Rbt.Gpu.
-    let owner = spawnWithEndpointWiring "direct-gpu" 0 (heapSize 268435456L<bytes>) 524288L<bytes> wire run
+    // Isolated 512 MiB moving-GC heap (256 MiB semispace, voluntary idle GC disabled
+    // in run() so direct-gpu never thrashes Cheney GC + rtGcTrim per envelope).
+    // Pin to an AP CPU when SMP is available so direct-gpu runs in parallel with the guest!
+    let targetCpu = if rtOnlineCpus > 1 then 1 else 0
+    let owner = spawnWithEndpointWiring "direct-gpu" targetCpu (heapSize 536870912L<bytes>) 524288L<bytes> wire run
     if int64 owner <> 0L then true
     else
         for i = 0 to wired.Length - 1 do

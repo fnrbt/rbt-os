@@ -213,8 +213,18 @@ let private formatClock (offsetMs: int64) (nowMsVal: int64) =
 let create width height (clockOffsetMs: int64) (uiFonts: DesktopHost.UiFonts option) recTrigger (items: (string * string)[]) =
     let reg, bold, sz =
         match uiFonts with
-        | Some f -> [ f.Regular; f.Bold ], [ f.Bold; f.Regular ], 12.0
+        | Some f ->
+            let b = [ f.Bold; f.Regular ]
+            let wApps = int (ceil (Text.measureWidthWithFallback b 13.0 "Apps"))
+            putS "[OS-PANEL] uiFonts=Some wApps="; putd wApps; nl ()
+            if wApps > 0 then [ f.Regular; f.Bold ], b, 12.0
+            else
+                putS "[OS-PANEL] fallback=NotoSans\n"
+                let r = NotoSans.regular ()
+                let bn = NotoSans.bold ()
+                [ r; bn ], [ bn; r ], 12.0
         | None ->
+            putS "[OS-PANEL] uiFonts=None fallback=NotoSans\n"
             let r = NotoSans.regular ()
             let b = NotoSans.bold ()
             [ r; b ], [ b; r ], 12.0
@@ -266,7 +276,8 @@ let create width height (clockOffsetMs: int64) (uiFonts: DesktopHost.UiFonts opt
 
 let private recBtnX (s: State) = s.Width - rightInfoW - recBtnW - 8
 let private netBtnX (s: State) = recBtnX s - netBtnW - 6
-let private tabsX0 = appsBtnX + appsBtnW + 10
+[<Literal>]
+let private tabsX0 = 84
 let private sourceBtnX (s: State) = netBtnX s - sourceBtnW - 6
 let private crashBtnX (s: State) = sourceBtnX s - crashBtnW - 6
 let private tabsX1 (s: State) = (if s.CrashNotice then crashBtnX s else sourceBtnX s) - 10
@@ -349,9 +360,9 @@ let private fitText (fonts: Text.FontData list) (size: float) (maxW: int) (text:
 
 let private ramText (s: State) = string s.FreeMb + " MB"
 
-/// Right edge of the workspace pager, which never moves.
-let private prismPagerEnd =
-    Composit.Shell.PanelCore.prismWorkspaceX + 4 * Composit.Shell.PanelCore.prismSlotWidth
+/// Right edge of the workspace pager, which never moves (98 + 4 * 32).
+[<Literal>]
+let private prismPagerEnd = 226
 
 [<Literal>]
 let private prismLastLevel = 12
@@ -513,7 +524,9 @@ let private pageSize (s: State) =
     if rows < menuItemCount s then rows - 1 else rows
 let private lastPage (s: State) = (s.Page + 1) * pageSize s >= menuItemCount s
 
+[<Literal>]
 let private navEntry = -1
+[<Literal>]
 let private noEntry = -2
 
 /// Absolute menu index of a visible row, or navEntry / noEntry.
@@ -773,12 +786,21 @@ let private dot (p: Composit.Shell.AppearancePanel.Palette) (fb: Framebuffer) (x
 let private drawAll (fb: Framebuffer) (cmds: Cmd list) =
     for cmd in cmds do Raster.dispatch fb cmd
 
+let mutable private barLogged = false
+
 let private renderPrismBar (s: State) : Framebuffer =
     let p = Composit.Shell.AppearancePanel.palette ()
     let radius = controlRadius p
     let inset = Composit.Shell.PanelCore.prismInset
     let bar = layoutBar s
     s.Layout <- Some bar
+    if not barLogged then
+        barLogged <- true
+        putS "[OS-PANEL-BAR] size="; putd (int bar.TextSize)
+        putS " clockX="; putd bar.ClockX
+        putS " ramX="; putd bar.RamX
+        putS " recW="; putd bar.RecW
+        putS " tabW="; putd bar.TabW; nl ()
     let glass =
         glassTile s.BarGlass inset inset (max 1 (s.Width - 2 * inset)) Composit.Shell.PanelCore.prismHeight p.Radius
     s.BarGlass <- Some glass

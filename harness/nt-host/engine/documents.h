@@ -12,6 +12,7 @@ NTSTATUS RbtReadDocument(PFILE_OBJECT file, PVOID buffer, ULONG length, PIO_STAT
 /* Files on G: and P: opened with FILE_READ_DATA. Both work until the file
  * object is closed, not only while a handle is open. The buffer must be
  * kernel memory. Reads at or past the end return STATUS_END_OF_FILE. */
+BOOLEAN RbtGameFile(PFILE_OBJECT file);
 BOOLEAN RbtGameFileSize(PFILE_OBJECT file, PLARGE_INTEGER size);
 NTSTATUS RbtReadGameFile(PFILE_OBJECT file, LONGLONG offset, PVOID buffer, ULONG length, PIO_STATUS_BLOCK iosb);
 

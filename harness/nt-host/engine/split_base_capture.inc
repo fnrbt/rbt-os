@@ -381,13 +381,15 @@ static NTSTATUS base_bulk(CAPTURE *cap, const ULONG64 *a, BOOLEAN read)
     NTSTATUS status = ObReferenceObjectByHandle((HANDLE)a[0], 0, IoFileObjectType, UserMode, &object, &information);
     if (!NT_SUCCESS(status)) return status;
     PFILE_OBJECT file = object;
-    const BOOLEAN synchronous = BooleanFlagOn(file->Flags, FO_SYNCHRONOUS_IO);
+    const BOOLEAN synchronous = BooleanFlagOn(file->Flags, FO_SYNCHRONOUS_IO) || (read && RbtGameFile(file));
     status = fsctl_grant(read ? SERVICE_ReadFile : SERVICE_WriteFile, a, RbtCowFile(file), information.GrantedAccess);
     if (!NT_SUCCESS(status)) {
         ObDereferenceObject(object);
         return status;
     }
-    if (read ? fsctl_bulk_read(SERVICE_ReadFile, a, policy_bulk_source(file), synchronous, information.GrantedAccess)
+    if (read ? fsctl_bulk_read_limit(SERVICE_ReadFile, a, policy_bulk_source(file), synchronous,
+                                     information.GrantedAccess,
+                                     RbtGameFile(file) ? FSCTL_BULK_READ_GAME_MOST : FSCTL_BULK_READ_MOST)
              : fsctl_bulk(SERVICE_WriteFile, a, RbtCowFile(file), synchronous, information.GrantedAccess))
         split_bulk(cap, file);
     else ObDereferenceObject(object);

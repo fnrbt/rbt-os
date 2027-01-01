@@ -32,7 +32,7 @@ let private encode op (a: int[]) (p: int[]) =
         header 0x102 32 0 0
     elif op = detachBacking then
         p.[0] <- id
-        header 0x107 32 1 0
+        header 0x107 32 0 0
     elif op = transfer || op = flush then
         for i = 0 to 3 do p.[i] <- a.[i + 1]
         if op = flush then
@@ -61,6 +61,15 @@ let private encode op (a: int[]) (p: int[]) =
         for i = 0 to 5 do p.[i] <- a.[i]
         p.[6] <- 1
         p.[7] <- if a.[1] = cubeTarget then 6 else 1 // array_size
+        // Enable full hardware mipmap pyramid for power-of-2 sampled 2D RGBA8/BGRA8 textures.
+        if a.[1] = 2 && (a.[2] = 1 || a.[2] = 67) && (a.[3] &&& 0xA) = 0xA &&
+           a.[4] >= 2 && a.[5] >= 2 && (a.[4] &&& (a.[4] - 1)) = 0 && (a.[5] &&& (a.[5] - 1)) = 0 then
+            let mutable m = if a.[4] > a.[5] then a.[4] else a.[5]
+            let mutable lastLevel = 0
+            while m > 1 do
+                m <- m >>> 1
+                lastLevel <- lastLevel + 1
+            p.[8] <- lastLevel
         header 0x204 72 0 0
     elif op = bind || op = unbind then
         p.[0] <- id
@@ -90,7 +99,7 @@ let private encode op (a: int[]) (p: int[]) =
         header (if op = upload then 0x205 else 0x206) 72 (if op = upload then 0 else 1) a.[5]
     elif op = submit then
         p.[0] <- a.[0]
-        header 0x207 32 1 a.[5]
+        header 0x207 32 0 a.[5]
     elif op = createBlob then
         p.[0] <- id
         p.[1] <- 2 // HOST3D

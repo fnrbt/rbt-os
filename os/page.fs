@@ -611,18 +611,32 @@ let umUserWindowBase : UserVa = 0x8000000000L<userva>
 // Supports Chromium/Edge PartitionAlloc GigaCage 32 GiB aligned reservations + V8 cages.
 let pageSparseBase = 0x8100000000L
 let pageSparseLimit = 0xC100000000L
-// Optional PML4[0] low-VA user windows (compatible with crysis-pml4-0).
-let pageLowBase = 0x90000000L
+// Low-VA private user windows in PML4[0]:
+//   - Sub-4 GiB VAD window: [0x81000000, 0xC0000000) (PDPT[2] PDE[8..511]),
+//     leaving [0x00000000, 0x80FFFFFF] (2 GiB RAM + low PCI32 MMIO) strictly supervisor-only.
+//   - Fixed-base Win64 EXE window: [0x140000000, 0x180000000) (PDPT[5], 1 GiB;
+//     runtime admission uses the first 2 MiB [0x140000000, 0x140200000)).
+let pageLowBase = 0x81000000L
 let pageLowLimit = 0xC0000000L
+let pageLowFirstPde = 8
+let pageLowPdeCount = 504
 let pageFixedExeBase = 0x140000000L
 let pageFixedExeLimit = 0x180000000L
+let pageFixedExeMapLimit = 0x140200000L
 let mutable private pageLowEnabled = false
+let mutable private pageLowAllowed = false
 let mutable private pageFixedExeEnabled = false
+let mutable private pageFixedExeAllowed = false
 let pageLowActive () : bool = pageLowEnabled
 let pageFixedExeActive () : bool = pageFixedExeEnabled
-// Off unless the boot profile calls pageEnableSparse. `Allowed` is set by
-// pageInit when firmware leaves the window alone, and cleared for good by the
-// first supervisor mapping in it or by a refused activation.
+let pageLowWindowActive () : bool = pageLowEnabled || pageFixedExeEnabled
+let pageLowPde (i: int) : bool = pageLowEnabled && i >= pageLowFirstPde && i < pageLowFirstPde + pageLowPdeCount
+let pageFixedExePdpt (i: int) : bool = pageFixedExeEnabled && i = 5
+let pageFixedExeContains (va: int64) : bool =
+    pageFixedExeEnabled && va >= pageFixedExeBase && va < pageFixedExeMapLimit
+// Off unless the boot profile calls pageEnableSparse / pageEnableLow. `Allowed`
+// is set by pageInit when firmware leaves the window alone, and cleared for good
+// by the first supervisor mapping in it or by a refused activation.
 let mutable private pageSparseEnabled = false
 let mutable private pageSparseAllowed = false
 
@@ -630,8 +644,17 @@ let mutable private pageSparseAllowed = false
 /// while the window is inactive: supervisor entries are then shared as usual.
 let pageSparsePdpt (i: int) : bool = pageSparseEnabled && i >= 4 && i < 260
 
+let private pageRangeOverlap (lo: int64) (hi: int64) (start: int64) (finish: int64) =
+    start < hi && finish > lo
+
 let private pageSparseOverlap (start: int64) (finish: int64) =
-    start < pageSparseLimit && finish > pageSparseBase
+    pageRangeOverlap pageSparseBase pageSparseLimit start finish
+
+let private pageLowOverlap (start: int64) (finish: int64) =
+    pageRangeOverlap pageLowBase pageLowLimit start finish
+
+let private pageFixedExeOverlap (start: int64) (finish: int64) =
+    pageRangeOverlap pageFixedExeBase pageFixedExeLimit start finish
 
 /// Can a memory BAR at this base reach the sparse window? A BAR is a power of
 /// two in size and aligned to it, so its lowest set address bit bounds the size
@@ -640,6 +663,24 @@ let private pageSparseOverlap (start: int64) (finish: int64) =
 let pageSparseBarConflict (baseAddress: int64) : bool =
     let a = baseAddress &&& ~~~0xFL
     a > 0L && a < pageSparseLimit && pageSparseOverlap a (a + (a &&& (0L - a)))
+
+/// Can a 32-bit memory BAR at `baseAddress` (bounded above by `nextBar` if > 0)
+/// reach the sub-4 GiB low-VA window [pageLowBase, pageLowLimit)?
+let pageLowBarConflictBounded (baseAddress: int64) (nextBar: int64) : bool =
+    let a = baseAddress &&& ~~~0xFL
+    if a <= 0L || a >= pageLowLimit then false
+    else
+        let natural = a + (a &&& (0L - a))
+        let finish = if nextBar > a && nextBar < natural then nextBar else natural
+        pageLowOverlap a finish
+
+let pageLowBarConflict (baseAddress: int64) : bool =
+    pageLowBarConflictBounded baseAddress 0L
+
+/// Can a memory BAR at this base reach the fixed-base EXE window [0x140000000, 0x180000000)?
+let pageFixedExeBarConflict (baseAddress: int64) : bool =
+    let a = baseAddress &&& ~~~0xFL
+    a > 0L && a < pageFixedExeLimit && pageFixedExeOverlap a (a + (a &&& (0L - a)))
 
 /// BSP only, after PCI enumeration and before any private root or other CPU
 /// exists. `barsClear`: no memory BAR satisfies pageSparseBarConflict. The first
@@ -650,34 +691,61 @@ let pageEnableSparse (barsClear: bool) : unit =
         if ArchHw.isArm64 || (barsClear && pageSparseAllowed) then pageSparseEnabled <- true
         else pageSparseAllowed <- false
 
+let pageEnableLow (lowBarsClear: bool) (fixedBarsClear: bool) : unit =
+    if not pageLowEnabled then
+        if lowBarsClear && pageLowAllowed then pageLowEnabled <- true
+        else pageLowAllowed <- false
+    if not pageFixedExeEnabled then
+        if fixedBarsClear && pageFixedExeAllowed then pageFixedExeEnabled <- true
+        else pageFixedExeAllowed <- false
+
 // Only conventional RAM may lie in the window: the kernel never uses RAM that
 // high. Any other type may be firmware, runtime or MMIO state still in use.
 // Page counts are compared, not end addresses, so a huge count cannot wrap.
-let private pageSparseConflict (di: int) =
+let private pageDescConflict (lo: int64) (hi: int64) (allowRam: bool) (di: int) =
     let phys = int64 (bootMemDescPhys di)
     let pages = bootMemDescPages di
-    bootMemDescType di <> 7 && pages <> 0L && phys >= 0L && phys < pageSparseLimit &&
-    (phys >= pageSparseBase || pages < 0L || pages > (pageSparseBase - phys) / pageSizeL)
+    (not allowRam || bootMemDescType di <> 7) && pages <> 0L && phys >= 0L && phys < hi &&
+    (phys >= lo || pages < 0L || pages > (lo - phys) / pageSizeL)
+
+let private pageSparseConflict (di: int) =
+    pageDescConflict pageSparseBase pageSparseLimit true di
+
+let private pageLowConflict (di: int) =
+    pageDescConflict pageLowBase pageLowLimit false di
+
+let private pageFixedExeConflict (di: int) =
+    pageDescConflict pageFixedExeBase pageFixedExeLimit false di
 
 // The boot framebuffer is in use from the first instruction, and firmware need
 // not describe it in the memory map.
-let private pageSparseGopConflict () =
+let private pageGopConflict (lo: int64) (hi: int64) =
     let fb = int64 (bootGopFb ())
     let bytes = max 1L (int64 (bootGopStride ()) * int64 (bootGopH ()))
-    fb > 0L && fb < pageSparseLimit && (fb >= pageSparseBase || bytes > pageSparseBase - fb)
+    fb > 0L && fb < hi && (fb >= lo || bytes > lo - fb)
+
+let private pageSparseGopConflict () = pageGopConflict pageSparseBase pageSparseLimit
+let private pageLowGopConflict () = pageGopConflict pageLowBase pageLowLimit
+let private pageFixedExeGopConflict () = pageGopConflict pageFixedExeBase pageFixedExeLimit
 
 // acpiInit has already installed the ECAM window, which firmware need not
 // describe in the memory map either. The base is that of bus 0, each bus takes
 // 1 MiB and the last bus is inclusive. The end is computed only for a base
 // below the limit, so it cannot wrap.
-let private pageSparseEcamConflict () =
+let private pageEcamConflict (lo: int64) (hi: int64) =
     let ecam = int64 (paddrOfKva (int64 (pciEcamBase ()) * 1L<kva>))
-    pciHasEcam () && ecam > 0L && ecam < pageSparseLimit &&
-    pageSparseOverlap ecam (ecam + ((int64 pciEcamBusEnd + 1L) <<< 20))
+    pciHasEcam () && ecam > 0L && ecam < hi &&
+    pageRangeOverlap lo hi ecam (ecam + ((int64 pciEcamBusEnd + 1L) <<< 20))
+
+let private pageSparseEcamConflict () = pageEcamConflict pageSparseBase pageSparseLimit
+let private pageLowEcamConflict () = pageEcamConflict pageLowBase pageLowLimit
+let private pageFixedExeEcamConflict () = pageEcamConflict pageFixedExeBase pageFixedExeLimit
 
 let private pageMappingUserWindow (start: int64) (finish: int64) =
     (start < int64 umUserWindowBase + pagePdSpanL && finish > int64 umUserWindowBase) ||
-    (pageSparseEnabled && pageSparseOverlap start finish)
+    (pageSparseEnabled && pageSparseOverlap start finish) ||
+    (pageLowEnabled && pageLowOverlap start finish) ||
+    (pageFixedExeEnabled && pageFixedExeOverlap start finish)
 
 // Kernel virtual region for process heaps (24 TiB, PML4 entries 48 and 49).
 // No identity mapping may enter it.
@@ -703,7 +771,10 @@ let private pageMappingRefused (start: int64) (finish: int64) =
         pageMappingUserWindow start finish
         || (start < pageHeapEnd && finish > pageHeapBase)
         || (start < pageDynCodeEnd && finish > pageDynCodeBase)
-    if not ArchHw.isArm64 && not refused && pageSparseOverlap start finish then pageSparseAllowed <- false
+    if not ArchHw.isArm64 && not refused then
+        if pageSparseOverlap start finish then pageSparseAllowed <- false
+        if pageLowOverlap start finish then pageLowAllowed <- false
+        if pageFixedExeOverlap start finish then pageFixedExeAllowed <- false
     refused
 
 // High allocation metadata lives below 4 GiB; count and first free index
@@ -805,16 +876,24 @@ let pageInit () =
     let descriptors = pageMapCount ()
     let mutable top = pageHighBase
     let mutable sparse = descriptors > 0 && not (pageSparseGopConflict ()) && not (pageSparseEcamConflict ())
+    let mutable low = descriptors > 0 && not (pageLowGopConflict ()) && not (pageLowEcamConflict ())
+    let mutable fixedExe = descriptors > 0 && not (pageFixedExeGopConflict ()) && not (pageFixedExeEcamConflict ())
     let mutable i = 0
     while i < descriptors do
         if bootMemDescType i = 7 then
             let finish = min (int64 umUserWindowBase) (int64 (bootMemDescPhys i) + bootMemDescPages i * pageSizeL)
             top <- max top finish
         if pageSparseConflict i then sparse <- false
+        if pageLowConflict i then low <- false
+        if pageFixedExeConflict i then fixedExe <- false
         i <- i + 1
-    // Records the firmware, framebuffer and ECAM veto only; the window stays inactive.
+    // Records the firmware, framebuffer and ECAM veto only; the windows stay inactive.
     pageSparseEnabled <- false
     pageSparseAllowed <- if ArchHw.isArm64 then true else sparse
+    pageLowEnabled <- false
+    pageLowAllowed <- if ArchHw.isArm64 then false else low
+    pageFixedExeEnabled <- false
+    pageFixedExeAllowed <- if ArchHw.isArm64 then false else fixedExe
     let count = if ArchHw.isArm64 then 0 else int ((top - pageHighBase) / pagePtSpanL)
     if count > 0 then
         let pages = (int (16<bytes> + 2 * poolMapBytes count) + pageSize - 1) / pageSize
@@ -2293,6 +2372,15 @@ let pcidFreeSpace (rootPhys: PAddr) : unit =
     let root = int64 rootPhys &&& 0x000FFFFFFFFFF000L
     if st <> kptrNull && pcidFeatureEnabled && root <> 0L then
         let irqWas = pcidLock st
+        // Remove any page-table alias registrations referencing this dying root.
+        let aliasBase = kAdd st 3072<bytes>
+        for i = 0 to 63 do
+            let e = kAdd aliasBase ((i * 16) * 1<bytes>)
+            let p = kRd64 e 0<bytes>
+            let a = kRd64 e 8<bytes>
+            if p = root || a = root then
+                kWr64 e 0<bytes> 0L
+                kWr64 e 8<bytes> 0L
         let pcid = pcidHashRemoveLocked st root
         if pcid >= pcidMin && pcid <= pcidMax then
             let s = kAdd (kRdPtr st 88<bytes>) ((pcid * 16) * 1<bytes>)
@@ -2310,13 +2398,67 @@ let pcidFreeSpace (rootPhys: PAddr) : unit =
                 // loads a dying PML4 into CR3.
                 pcidShootdown 0 0 0L 0
 
-/// Invalidate a range of user VAs in `root`'s PCID across all CPUs (used on
-/// munmap / mprotect / PTE tear-down). Uses INVPCID type 0 (<=32 pages) or
-/// type 1 (>32 pages) when INVPCID is supported, else safe CR3 reload with
-/// NOFLUSH=0 + SMP shootdown IPI preserving other PCIDs.
+/// Register `aliasRoot` as borrowing page-table subtrees from `parentRoot` so
+/// any PCID TLB flush on `parentRoot` automatically flushes `aliasRoot` too.
+let pcidRegisterAlias (parentRoot: KPtr) (aliasRoot: KPtr) : unit =
+    let st = pcidState
+    if st <> kptrNull && pcidFeatureEnabled && parentRoot <> kptrNull && aliasRoot <> kptrNull then
+        let parent = int64 (paddrOfKva parentRoot) &&& 0x000FFFFFFFFFF000L
+        let alias = int64 (paddrOfKva aliasRoot) &&& 0x000FFFFFFFFFF000L
+        if parent <> 0L && alias <> 0L && parent <> alias then
+            let irqWas = pcidLock st
+            let aliasBase = kAdd st 3072<bytes>
+            let mutable freeSlot = -1
+            let mutable found = false
+            for i = 0 to 63 do
+                let e = kAdd aliasBase ((i * 16) * 1<bytes>)
+                let p = kRd64 e 0<bytes>
+                let a = kRd64 e 8<bytes>
+                if p = parent && a = alias then found <- true
+                elif p = 0L && a = 0L && freeSlot < 0 then freeSlot <- i
+            if not found && freeSlot >= 0 then
+                let e = kAdd aliasBase ((freeSlot * 16) * 1<bytes>)
+                kWr64 e 0<bytes> parent
+                kWr64 e 8<bytes> alias
+            pcidUnlock st irqWas
+
+/// Unregister any alias entries where `aliasRoot` is the borrower.
+let pcidUnregisterAlias (aliasRoot: KPtr) : unit =
+    let st = pcidState
+    if st <> kptrNull && pcidFeatureEnabled && aliasRoot <> kptrNull then
+        let alias = int64 (paddrOfKva aliasRoot) &&& 0x000FFFFFFFFFF000L
+        if alias <> 0L then
+            let irqWas = pcidLock st
+            let aliasBase = kAdd st 3072<bytes>
+            for i = 0 to 63 do
+                let e = kAdd aliasBase ((i * 16) * 1<bytes>)
+                if kRd64 e 8<bytes> = alias then
+                    kWr64 e 0<bytes> 0L
+                    kWr64 e 8<bytes> 0L
+            pcidUnlock st irqWas
+
+let private pcidFlushPhysDirect (rootPhys: int64) (startVa: int64) (pageCount: int) : unit =
+    let pcid = pcidLookup (paddrOf rootPhys)
+    if pcid >= pcidMin && pcid <= pcidMax then
+        let st = pcidState
+        if invpcidFeatureEnabled then
+            if pageCount <= pcidVaFlushThreshold then
+                kWr64 st 72<bytes> (kRd64 st 72<bytes> + int64 pageCount)
+                pcidShootdown 2 pcid (startVa &&& ~~~4095L) pageCount
+            else
+                kWr64 st 64<bytes> (kRd64 st 64<bytes> + 1L)
+                pcidShootdown 1 pcid 0L 0
+        else
+            kWr64 st 64<bytes> (kRd64 st 64<bytes> + 1L)
+            pcidShootdown 3 pcid (rootPhys &&& 0x000FFFFFFFFFF000L) 0
+
+/// Invalidate a range of user VAs in `root`'s PCID (and any aliased borrower
+/// roots up to 2 levels deep) across all CPUs (used on munmap / mprotect / PTE
+/// tear-down). Uses INVPCID type 0 (<=32 pages) or type 1 (>32 pages) when
+/// INVPCID is supported, else safe CR3 reload with NOFLUSH=0 + SMP shootdown.
 let pcidFlushSpaceRange (root: KPtr) (startVa: int64) (pageCount: int) : unit =
     if root <> kptrNull && pageCount > 0 then
-        let rootPhys = paddrOfKva root
+        let rootPhys = int64 (paddrOfKva root) &&& 0x000FFFFFFFFFF000L
         if not pcidFeatureEnabled then
             // Without PCID, remote CPUs still need a TLB shootdown if SMP > 1.
             let gs = pageGuardState
@@ -2325,19 +2467,35 @@ let pcidFlushSpaceRange (root: KPtr) (startVa: int64) (pageCount: int) : unit =
             else
                 ArchHw.tlbFlushAllLow ()
         else
-            let pcid = pcidLookup rootPhys
-            if pcid >= pcidMin && pcid <= pcidMax then
-                let st = pcidState
-                if invpcidFeatureEnabled then
-                    if pageCount <= pcidVaFlushThreshold then
-                        kWr64 st 72<bytes> (kRd64 st 72<bytes> + int64 pageCount)
-                        pcidShootdown 2 pcid (startVa &&& ~~~4095L) pageCount
-                    else
-                        kWr64 st 64<bytes> (kRd64 st 64<bytes> + 1L)
-                        pcidShootdown 1 pcid 0L 0
-                else
-                    kWr64 st 64<bytes> (kRd64 st 64<bytes> + 1L)
-                    pcidShootdown 3 pcid (int64 rootPhys &&& 0x000FFFFFFFFFF000L) 0
+            pcidFlushPhysDirect rootPhys startVa pageCount
+            let st = pcidState
+            if st <> kptrNull then
+                // Collect direct aliases (parent = rootPhys) and grandchildren (e.g.
+                // execRoot -> EngineSpace -> AppRoot) without holding pcidLock across IPIs.
+                let targets = Array.zeroCreate<int64> 32
+                let mutable count = 0
+                let irqWas = pcidLock st
+                let aliasBase = kAdd st 3072<bytes>
+                for i = 0 to 63 do
+                    let e = kAdd aliasBase ((i * 16) * 1<bytes>)
+                    if kRd64 e 0<bytes> = rootPhys then
+                        let a = kRd64 e 8<bytes>
+                        if a <> 0L && count < 32 then
+                            targets.[count] <- a
+                            count <- count + 1
+                let directCount = count
+                for d = 0 to directCount - 1 do
+                    let mid = targets.[d]
+                    for i = 0 to 63 do
+                        let e = kAdd aliasBase ((i * 16) * 1<bytes>)
+                        if kRd64 e 0<bytes> = mid then
+                            let a = kRd64 e 8<bytes>
+                            if a <> 0L && count < 32 then
+                                targets.[count] <- a
+                                count <- count + 1
+                pcidUnlock st irqWas
+                for i = 0 to count - 1 do
+                    pcidFlushPhysDirect targets.[i] startVa pageCount
 
 /// Invalidate a single user VA in `root`'s PCID across all CPUs.
 let pcidFlushSpaceVa (root: KPtr) (va: int64) : unit =

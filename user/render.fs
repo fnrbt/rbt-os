@@ -20,14 +20,15 @@ let completionBytes = 8<bytes>
 // A buffer attaches only to an empty ring. This ring holds one completion, so
 // room for these words means that it is empty.
 let completionWords = 3
-let requestRingWords = 64
-let completionRingWords = 4
+let requestRingWords = 256
+let completionRingWords = 128
+let completionEmptyWords = 127
 
 // An installed worker announces itself once with these four words, before any
 // completion. They need a larger reply ring. The host waits for all of its room
-// before a completion, so it still holds one completion at a time.
-let installedRingWords = 8
-let installedReplyWords = 7
+// before a completion with a buffer, while bufferless deferred completions stream freely.
+let installedRingWords = 128
+let installedReplyWords = 127
 let readyWord0 = 0x52445931
 let readyWord1 = 0x47505557
 let readyWord2 = 0x494E5354
@@ -58,7 +59,7 @@ let announcedProfile (profile: int) (a: int) (b: int) (c: int) (d: int) : int =
     else refusedProfile
 
 // Submissions whose results the caller has not collected yet.
-let maxOutstanding = 8
+let maxOutstanding = 32
 let private free = -2
 
 /// Largest width or height of presented pixels, as in the render provider.
@@ -260,7 +261,7 @@ let close (port: Port) =
 /// 2 MiB is therefore charged the whole budget, and is the only one queued. Only that
 /// one can fall back to a scatter list, whose single list page comes on top: at most
 /// one page per lane, which the IPC quota charges separately.
-let deferredBudget = 0x400000
+let deferredBudget = 0x1000000
 
 /// Bookkeeping over one lane. The deferred batches are always the newest Queued
 /// serials of the lane: any other submission finds the queue drained, and its

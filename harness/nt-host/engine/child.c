@@ -51,18 +51,28 @@ static SIZE_T stack_reserve(PEPROCESS process)
 ULONG RbtPlacePrivate(PMMVAD vad, ULONG_PTR base, SIZE_T size, ULONG_PTR highest, ULONG_PTR alignment)
 {
     if (!vad->u.VadFlags.PrivateMemory || vad->u.VadFlags.VadType != VadNone || vad->u.VadFlags.NoChange ||
-        !size || size > RBT_SPARSE_SIZE || !RbtSparseProtection(vad->u.VadFlags.Protection)) return 0;
+        !size || !RbtSparseProtection(vad->u.VadFlags.Protection)) return 0;
     PEPROCESS process = PsGetCurrentProcess();
+    if (!RbtExternalProcess(process)) return 0;
     if (base) {
         base = ALIGN_DOWN_BY(base, alignment);
-        return RbtSparseAddress(base) && size <= RBT_SPARSE_END - base &&
-               RbtExternalProcess(process) ? RBT_PLACE_SPARSE : 0;
+        if (RbtLowSparseAddress(base) && size <= RBT_LOW_SPARSE_END - base)
+            return RBT_PLACE_LOW;
+        if (RbtHighSparseAddress(base) && size <= RBT_SPARSE_END - base)
+            return RBT_PLACE_SPARSE;
+        return 0;
     }
-    if (highest < RBT_SPARSE_BASE || size - 1 > highest - RBT_SPARSE_BASE ||
-        !RbtExternalProcess(process)) return 0;
-    if (vad->u.VadFlags.Protection != MM_READWRITE || size > PRIVATE_PAGES * PAGE_SIZE) return RBT_PLACE_SPARSE;
-    if (!vad->u.VadFlags.MemCommit && size <= stack_reserve(process)) return RBT_PLACE_FALLBACK;
-    return RBT_PLACE_SPARSE | RBT_PLACE_FALLBACK;
+    BOOLEAN canLow = size <= RBT_LOW_SPARSE_SIZE && highest >= RBT_LOW_SPARSE_BASE &&
+                     size - 1 <= highest - RBT_LOW_SPARSE_BASE;
+    BOOLEAN canHigh = size <= RBT_SPARSE_SIZE && highest >= RBT_SPARSE_BASE &&
+                      size - 1 <= highest - RBT_SPARSE_BASE;
+    if (!canLow && !canHigh) return 0;
+    ULONG sparse = (canLow ? RBT_PLACE_LOW : 0) | (canHigh ? RBT_PLACE_SPARSE : 0);
+    if (vad->u.VadFlags.Protection != MM_READWRITE || size > PRIVATE_PAGES * PAGE_SIZE)
+        return sparse;
+    if (!vad->u.VadFlags.MemCommit && size <= stack_reserve(process))
+        return RBT_PLACE_APERTURE_FIRST | sparse;
+    return sparse | RBT_PLACE_FALLBACK;
 }
 
 NTSTATUS NTAPI RbtFault(PVOID address, BOOLEAN write)
@@ -142,8 +152,25 @@ VOID RbtDropPrivate(PMMVAD vad)
 #define RBT_IMAGE_END       0x4000000u
 #define RBT_EXTERNAL_START 0x10200000u
 #define RBT_EXTERNAL_END   0x3fc00000u
+#define RBT_FIXED_EXE_RVA  0x3fc00000u
+#define RBT_FIXED_EXE_END  0x3fe00000u
+#define RBT_FIXED_EXE_BASE 0x140000000ULL
+#define RBT_FIXED_EXE_SIZE (RBT_FIXED_EXE_END - RBT_FIXED_EXE_RVA)
 /* The host takes an image's page count, less one, in 18 bits. */
-C_ASSERT(((RBT_EXTERNAL_END - RBT_EXTERNAL_START) >> PAGE_SHIFT) <= (1u << 18));
+C_ASSERT(((RBT_FIXED_EXE_END - RBT_EXTERNAL_START) >> PAGE_SHIFT) <= (1u << 18));
+
+static inline ULONG_PTR rbt_image_va(ULONG rva)
+{
+    return rva >= RBT_FIXED_EXE_RVA ? RBT_FIXED_EXE_BASE + (rva - RBT_FIXED_EXE_RVA)
+                                    : RBT_CLIENT_BASE + rva;
+}
+
+static inline ULONG rbt_image_rva(ULONG_PTR va)
+{
+    return (va >= RBT_FIXED_EXE_BASE && va < RBT_FIXED_EXE_BASE + RBT_FIXED_EXE_SIZE)
+        ? RBT_FIXED_EXE_RVA + (ULONG)(va - RBT_FIXED_EXE_BASE)
+        : (ULONG)(va - RBT_CLIENT_BASE);
+}
 
 /* Boot images already have fixed W^X views. File-backed images instead
  * activate their fixed views from referenced sections, not pathname input. */
@@ -215,8 +242,10 @@ static CLIENT_IMAGES *client_images(PEPROCESS process, BOOLEAN reserveView)
 BOOLEAN RbtExternalProcess(PEPROCESS process)
 {
     ULONG_PTR base = (ULONG_PTR)process->SectionBaseAddress;
-    return base >= RBT_CLIENT_BASE + RBT_EXTERNAL_START &&
-           base < RBT_CLIENT_BASE + RBT_EXTERNAL_END;
+    return (base >= RBT_CLIENT_BASE + RBT_EXTERNAL_START &&
+            base < RBT_CLIENT_BASE + RBT_EXTERNAL_END) ||
+           (base >= RBT_FIXED_EXE_BASE &&
+            base < RBT_FIXED_EXE_BASE + RBT_FIXED_EXE_SIZE);
 }
 
 /* The address creation lock of the process keeps a view that was found. */
@@ -300,7 +329,7 @@ static VOID drop_image(PMMVAD vad)
         view->section = NULL;
     }
     if (section)
-        release_file_image(section, (ULONG)((vad->StartingVpn << PAGE_SHIFT) - RBT_CLIENT_BASE));
+        release_file_image(section, rbt_image_rva(vad->StartingVpn << PAGE_SHIFT));
     release_client_view(images);
 }
 
@@ -310,13 +339,37 @@ ULONG RbtImageProtection(PMMVAD vad, ULONG_PTR address);
  * start to end, inclusive, are in the view. */
 NTSTATUS RbtProtectImage(PMMVAD vad, ULONG_PTR start, ULONG_PTR end, ULONG access, PULONG old)
 {
-    if (access != PAGE_READWRITE && access != PAGE_READONLY) return STATUS_INVALID_PAGE_PROTECTION;
     CLIENT_IMAGES *images = client_images(PsGetCurrentProcess(), FALSE);
     IMAGE_VIEW *image = mapped_image(images, vad);
     if (!image) return STATUS_INVALID_PAGE_PROTECTION;
-    if (file_view(images, vad)) {
-        /* Some linkers put the imports in a writable section, or name no IAT, and
-         * Ldr then asks for what the pages allow anyway. */
+    if (RbtExternalProcess(PsGetCurrentProcess())) {
+        ULONG mode;
+        switch (access & 0xFFu) {
+        case PAGE_READONLY: mode = 0; break;
+        case PAGE_READWRITE:
+        case PAGE_WRITECOPY: mode = 1; break;
+        case PAGE_EXECUTE:
+        case PAGE_EXECUTE_READ: mode = 2; break;
+        case PAGE_EXECUTE_READWRITE:
+        case PAGE_EXECUTE_WRITECOPY: mode = 3; break;
+        default: return STATUS_INVALID_PAGE_PROTECTION;
+        }
+        if (end < start || (end >> PAGE_SHIFT) > vad->EndingVpn) return STATUS_INVALID_PAGE_PROTECTION;
+        ULONG prev = RbtImageProtection(vad, start);
+        if (!prev) prev = PAGE_READONLY;
+        for (ULONG_PTR at = start; at <= end; at += PAGE_SIZE) {
+            (VOID)*(const volatile UCHAR *)at;
+            ULONG pg = rbt_image_rva(at) >> PAGE_SHIFT;
+            if (RbtCall(0x31000000u | (mode << 20) | pg))
+                return STATUS_ACCESS_DENIED;
+        }
+        *old = prev;
+        return STATUS_SUCCESS;
+    }
+    if (access != PAGE_READWRITE && access != PAGE_READONLY) return STATUS_INVALID_PAGE_PROTECTION;
+    {
+        /* Some linkers (including binutils 2.42) put .idata in a writable section, or name no IAT,
+         * and Ldr then asks for what the pages allow anyway. */
         ULONG_PTR at = start;
         while (at <= end && RbtImageProtection(vad, at) == access) at += PAGE_SIZE;
         if (at > end) {
@@ -336,8 +389,8 @@ NTSTATUS RbtProtectImage(PMMVAD vad, ULONG_PTR start, ULONG_PTR end, ULONG acces
         if (next && image->section)
             for (ULONG_PTR at = start; at <= end; at += PAGE_SIZE)
                 (VOID)*(const volatile UCHAR *)at;
-        ULONG firstPage = (start - RBT_CLIENT_BASE) >> PAGE_SHIFT;
-        ULONG lastPage = (end - RBT_CLIENT_BASE) >> PAGE_SHIFT;
+        ULONG firstPage = rbt_image_rva(start) >> PAGE_SHIFT;
+        ULONG lastPage = rbt_image_rva(end) >> PAGE_SHIFT;
         /* Bit 23: writable; bit 22: two pages; bits 0-17: first page. */
         ULONG op = 0x3c000000u | (next ? 0x800000 : 0);
         for (ULONG page = firstPage; page <= lastPage; page += 2) {
@@ -446,7 +499,8 @@ static NTSTATUS admit_file_image(PSECTION section, ULONG rva, BOOLEAN dllImage, 
     PMM_IMAGE_SECTION_OBJECT image = (PMM_IMAGE_SECTION_OBJECT)section->Segment;
     const SECTION_IMAGE_INFORMATION *info = &image->ImageInformation;
     SIZE_T length = info->ImageFileSize;
-    ULONG limit = rva >= RBT_EXTERNAL_START ? RBT_EXTERNAL_END : RBT_IMAGE_END;
+    ULONG limit = rva >= RBT_FIXED_EXE_RVA ? RBT_FIXED_EXE_END :
+                  rva >= RBT_EXTERNAL_START ? RBT_EXTERNAL_END : RBT_IMAGE_END;
     /* The window bounds the length: the low one is itself 0x4000 pages. */
     if (length < sizeof(IMAGE_NT_HEADERS) ||
         (rva & (MM_VIRTMEM_GRANULARITY - 1)) || rva >= limit ||
@@ -465,7 +519,7 @@ static NTSTATUS admit_file_image(PSECTION section, ULONG rva, BOOLEAN dllImage, 
     if (!loaded && (RbtCall(0x35000000u | (rva >> 16)) || RbtCall(0x36000000u | (pages - 1))))
         return STATUS_ACCESS_DENIED;
 
-    PUCHAR base = (PUCHAR)(RBT_CLIENT_BASE + rva);
+    PUCHAR base = (PUCHAR)rbt_image_va(rva);
     /* NT computed the entry point from the file's own base. Only an image from W: is
      * anywhere else. */
     ULONG_PTR entry = (ULONG_PTR)info->TransferAddress;
@@ -501,7 +555,7 @@ NTSTATUS NTAPI RbtMapImage(PEPROCESS process, PVOID section, PVOID *out,
         PMM_IMAGE_SECTION_OBJECT parsed = (PMM_IMAGE_SECTION_OBJECT)object->Segment;
         file = RbtImageFile(parsed->FileObject);
         if (!file) return STATUS_INVALID_IMAGE_FORMAT;
-        executable.base = (PUCHAR)(RBT_CLIENT_BASE + file->ImageRva);
+        executable.base = (PUCHAR)rbt_image_va(file->ImageRva);
         executable.path = parsed->FileObject->FileName;
         executable.section = section;
         image = &executable;

@@ -244,11 +244,34 @@ NTSTATUS RbtCowFault(ULONG_PTR va)
 #define SPARSE_PROTECT  0x26u
 #define SPARSE_QUERY    0x27000000u
 #define SPARSE_ALLOCATE 0x28u /* Reserve and commit. */
+#define SPARSE_LOW_FLAG 0x00800000u
 #define SPARSE_VPN      (RBT_SPARSE_BASE >> PAGE_SHIFT)
 #define SPARSE_PAGES    (RBT_SPARSE_SIZE >> PAGE_SHIFT)
+#define LOW_SPARSE_VPN  (RBT_LOW_SPARSE_BASE >> PAGE_SHIFT)
+#define LOW_SPARSE_PAGES (RBT_LOW_SPARSE_SIZE >> PAGE_SHIFT)
 C_ASSERT(SPARSE_PAGES == 1u << 21);
+C_ASSERT(LOW_SPARSE_PAGES == 0x3F000u);
 
 enum { SPARSE_RW, SPARSE_RO, SPARSE_NOACCESS };
+
+static BOOLEAN sparse_translate(ULONG_PTR vpn, SIZE_T pages, PULONG out_page, PULONG out_flag)
+{
+    if (vpn >= LOW_SPARSE_VPN && vpn - LOW_SPARSE_VPN < LOW_SPARSE_PAGES) {
+        ULONG_PTR p = vpn - LOW_SPARSE_VPN;
+        if (!pages || pages > LOW_SPARSE_PAGES - p) return FALSE;
+        *out_page = (ULONG)p;
+        *out_flag = SPARSE_LOW_FLAG;
+        return TRUE;
+    }
+    if (vpn >= SPARSE_VPN && vpn - SPARSE_VPN < SPARSE_PAGES) {
+        ULONG_PTR p = vpn - SPARSE_VPN;
+        if (!pages || pages > SPARSE_PAGES - p) return FALSE;
+        *out_page = (ULONG)p;
+        *out_flag = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
 
 static NTSTATUS sparse_status(LONG64 reply)
 {
@@ -264,11 +287,11 @@ static NTSTATUS sparse_status(LONG64 reply)
 
 static NTSTATUS sparse_range(ULONG op, ULONG_PTR vpn, SIZE_T pages, ULONG protection)
 {
-    ULONG_PTR page = vpn - SPARSE_VPN;
-    if (vpn < SPARSE_VPN || page >= SPARSE_PAGES || !pages || pages > SPARSE_PAGES - page)
+    ULONG page, flag;
+    if (!sparse_translate(vpn, pages, &page, &flag))
         return STATUS_INVALID_PARAMETER;
-    LONG64 reply = RbtCall(SPARSE_START | (ULONG)page);
-    if (!reply) reply = RbtCall(op << 24 | protection << 21 | (ULONG)(pages - 1));
+    LONG64 reply = RbtCall(SPARSE_START | flag | page);
+    if (!reply) reply = RbtCall((op << 24) | flag | (protection << 21) | (ULONG)(pages - 1));
     return sparse_status(reply);
 }
 
@@ -326,9 +349,9 @@ static BOOLEAN range_protection(PMMVAD vad, ULONG_PTR first, ULONG_PTR last, ULO
 static BOOLEAN sparse_run(PMMVAD vad, ULONG_PTR vpn, PULONG access, SIZE_T *pages)
 {
     static const ULONG states[] = {0, PAGE_READWRITE, PAGE_READONLY, PAGE_NOACCESS};
-    if (vpn < vad->StartingVpn || vpn > vad->EndingVpn ||
-        vpn < SPARSE_VPN || vpn - SPARSE_VPN >= SPARSE_PAGES) return FALSE;
-    LONG64 reply = RbtCall(SPARSE_QUERY | (ULONG)(vpn - SPARSE_VPN));
+    ULONG page, flag;
+    if (vpn < vad->StartingVpn || vpn > vad->EndingVpn || !sparse_translate(vpn, 1, &page, &flag)) return FALSE;
+    LONG64 reply = RbtCall(SPARSE_QUERY | flag | page);
     if ((reply & ~0x7fffffLL) != 0x10000000) return FALSE;
 
     SIZE_T run = (SIZE_T)(reply & 0x1fffff) + 1, inside = vad->EndingVpn - vpn + 1;
@@ -494,7 +517,9 @@ NTSTATUS RbtSparseFault(ULONG_PTR va, BOOLEAN write)
         status = RbtGrowUserStack((PVOID)va);
         if (status != STATUS_PAGE_FAULT_GUARD_PAGE) return status;
     }
-    switch (RbtCall(SPARSE_MAP | (ULONG)(vpn - SPARSE_VPN))) {
+    ULONG page, flag;
+    if (!sparse_translate(vpn, 1, &page, &flag)) return STATUS_ACCESS_VIOLATION;
+    switch (RbtCall(SPARSE_MAP | flag | page)) {
     case 0: return STATUS_SUCCESS;
     case 3: return STATUS_NO_MEMORY;
     default: return STATUS_ACCESS_VIOLATION;

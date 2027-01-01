@@ -151,15 +151,35 @@ let private mappedForFault (h: UmHost) =
     let flags = umLoan ||| umNx ||| 5L ||| (kRd64 h.State faultError &&& 2L)
     slot <> kptrNull && kRd64 slot 0<bytes> &&& flags = flags
 
-// Demand-mapped PE images occupy two disjoint page intervals of the user
-// window. The second starts above the executive's ring link.
+// Demand-mapped PE images occupy two disjoint page intervals of PML4[1],
+// plus an optional 2 MiB fixed-base Win64 EXE window at 0x140000000 in PML4[0]
+// (pseudo-pages 0x3fc00..0x3fdff, fitting inside 18-bit page tags).
+let private fixedExePageStart = 0x3fc00L
+let private fixedExePageEnd = 0x3fe00L
+let private fixedExeUnitStart = 0x3fc0
+let private fixedExeUnitEnd = 0x3fe0
+
+let private engineImageVa (page: int64) : UserVa =
+    if page >= fixedExePageStart && page < fixedExePageEnd then
+        (pageFixedExeBase + (page - fixedExePageStart) * 4096L) * 1L<userva>
+    else
+        umUserWindowBase + page * 4096L<userva>
+
+let private enginePageOfVa (address: UserVa) : int64 =
+    if pageFixedExeContains (int64 address) then
+        fixedExePageStart + ((int64 address - pageFixedExeBase) >>> 12)
+    else
+        int64 (address - umUserWindowBase) / int64 pageBytes
+
 let private engineImagePage (page: int64) =
-    (page >= 0x1900L && page < 0x4000L) || (page >= 0x10200L && page < 0x3fc00L)
+    (page >= 0x1900L && page < 0x4000L) ||
+    (page >= 0x10200L && page < 0x3fc00L) ||
+    (pageFixedExeActive () && page >= fixedExePageStart && page < fixedExePageEnd)
 
 // Ask the owner for one admitted image page. The reply is not trusted: the
 // exact leaf must now permit the access.
 let private retryImage root port (address: UserVa) err =
-    let page = int64 (address - umUserWindowBase) / int64 pageBytes
+    let page = enginePageOfVa address
     if not (engineImagePage page) || (err <> 4L && err <> 6L && err <> 20L) then false
     elif umCall port (0x50000000L ||| (err <<< 18) ||| page) <> 0L then false
     else
@@ -177,7 +197,7 @@ let private retryPage (h: UmHost) =
         let err = kRd64 h.State faultError
         let address = kRd64 h.State faultAddress * 1L<userva>
         let delta = address - UmSection.apertureBase
-        let imagePage = int64 (address - umUserWindowBase) / int64 pageBytes
+        let imagePage = enginePageOfVa address
         if NtSparse.contains (int64 address) then
             // Nonpresent data read (4), data write (6), or instruction fetch (20 = 0x14, V8 JIT RX/RWX).
             // The reply is not trusted: the exact leaf must now permit the access.
@@ -191,6 +211,13 @@ let private retryPage (h: UmHost) =
                 let pte = if leaf = kptrNull then 0L else kRd64 leaf 0<bytes>
                 let need = 5L ||| (err &&& 2L)
                 if pte &&& need = need && (err <> 20L || pte &&& umNx = 0L) then 1 else 0
+        elif NtSparse.containsLow (int64 address) then
+            if err <> 4L && err <> 6L then 0
+            elif umCall port (0x25800000L ||| ((int64 address - pageLowBase) >>> 12)) <> 0L then 0
+            else
+                let leaf = umLeafSlot (currentRoot h) address
+                let need = umNx ||| 5L ||| (err &&& 2L)
+                if leaf <> kptrNull && kRd64 leaf 0<bytes> &&& need = need then 1 else 0
         elif engineImagePage imagePage then
             if retryImage (currentRoot h) port address err then 1 else 0
         // 7 is a write to a present page, which may be copy-on-write.
@@ -937,15 +964,23 @@ let private windowIndex va =
     let offset = va - int64 umUserWindowBase
     if offset < 0L || offset >= 0x40000000L then -1 else int (offset >>> 21)
 
-let private appAddress va = engineClient (windowIndex va) || NtSparse.contains va
+let private appAddress va =
+    engineClient (windowIndex va) || NtSparse.contains va || NtSparse.containsLow va || pageFixedExeContains va
 
 // Borrow the child's current page tables, or drop every alias.
+// Returns true if any previously present PDE was overwritten or cleared.
 let private appAliasRange (app: EngineApp) live first last =
+    let mutable flushed = false
     for index = first to last do
         if engineClient index then
             let at = index * 8<bytes>
             let entry = if live then kRd64 app.AppSource at else 0L
-            kWr64 app.AppDirectory at (if entry &&& 0x87L = 7L then entry ||| umLoan else 0L)
+            let wanted = if entry &&& 0x87L = 7L then entry ||| umLoan else 0L
+            let prev = kRd64 app.AppDirectory at
+            if prev <> wanted then
+                kWr64 app.AppDirectory at wanted
+                if prev <> 0L then flushed <- true
+    flushed
 
 // The child's immutable service code leaf, as a loan, or zero if unsuitable.
 let private appServiceLeaf (app: EngineApp) =
@@ -956,30 +991,79 @@ let private appServiceLeaf (app: EngineApp) =
         if leaf &&& (umNx ||| 7L) = 5L then leaf ||| umLoan else 0L
 
 // Replace the borrowed table with a private copy of its current leaves. The
-// child's own table is never written. The next CR3 load publishes the copy.
+// child's own table is never written. Returns true if any present leaf changed.
 let private appOverlay (app: EngineApp) =
     let at = appServiceIndex * 8<bytes>
     let service = appServiceLeaf app
-    if service = 0L then kWr64 app.AppDirectory at 0L
+    let mutable flushed = false
+    if service = 0L then
+        if kRd64 app.AppDirectory at <> 0L then
+            kWr64 app.AppDirectory at 0L
+            flushed <- true
     else
         let source = kvaOfPaddr (paddrOf (kRd64 app.AppSource at &&& umPageAddressMask))
         for i = 0 to 510 do
             let leaf = kRd64 source (i * 8<bytes>)
-            kWr64 app.AppOverlay (i * 8<bytes>) (if leaf &&& 5L = 5L then leaf ||| umLoan else 0L)
-        kWr64 app.AppOverlay appServiceTarget service
-        kWr64 app.AppDirectory at (int64 (paddrOfKva app.AppOverlay) ||| umLoan ||| 7L)
+            let wanted = if leaf &&& 5L = 5L then leaf ||| umLoan else 0L
+            let prev = kRd64 app.AppOverlay (i * 8<bytes>)
+            if prev <> wanted then
+                kWr64 app.AppOverlay (i * 8<bytes>) wanted
+                if prev <> 0L then flushed <- true
+        let prevSvc = kRd64 app.AppOverlay appServiceTarget
+        if prevSvc <> service then
+            kWr64 app.AppOverlay appServiceTarget service
+            if prevSvc <> 0L then flushed <- true
+        let wantedDir = int64 (paddrOfKva app.AppOverlay) ||| umLoan ||| 7L
+        let prevDir = kRd64 app.AppDirectory at
+        if prevDir <> wantedDir then
+            kWr64 app.AppDirectory at wantedDir
+            if prevDir <> 0L then flushed <- true
+    flushed
 
 let private appAlias (app: EngineApp) live =
-    appAliasRange app live 10 95
-    if live && app.AppMode = AppDesktop then appOverlay app
+    let mutable dirty = appAliasRange app live 10 95
+    if live && app.AppMode = AppDesktop && appOverlay app then dirty <- true
     // Walk the large range only when it gained a table or must be dropped.
     let extended = if live then kRd64 app.AppChild engineExtendedOff else 0L
     if extended <> app.AppExtended then
-        appAliasRange app live 129 509
+        if appAliasRange app live 129 509 then dirty <- true
         app.AppExtended <- extended
     NtSparse.alias app.AppChild app.AppRoot live
-    // This subtree is supervisor-only except for read-only KUSER_SHARED_DATA.
-    if live then kWr64 app.AppRoot 0<bytes> (kRd64 app.AppChild 0<bytes> ||| umLoan)
+    // PML4[0]: when low-VA windows are active, both roots own a private PDPT;
+    // borrow only KUSER_SHARED_DATA (PDPT[1]) and the fixed-base EXE (PDPT[5]).
+    // Otherwise borrow the child's whole KUSER_SHARED_DATA PML4[0] entry.
+    let app0 = kRd64 app.AppRoot 0<bytes>
+    let child0 = kRd64 app.AppChild 0<bytes>
+    if pageLowWindowActive () && app0 &&& (0x87L ||| umLoan) = 7L && child0 &&& (0x87L ||| umLoan) = 7L then
+        let appPdpt0 = kvaOfPaddr (paddrOf (app0 &&& umPageAddressMask))
+        let childPdpt0 = kvaOfPaddr (paddrOf (child0 &&& umPageAddressMask))
+        if live then
+            let ksd = kRd64 childPdpt0 8<bytes>
+            if ksd &&& 5L = 5L then
+                let wanted = ksd ||| umLoan
+                let prev = kRd64 appPdpt0 8<bytes>
+                if prev <> wanted then
+                    kWr64 appPdpt0 8<bytes> wanted
+                    if prev <> 0L then dirty <- true
+        else
+            let kernel0 = kRd64 (kvaOfPaddr (addressSpaceCurrent ())) 0<bytes>
+            if kernel0 &&& 1L <> 0L then
+                let kp0 = kvaOfPaddr (paddrOf (kernel0 &&& umPageAddressMask))
+                kWr64 appPdpt0 8<bytes> (kRd64 kp0 8<bytes> &&& ~~~4L)
+                dirty <- true
+        if pageFixedExeActive () then
+            let old5 = kRd64 appPdpt0 40<bytes>
+            if old5 = 0L || old5 &&& (umLoan ||| 5L) = (umLoan ||| 5L) then
+                let src5 = if live then kRd64 childPdpt0 40<bytes> else 0L
+                let wanted5 = if src5 &&& (0x87L ||| umLoan) = 7L then src5 ||| umLoan else 0L
+                if old5 <> wanted5 then
+                    kWr64 appPdpt0 40<bytes> wanted5
+                    if old5 <> 0L then dirty <- true
+    elif live then
+        let wanted = child0 ||| umLoan
+        if kRd64 app.AppRoot 0<bytes> <> wanted then
+            kWr64 app.AppRoot 0<bytes> wanted
+            dirty <- true
     // CR4.PCIDE loads AppRoot with NOFLUSH=1; flush AppRoot's PCID whenever
     // its borrowed tables, overlay leaves, sparse slots, or PML4[0] change.
     pcidFlushSpace app.AppRoot
@@ -1059,6 +1143,7 @@ let private appCreate supervisor child (metrics: NtExecMetrics option) =
                 let tables = if kRd64 directory (appLinkIndex * 8<bytes>) &&& 1L <> 0L then 1 else 0
                 UserProcess.accountDelegatedPages delegated (1 + tables) 0
             if ok then
+                pcidRegisterAlias child root
                 Some { AppProcess = delegated; AppChild = child; AppSource = engineDirectory child
                        AppRoot = root; AppDirectory = directory; AppClock = appClockAt root
                        AppEnd = appEnd; EngineEnd = engineEnd
@@ -1093,6 +1178,7 @@ let private appDestroy (app: EngineApp) =
         | Some thread -> appRetire app thread
         | None -> ()
     appAlias app false
+    pcidUnregisterAlias app.AppRoot
     appCloseLink app.AppProcess app.AppEnd app.EngineEnd
     if app.AppOverlay <> kptrNull && pageTryFreeK app.AppOverlay then
         UserProcess.accountDelegatedPages app.AppProcess 0 1
@@ -2797,7 +2883,7 @@ let private instantiatePages skipExtended (image: LoadedImage) =
             let p = image.Layout.Pages.[i]
             let va = umUserWindowBase + int64 p.Rva * 1L<userva>
             match p.Kind with
-            | _ when skipExtended && p.Rva >= 0x10200000<bytes> && p.Rva < 0x3fc00000<bytes> -> ()
+            | _ when skipExtended && p.Rva >= 0x10200000<bytes> && p.Rva < 0x3fe00000<bytes> -> ()
             | ComponentImages.PrivateData ->
                 let frame = privatePage root va
                 if frame = kptrNull then ok <- false
@@ -3378,7 +3464,8 @@ let private pairWithWorker gate owner serial (holder: UserProcess.DelegatedSuper
     let borrow = umTryBorrowPairRoot (UserProcess.delegatedChildRoot child)
     if borrow = kptrNull then false
     else
-        UserProcess.accountSupervisionWorker holder 2 0
+        let borrowPages = umAddressSpacePages ()
+        UserProcess.accountSupervisionWorker holder borrowPages 0
         let page = umTryNewPage ()
         let mutable ok = false
         if page <> kptrNull then
@@ -3391,9 +3478,9 @@ let private pairWithWorker gate owner serial (holder: UserProcess.DelegatedSuper
                  | None -> pairEpochs fixture owner serial
                  | Some w -> pairWithdraw fixture owner serial w)
             if pageTryFreeK page then UserProcess.accountSupervisionWorker holder 0 1
-        // Returns only if the allocator took both pages back.
+        // Returns only if the allocator took all borrowed pages back.
         umReleasePairRoot borrow
-        UserProcess.accountSupervisionWorker holder 0 2
+        UserProcess.accountSupervisionWorker holder 0 borrowPages
         ok
 
 // Give the child's root a directory of its own, holding only a loan of the
@@ -3459,8 +3546,8 @@ let private pairFixture gate (withdrawal: PairWithdrawal option) : bool =
         let freed = releaseUserPages target 4
         match withdrawal with
         | None -> ()
-        // Four frames, their page table and directory, the PDPT and the PML4.
-        | Some w -> w.WdBalanced <- ok && charged && freed = 8
+        // Four frames, their page table and directory, plus the root's own tables.
+        | Some w -> w.WdBalanced <- ok && charged && freed = 6 + umAddressSpacePages ()
     ok
 
 let private supervisionPair (gate: Ring3Gate) =
@@ -3987,7 +4074,7 @@ let private ntDecodePages allowGrants engine media start (size: int<bytes>) scra
                 let mode = if file then 1 else tag &&& 3
                 let raw = withGrants && mode = 1 && rva >= 0x3000000 && rva < 0x4000000
                 let limit = if large then 0x4000000 else 0x2000000
-                let extended = wide && rva >= 0x10200000 && rva < 0x3fc00000
+                let extended = wide && rva >= 0x10200000 && rva < 0x3fe00000
                 ok <- ok && rva > last && rva &&& 4095 = 0 &&
                       (if file then rva >= 0xc000000 && rva < 0x10000000
                        else raw || extended || rva <= 0x20000 || (rva >= 0xe00000 && rva < limit)) &&
@@ -4112,7 +4199,8 @@ type private EngineSpace =
       // Namespace group, nonzero only while attached.
       mutable Group: int
       mutable Launch: EngineLaunch option
-      Sparse: NtSparse.Space }
+      Sparse: NtSparse.Space
+      LowSparse: NtSparse.Space }
 
 let private engineChild delegation directory sharedData counter (image: LoadedImage) token =
     let tables = umTryCreateAddressSpace ()
@@ -4138,9 +4226,18 @@ let private engineChild delegation directory sharedData counter (image: LoadedIm
             i <- i + 1
         ok <- ok && hasClient
         if ok then
-            // Borrow the low KUSER_SHARED_DATA subtree. Preallocate the
-            // session and kernel-stack PTs so later mappings reach every root.
-            kWr64 tables 0<bytes> (sharedData ||| umLoan)
+            // Borrow the low KUSER_SHARED_DATA subtree. When PML4[0] is private,
+            // borrow only PDPT[1] so PDPT[2] (low-VA VADs) and PDPT[5] (fixed EXE)
+            // stay owned by this child root. Preallocate session/kernel-stack PTs.
+            let t0 = kRd64 tables 0<bytes>
+            if pageLowWindowActive () && t0 &&& (0x87L ||| umLoan) = 7L && sharedData &&& 5L = 5L then
+                let childPdpt0 = kvaOfPaddr (paddrOf (t0 &&& umPageAddressMask))
+                let execPdpt0 = kvaOfPaddr (paddrOf (sharedData &&& umPageAddressMask))
+                let ksd = kRd64 execPdpt0 8<bytes>
+                if ksd &&& 5L = 5L then kWr64 childPdpt0 8<bytes> (ksd ||| umLoan)
+                else ok <- false
+            else
+                kWr64 tables 0<bytes> (sharedData ||| umLoan)
             let child = engineDirectory tables
             for index = 0 to 511 do
                 if engineShared index then
@@ -4161,9 +4258,10 @@ let private engineChild delegation directory sharedData counter (image: LoadedIm
                 umFreeUserTable tables 4
                 None
             else
-                Some { Token = token; Tables = tables; Views = views; Delegation = serial; Images = Array.zeroCreate 0x3fc0
+                Some { Token = token; Tables = tables; Views = views; Delegation = serial; Images = Array.zeroCreate fixedExeUnitEnd
                        Loaded = []; Executable = 0; Group = 0; Launch = None
-                       Sparse = NtSparse.create tables counter }
+                       Sparse = NtSparse.create tables counter
+                       LowSparse = NtSparse.createLow tables counter }
         | None ->
             umFreeUserTable tables 4
             None
@@ -4171,9 +4269,11 @@ let private engineChild delegation directory sharedData counter (image: LoadedIm
 // The host must hold no application of this child: either it has been joined, or
 // it has made another request since the delegation was withdrawn.
 let private retireEngineSpace (space: EngineSpace) =
+    pcidUnregisterAlias space.Tables
     let freed = UmSection.releaseCounted space.Views
     // Sparse tables and frames stay owned by the root, which frees them.
     NtSparse.retire space.Sparse
+    NtSparse.retire space.LowSparse
     let released = freed + releaseUserPages space.Tables 4
     // The root only borrowed these, so its account does not count them.
     for loaded in space.Loaded do freeLoadedImage loaded
@@ -4231,9 +4331,12 @@ let private enginePage (image: LoadedImage) page =
     if lo < image.Frames.Length && image.Layout.Pages.[lo].Rva = page * pageBytes then lo else -1
 
 // First admission unit of the image interval containing this page.
-let private engineImageUnit page = if page < 0x4000 then 0x190 else 0x1020
+let private engineImageUnit page =
+    if page < 0x4000 then 0x190
+    elif page < 0x3fc00 then 0x1020
+    else fixedExeUnitStart
 
-let private externalUnit unit = unit >= 0x1020 && unit < 0x3fc0
+let private externalUnit unit = unit >= 0x1020 && unit < fixedExeUnitEnd
 
 // SizeOfImage and file characteristics of the sealed PE whose headers start
 // this unit. The size is zero if there is none.
@@ -4245,6 +4348,15 @@ let private sealedImage (image: LoadedImage) unit =
         let pe = kRd32 header 60<bytes>
         if kRd16 header 0<bytes> <> 0x5a4d || pe < 64 || pe > 4012 || kRd32 header (pe * 1<bytes>) <> 0x4550 then struct (0, 0)
         else struct (kRd32 header ((pe + 80) * 1<bytes>), kRd16 header ((pe + 22) * 1<bytes>))
+
+let private sealedImageBase (image: LoadedImage) unit =
+    let index = enginePage image (unit * 16)
+    if index < 0 || image.Layout.Pages.[index].Kind <> ComponentImages.Constant then 0L
+    else
+        let header = image.Frames.[index]
+        let pe = kRd32 header 60<bytes>
+        if kRd16 header 0<bytes> <> 0x5a4d || pe < 64 || pe > 4012 || kRd32 header (pe * 1<bytes>) <> 0x4550 then 0L
+        else kRd64 header ((pe + 48) * 1<bytes>)
 
 let private isExecutable flags = flags &&& 0x2000 = 0 // not IMAGE_FILE_DLL
 
@@ -4261,7 +4373,11 @@ let private engineCommit (image: LoadedImage) (space: EngineSpace) unit pages =
     if valid then
         let struct (size, flags) = sealedImage image unit
         let executable = externalUnit unit && isExecutable flags
-        valid <- size = pages * int pageBytes &&
+        let fixedOk =
+            unit < fixedExeUnitStart ||
+            (pageFixedExeActive () && executable &&
+             sealedImageBase image unit = pageFixedExeBase + int64 (unit - fixedExeUnitStart) * 65536L)
+        valid <- fixedOk && size = pages * int pageBytes &&
                  (not executable || space.Executable = 0 || space.Executable = unit || space.Executable = -unit)
         if valid then
             ranges.[unit] <- last
@@ -4449,7 +4565,7 @@ let private loadedPage (disk: DesktopEnvironment) (space: EngineSpace) (loaded: 
 let private engineImage (disk: DesktopEnvironment) (image: LoadedImage) (space: EngineSpace) word =
     let op = word >>> 24
     let ranges = space.Images
-    let va page = umUserWindowBase + int64 page * 4096L<userva>
+    let va page = engineImageVa (int64 page)
     // The legacy one-word form can only name the low interval.
     if op = 0x3e then engineCommit image space ((word >>> 14) &&& 1023) ((word &&& 0x3fff) + 1)
     elif op = 0x3f then
@@ -5285,9 +5401,10 @@ let private engineBudget () : EngineBudget =
     for index = 4 to 259 do
         if not (pageSparsePdpt index) then sparse <- false
     // Raise section budget to 256 MiB (65,536 pages) so multi-page Chromium
-    // shared-memory tile rasters and live navigation never exhaust sections.
+    // shared-memory tile rasters never exhaust sections, and raise sparse budget
+    // to 368,640 pages (~1.4 GiB) to accommodate Crysis + Edge workloads.
     { SectionPages = 65536
-      SparsePages = if sparse then 262144 else 0 }
+      SparsePages = if sparse then 368640 else 0 }
 
 // BUDGET_GRANT in harness/nt-host/engine/memory_budget.h: magic, version, size and
 // both limits. RbtBoot consumes it before its PCR takes the page, and stops if
@@ -5315,6 +5432,7 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
             match engineChild delegation (engineDirectory root) (kRd64 root 0<bytes>) counter image next with
             | None -> 0
             | Some space ->
+                pcidRegisterAlias root space.Tables
                 spaces.[slot] <- Some space
                 next <- next + 1
                 space.Token
@@ -5659,14 +5777,14 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
             let page = int64 (word &&& 0x3ffff)
             let perm = (word >>> 20) &&& 3
             let client at = (at >= 0x1400L && at < 0x1900L) || engineImagePage at
-            client page && ntSetImagePageAccess root (umUserWindowBase + page * 4096L<userva>) perm
+            client page && ntSetImagePageAccess root (engineImageVa page) perm
         elif op = 0x3c && word &&& 0x3c0000 = 0 then
             // Only loaned constants in the client image apertures may be
             // privatized. No executable, executive, or section grants here.
             let root = UmSection.activeRoot target
             let page = int64 (word &&& 0x3ffff)
             let span = if word &&& 0x400000 <> 0 then 8192L else 4096L
-            let va = int64 umUserWindowBase + page * 4096L
+            let va = int64 (engineImageVa page)
             let writable = word &&& 0x800000 <> 0
             // The boot NTDLL and executable precede the low demand interval.
             // The intervals are not adjacent, so a valid pair cannot cross.
@@ -5674,7 +5792,9 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
             let change first =
                 let pte = componentLeaf root (first * 1L<userva>)
                 pte &&& (umNx ||| 7L) = (umNx ||| (if writable then 5L else 7L))
-            client page && client (page + span / 4096L - 1L) && change va &&
+            client page && client (page + span / 4096L - 1L) &&
+            (span = 4096L || (page >= fixedExePageStart) = (page + 1L >= fixedExePageStart)) &&
+            change va &&
             (span = 4096L || change (va + 4096L)) &&
             ntSetDataAccess root va span writable = 0
         elif op = 0x38 && slot < sections.Length && word &&& 0xffff = 0 then
@@ -5795,7 +5915,9 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
         // interrupt a multiword request and must leave it intact.
         if word >= 0 && word < 0x40000000 && not sparse && kind <> 0x1a then
             match activeSpace () with
-            | Some space -> NtSparse.cancel space.Sparse
+            | Some space ->
+                NtSparse.cancel space.Sparse
+                NtSparse.cancel space.LowSparse
             | None -> ()
         // Page faults (0x1a, 0x25/0x29..0x2b, 0x40, 0x50) may split a staged pointer acquire;
         // any other request abandons it.
@@ -5806,11 +5928,25 @@ let private serveEngine (budget: EngineBudget) delegation (host: int) (withdrawn
             ok <- false
             serving <- false
         elif sparse && not complete && (isSparseFault || (pending < 0 && expected = 0)) then
-            // A sparse fault (0x25) may arrive between the words of a section
+            // A sparse fault (0x25 / 0x29..0x2b) may arrive between the words of a section
             // or diagnostic record; answer it without consuming that record.
+            // Bit 23 (0x00800000) selects the sub-4 GiB PML4[0] low-VA space on bank-0
+            // single/first words, while high-window banks 1..3 (0x29..0x31) and second
+            // words of an open high transaction (16x coarse-count bit) stay on space.Sparse.
             let response =
                 match activeSpace () with
-                | Some space -> NtSparse.call space.Sparse word
+                | Some space ->
+                    let highBank = kind >= 0x29 && kind <= 0x31
+                    let lowPending = not isSparseFault && NtSparse.hasPending space.LowSparse
+                    let highPending = not isSparseFault && NtSparse.hasPending space.Sparse
+                    let low =
+                        if highBank || highPending then false
+                        elif lowPending then true
+                        else (word &&& 0x00800000 <> 0) && (word &&& 0x007fffff) < 0x3f000 && pageLowActive ()
+                    let decoded = if low then word &&& ~~~0x00800000 else word
+                    if not isSparseFault then
+                        if low then NtSparse.cancel space.Sparse else NtSparse.cancel space.LowSparse
+                    NtSparse.call (if low then space.LowSparse else space.Sparse) decoded
                 | None -> 1
             if response < 0 || endpointTrySend replies response <> 1 then
                 ok <- false

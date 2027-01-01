@@ -112,10 +112,36 @@ static NTSTATUS policy_query(GUEST *guest, ULONG64 buffer, ULONG64 length, ULONG
     return policy_reach(policy_out(guest, buffer, (ULONG)length) && policy_out_opt(guest, result, sizeof(ULONG)));
 }
 
+#define POLICY_FIXED_EXE_BASE  0x140000000ULL
+#define POLICY_FIXED_EXE_LIMIT 0x140200000ULL
+
+static BOOLEAN policy_low_private(ULONG64 base, ULONG64 size)
+{
+    return RbtLowSparseAddress(base) && size <= RBT_LOW_SPARSE_END - base;
+}
+
+static BOOLEAN policy_high_private(ULONG64 base, ULONG64 size)
+{
+    return RbtHighSparseAddress(base) && size <= RBT_SPARSE_END - base;
+}
+
+static BOOLEAN policy_fixed_exe(ULONG64 base, ULONG64 size)
+{
+    return base >= POLICY_FIXED_EXE_BASE && base < POLICY_FIXED_EXE_LIMIT &&
+           size <= POLICY_FIXED_EXE_LIMIT - base;
+}
+
+static BOOLEAN policy_low_image(ULONG64 base, ULONG64 size)
+{
+    return base >= 0x10000ULL && base < 0x7ffe0000ULL && size <= 0x7ffe0000ULL - base;
+}
+
 /* Client memory other than the shared user page, whatever its protection. */
 static BOOLEAN policy_client(ULONG64 va, SIZE_T size)
 {
-    return va >= POLICY_CLIENT_BASE && client_range(va, size);
+    return (va >= POLICY_CLIENT_BASE || policy_low_private(va, size) || policy_fixed_exe(va, size) ||
+            policy_low_image(va, size)) &&
+           client_range(va, size);
 }
 
 /* Where a section view may go. */
@@ -124,11 +150,11 @@ static BOOLEAN policy_window(ULONG64 base, ULONG64 size)
     return base >= POLICY_DATA_BASE && base < POLICY_DATA_LIMIT && size <= POLICY_DATA_LIMIT - base;
 }
 
-/* Where private memory may be: wholly in the aperture or wholly in the sparse
+/* Where private memory may be: wholly in the aperture or wholly in either sparse
  * range, never across the gap between them, which holds the external images. */
 static BOOLEAN policy_private(ULONG64 base, ULONG64 size)
 {
-    return policy_window(base, size) || (RbtSparseAddress(base) && size <= RBT_SPARSE_END - base);
+    return policy_window(base, size) || policy_low_private(base, size) || policy_high_private(base, size);
 }
 
 /* The kernel builds user frames, 16-byte aligned, below a client stack pointer. */
@@ -632,7 +658,8 @@ static NTSTATUS policy_context(GUEST *guest, ULONG64 va, POLICY_CONTEXT *context
     if ((flags & CONTEXT_CONTROL) != CONTEXT_CONTROL) return STATUS_INVALID_PARAMETER;
     if ((flags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT && (mxcsr & ~0xffffu))
         return STATUS_INVALID_PARAMETER;
-    return policy_reach(policy_client(context->Rip, 1));
+    const BOOLEAN entryPage = context->Rip >= 0x80017ff000ULL && context->Rip < 0x8001800000ULL;
+    return policy_reach(entryPage || policy_client(context->Rip, 1));
 }
 
 static NTSTATUS policy_continue(GUEST *guest, ULONG64 va)
@@ -1015,16 +1042,17 @@ static NTSTATUS policy_map(GUEST *guest, const ULONG64 *args)
 /* documents.c: is this an open file, directory or volume of W:? It judges the
  * device and the file's context, never a name. */
 extern BOOLEAN RbtCowFile(PFILE_OBJECT file);
+extern BOOLEAN RbtGameFile(PFILE_OBJECT file);
 
 #include "volume.h"
 
-/* Can this file lend its data to a bulk read? Only one on a CowFs volume can, or a
+/* Can this file lend its data to a bulk read? CowFs, G: game media, or a
  * file of the immutable boot volume that was opened for reading. */
 static BOOLEAN policy_bulk_source(PFILE_OBJECT file)
 {
     const UCHAR *bytes;
     ULONG count;
-    return RbtCowFile(file) || NT_SUCCESS(RbtImageWindow(file, 0, 0, &bytes, &count));
+    return RbtCowFile(file) || RbtGameFile(file) || NT_SUCCESS(RbtImageWindow(file, 0, 0, &bytes, &count));
 }
 
 /* The largest list of extended attributes that W: takes: RBT_EA_MAX in ea.inc. */
@@ -1207,13 +1235,16 @@ static NTSTATUS policy_transfer(GUEST *guest, ULONG service, const ULONG64 *args
     PVOID object;
     OBJECT_HANDLE_INFORMATION information;
     if (!policy_handle_opt(args[1])) return STATUS_INVALID_HANDLE;
-    if (args[2]) return STATUS_NOT_SUPPORTED;
+    if (args[2] && (service != SERVICE_ReadFile || !policy_client(args[2], 1)))
+        return STATUS_NOT_SUPPORTED;
     if (!policy_out(guest, args[4], sizeof(IO_STATUS_BLOCK))) return STATUS_ACCESS_VIOLATION;
     if (!policy_handle(args[0])) return STATUS_INVALID_HANDLE;
     NTSTATUS status = ObReferenceObjectByHandle((HANDLE)args[0], 0, IoFileObjectType, UserMode, &object, &information);
     if (!NT_SUCCESS(status)) return status;
     PFILE_OBJECT file = object;
-    if (!(file->Flags & FO_SYNCHRONOUS_IO)) status = STATUS_NOT_SUPPORTED;
+    const BOOLEAN gameAsync = service == SERVICE_ReadFile && RbtGameFile(file);
+    if (args[2] && !gameAsync) status = STATUS_NOT_SUPPORTED;
+    else if (!(file->Flags & FO_SYNCHRONOUS_IO) && !(gameAsync && args[7])) status = STATUS_NOT_SUPPORTED;
     else status = fsctl_grant(service, args, RbtCowFile(file), information.GrantedAccess);
     if (device) *device = policy_device(file);
     ObDereferenceObject(object);
@@ -1478,8 +1509,10 @@ static NTSTATUS policy_hard_error(GUEST *guest, const ULONG64 *args)
 static NTSTATUS policy_callback_return(GUEST *guest, const ULONG64 *args)
 {
     ULONG length = (ULONG)args[1];
+    SIZE_T span = length ? length : 1;
     if (!args[0]) return length ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
-    return policy_reach(args[0] >= POLICY_CLIENT_BASE && admit(guest, args[0], length ? length : 1, FALSE));
+    return policy_reach((args[0] >= POLICY_CLIENT_BASE || policy_low_private(args[0], span) ||
+                         policy_fixed_exe(args[0], span)) && admit(guest, args[0], span, FALSE));
 }
 
 static NTSTATUS policy_system_information(GUEST *guest, const ULONG64 *args)

@@ -24,11 +24,11 @@ let registerAllowed word slot bytes =
 
 // A single queue grant gives the driver a read-only request slice and a
 // disjoint writable reply slice. Their bases and access bits are host-owned.
-// Lengths are encoded minus one: 1..65536 and 1..4096, no implicit wrap.
+// Lengths are encoded as dwords (request: 4..262144, 4-byte aligned) and bytes (response: 1..4096), no implicit wrap.
 let submit request response =
-    if request <= 0 || request > 65536 || response <= 0 || response > 4096 then 0
-    else action 7 (((response - 1) <<< 16) ||| (request - 1))
-let requestBytes word = (word &&& 65535) + 1
+    if request <= 0 || request > 262144 || (request &&& 3) <> 0 || response <= 0 || response > 4096 then 0
+    else action 7 (((response - 1) <<< 16) ||| ((request >>> 2) - 1))
+let requestBytes word = ((word &&& 65535) + 1) <<< 2
 let responseBytes word = (operand word >>> 16) + 1
 let canSubmit word requestLimit responseLimit busy =
     not busy && kind word = 7 && requestBytes word <= requestLimit && responseBytes word <= responseLimit

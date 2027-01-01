@@ -162,7 +162,7 @@ if [[ $capdlls == OFF ]]; then
         stage filedlg31.c.new filedlg31.c
     )
 fi
-if [[ ${RBT_NT_DESKTOP_SPLIT:-0} == 1 ]]; then
+if [[ ${RBT_NT_DESKTOP_SPLIT:-0} == 1 && ${RBT_NT_REUSE_CLIENT:-0} != 1 ]]; then
     # Client code must find its TEB through GS. Build the split's client images
     # from the stock tree without the engine's overrides, and before anything
     # below can read them. native.py's client_out selects this output; its

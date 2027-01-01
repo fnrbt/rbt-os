@@ -24,11 +24,18 @@ module HostPages =
     let mutable nextFrame = 0x100000L
     let mutable allocationsLeft = System.Int32.MaxValue
 
-    // os/page.fs owns the window and its activation.
+    // os/page.fs owns the windows and their activation.
     let pageSparseBase = 0x8100000000L
     let pageSparseLimit = 0xC100000000L
+    let pageLowBase = 0x81000000L
+    let pageLowLimit = 0xC0000000L
+    let pageLowFirstPde = 8
+    let pageLowPdeCount = 504
     let mutable sparseEnabled = true
+    let mutable lowEnabled = true
     let pageSparsePdpt (i: int) : bool = sparseEnabled && i >= 4 && i < 260
+    let pageLowActive () : bool = lowEnabled
+    let pageLowPde (i: int) : bool = lowEnabled && i >= pageLowFirstPde && i < pageLowFirstPde + pageLowPdeCount
 
     let paddrOf (raw: int64) : PAddr = raw * 1L<paddr>
     let kvaOfPaddr (p: PAddr) : KPtr = int64 p * 1L<kva>
@@ -71,9 +78,48 @@ open UmSection
 
 let private readBar i bar = pciRd32 (pciEntBdf i) ((0x10 + bar * 4) * 1<regoff>)
 
-// False if an assigned 64-bit memory BAR can reach the window, or if the PCI
-// table is incomplete. Only reads the header registers of enumerated functions.
-// A 32-bit BAR cannot reach that high.
+// Collect assigned 32-bit memory BAR bases so each BAR's upper bound can be
+// tightened to the next higher disjoint 32-bit BAR without probing hardware.
+let private nextBar32Above (target: int64) : int64 =
+    let mutable best = 0L
+    let mutable i = 0
+    while i < pciCount () do
+        let kind = pciHdrOf i
+        let bars = if kind = 0 then 6 elif kind = 1 then 2 else 0
+        let mutable bar = 0
+        while bar < bars do
+            let low = readBar i bar
+            if low &&& 1 = 0 && low &&& 6 = 4 then
+                bar <- bar + 2
+            else
+                if low &&& 1 = 0 && low &&& 6 = 0 then
+                    let addr = u32ToI64 (low &&& ~~~0xF)
+                    if addr > target && (best = 0L || addr < best) then best <- addr
+                bar <- bar + 1
+        i <- i + 1
+    best
+
+// Check PCI-to-PCI bridge memory and prefetchable memory windows against [lo, hi).
+let private bridgeWindowConflict (i: int) (lo: int64) (hi: int64) : bool =
+    if pciHdrOf i <> 1 then false
+    else
+        let bdf = pciEntBdf i
+        let mem = pciRd32 bdf 0x20<regoff>
+        let mBase = u32ToI64 (mem &&& 0xFFF0) <<< 16
+        let mLim = (u32ToI64 ((mem >>> 16) &&& 0xFFF0) <<< 16) ||| 0xFFFFFL
+        let memHit = mBase <= mLim && mBase < hi && (mLim + 1L) > lo
+        let pref = pciRd32 bdf 0x24<regoff>
+        let pBaseLow = u32ToI64 (pref &&& 0xFFF0) <<< 16
+        let pLimLow = (u32ToI64 ((pref >>> 16) &&& 0xFFF0) <<< 16) ||| 0xFFFFFL
+        let is64 = (pref &&& 0xF) = 1
+        let pBase = if is64 then (u32ToI64 (pciRd32 bdf 0x28<regoff>) <<< 32) ||| pBaseLow else pBaseLow
+        let pLim = if is64 then (u32ToI64 (pciRd32 bdf 0x2C<regoff>) <<< 32) ||| pLimLow else pLimLow
+        let prefHit = pBase <= pLim && pBase < hi && (pLim + 1L) > lo
+        memHit || prefHit
+
+// False if an assigned 64-bit memory BAR can reach the high sparse window, or
+// if the PCI table is incomplete. Only reads the header registers of enumerated
+// functions. A 32-bit BAR cannot reach that high.
 let private barsClear () =
     let mutable clear = (pciTabFull = 0)
     let mutable i = 0
@@ -92,19 +138,71 @@ let private barsClear () =
         i <- i + 1
     clear
 
-/// Ask for the window: once, on the BSP, after pciEnumInit and before any
-/// private root exists. If it is refused, every reservation is a conflict.
-let enable () : unit = pageEnableSparse (barsClear ())
+let private lowBarsClear () =
+    let mutable clear = (pciTabFull = 0)
+    let mutable i = 0
+    while clear && i < pciCount () do
+        if bridgeWindowConflict i pageLowBase pageLowLimit then clear <- false
+        let kind = pciHdrOf i
+        let bars = if kind = 0 then 6 elif kind = 1 then 2 else 0
+        let mutable bar = 0
+        while clear && bar < bars do
+            let low = readBar i bar
+            if low &&& 1 = 0 && low &&& 6 = 4 then
+                if bar + 1 < bars then
+                    let address = (u32ToI64 (readBar i (bar + 1)) <<< 32) ||| u32ToI64 (low &&& ~~~0xF)
+                    clear <- not (pageLowBarConflict address)
+                bar <- bar + 2
+            else
+                if low &&& 1 = 0 && low &&& 6 = 0 then
+                    let address = u32ToI64 (low &&& ~~~0xF)
+                    if address > 0L then
+                        clear <- not (pageLowBarConflictBounded address (nextBar32Above address))
+                bar <- bar + 1
+        i <- i + 1
+    clear
+
+let private fixedExeBarsClear () =
+    let mutable clear = (pciTabFull = 0)
+    let mutable i = 0
+    while clear && i < pciCount () do
+        if bridgeWindowConflict i pageFixedExeBase pageFixedExeLimit then clear <- false
+        let kind = pciHdrOf i
+        let bars = if kind = 0 then 6 elif kind = 1 then 2 else 0
+        let mutable bar = 0
+        while clear && bar + 1 < bars do
+            let low = readBar i bar
+            if low &&& 7 = 4 then
+                let address = (u32ToI64 (readBar i (bar + 1)) <<< 32) ||| u32ToI64 (low &&& ~~~0xF)
+                clear <- not (pageFixedExeBarConflict address)
+                bar <- bar + 2
+            else bar <- bar + 1
+        i <- i + 1
+    clear
+
+/// Ask for the high sparse window and PML4[0] low-VA windows: once, on the BSP,
+/// after pciEnumInit and before any private root exists.
+let enable () : unit =
+    pageEnableSparse (barsClear ())
+    pageEnableLow (lowBarsClear ()) (fixedExeBarsClear ())
+    putS "[PAGE] user-windows sparse="
+    putd (if pageSparsePdpt 4 then 1 else 0)
+    putS " low-va="
+    putd (if pageLowActive () then 1 else 0)
+    putS " fixed-exe="
+    putd (if pageFixedExeActive () then 1 else 0)
+    nl ()
 #endif
 
 let private windowPages = 0x4000000
-// PML4[1] holds the 256 GiB window in PDPT entries 4..259.
+let private lowWindowPages = 0x3F000
+// PML4[1] holds the 256 GiB high window in PDPT entries 4..259.
 let private firstIndex = 4
 let private lastIndex = 259
 let private pageMask = 0x3ffffff
 
 // Bounds host heap use: two buffers of three words per run for each child.
-let private maxRuns = 8192
+let private maxRuns = 16384
 
 // A committed NOACCESS frame stays in its leaf, nonpresent, with this
 // software bit. The generic page-table walkers skip it, so it is freed here.
@@ -133,6 +231,7 @@ type Budget = private { Limit: int; mutable Used: int }
 type Space = private {
     Tables: KPtr
     Charge: Budget
+    Low: bool
     mutable Live: bool
     mutable Pending: int // Start page of an open transaction, or -1.
     mutable Count: int
@@ -146,12 +245,18 @@ let budget (maxPages: int) : Budget = { Limit = max 0 maxPages; Used = 0 }
 let charged (counter: Budget) : int = counter.Used
 
 let create (tables: KPtr) (counter: Budget) : Space =
-    { Tables = tables; Charge = counter; Live = tables <> kptrNull; Pending = -1
+    { Tables = tables; Charge = counter; Low = false; Live = tables <> kptrNull; Pending = -1
+      Count = 0; Runs = Array.zeroCreate<int> 0; Spare = Array.zeroCreate<int> 0 }
+
+let createLow (tables: KPtr) (counter: Budget) : Space =
+    { Tables = tables; Charge = counter; Low = true; Live = tables <> kptrNull; Pending = -1
       Count = 0; Runs = Array.zeroCreate<int> 0; Spare = Array.zeroCreate<int> 0 }
 
 let contains (va: int64) : bool = va >= pageSparseBase && va < pageSparseLimit
+let containsLow (va: int64) : bool = pageLowActive () && va >= pageLowBase && va < pageLowLimit
 
 let cancel (space: Space) : unit = space.Pending <- -1
+let hasPending (space: Space) : bool = space.Pending >= 0
 
 // ---- page tables -----------------------------------------------------------
 
@@ -165,19 +270,40 @@ let private windowTable (root: KPtr) : KPtr =
     let entry = if root = kptrNull then 0L else kRd64 root 8<bytes>
     if owned entry then tableOf entry else kptrNull
 
+// Private PDPT[2] page directory inside PML4[0] for sub-4 GiB low-VA VADs.
+let private lowDirectoryTable (root: KPtr) : KPtr =
+    let pml4e = if root = kptrNull then 0L else kRd64 root 0<bytes>
+    if not (owned pml4e) then kptrNull
+    else
+        let pdpte = kRd64 (tableOf pml4e) 16<bytes>
+        if owned pdpte then tableOf pdpte else kptrNull
+
 // Can this root hold private tables at a PDPT index? os/page.fs decides who
 // owns the index. Firmware may still map it in the kernel root, which is
 // harmless: those entries are not copied into private roots.
 let private available index entry = pageSparsePdpt index && (entry = 0L || owned entry)
 
+let private availableLow pdeIndex entry = pageLowPde pdeIndex && (entry = 0L || owned entry)
+
+let private spaceLimit (space: Space) = if space.Low then lowWindowPages else windowPages
+
 let private tableConflict (space: Space) first finish =
-    let table = windowTable space.Tables
-    if table = kptrNull then true
+    if space.Low then
+        let directory = lowDirectoryTable space.Tables
+        if not (pageLowActive ()) || directory = kptrNull then true
+        else
+            let mutable found = false
+            for pde = pageLowFirstPde + (first >>> 9) to pageLowFirstPde + ((finish - 1) >>> 9) do
+                if not (availableLow pde (kRd64 directory (entryAt pde))) then found <- true
+            found
     else
-        let mutable found = false
-        for index = firstIndex + (first >>> 18) to firstIndex + ((finish - 1) >>> 18) do
-            if not (available index (kRd64 table (entryAt index))) then found <- true
-        found
+        let table = windowTable space.Tables
+        if table = kptrNull then true
+        else
+            let mutable found = false
+            for index = firstIndex + (first >>> 18) to firstIndex + ((finish - 1) >>> 18) do
+                if not (available index (kRd64 table (entryAt index))) then found <- true
+            found
 
 let private leafBits state =
     if state = readWrite then umNx ||| 7L
@@ -191,51 +317,69 @@ let private leafBits state =
 // user of this root, and the next user entry reloads CR3. An emptied page
 // table can be returned, but a page directory cannot: an application PDPT
 // may still name it until its next alias.
+let private visitLeaves (space: Space) (directory: KPtr) (pdeIndex: int) (pageBase: int) (low: int) (high: int) state prune =
+    let at = entryAt pdeIndex
+    let lower = kRd64 directory at
+    if owned lower then
+        let leaves = tableOf lower
+        let mutable kept = false
+        for i = 0 to 511 do
+            let leaf = kRd64 leaves (entryAt i)
+            if leaf <> 0L then
+                if i < low || i >= high then kept <- true
+                else
+                    if leaf &&& umLoan <> 0L then kernelPanic "NT sparse leaf changed"
+                    if state = reserved then
+                        kWr64 leaves (entryAt i) 0L
+#if !HOST_TEST
+                        let vaBase = if space.Low then pageLowBase else pageSparseBase
+                        pcidFlushSpaceVa space.Tables (vaBase + int64 (pageBase + i) * 4096L)
+#endif
+                        pageFreeK (tableOf leaf)
+                    else kWr64 leaves (entryAt i) ((leaf &&& umPageAddressMask) ||| leafBits state)
+        if prune && not kept then
+            kWr64 directory at 0L
+            pageFreeK leaves
+
 let private visit (space: Space) first finish state prune =
-    let table = windowTable space.Tables
-    let mutable page = if table = kptrNull then finish else first
-    while page < finish do
-        let upper = kRd64 table (entryAt (firstIndex + (page >>> 18)))
-        if not (owned upper) then page <- min finish (((page >>> 18) + 1) <<< 18)
-        else
-            let directory = tableOf upper
-            let at = entryAt ((page >>> 9) &&& 511)
-            let lower = kRd64 directory at
+    if space.Low then
+        let directory = lowDirectoryTable space.Tables
+        let mutable page = if directory = kptrNull then finish else first
+        while page < finish do
             let next = min finish (((page >>> 9) + 1) <<< 9)
-            if owned lower then
-                let leaves = tableOf lower
-                let low = page &&& 511
-                let high = low + next - page
-                let mutable kept = false
-                for i = 0 to 511 do
-                    let leaf = kRd64 leaves (entryAt i)
-                    if leaf <> 0L then
-                        if i < low || i >= high then kept <- true
-                        else
-                            if leaf &&& umLoan <> 0L then kernelPanic "NT sparse leaf changed"
-                            if state = reserved then
-                                kWr64 leaves (entryAt i) 0L
-                                pcidFlushSpaceVa space.Tables (pageSparseBase + int64 ((page &&& ~~~511) + i) * 4096L)
-                                pageFreeK (tableOf leaf)
-                            else kWr64 leaves (entryAt i) ((leaf &&& umPageAddressMask) ||| leafBits state)
-                if prune && not kept then
-                    kWr64 directory at 0L
-                    pageFreeK leaves
+            let low = page &&& 511
+            // Do not prune PTs in lowDirectoryTable while an application may alias PDEs until next alias.
+            visitLeaves space directory (pageLowFirstPde + (page >>> 9)) (page &&& ~~~511) low (low + next - page) state false
             page <- next
-    if table <> kptrNull && state <> reserved && finish > first then
-        pcidFlushSpaceRange space.Tables (pageSparseBase + int64 first * 4096L) (finish - first)
+#if !HOST_TEST
+        if directory <> kptrNull && state <> reserved && finish > first then
+            pcidFlushSpaceRange space.Tables (pageLowBase + int64 first * 4096L) (finish - first)
+#endif
+    else
+        let table = windowTable space.Tables
+        let mutable page = if table = kptrNull then finish else first
+        while page < finish do
+            let upper = kRd64 table (entryAt (firstIndex + (page >>> 18)))
+            if not (owned upper) then page <- min finish (((page >>> 18) + 1) <<< 18)
+            else
+                let directory = tableOf upper
+                let next = min finish (((page >>> 9) + 1) <<< 9)
+                let low = page &&& 511
+                visitLeaves space directory ((page >>> 9) &&& 511) (page &&& ~~~511) low (low + next - page) state prune
+                page <- next
+#if !HOST_TEST
+        if table <> kptrNull && state <> reserved && finish > first then
+            pcidFlushSpaceRange space.Tables (pageSparseBase + int64 first * 4096L) (finish - first)
+#endif
 
 // Allocate everything first, so a failure leaves no partial table behind.
 let private populate (space: Space) page state =
-    let index = firstIndex + (page >>> 18)
-    let table = windowTable space.Tables
-    let upper = if table = kptrNull then 0L else kRd64 table (entryAt index)
-    if table = kptrNull || not (available index upper) then conflict
-    else
-        let oldDirectory = if upper = 0L then kptrNull else tableOf upper
-        let at = entryAt ((page >>> 9) &&& 511)
-        let lower = if oldDirectory = kptrNull then 0L else kRd64 oldDirectory at
-        if lower <> 0L && not (owned lower) then conflict
+    if space.Low then
+        let pde = pageLowFirstPde + (page >>> 9)
+        let directory = lowDirectoryTable space.Tables
+        let at = entryAt pde
+        let lower = if directory = kptrNull then 0L else kRd64 directory at
+        if directory = kptrNull || not (availableLow pde lower) then conflict
         else
             let oldLeaves = if lower = 0L then kptrNull else tableOf lower
             let slot = entryAt (page &&& 511)
@@ -245,22 +389,49 @@ let private populate (space: Space) page state =
             else
                 let frame = umTryNewPage ()
                 let leaves = if oldLeaves = kptrNull then umTryNewPage () else oldLeaves
-                let directory = if oldDirectory = kptrNull then umTryNewPage () else oldDirectory
-                if frame = kptrNull || leaves = kptrNull || directory = kptrNull then
+                if frame = kptrNull || leaves = kptrNull then
                     if frame <> kptrNull then pageFreeK frame
                     if oldLeaves = kptrNull && leaves <> kptrNull then pageFreeK leaves
-                    if oldDirectory = kptrNull && directory <> kptrNull then pageFreeK directory
                     quota
                 else
                     kWr64 leaves slot (int64 (paddrOfKva frame) ||| leafBits state)
                     if oldLeaves = kptrNull then kWr64 directory at (int64 (paddrOfKva leaves) ||| 7L)
-                    if oldDirectory = kptrNull then
-                        kWr64 table (entryAt index) (int64 (paddrOfKva directory) ||| 7L)
                     success
+    else
+        let index = firstIndex + (page >>> 18)
+        let table = windowTable space.Tables
+        let upper = if table = kptrNull then 0L else kRd64 table (entryAt index)
+        if table = kptrNull || not (available index upper) then conflict
+        else
+            let oldDirectory = if upper = 0L then kptrNull else tableOf upper
+            let at = entryAt ((page >>> 9) &&& 511)
+            let lower = if oldDirectory = kptrNull then 0L else kRd64 oldDirectory at
+            if lower <> 0L && not (owned lower) then conflict
+            else
+                let oldLeaves = if lower = 0L then kptrNull else tableOf lower
+                let slot = entryAt (page &&& 511)
+                let leaf = if oldLeaves = kptrNull then 0L else kRd64 oldLeaves slot
+                if leaf &&& 1L <> 0L then success
+                elif leaf <> 0L then conflict
+                else
+                    let frame = umTryNewPage ()
+                    let leaves = if oldLeaves = kptrNull then umTryNewPage () else oldLeaves
+                    let directory = if oldDirectory = kptrNull then umTryNewPage () else oldDirectory
+                    if frame = kptrNull || leaves = kptrNull || directory = kptrNull then
+                        if frame <> kptrNull then pageFreeK frame
+                        if oldLeaves = kptrNull && leaves <> kptrNull then pageFreeK leaves
+                        if oldDirectory = kptrNull && directory <> kptrNull then pageFreeK directory
+                        quota
+                    else
+                        kWr64 leaves slot (int64 (paddrOfKva frame) ||| leafBits state)
+                        if oldLeaves = kptrNull then kWr64 directory at (int64 (paddrOfKva leaves) ||| 7L)
+                        if oldDirectory = kptrNull then
+                            kWr64 table (entryAt index) (int64 (paddrOfKva directory) ||| 7L)
+                        success
 
-/// Lend the child's directories to a stopped application root, or withdraw
-/// them. Supervisor and application-owned entries are never replaced, and an
-/// inactive window is left alone.
+/// Lend the child's sparse directories (and low-VA page tables) to a stopped
+/// application root, or withdraw them. Supervisor and application-owned entries
+/// are never replaced, and inactive windows are left alone.
 let alias (child: KPtr) (app: KPtr) (live: bool) : unit =
     let target = windowTable app
     if target <> kptrNull then
@@ -273,6 +444,17 @@ let alias (child: KPtr) (app: KPtr) (live: bool) : unit =
                     let entry = if source = kptrNull then 0L else kRd64 source at
                     let wanted = if owned entry then entry ||| umLoan else 0L
                     if old <> wanted then kWr64 target at wanted
+    if pageLowActive () then
+        let targetLow = lowDirectoryTable app
+        if targetLow <> kptrNull then
+            let sourceLow = if live then lowDirectoryTable child else kptrNull
+            for pde = pageLowFirstPde to pageLowFirstPde + pageLowPdeCount - 1 do
+                let at = entryAt pde
+                let old = kRd64 targetLow at
+                if old = 0L || old &&& (umLoan ||| 5L) = (umLoan ||| 5L) then
+                    let entry = if sourceLow = kptrNull then 0L else kRd64 sourceLow at
+                    let wanted = if owned entry then entry ||| umLoan else 0L
+                    if old <> wanted then kWr64 targetLow at wanted
 
 // ---- run metadata ----------------------------------------------------------
 
@@ -442,8 +624,9 @@ let private query (space: Space) page =
 let call (space: Space) (word: int) : int =
     let op = word >>> 24
     let payload = word &&& 0xffffff
+    let limit = spaceLimit space
     let usable = word >= 0 && space.Live && cpuIndex () = 0
-    let isFault = usable && (op = 0x25 || (op >= 0x29 && op <= 0x2b))
+    let isFault = usable && ((op = 0x25 && payload < limit) || (not space.Low && op >= 0x29 && op <= 0x2b))
     let start = space.Pending
     if not isFault then space.Pending <- -1
     if not usable then invalid
@@ -455,7 +638,7 @@ let call (space: Space) (word: int) : int =
         let state = ((payload >>> 21) &&& 3) + 1
         let count = if coarse then ((payload &&& 0x1fffff) + 1) <<< 4 else (payload &&& 0x1fffff) + 1
         let finish = start + count
-        if state > readExec || finish > windowPages then invalid
+        if state > readExec || finish > limit then invalid
         else
             match op with
             | 0x21 -> reserve space start finish reserved
@@ -471,13 +654,19 @@ let call (space: Space) (word: int) : int =
     else
         match op with
         | 0x20 ->
-            space.Pending <- payload
-            success
+            if payload >= limit then invalid
+            else
+                space.Pending <- payload
+                success
         | 0x2c | 0x2d | 0x2e ->
-            space.Pending <- ((op - 0x2b) <<< 24) ||| payload
-            success
-        | 0x27 -> query space payload
-        | 0x2f | 0x30 | 0x31 -> query space (((op - 0x2e) <<< 24) ||| payload)
+            if space.Low then invalid
+            else
+                space.Pending <- ((op - 0x2b) <<< 24) ||| payload
+                success
+        | 0x27 ->
+            if payload >= limit then invalid else query space payload
+        | 0x2f | 0x30 | 0x31 ->
+            if space.Low then invalid else query space (((op - 0x2e) <<< 24) ||| payload)
         | _ -> invalid
 
 /// Call once, after withdrawing aliases and before the root's tables are

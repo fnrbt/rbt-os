@@ -15,7 +15,7 @@ import pefile
 import bootmedia
 from closure import IMAGE_ALIGNMENT, bind_iat, plan_closure
 from compose import (BASE, ENGINE_FILES, ENGINE_FILES_END, ENGINE_IMAGE_END, ENGINE_IMAGE_START,
-                     NLS_INPUTS, PAGE, layout)
+                     FIXED_EXE_BASE, FIXED_EXE_LIMIT, NLS_INPUTS, PAGE, layout, page_offset)
 
 AUTOCHK = 'base/system/autochk/autochk.exe'
 CSRSS = 'subsystems/csr/csrss/csrss.exe'
@@ -82,7 +82,7 @@ def ntdll_path(cache: Path) -> Path:
 
 
 def _page_kind(pages, address):
-    return pages.get((address - BASE) & -PAGE, (0,))[0]
+    return pages.get(page_offset(address) & -PAGE, (0,))[0]
 
 
 def _native_headers(pe, name, dll, subsystem):
@@ -614,9 +614,10 @@ def _project_external(name, raw, record, pages, dll):
     return rebased
 
 
-def _plan_native(out, roots, artifacts, placements, limit, *, external=(), reserved=()):
+def _plan_native(out, roots, artifacts, placements, limit, *, external=(), reserved=(), fixed_windows=()):
     plan = plan_closure(out, roots, artifacts, base=NTDLL_BASE, limit=limit,
-                        placements=placements, eager_forwarders=False, reserved=reserved)
+                        placements=placements, eager_forwarders=False, reserved=reserved,
+                        fixed_windows=fixed_windows)
     if plan['blockers']:
         importers = {}
         for name, record in plan['images'].items():
@@ -989,7 +990,8 @@ def _stage_gui(out, stage, session_image, desktop_out, sources, reserved=(), sxs
     # Every external file is a root: DLLs may only be loaded by name.
     external = _stage_external(sources, stage, placements, reserved, trusted)
     records = _plan_native(stage, (*roots, *external), (*artifacts, *external), placements, EXTERNAL_LIMIT,
-                           external=external, reserved=_system_gaps(stage, placements))
+                           external=external, reserved=_system_gaps(stage, placements),
+                           fixed_windows=((FIXED_EXE_BASE, FIXED_EXE_LIMIT),))
     return files, external, records
 
 
@@ -1102,7 +1104,7 @@ def _pack_gui(cache, out, pages, gui_entry, session_image, desktop_out, sxs=None
                     _check_noninteractive(name, raw)
                     print(f'external {name}: noninteractive launch, without a console')
                 raw = _project_external(name, raw, record, pages, dll=i >= len(selections))
-                entry, offset = _pack_raw_file(pages, name, raw, offset, record['base'] - BASE)
+                entry, offset = _pack_raw_file(pages, name, raw, offset, page_offset(record['base']))
                 media.extend(entry)
             for font in FONTS:
                 raw = (cache / 'src/media/fonts' / font).read_bytes()

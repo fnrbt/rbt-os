@@ -269,30 +269,37 @@ sed -f - "$mm/vadnode.c" > vadnode.c.new <<'SED'
 273i\
     const ULONG_PTR Ceiling = HighestAddress;\
     ULONG Place = RbtPlacePrivate(Vad, *BaseAddress, ViewSize, HighestAddress, Alignment);\
-    BOOLEAN Sparse = (Place & RBT_PLACE_SPARSE) != 0;\
-    BOOLEAN Fallback = (Place & RBT_PLACE_FALLBACK) != 0;\
-Search:
+    UCHAR Modes[3];\
+    ULONG ModeCount = 0, ModeIdx = 0;\
+    if (Place & RBT_PLACE_APERTURE_FIRST) {\
+        Modes[ModeCount++] = 0;\
+        if (Place & RBT_PLACE_LOW) Modes[ModeCount++] = 1;\
+        if (Place & RBT_PLACE_SPARSE) Modes[ModeCount++] = 2;\
+    } else {\
+        if (Place & RBT_PLACE_LOW) Modes[ModeCount++] = 1;\
+        if (Place & RBT_PLACE_SPARSE) Modes[ModeCount++] = 2;\
+        if (!ModeCount || (Place & RBT_PLACE_FALLBACK)) Modes[ModeCount++] = 0;\
+    }\
+Search:\
+    UCHAR Mode = Modes[ModeIdx];\
+    BOOLEAN Sparse = Mode != 0;\
+    ULONG_PTR SparseBase = (Mode == 1) ? RBT_LOW_SPARSE_BASE : RBT_SPARSE_BASE;\
+    ULONG_PTR SparseEnd = (Mode == 1) ? RBT_LOW_SPARSE_END : RBT_SPARSE_END;
 278c\
-        HighestAddress = min(Ceiling, Sparse ? RBT_SPARSE_END - 1 : 0x800bffffffULL);
+        HighestAddress = min(Ceiling, Sparse ? SparseEnd - 1 : 0x800bffffffULL);
 281s/if (/if (Sparse || /
 305c\
         if ((Result == TableFoundNode) || (EndingAddress > HighestAddress) ||\
-            (Sparse && StartingAddress < RBT_SPARSE_BASE))
+            (Sparse && StartingAddress < SparseBase))
 306a\
-            if (Fallback) {\
-                Fallback = FALSE;\
-                Sparse = !Sparse;\
-                goto Search;\
-            }
+            if (Mode == 1) { static ULONG sp_va = 0; if (sp_va++ < 8) DbgPrint("[VAD-SPILL-VA] sz=0x%llx res=%d start=0x%llx\\n", (ULONGLONG)ViewSize, (int)Result, (ULONGLONG)StartingAddress); }\
+            if (++ModeIdx < ModeCount) goto Search;
 359i\
     if (Vad->u.VadFlags.PrivateMemory && StartingAddress != MM_SHARED_USER_DATA_VA) {\
         extern NTSTATUS RbtPrivate(PMMVAD);\
         NTSTATUS status = Sparse ? RbtSparseReserve(Vad) : RbtPrivate(Vad);\
-        if (!NT_SUCCESS(status) && Fallback) {\
-            Fallback = FALSE;\
-            Sparse = !Sparse;\
-            goto Search;\
-        }\
+        if (!NT_SUCCESS(status) && Mode == 1) { static ULONG sp_rs = 0; if (sp_rs++ < 8) DbgPrint("[VAD-SPILL-RS] sz=0x%llx st=0x%08lx start=0x%llx\\n", (ULONGLONG)ViewSize, (ULONG)status, (ULONGLONG)StartingAddress); }\
+        if (!NT_SUCCESS(status) && ++ModeIdx < ModeCount) goto Search;\
         if (!NT_SUCCESS(status)) {\
             KeReleaseGuardedMutex(&CurrentProcess->AddressCreationLock);\
             return status;\
@@ -310,5 +317,5 @@ Search:
         }\
     }
 511s/(ULONG_PTR)MM_LOWEST_USER_ADDRESS/0x8006800000ULL/
-623s/(ULONG_PTR)MM_LOWEST_USER_ADDRESS/0x8006800000ULL/
+623s/(ULONG_PTR)MM_LOWEST_USER_ADDRESS/(BoundaryAddress < RBT_LOW_SPARSE_END ? RBT_LOW_SPARSE_BASE : 0x8006800000ULL)/
 SED

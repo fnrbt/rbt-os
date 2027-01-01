@@ -61,6 +61,8 @@ let umSyncSupervisorMappings (kernel: KPtr) (user: KPtr) : unit =
             if kRd64 up off &&& 4L = 0L then
                 kWr64 up off (kRd64 kp off &&& ~~~4L)
 
+let internal umAddressSpacePages () : int = 2
+
 let internal umTryCreateAddressSpace () : KPtr =
     let root = umTryNewPage ()
     if root = kptrNull then kptrNull

@@ -41,7 +41,7 @@ let mutable hostMonotonicUs : int64 = 1000L
 /// Optional host-test hook invoked on cross-core TLB shootdown:
 /// `(spaceId, tlbGen, activeCpuMask) -> remoteAckCount`.
 let mutable hostShootdownHook : (int64 -> int64 -> int64 -> int) option = None
-let pageLowBase : int64 = 0x90000000L
+let pageLowBase : int64 = 0x81000000L
 let pageLowLimit : int64 = 0xC0000000L
 let pageFixedExeBase : int64 = 0x140000000L
 let pageFixedExeLimit : int64 = 0x180000000L
@@ -980,10 +980,13 @@ let private cellSlot (slot: int) (word: int) : int = 16 + slot * 4 + word
 [<Literal>]
 let private cellSlotLimit = 124
 
-/// Kernel pages owned by a fresh delegated root (PML4 and private PDPT) and by each thread
-/// (register state). Borrowed tables belong to the target and are never charged here.
-[<Literal>]
-let private delegatedRootPages = 2
+/// Kernel pages owned by a fresh delegated root (PML4 + private PDPT/PD pages)
+/// and by each thread (register state). Borrowed tables are never charged here.
+#if HOST_TEST
+let private delegatedRootPages () : int = 2
+#else
+let private delegatedRootPages () : int = umAddressSpacePages ()
+#endif
 [<Literal>]
 let private delegatedThreadPages = 1
 /// Keeps a holder's whole page budget well inside an int.
@@ -5612,7 +5615,7 @@ let openDelegatedSupervisor (lease: SupervisionLease) : DelegatedSupervisor =
     let cell = lease.LeaseCell
     let children = if cellUsable cell then int (cellGet cell cellMaxChildren) else 0
     let threads = if cellUsable cell then int (cellGet cell cellMaxThreads) else 0
-    let pages = children * delegatedRootPages + threads * delegatedThreadPages
+    let pages = children * delegatedRootPages () + threads * delegatedThreadPages
     { HolderLease = lease; HolderDomain = createRootWithThreads pages children threads }
 
 let delegatedChildLimit (supervisor: DelegatedSupervisor) : int = supervisor.HolderDomain.MaxProcesses
@@ -5640,7 +5643,8 @@ let spawnDelegatedChild (supervisor: DelegatedSupervisor) (target: KernelPage) :
                                     DelegatedSerial = cellGet cell (cellSlot slot slotSerial) })
         let threads = int (cellGet cell (cellSlot slot slotThreads))
         let rights : DomainRights = { CanDerive = false; CanSpawn = false; CanHandover = false }
-        let pages = delegatedRootPages + threads * delegatedThreadPages
+        let rootPages = delegatedRootPages ()
+        let pages = rootPages + threads * delegatedThreadPages
         match deriveSupervisedWithThreads supervisor.HolderDomain pages 1 threads rights endpoint { SupvChooseBroker = false } with
         | Error e -> Error e
         | Ok domain ->
@@ -5655,8 +5659,8 @@ let spawnDelegatedChild (supervisor: DelegatedSupervisor) (target: KernelPage) :
             else
                 cellSet cell (cellSlot slot slotClaimed) 1L
                 cellAdd cell cellRootsCharged 1
-                cellAdd cell cellPagesCharged delegatedRootPages
-                let sb = publishProcess domain (ResizeArray<Region>()) 0L 0L delegatedRootPages root noPage
+                cellAdd cell cellPagesCharged rootPages
+                let sb = publishProcess domain (ResizeArray<Region>()) 0L 0L rootPages root noPage
                 Ok { ChildDomain = domain; ChildProcess = sb; ChildEndpoint = endpoint }
 
 /// False once the owner has withdrawn the target, or the child has been revoked.

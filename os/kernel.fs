@@ -201,7 +201,7 @@ let private dinahShellProbe = fwcfgFind "opt/fsc/dinah-shell-probe" <> 0
 let private dinahRboProbe = fwcfgFind "opt/fsc/dinah-rbo-probe" <> 0
 let private sshfsProbe = fwcfgFind "opt/fsc/sshfs-probe" <> 0
 let private wallClock =
-    if bareMetalDesktop || home || web || dualGpuDemo then
+    if bareMetalDesktop || home || web || dualGpuDemo || engineScreen then
         let archWall = ArchBoot.wallClockSeconds ()
         if archWall > 0L then archWall else BootExt.bootClock (ioPortOf 0x70)
     else 0L
@@ -1254,7 +1254,7 @@ let private rootDisplayLane = wireWindow "Desktop Home" 0 0 (desktopHome || dual
 // Opt-in graphics lane for one trusted NT desktop client, apart from the guest scanouts.
 let private ntClientEnabled =
     engineScreen && fwcfgFind "opt/fsc/engine-rootless" <> 0
-let private ntClientLane = wireWindowFactory "NT client" 100 80 ntClientEnabled
+let private ntClientLane = wireWindowFactory "NT client" 146 84 ntClientEnabled
 let private widgetLane =
     wireWindow "Dinah" (if mixedDesktop then 1384 else 0) (if mixedDesktop then 610 else 0) widget
 let private nativeLane = wireWindow "Managed process" 360 0 rootPair
@@ -1868,6 +1868,12 @@ match BootExt.sshServer with
 
 // --- Boot APs ---
 bootAPs ()
+if smpCpusOnline >= 4 then
+    rtMigrateReady "direct-gpu" 1
+    rtMigrateReady "gpu" 2
+if smpCpusOnline >= 5 then
+    rtMigrateReady "desktop-wave" 4
+    rtMigrateReady "storage" 4
 
 if bootTests then
     // --- SMP test: processes that yield to exercise AP scheduling ---

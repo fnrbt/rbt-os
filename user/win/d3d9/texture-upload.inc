@@ -17,7 +17,8 @@ extern void TexConvert(int64_t format, int64_t src, int64_t pitch, int64_t width
 enum {
     TxMagic = 0x31444e52,
     TxMaxExtent = 4096,
-    TxPayloadBytes = 262144,
+    TxPayloadBytes = 1048576,
+    TxReadPayloadBytes = 262144,
     TxCommandBytes = 1024,
     // Four header words, then the length of the grant if there is one
     TxPlainStart = 16,
@@ -95,7 +96,11 @@ static UINT txFinish(UINT grantBytes)
 static HRESULT txSend(UINT grantBytes)
 {
     const UINT size = txFinish(grantBytes);
+#ifdef D3D9_ENGINE
+    return D3d9SendDraw(txEnvelope, size);
+#else
     return D3d9Send(txEnvelope, size);
+#endif
 }
 
 // Destroy a staging buffer after copies that ended with hr, and return the first failure.
@@ -302,11 +307,11 @@ HRESULT TxSampler(UINT64 *sampler, DWORD u, DWORD v, DWORD w, DWORD mag, DWORD m
 {
     if (!sampler) return D3DERR_INVALIDCALL;
     *sampler = 0;
-    // Textures have one level, so without mipmapping any mip filter will do.
-    if (mip == D3DTEXF_NONE) mip = D3DTEXF_POINT;
+    const BOOL noMip = (mip == D3DTEXF_NONE);
+    const UINT mipArg = noMip ? D3DTEXF_POINT : mip;
     // Zero wraps around and is rejected too.
     if (u - 1 >= sizeof TxAddressTags || v - 1 >= sizeof TxAddressTags || w - 1 >= sizeof TxAddressTags ||
-        mag - 1 >= sizeof TxFilterTags || min - 1 >= sizeof TxFilterTags || mip - 1 >= sizeof TxFilterTags)
+        mag - 1 >= sizeof TxFilterTags || min - 1 >= sizeof TxFilterTags || mipArg - 1 >= sizeof TxFilterTags)
         return D3DERR_INVALIDCALL;
 #ifdef D3D9_ENGINE
     const HRESULT flushed = D3d9FlushDraws();
@@ -323,8 +328,13 @@ HRESULT TxSampler(UINT64 *sampler, DWORD u, DWORD v, DWORD w, DWORD mag, DWORD m
         return D3D_OK;
     }
     txBegin(FALSE);
-    TX_EMIT(TxCreateSampler, created, TxAddressTags[u - 1], TxAddressTags[v - 1], TxAddressTags[w - 1],
-            TxFilterTags[mag - 1], TxFilterTags[min - 1], TxFilterTags[mip - 1]);
+    if (noMip) {
+        TX_EMIT(TxCreateSamplerNoMip, created, TxAddressTags[u - 1], TxAddressTags[v - 1], TxAddressTags[w - 1],
+                TxFilterTags[mag - 1], TxFilterTags[min - 1]);
+    } else {
+        TX_EMIT(TxCreateSampler, created, TxAddressTags[u - 1], TxAddressTags[v - 1], TxAddressTags[w - 1],
+                TxFilterTags[mag - 1], TxFilterTags[min - 1], TxFilterTags[mipArg - 1]);
+    }
     const HRESULT hr = txSend(0);
     if (FAILED(hr)) return hr;
     *sampler = created;
@@ -367,11 +377,11 @@ _Static_assert(sizeof TxHeaderBytes + sizeof TxReadRowsBytes <= TxCommandBytes &
 
 // Start to read or write pixels: flush, then create a staging buffer for as many rows as fit a
 // chunk, at most height.
-static HRESULT txCreateStaging(UINT rowBytes, UINT height, UINT64 *staging, UINT *chunk)
+static HRESULT txCreateStaging(UINT rowBytes, UINT height, UINT maxBytes, UINT64 *staging, UINT *chunk)
 {
     const HRESULT flushed = D3d9FlushDraws();
     if (FAILED(flushed)) return flushed;
-    const UINT most = TxPayloadBytes / rowBytes;
+    const UINT most = maxBytes / rowBytes;
     *chunk = height < most ? height : most;
     *staging = D3d9NextHandle();
     txBegin(FALSE);
@@ -386,7 +396,7 @@ HRESULT TxReadPixels(UINT64 texture, UINT x, UINT y, UINT width, UINT height, vo
     const UINT rowBytes = width * 4;
     UINT64 staging;
     UINT chunk;
-    HRESULT hr = txCreateStaging(rowBytes, height, &staging, &chunk);
+    HRESULT hr = txCreateStaging(rowBytes, height, TxReadPayloadBytes, &staging, &chunk);
     if (FAILED(hr)) return hr;
     for (UINT row = 0; row < height && SUCCEEDED(hr); row += chunk) {
         const UINT rows = height - row < chunk ? height - row : chunk;
@@ -407,7 +417,7 @@ HRESULT TxWritePixels(UINT64 texture, UINT x, UINT y, UINT width, UINT height, c
     const UINT rowBytes = width * 4;
     UINT64 staging;
     UINT chunk;
-    HRESULT hr = txCreateStaging(rowBytes, height, &staging, &chunk);
+    HRESULT hr = txCreateStaging(rowBytes, height, TxPayloadBytes, &staging, &chunk);
     if (FAILED(hr)) return hr;
     for (UINT row = 0; row < height && SUCCEEDED(hr); row += chunk) {
         const UINT rows = height - row < chunk ? height - row : chunk;
