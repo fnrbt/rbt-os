@@ -488,6 +488,7 @@ services/graphics/compositor_cap.fs
 services/graphics/wayland_adapter.fs
 lib/wayland/wayland.fs
 services/virtualization/hv_vsock.fs
+services/virtualization/hv_portal.fs
 services/virtualization/hv_wayland.fs
 drivers/virtio/virtio_vsock.fs
 services/virtualization/hv_fs.fs
