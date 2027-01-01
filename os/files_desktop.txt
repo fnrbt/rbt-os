@@ -492,6 +492,10 @@ services/virtualization/hv_vsock.fs
 services/virtualization/hv_portal.fs
 services/virtualization/hv_wayland.fs
 drivers/virtio/virtio_vsock.fs
+drivers/virtio/virtio_rng.fs
+drivers/virtio/virtio_balloon.fs
+drivers/virtio/virtio_snd.fs
+drivers/virtio/virtio_fs.fs
 services/virtualization/hv_fs.fs
 services/virtualization/hv_sound.fs
 services/virtualization/hv_viommu.fs

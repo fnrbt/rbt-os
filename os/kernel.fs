@@ -319,6 +319,108 @@ let rtCheckProc () =
     else putS "[RT] proc block MISMATCH\n"
 if bootTests && spawnProc "rtcheck" 0 (heapSize 0L<bytes>) 0L<bytes> rtCheckProc = 0<pid> then kernelPanic "rtcheck spawn"
 
+#if !NETWORK_PROBE
+// Guest-side VirtIO 1.2 PCI drivers (virtio-rng, virtio-balloon, virtio-snd, virtio-fs):
+// discover explicit BDF grants during boot composition and hand only attenuated
+// per-device VirtioTransport capabilities to a tiny Ring-0 driver process.
+let private guestVirtioPutBdf (bdf: Bdf) =
+    putd (bdfBus bdf); putc 58; putd (bdfDev bdf); putc 46; putd (bdfFn bdf)
+
+let private guestVirtioProbeWorker (rngBdf: Bdf option, balBdf: Bdf option, sndBdf: Bdf option, fsBdf: Bdf option) =
+    match rngBdf with
+    | Some bdf ->
+        match VirtioRng.Transport.openModernPciTransport bdf VirtioRng.VIRTIO_ID_RNG 8 1 with
+        | Some tr ->
+            let pool = VirtioRng.createCsprngPool ()
+            match VirtioRng.init tr pool with
+            | VirtioRng.Transport.Ok dev ->
+                putS "[VIRTIO-RNG] ready bdf="; guestVirtioPutBdf bdf
+                putS " q0="; putd dev.QueueSize
+                putS " seeded="; putd (int dev.BytesReceived); putS "B\n"
+            | VirtioRng.Transport.Err msg ->
+                putS "[VIRTIO-RNG] init failed: "; putS msg; nl ()
+        | None ->
+            putS "[VIRTIO-RNG] missing modern PCI caps bdf="; guestVirtioPutBdf bdf; nl ()
+    | None -> ()
+
+    match balBdf with
+    | Some bdf ->
+        match VirtioRng.Transport.openModernPciTransport bdf VirtioBalloon.VIRTIO_ID_BALLOON 9 5 with
+        | Some tr ->
+            let pages = VirtioBalloon.createKernelPagePool initialFreePages 512
+            match VirtioBalloon.init tr pages with
+            | VirtioRng.Transport.Ok dev ->
+                let reported =
+                    if VirtioBalloon.hasFreePageReporting dev then
+                        match VirtioBalloon.reportFreePages dev 8 with
+                        | VirtioRng.Transport.Ok n -> n
+                        | VirtioRng.Transport.Err _ -> -1
+                    else 0
+                let statsOk =
+                    if VirtioBalloon.hasStatsVq dev then
+                        match VirtioBalloon.publishStats dev with
+                        | VirtioRng.Transport.Ok n -> n
+                        | VirtioRng.Transport.Err _ -> 0
+                    else 0
+                putS "[VIRTIO-BALLOON] ready bdf="; guestVirtioPutBdf bdf
+                putS " feat="; putxL (int64 dev.Features)
+                putS " reporting="; putd (if VirtioBalloon.hasFreePageReporting dev then 1 else 0)
+                putS " reported="; putd reported
+                putS " stats="; putd statsOk; nl ()
+            | VirtioRng.Transport.Err msg ->
+                putS "[VIRTIO-BALLOON] init failed: "; putS msg; nl ()
+        | None ->
+            putS "[VIRTIO-BALLOON] missing modern PCI caps bdf="; guestVirtioPutBdf bdf; nl ()
+    | None -> ()
+
+    match sndBdf with
+    | Some bdf ->
+        match VirtioRng.Transport.openModernPciTransport bdf VirtioSnd.VIRTIO_ID_SND 14 4 with
+        | Some tr ->
+            match VirtioSnd.init tr with
+            | VirtioRng.Transport.Ok dev ->
+                putS "[VIRTIO-SND] ready bdf="; guestVirtioPutBdf bdf
+                putS " jacks="; putd dev.JackCount
+                putS " streams="; putd dev.StreamCount
+                putS " chmaps="; putd dev.ChmapCount; nl ()
+            | VirtioRng.Transport.Err msg ->
+                putS "[VIRTIO-SND] init failed: "; putS msg; nl ()
+        | None ->
+            putS "[VIRTIO-SND] missing modern PCI caps bdf="; guestVirtioPutBdf bdf; nl ()
+    | None -> ()
+
+    match fsBdf with
+    | Some bdf ->
+        match VirtioRng.Transport.openModernPciTransport bdf VirtioFs.VIRTIO_ID_FS 18 2 with
+        | Some tr ->
+            match VirtioFs.init tr with
+            | VirtioRng.Transport.Ok dev ->
+                putS "[VIRTIO-FS] ready bdf="; guestVirtioPutBdf bdf
+                putS " tag="; putS dev.Tag
+                putS " queues="; putd dev.NumRequestQueues
+                putS " dax="; putd (if dev.DaxSupported then 1 else 0); nl ()
+            | VirtioRng.Transport.Err msg ->
+                putS "[VIRTIO-FS] init failed: "; putS msg; nl ()
+        | None ->
+            putS "[VIRTIO-FS] missing modern PCI caps bdf="; guestVirtioPutBdf bdf; nl ()
+    | None -> ()
+
+do
+    let mutable rngBdf : Bdf option = None
+    let mutable balBdf : Bdf option = None
+    let mutable sndBdf : Bdf option = None
+    let mutable fsBdf : Bdf option = None
+    for i = 0 to pciCount () - 1 do
+        let subsysDev = (pciSubsysOf i >>> 16) &&& 0xFFFF
+        let vid = virtioPciDeviceId (pciVendorOf i) (pciDeviceOf i) subsysDev
+        if vid = VirtioRng.VIRTIO_ID_RNG && Option.isNone rngBdf then rngBdf <- Some (pciEntBdf i)
+        elif vid = VirtioBalloon.VIRTIO_ID_BALLOON && Option.isNone balBdf then balBdf <- Some (pciEntBdf i)
+        elif vid = VirtioSnd.VIRTIO_ID_SND && Option.isNone sndBdf then sndBdf <- Some (pciEntBdf i)
+        elif vid = VirtioFs.VIRTIO_ID_FS && Option.isNone fsBdf then fsBdf <- Some (pciEntBdf i)
+    if Option.isSome rngBdf || Option.isSome balBdf || Option.isSome sndBdf || Option.isSome fsBdf then
+        spawnWith "virtio-guest" 0 (heapSize 262144L<bytes>) 0L<bytes> (rngBdf, balBdf, sndBdf, fsBdf) guestVirtioProbeWorker |> ignore
+#endif
+
 // One-shot legacy virtio-blk diagnostic. Slot 0 is private to this probe.
 let private blkReadBootSector io irq route request =
     // The zeroed header requests VIRTIO_BLK_T_IN, sector 0.
