@@ -467,6 +467,8 @@ services/virtualization/hv_virtio.fs
 services/virtualization/hv_caps.fs
 services/virtualization/hv_virtio_pci.fs
 services/virtualization/hv_rng.fs
+services/virtualization/hv_balloon.fs
+services/virtualization/hv_virtio_mem.fs
 lib/wayland/wire.fs
 services/graphics/compositor_cap.fs
 services/graphics/wayland_adapter.fs

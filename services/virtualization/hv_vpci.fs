@@ -28,9 +28,11 @@ let private vpConfigSize (device: int) =
     elif device = 2 then 8      // blk capacity
     elif device = 3 then 12     // console
     elif device = HvRng.VIRTIO_ID_RNG then 0 // rng (no device-specific config)
+    elif device = HvBalloon.VIRTIO_ID_BALLOON then HvBalloon.VIRTIO_BALLOON_CONFIG_SIZE // balloon num_pages + actual
     elif device = 16 then 16    // gpu
     elif device = 18 then 136   // input
     elif device = 23 then 40    // iommu
+    elif device = HvVirtioMem.VIRTIO_ID_MEM then HvVirtioMem.VIRTIO_MEM_CONFIG_SIZE // virtio-mem 56B config
     elif device = hvSoundId then 12 // jacks, streams, channel maps (no control feature)
     else -1
 
@@ -39,8 +41,10 @@ let private vpClass (device: int) =
     elif device = 2 then 0x018000
     elif device = 3 then 0x078000
     elif device = HvRng.VIRTIO_ID_RNG then HvRng.VIRTIO_RNG_PCI_CLASS
+    elif device = HvBalloon.VIRTIO_ID_BALLOON then HvBalloon.VIRTIO_BALLOON_PCI_CLASS
     elif device = 16 then 0x038000
     elif device = 23 then 0x080600
+    elif device = HvVirtioMem.VIRTIO_ID_MEM then HvVirtioMem.VIRTIO_MEM_PCI_CLASS
     elif device = hvSoundId then 0x040100
     else 0x098000
 

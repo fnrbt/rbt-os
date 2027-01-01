@@ -86,12 +86,54 @@ let private vmRamGpa (offset: int64<bytes>) =
     if n < HV_RAM_LOW_LIMIT then n else HV_RAM_HIGH_BASE + n - HV_RAM_LOW_LIMIT
 
 // Only RAM leaves are owned here. Other NPT mappings may belong to devices.
+// Handles whole 2 MiB leaves, balloon-reclaimed 2 MiB holes, and 4 KiB splits cleanly.
 let vmFreeRam (root: KPtr) (size: int64<bytes>) =
     let mutable offset = 0L<bytes>
     while offset < size do
-        let chunk = hvNptHost root (vmRamGpa offset)
-        pageFreeGuestRamP (paddrOfKva chunk)
+        hvNptReleaseGuestChunk root (vmRamGpa offset)
         offset <- offset + 0x200000L<bytes>
+
+// Ensure every 2 MiB guest RAM slot is populated before a fresh boot/reboot
+// after balloon / FREE_PAGE_REPORTING reclaim may have punched holes in NPT.
+let private vmEnsureRamMapped (vm: KPtr) : bool =
+    let root = kvaOfPaddr (paddrOf (kRd64 vm (VM_NPTROOT * 1<bytes>)))
+    let vendor = int (kRd64 vm (VM_VENDOR * 1<bytes>))
+    let size = kRd64 vm (VM_RAMSIZE * 1<bytes>) * 1L<bytes>
+    let mutable offset = 0L<bytes>
+    let mutable ok = true
+    while offset < size && ok do
+        let gpa = vmRamGpa offset
+        if hvNptIsUnmapped2M root gpa then
+            let chunk = pageAllocGuestRamP ()
+            if int64 chunk = 0L then ok <- false
+            else
+                kZero (kvaOfPaddr chunk) 0x200000<bytes>
+                if hvNptMap2M vendor root gpa chunk = 0 then
+                    pageFreeGuestRamP chunk
+                    ok <- false
+        offset <- offset + 0x200000L<bytes>
+    ok
+
+// Demand-zero a guest RAM page back into NPT when the guest re-touches a GPA
+// previously reclaimed by virtio-balloon or FREE_PAGE_REPORTING.
+let private hvDemandZeroRam (vm: KPtr) (gpa: int64) : unit =
+    let root = kvaOfPaddr (paddrOf (kRd64 vm (VM_NPTROOT * 1<bytes>)))
+    let vendor = int (kRd64 vm (VM_VENDOR * 1<bytes>))
+    if kIsNull (hvNptHost root gpa) then
+        let gpa2m = gpa &&& ~~~0x1FFFFFL
+        if hvNptIsUnmapped2M root gpa2m then
+            let chunk = pageAllocGuestRamP ()
+            if int64 chunk <> 0L then
+                kZero (kvaOfPaddr chunk) 0x200000<bytes>
+                if hvNptMap2M vendor root gpa2m chunk = 0 then
+                    pageFreeGuestRamP chunk
+        else
+            let gpa4k = gpa &&& ~~~0xFFFL
+            let p = pageAllocK ()
+            if not (kIsNull p) then
+                kZero p pageBytes
+                if hvNptMap4K vendor root gpa4k (paddrOfKva p) = 0 then
+                    pageFreeK p
 
 // VMM-owned snapshots: one 64-bit counter for every normalized exit and worker.
 let private VM_EXIT_STATS = 0xE410<bytes>
@@ -1207,6 +1249,7 @@ let hvMmioRead (vm: KPtr) (gpa: int64) (size: int) (rip: int64) : int64 =
 let hvMmioWrite (vm: KPtr) (gpa: int64) (size: int) (x: int64) (rip: int64) =
     let page = gpa &&& ~~~0xFFFL
     if hvFbContains vm gpa then hvFbAllowWrites vm
+    elif hvRamRange (kRd64 vm (VM_RAMSIZE * 1<bytes>)) gpa 1L<bytes> then hvDemandZeroRam vm gpa
     elif page = IOAPIC_GPA then vIoapicWrite vm (int (gpa &&& 0xFFL)) x
     elif pciEnabled vm && pciEcamAddress gpa then
         let struct (slot, off) = pciEcamTarget vm gpa size
@@ -1791,6 +1834,18 @@ let private vmAddRng (vm: KPtr) =
     if vmStartBackend vm HvRng.hvRngSlot HvRng.VIRTIO_ID_RNG HvRng.hvRngIrq 1 0L "hv-rng" ramSize
             (fun (ring, up, maxRam) -> HvRng.hvRngProc ring up HvRng.hvRngSlot maxRam) then
         putS "[HV] virtio-rng PCI slot=7 dev=0x1044\n"
+        true
+    else false
+
+let private vmAddBalloon (vm: KPtr) =
+    let ramSize = kRd64 vm (VM_RAMSIZE * 1<bytes>)
+    let vendor = int (kRd64 vm (VM_VENDOR * 1<bytes>))
+    let nptRoot = paddrOf (kRd64 vm (VM_NPTROOT * 1<bytes>))
+    let feats = int64 (HvBalloon.VIRTIO_BALLOON_FEATURES_DEFAULT &&& ~~~HvVirtioPci.VIRTIO_F_VERSION_1)
+    if vmStartBackend vm HvBalloon.hvBalloonSlot HvBalloon.VIRTIO_ID_BALLOON HvBalloon.hvBalloonIrq 4 feats "hv-balloon"
+            struct (ramSize, vendor, nptRoot)
+            (fun (ring, up, struct (maxRam, v, root)) -> HvBalloon.hvBalloonProc ring up HvBalloon.hvBalloonSlot maxRam v root) then
+        putS "[HV] virtio-balloon PCI slot=5 dev=0x1045\n"
         true
     else false
 
@@ -4697,7 +4752,8 @@ let private vmLoadTestPayload (vm: KPtr) media =
         0
 
 let vmLoad (vm: KPtr) (boot: HvBootInput) : int =
-    if boot.Mode = 1 then
+    if not (vmEnsureRamMapped vm) then 0
+    elif boot.Mode = 1 then
         if hvHasTestPayload boot.Media then vmLoadTestPayload vm boot.Media
         else
             vmLoadTestGuest vm
@@ -4786,6 +4842,11 @@ let vmHandleExit (vm: KPtr) (v: KPtr) (code: int) : int =
             // Fence permission expansion through the owner, unloading this
             // vCPU to invalidate any stale translation. Retry the actual
             // instruction (including string and vector stores) unchanged.
+            hvVcpuRequest vm v HVR_MMIO gpa 1 HV_WRITE_FENCED 0L |> ignore
+            0
+        elif hvRamRange (kRd64 vm (VM_RAMSIZE * 1<bytes>)) gpa 1L<bytes> then
+            // Demand-zero a reclaimed guest RAM page (e.g. after FREE_PAGE_REPORTING)
+            // through the VMM owner and retry the guest instruction seamlessly.
             hvVcpuRequest vm v HVR_MMIO gpa 1 HV_WRITE_FENCED 0L |> ignore
             0
         elif hvHandleNpf vm v = 1 then 0
@@ -4998,12 +5059,13 @@ let private vcLoop (vs: KPtr) (v: KPtr) shared (command: Event) =
         putS " ms\n"
 
 type private VcpuBoot =
-    { Index: int; Vendor: int64; HostCpu: int; Access: GuestDmaView; Count: int; Hz: int64; Boot: int64
+    { Index: int; Vendor: int64; RamBytes: int64; HostCpu: int; Access: GuestDmaView; Count: int; Hz: int64; Boot: int64
       Up: int; Down: int; VmId: int64; Flags: int64; Shared: bool; FbMode: int }
 
 let private hvVcpuInitVs (vs: KPtr) (pm: VcpuBoot) =
     kZero vs (VM_PAGES * pageBytes)
     kWr64 vs (VM_VENDOR * 1<bytes>) pm.Vendor
+    kWr64 vs (VM_RAMSIZE * 1<bytes>) pm.RamBytes
     hvGuestMemSetCpuView vs pm.Access
     hvFbSetMode vs pm.FbMode
     kWr64 vs (VM_NVCPU * 1<bytes>) (int64 pm.Count)
@@ -5800,6 +5862,7 @@ let private vmSpawnVcpu (vm: KPtr) (i: int) (cpu: int) shared : int =
             if up = 0 || not (hvGuestMemBindCpu vm worker i) then None
             else
                 Some { Index = i; Vendor = kRd64 vm (VM_VENDOR * 1<bytes>)
+                       RamBytes = kRd64 vm (VM_RAMSIZE * 1<bytes>)
                        HostCpu = cpu; Access = int64 worker * 1L<guestdmaview>; Count = count; Hz = kRd64 vm (VM_TSCHZ * 1<bytes>)
                        Boot = kRd64 vm (VM_BOOTTSC * 1<bytes>); Up = up; Down = down; Shared = shared
                        FbMode = hvFbMode vm
@@ -6626,6 +6689,7 @@ let private vmRunGuest (boot: HvBootInput) (placement: int array) (disk: HvDiskP
                   (not boot.Viommu || vmAddViommu vm) &&
                   (match sound with Some port -> vmAddSound vm port | None -> true) &&
                   (not boot.PciProfile || boot.Viommu || Option.isSome sound || vmAddRng vm) &&
+                  (not boot.PciProfile || desktop || boot.Viommu || vmAddBalloon vm) &&
                   (boot.PciProfile || (match vsock with
                                       | Some spec -> hvVsockBootAllowed boot (not standalone) spec && vmAddVsock vm spec
                                       | None -> true)) &&

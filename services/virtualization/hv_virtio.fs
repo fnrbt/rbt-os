@@ -420,6 +420,12 @@ let vioWriteDeviceConfig (s: KPtr) (off: int) (size: int) (x: int64) =
     elif dev = 16 && off = 4 && size = 4 then
         // virtio-gpu events_clear
         kWr32 s (VIO_CFG * 1<bytes>) (kRd32 s (VIO_CFG * 1<bytes>) &&& ~~~(int x))
+    elif dev = 5 && off >= 4 && off + size <= 8 then
+        // virtio-balloon `actual` (4-byte LE guest-writable field at config offset 4)
+        let at = (VIO_CFG + off) * 1<bytes>
+        if size = 1 then kWr8 s at (int x &&& 0xFF)
+        elif size = 2 then kWr16 s at (int x &&& 0xFFFF)
+        elif size = 4 then kWr32 s at (int x)
 
 // Backend reports a config change (virtio-gpu: VIRTIO_GPU_EVENT_DISPLAY)
 let vioUpdateConfig (s: KPtr) =
