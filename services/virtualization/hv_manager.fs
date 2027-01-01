@@ -133,7 +133,8 @@ let private runLinux (scoped: LinuxExchange.Route<GpuPort, CapRpc.Value, Wire.Ch
                       // The VMM adds the images it shares with the render device.
                       VirglImages = None
                       Documents = (match scoped with Some route -> Some route.Documents | None -> None)
-                      PastePort = (match scoped with Some route -> route.PastePort | None -> None) }
+                      PastePort = (match scoped with Some route -> route.PastePort | None -> None)
+                      GarconPortal = boot.VenusGpu }
                 let launch fs =
                     if system then hvSystemLinuxBridgePublish service
                     if published then

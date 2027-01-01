@@ -24,3 +24,4 @@ let sessionProfile (_s: Session) : int = -1
 let retireSession (_s: Session) : unit = ()
 let exchange (_port: Port) (_s: Session) (_request: byte[]) : byte[] option = None
 let image (_port: Port) (_s: Session) (_lease: uint32) : int = 0
+let createVenusSubmitHook () : (HvGpuVenus.VenusSubmitHook * (unit -> unit)) option = None

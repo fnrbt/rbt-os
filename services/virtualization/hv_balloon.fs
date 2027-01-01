@@ -675,6 +675,12 @@ let hvBalloonProc (ring: int) (up: int) (slot: int) (maxRamBytes: int64) (vendor
                                 if usedAny then usedMask <- usedMask ||| (1 <<< q)
                             q <- q + 1
                         if usedMask <> 0 then vioBackendQueuesUsed up slot usedMask
+                putS "[HV-BALLOON] telemetry: reported_bytes="; putd (int state.ReportedBytes)
+                putS " reported_ranges="; putd state.ReportedRanges
+                putS " reclaimed_2m="; putd reclaim.ReclaimedHugepages
+                putS " reclaimed_4k="; putd reclaim.Reclaimed4KPages
+                putS " inflated_pages="; putd (int state.ActualPages)
+                nl ()
                 let mutable i = 0
                 while i < qDmas.Length do
                     dmaRevoke qDmas.[i]

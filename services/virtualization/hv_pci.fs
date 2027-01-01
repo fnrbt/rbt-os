@@ -6,7 +6,7 @@ let PCI_BAR_BASE = 0xD0000000L
 let PCI_BAR_END = 0xE0000000L
 let PCI_ECAM_BASE = 0xE0000000L
 let PCI_ECAM_END = 0xF0000000L
-let PCI_SLOTS = 8
+let PCI_SLOTS = 10
 let PCI_BAR_SIZE = 0x10000
 
 let private pciState = 0x4000<bytes>

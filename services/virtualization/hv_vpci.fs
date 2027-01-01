@@ -31,7 +31,9 @@ let private vpConfigSize (device: int) =
     elif device = HvBalloon.VIRTIO_ID_BALLOON then HvBalloon.VIRTIO_BALLOON_CONFIG_SIZE // balloon num_pages + actual
     elif device = 16 then 16    // gpu
     elif device = 18 then 136   // input
+    elif device = 19 then 8     // vsock (64-bit guest_cid)
     elif device = 23 then 40    // iommu
+    elif device = 26 then 40    // virtio-fs (36B tag + 4B num_request_queues)
     elif device = HvVirtioMem.VIRTIO_ID_MEM then HvVirtioMem.VIRTIO_MEM_CONFIG_SIZE // virtio-mem 56B config
     elif device = HvPmem.VIRTIO_ID_PMEM then HvPmem.VIRTIO_PMEM_CONFIG_SIZE
     elif device = 44 then 40    // virtio-media (device_caps, device_type, card[32])
@@ -45,7 +47,9 @@ let private vpClass (device: int) =
     elif device = HvRng.VIRTIO_ID_RNG then HvRng.VIRTIO_RNG_PCI_CLASS
     elif device = HvBalloon.VIRTIO_ID_BALLOON then HvBalloon.VIRTIO_BALLOON_PCI_CLASS
     elif device = 16 then 0x038000
+    elif device = 19 then 0x078000
     elif device = 23 then 0x080600
+    elif device = 26 then 0x018000
     elif device = HvVirtioMem.VIRTIO_ID_MEM then HvVirtioMem.VIRTIO_MEM_PCI_CLASS
     elif device = HvPmem.VIRTIO_ID_PMEM then HvPmem.VIRTIO_PMEM_PCI_CLASS
     elif device = 44 then 0x048000
@@ -86,7 +90,22 @@ let vPciVirtioInit (vm: KPtr) (slot: int) =
         pciCfgPut vm slot 0xD0 4 (int64 VP_NOTIFY_MULTIPLIER)
         vpCapability vm slot 0xD4 16 3 VP_ISR 1
         if configSize > 0 then vpCapability vm slot 0xE4 16 4 VP_CONFIG configSize
-        if device = HvPmem.VIRTIO_ID_PMEM then
+        if device = 16 then
+            // Optional host-visible PCI SHM BAR4/5 (shmid = 1 = VIRTIO_GPU_SHM_ID_HOST_VISIBLE)
+            // for VirtIO 1.2 RESOURCE_BLOB (Venus + cross-domain zero-copy).
+            let gpuShmStart = kRd64 s ((VIO_CFG + 16) * 1<bytes>)
+            let gpuShmSize = kRd64 s ((VIO_CFG + 24) * 1<bytes>)
+            if gpuShmSize > 0L then
+                pciRegisterShmBar vm slot gpuShmStart (int gpuShmSize)
+                HvVirtioPci.vpciWriteShmCap64 vm slot 0x94 4 1 0L gpuShmSize
+        elif device = 26 then
+            // Optional virtio-fs DAX SHM BAR4/5 (shmid = 0) for FUSE_SETUPMAPPING.
+            let fsDaxStart = kRd64 s ((VIO_CFG + 40) * 1<bytes>)
+            let fsDaxSize = kRd64 s ((VIO_CFG + 48) * 1<bytes>)
+            if fsDaxSize > 0L then
+                pciRegisterShmBar vm slot fsDaxStart (int fsDaxSize)
+                HvVirtioPci.vpciWriteShmCap64 vm slot 0x94 4 0 0L fsDaxSize
+        elif device = HvPmem.VIRTIO_ID_PMEM then
             let pmemStart = kRd64 s (VIO_CFG * 1<bytes>)
             let pmemSize = kRd64 s ((VIO_CFG + 8) * 1<bytes>)
             if pmemSize > 0L then

@@ -359,3 +359,64 @@ let image (port: Port) (s: Session) (lease: uint32) : int =
             bufRetain found
             found
         else 0
+
+// ---- Direct in-process VenusHost (`VIRTIO_GPU_CAPSET_VENUS = 4`) ------------
+
+let private venusBlobOfMemRegion (blobId: uint64) (resId: uint32) (region: MemRegionCap.MemRegionCap) : Rbt.Gpu.Frontends.VenusHost.VenusBlobBacking =
+    { BlobId = blobId
+      ResourceId = resId
+      Size = uint64 region.Length
+      Read = fun off dst dstOff len ->
+          match MemRegionCap.readBytes region (int64 off) dst dstOff len with
+          | MemRegionCap.MemResult.Ok () -> true
+          | MemRegionCap.MemResult.Err _ -> false
+      Write = fun off src srcOff len ->
+          match MemRegionCap.writeBytes region (int64 off) src srcOff len with
+          | MemRegionCap.MemResult.Ok () -> true
+          | MemRegionCap.MemResult.Err _ -> false }
+
+/// Open a direct in-process `Rbt.Gpu.Frontends.VenusHost.VenusHostContext` running
+/// on shared-.text `Rbt.Gpu` inside `hv-gpu`'s private Cheney heap (0 proxy workers,
+/// 0 VirGL submissions). Returns `(submitHook, closeFn)` for `HvGpuVenus.createGpuState`.
+let createVenusSubmitHook () : (HvGpuVenus.VenusSubmitHook * (unit -> unit)) option =
+    match Rbt.Gpu.Software.SoftwareDevice.create () with
+    | Error _ -> None
+    | Ok swDev ->
+        let host = new Rbt.Gpu.Frontends.VenusHost.VenusHostContext(swDev)
+        let closed = [| false |]
+        let hook : HvGpuVenus.VenusSubmitHook =
+            fun _ctxId payload resolveByRes resolveByBlob ->
+                if closed.[0] then Result.Error "venus_host_closed"
+                else
+                    host.SetBlobResolver(Some (fun blobId resId ->
+                        let regOpt =
+                            if resId <> 0u then resolveByRes resId
+                            else None
+                        let resolved =
+                            match regOpt with
+                            | Some r -> Some r
+                            | None -> if blobId <> 0UL then resolveByBlob blobId else None
+                        match resolved with
+                        | Some reg -> Some (venusBlobOfMemRegion blobId resId reg)
+                        | None -> None))
+                    host.MarkBlobsDirty()
+                    match host.ExecuteStream payload with
+                    | Ok report ->
+                        if report.SubmitsExecuted > 0 then
+                            putS "[HV-VENUS] host executed pkts="; putd report.PacketsProcessed
+                            putS " submits="; putd report.SubmitsExecuted
+                            putS " spirv="; putd host.Stats.SpirVModulesDecoded
+                            putS " dispatches="; putd (int host.Stats.DispatchesExecuted)
+                            putS " draws="; putd (int host.Stats.DrawsExecuted)
+                            putS " blobs="; putd host.Stats.BlobsImported
+                            nl ()
+                        Result.Ok report.PacketsProcessed
+                    | Error msg ->
+                        putS "[HV-VENUS] host execute error: "; putS msg; nl ()
+                        Result.Error msg
+        let closeFn () =
+            if not closed.[0] then
+                closed.[0] <- true
+                host.SetBlobResolver None
+                host.Close()
+        Some (hook, closeFn)

@@ -394,7 +394,7 @@ let private applianceInstall (boot: HvBootInput) (first, second, cowBase) (netwo
 /// Owns the boot's media and any worker port from here on, even if it refuses them.
 let linux (input: HvBootInput option) labels scan network =
     match input with
-    | Some boot when boot.Mode = 2 && boot.Managed = 0 && (boot.GpuMode > 0 || hvLinuxTransport boot) &&
+    | Some boot when boot.Mode = 2 && boot.Managed = 0 && (boot.GpuMode > 0 || boot.VenusGpu || hvLinuxTransport boot) &&
                      boot.Sound = 0 && boot.FbMode = 0 && not boot.EduProbe && not boot.PauseTest &&
                      hvVirglAdmits boot && (not boot.HomeAppliance || applianceInstall boot labels network) ->
         Some { Boot = { boot with LinuxSession = true }; Network = network; Provision = Pending (labels, scan); Next = 0
@@ -472,7 +472,7 @@ let linuxAvailable installation kind =
 
 let linuxUsesGpu installation =
     match installation with
-    | Some (spec: Linux) -> spec.Boot.GpuMode > 0
+    | Some (spec: Linux) -> spec.Boot.GpuMode > 0 || spec.Boot.VenusGpu
     | None -> false
 
 /// The host-named ComponentId of a primary component explicitly opted in to the
@@ -735,7 +735,7 @@ let private spawnLinux (spec: Linux) (slot: LaunchSlot) (disks: HvBootDisks) (bo
         let struct (moved, sent) = hvMoveVirgl boot child
         // An exchange component without a GPU still gets one mapped Wayland window,
         // and so does an accelerated appliance with a disk.
-        let displayed = boot.GpuMode > 0 || boot.ComponentExchange || (boot.Virgl && Option.isSome disk)
+        let displayed = boot.GpuMode > 0 || boot.VenusGpu || boot.ComponentExchange || (boot.Virgl && Option.isSome disk)
         // Share the media last: every earlier failure then has no share to reclaim.
         if gpuPortAvailable display <> displayed || int64 rx = 0L || not moved ||
            env.IsSome <> environment.IsSome || route.IsSome <> documents.IsSome ||
@@ -868,7 +868,7 @@ let launchWithTrigger desktopHome (triggerRing: int) (input: HvBootInput option)
             hvReleaseBootMedia boot.Media
             0L<procidentity>
         | Some boot ->
-            let display = boot.GpuMode > 0 || boot.FbMode > 0
+            let display = boot.GpuMode > 0 || boot.VenusGpu || boot.FbMode > 0
             let count = if boot.Managed = 0 then boot.Repeats else 2
             let devices = Array.init count (fun i ->
                 { Network = if network.Length = 0 then ndNoPort else network.[i]

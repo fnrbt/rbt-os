@@ -917,6 +917,19 @@ let guestPhysFrames (cap: MemRegionCap) : MemResult<PAddr[]> =
         | HostPhysBacking (pages, _, _) ->
             if startPage + count > pages.Length then Err OutOfBounds
             else Ok (Array.init count (fun i -> pages.[startPage + i]))
+        | HostBufBacking (bufRef, totalLen) ->
+            if bufRef.BufH <= 0 || int64 (startPage + count) * PageSize64 > totalLen then Err OutOfBounds
+            else
+                let out = Array.zeroCreate<PAddr> count
+                let mutable i = 0
+                let mutable ok = true
+                while i < count && ok do
+                    let p = bufPagePtr bufRef.BufH ((startPage + i) * PageSize)
+                    if kIsNull p then ok <- false
+                    else
+                        out.[i] <- paddrOfKva p
+                        i <- i + 1
+                if ok then Ok out else Err BackingUnavailable
         | HostFrozenBacking (frozen, totalLen) ->
             if int64 (startPage + count) * PageSize64 > totalLen then Err OutOfBounds
             else
@@ -931,6 +944,15 @@ let guestPhysFrames (cap: MemRegionCap) : MemResult<PAddr[]> =
                         i <- i + 1
                 if ok then Ok out else Err BackingUnavailable
         | _ -> Err BackingUnavailable
+
+/// Zero-copy extraction of the underlying kernel `BufH` handle when backed by `HostBufBacking`
+/// at offset 0 (for direct zero-copy compositor presentation via `gpuQueueFrame`).
+let tryGetHostBufHandle (cap: MemRegionCap) : int option =
+    if not (isLive cap) || not cap.Rights.Read || cap.Offset <> 0L then None
+    else
+        match cap.Core.Backing with
+        | HostBufBacking (bufRef, _) when bufRef.BufH > 0 -> Some bufRef.BufH
+        | _ -> None
 #endif
 
 /// Extract page-aligned host byte[] frames for mock/in-memory guest mapping tests.

@@ -1778,6 +1778,44 @@ let private vmAddVirglGpu (vm: KPtr) (grant: HvGpu.WorkerPort) : bool =
         putS "[HV] virtio-gpu delegated headless\n"
         true
 
+// Wave M6 Crostini VirtIO 1.2 PCI GPU: CONTEXT_INIT + RESOURCE_BLOB (64-bit
+// PCI SHM BAR4/5 at 0xD4000000, 32 MiB, shmid=1) + Venus (capset=4) direct
+// shared-.text `VenusHost` + `cross-domain` (capset=5) zero-copy `WaylandAdapter`
+// -> `SurfaceCap` -> `gpu_comp.fs` (`pixel_copies=0`).
+// VirGL (`capset=2`) is disabled by default on `GpuCap` (`virgl_submits=0`);
+// feature bit 0 is advertised purely for Linux 7.0 `virtio-gpu.ko` 3D ioctl
+// transport compatibility while `GpuCap` strictly filters capsets to Venus+CrossDomain.
+let private vmAddVenusGpu (vm: KPtr) (graphics: GpuPort) (allowVirglCompat: bool) (badge: string) : bool =
+    let vendor = int (kRd64 vm (VM_VENDOR * 1<bytes>))
+    let nptRoot = paddrOf (kRd64 vm (VM_NPTROOT * 1<bytes>))
+    // Features: bit 0 (Linux 3D transport compat) | EDID (1) | RESOURCE_UUID (2) |
+    //           RESOURCE_BLOB (3) | CONTEXT_INIT (4) = 0x1FL
+    let feats = 0x1FL
+    let wire owner : HvGpu.HvVenusGpuSpec option =
+        let port = if gpuPortAvailable graphics then gpuBindPort graphics owner else gpuNoPort
+        if gpuPortAvailable graphics && not (gpuPortAvailable port) then None
+        else
+            Some {
+                Port = port
+                Vendor = vendor
+                NptRoot = nptRoot
+                AllowVirglCompat = allowVirglCompat
+                CompartmentBadge = badge
+            }
+    if not (vmStartBackendSized vm 3 16 10 2 feats "hv-gpu" 67108864L<bytes> wire
+                (fun (r, up, spec) -> hvGpuVenusProc r up 3 spec)) then
+        gpuClosePort graphics
+        false
+    else
+        let config = kAdd (vioSlot vm 3) (VIO_CFG * 1<bytes>)
+        kWr32 config 8<bytes> 1
+        kWr32 config 12<bytes> (if allowVirglCompat then 3 else 2)
+        // Host-internal SHM BAR4/5 metadata picked up by `HvVpci.vPciVirtioInit`
+        kWr64 config 16<bytes> HvGpuVenus.HV_GPU_SHM_GPA
+        kWr64 config 24<bytes> HvGpuVenus.HV_GPU_SHM_BYTES
+        putS "[HV] virtio-gpu PCI slot=3 dev=0x1050 Venus+CrossDomain bar4=0xD4000000 size=32MiB\n"
+        true
+
 // Without withConsole, slot 0 stays empty and an agent, which needs it, is refused.
 let private vmAddDevices (vm: KPtr) (disk: HvDiskPort option) (network: NdPort) (withConsole: bool) agent =
     let id = int (kRd64 vm (VM_ID * 1<bytes>))
@@ -1975,7 +2013,9 @@ type HvVsockSpec =
       PastePort: Wire.Channel<unit> option
       // This VM's own route to its accelerated GPU worker: export requests out,
       // images back. Only hvVmmProcEx fills it in; every caller passes None.
-      VirglImages: (SendEndpoint * RecvEndpoint) option }
+      VirglImages: (SendEndpoint * RecvEndpoint) option
+      // Wave M6 garcon Powerbox portal (HvPortal on vsock port 5001).
+      GarconPortal: bool }
 
 // ============================================================================
 // Heap-isolated System Linux Port 5002 RPC Bridge (two kernel rings + KPtr
@@ -3007,6 +3047,7 @@ type private HvVsockService =
       Waylands: HvWayland.Session option[]
       WaylandBridge: KPtr
       Portals: LinuxPortal.Session
+      GarconPortal: HvPortal.PortalService option
       SystemLinuxDec: HvVsock.Rct1Decoder
       SystemLinux: LinuxCompartments.SystemLinuxSession
       Bridge: KPtr
@@ -3636,6 +3677,55 @@ let private hvImageBacklogged (svc: HvVsockService) : bool =
     | Some view -> view.ImageBacklog
     | None -> false
 
+let private createGarconPortalService (spec: HvVsockSpec) : HvPortal.PortalService option =
+    if not spec.GarconPortal then None
+    else
+        let label = if spec.Marking.Label.Length > 0 then spec.Marking.Label else "LINUX-VENUS"
+        let badge = HvPortal.CoKernel label
+        let memBacking = VfsScope.memStore ()
+        let uiPort : HvPortal.PowerboxUiPort = {
+            PromptOpenFile = fun _b prompt ->
+                let leaf = if prompt.SuggestedName.Length > 0 then prompt.SuggestedName else "document.txt"
+                let segs = [| leaf |]
+                let sample = HvVsock.asciiToBytes ("RBT-OS Powerbox single-file VfsScope grant: " + leaf + "\n")
+                memBacking.WriteFile segs sample |> ignore
+                HvPortal.FileApproved (leaf, memBacking, segs, false)
+            PromptSaveFile = fun _b prompt ->
+                let leaf = if prompt.SuggestedName.Length > 0 then prompt.SuggestedName else "output.txt"
+                let segs = [| leaf |]
+                HvPortal.FileApproved (leaf, memBacking, segs, true)
+            PromptOpenUrl = fun _b _url -> HvPortal.PortalApproved
+            LaunchHostBrowser = fun b url ->
+                putcLineAcquire ()
+                putS "[HV-PORTAL] Powerbox OpenUrl approved badge="; putS (HvPortal.badgeTag b)
+                putS " url="; putS url; nl ()
+                putcLineRelease ()
+                true
+            OnDesktopAppRegistered = fun app ->
+                putcLineAcquire ()
+                putS "[HV-PORTAL] desktop app registered id="; putS app.AppId
+                putS " badge="; putS app.BadgeTag; nl ()
+                putcLineRelease ()
+            OnDesktopAppRemoved = fun _ -> ()
+            OnAppLaunched = fun _ _ _ -> true
+        }
+        let factory = HvPortal.createSingleFileGrantFactory ()
+        match HvPortal.createPortalCap (int64 spec.GuestCid) badge HvPortal.defaultPortalRights uiPort factory None with
+        | HvCaps.Err _ -> None
+        | HvCaps.Ok rootCap ->
+            match HvPortal.attenuatePortalCap rootCap HvPortal.defaultPortalRights with
+            | HvCaps.Err _ ->
+                HvPortal.revokePortalCap rootCap
+                None
+            | HvCaps.Ok attCap ->
+                match HvPortal.createPortalService attCap with
+                | HvCaps.Err _ ->
+                    HvPortal.revokePortalCap rootCap
+                    None
+                | HvCaps.Ok svc ->
+                    putS "[HV-PORTAL] garcon Powerbox portal ready (vsock:5001 badge="; putS label; putS ")\n"
+                    Some svc
+
 let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
     wlBind spec
     let images = hvImageViewOpen spec
@@ -3674,6 +3764,7 @@ let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
           Waylands = waylands
           WaylandBridge = spec.WaylandBridge
           Portals = LinuxPortal.createSession documents paste
+          GarconPortal = createGarconPortalService spec
           SystemLinuxDec = HvVsock.createRct1Decoder 327680
           SystemLinux = LinuxCompartments.createSystemLinuxSession store compId
           Bridge = spec.SystemLinuxBridge
@@ -4120,7 +4211,13 @@ let private hvVsockFeedPortal (mux: HvVsock.VsockMux) (svc: HvVsockService) (sid
     let emit (reply: byte[]) : unit =
         if overflow.[0] || reply.Length > hvPortalOutCap - (st.Len - st.Off) then overflow.[0] <- true
         else hvVsockQueueReply svc sid reply
-    let valid = LinuxPortal.feedSlot svc.Portals sid rxBuf 0 got emit
+    let valid =
+        match svc.GarconPortal with
+        | Some garcon ->
+            garcon.AttachedMux <- Some (mux, sid)
+            HvPortal.feedPortalBytes garcon rxBuf 0 got emit
+        | None ->
+            LinuxPortal.feedSlot svc.Portals sid rxBuf 0 got emit
     if valid && not overflow.[0] then true
     else
         hvVsockClosePortal svc sid
@@ -4534,6 +4631,17 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                             rxPending <- false
                         vioBackendQueuesUsed vmmRing slot used
                         yield_ ()
+                match svc.GarconPortal with
+                | Some garcon ->
+                    putS "[HV-PORTAL] telemetry: grants_minted="; putd (int garcon.Telemetry.FileGrantsMinted)
+                    putS " grants_revoked="; putd (int garcon.Telemetry.FileGrantsRevoked)
+                    putS " urls_approved="; putd (int garcon.Telemetry.UrlsApproved)
+                    putS " urls_blocked="; putd (int garcon.Telemetry.UrlsBlocked)
+                    putS " apps_registered="; putd (int garcon.Telemetry.AppsRegistered)
+                    nl ()
+                    HvPortal.shutdownPortalService garcon
+                    HvPortal.revokePortalCap garcon.Cap
+                | None -> ()
                 hvVsockEndScoped mux svc
                 hvVsockEndImages mux svc
                 hvVsockResetService svc
@@ -6694,9 +6802,19 @@ let private vmRunGuest (boot: HvBootInput) (placement: int array) (disk: HvDiskP
     let width = gpuMode &&& 0xFFFF
     let height = gpuMode >>> 16
     let standalone = match control with None -> true | Some _ -> false
+    // When running alongside the desktop compositor, wait until the GPU process
+    // finishes binding its display and initial framebuffer/wallpaper allocations
+    // so `free0` measures VM memory alone cleanly.
+    if standalone && (desktop || boot.VenusGpu) && gpuPortAvailable graphics then
+        let waitDue = deadlineInMs 5000L<ms>
+        while (gpuReady = 0 || gpuYieldOff <> 0) && not (deadlinePassed waitDue) do
+            yield_ ()
+        let settleDue = deadlineInMs 400L<ms>
+        while not (deadlinePassed settleDue) do
+            yield_ ()
     // Packet grants and the disk staging buffer also leave reusable runs
     // in the allocator. Compare like-for-like free pages at both boundaries.
-    let drainBuffers = desktop || Option.isSome sound || ndPortValid network || Option.isSome disk
+    let drainBuffers = desktop || boot.VenusGpu || Option.isSome sound || ndPortValid network || Option.isSome disk
     if standalone && drainBuffers then bufPoolDrain ()
     let free0 = (pageFreeCount ())
     let guard0 = pageGuardTablePages
@@ -6762,6 +6880,44 @@ let private vmRunGuest (boot: HvBootInput) (placement: int array) (disk: HvDiskP
             let all = (1L <<< ncpu) - 1L
             let ready = spawnOk && vmWaitVcpus vm all
             let testDevices = mode = 1 && hvHasTestPayload boot.Media
+            let effectiveVsock =
+                match vsock with
+                | Some spec when boot.VenusGpu ->
+                    let hasPortal =
+                        let mutable found = false
+                        for p in spec.ListenPorts do
+                            if p = HvVsock.VSOCK_PORT_PORTAL then found <- true
+                        found
+                    let ports =
+                        if hasPortal then spec.ListenPorts
+                        else Array.append spec.ListenPorts [| HvVsock.VSOCK_PORT_PORTAL |]
+                    Some { spec with ListenPorts = ports; GarconPortal = true }
+                | Some spec -> Some spec
+                | None when boot.VenusGpu ->
+                    let label =
+                        match boot.LinuxKind with
+                        | SystemLinux -> "System Linux"
+                        | ComponentLinux -> "Linux Venus"
+                        | EphemeralLinux -> "Ephemeral Linux"
+                    Some {
+                        GuestCid = 3UL
+                        ListenPorts = [| HvVsock.VSOCK_PORT_PORTAL |]
+                        CompartmentId = boot.ComponentId
+                        Marking = { Label = label; AccentRgb = 0x2563EBu; ForceSsd = true }
+                        SystemLinuxBridge = kptrNull
+                        WaylandBridge = kptrNull
+                        Presentation = ""
+                        ScopedWindow = gpuNoPort
+                        Documents = None
+                        PastePort = None
+                        VirglImages = None
+                        GarconPortal = true
+                    }
+                | None -> None
+            let venusBadge =
+                match effectiveVsock with
+                | Some s when s.Marking.Label.Length > 0 -> s.Marking.Label
+                | _ -> "LINUX-VENUS"
             let pmemCleanup : (unit -> unit) array = [| ignore |]
             if not ready then putS "[HV] vCPU procs failed to start\n"
             elif (mode = 1 && (not testDevices || vmAddDevices vm disk network true None)) ||
@@ -6770,21 +6926,23 @@ let private vmRunGuest (boot: HvBootInput) (placement: int array) (disk: HvDiskP
                    // The render test has no disk, and then no other device either.
                    | Some grant -> vmAddVirglGpu vm grant && (Option.isNone disk || vmAddDevices vm disk network false None)
                    | None -> vmAddDevices vm disk network (not boot.HomeAppliance) agent) &&
-                  (not desktop || vmAddDesktop vm graphics width height boot.PciProfile) &&
+                  (if boot.VenusGpu then vmAddVenusGpu vm graphics boot.AllowVirglCompat venusBadge
+                   else not desktop || vmAddDesktop vm graphics width height boot.PciProfile) &&
                   (not boot.Viommu || vmAddViommu vm) &&
                   (match sound with Some port -> vmAddSound vm port | None -> true) &&
                   (not boot.PciProfile || boot.Viommu || Option.isSome sound || vmAddRng vm) &&
-                  (not boot.PciProfile || desktop || boot.Viommu || vmAddBalloon vm) &&
-                  (not boot.PciProfile || desktop || boot.Viommu ||
+                  (not boot.PciProfile || (desktop && not boot.VenusGpu) || boot.Viommu || vmAddBalloon vm) &&
+                  (not boot.PciProfile || (desktop && not boot.VenusGpu) || boot.Viommu ||
                    match vmAddPmem vm with
                    | Some releaseFn ->
                        pmemCleanup.[0] <- releaseFn
                        true
                    | None -> false) &&
-                  (boot.PciProfile || (match vsock with
-                                      | Some spec -> hvVsockBootAllowed boot (not standalone) spec && vmAddVsock vm spec
-                                      | None -> true)) &&
-                  (boot.PciProfile || (match fs with Some spec -> vmAddFs vm spec | None -> true)) &&
+                  ((boot.PciProfile && not boot.VenusGpu) ||
+                   (match effectiveVsock with
+                    | Some spec -> (boot.VenusGpu || hvVsockBootAllowed boot (not standalone) spec) && vmAddVsock vm spec
+                    | None -> true)) &&
+                  ((boot.PciProfile && not boot.VenusGpu) || (match fs with Some spec -> vmAddFs vm spec | None -> true)) &&
                   hvAttachEdu vm edu boot.EduProbe) then
                 if boot.PciProfile then
                     vmInitPci vm boot.BridgeXhci

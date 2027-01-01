@@ -44,7 +44,14 @@ type HvBootInput = {
     LinuxX11: bool
     // One isolated component VM for the root Home (opt/fsc/home-appliance).
     HomeAppliance: bool
-    // That appliance alone may opt in to accelerated rendering (opt/fsc/hv/virgl).
+    // Wave M6 Crostini VirtIO 1.2 PCI profile: virtio-gpu (CONTEXT_INIT +
+    // RESOURCE_BLOB + Venus capset=4 + cross-domain capset=5) + virtio-balloon
+    // (FREE_PAGE_REPORTING) + virtio-pmem (RO-DAX) + virtio-rng + virtio-vsock
+    // (hv_portal.fs garcon port 5001) + virtio-fs.
+    // VirGL (capset=2) is strictly an optional attenuated compat flag on GpuCap.
+    VenusGpu: bool
+    AllowVirglCompat: bool
+    // That appliance alone may opt in to legacy VirGL (opt/fsc/hv/virgl).
     // The one-use worker port is added by the boot composer, never read from
     // options. Either one without the other is refused (hvVirglAdmits).
     Virgl: bool
@@ -86,16 +93,18 @@ let hvConcurrentVcpus (boot: HvBootInput) =
     if boot.Managed = 0 then boot.CpuCount else boot.CpuCount * 2
 
 let hvLinuxTransport (boot: HvBootInput) =
-    boot.Mode = 2 && not boot.PciProfile && not boot.PauseTest && not boot.EduProbe && not boot.Viommu
+    boot.Mode = 2 && (not boot.PciProfile || boot.VenusGpu) && not boot.PauseTest && not boot.EduProbe && not boot.Viommu
 
 // The guest image also supports a standalone probe. A session is selected
 // by the host, not inferred from the presence of a vsock device.
 let hvLinuxSessionArgs (boot: HvBootInput) =
-    match boot.LinuxKind with
-    | SystemLinux -> " rbt.session=1 rbt.kind=system"
-    | ComponentLinux when boot.ComponentExchange -> " rbt.session=1 rbt.kind=component rbt.component-exchange=1"
-    | ComponentLinux -> " rbt.session=1 rbt.kind=component"
-    | EphemeralLinux -> " rbt.session=1 rbt.kind=ephemeral"
+    let baseArgs =
+        match boot.LinuxKind with
+        | SystemLinux -> " rbt.session=1 rbt.kind=system"
+        | ComponentLinux when boot.ComponentExchange -> " rbt.session=1 rbt.kind=component rbt.component-exchange=1"
+        | ComponentLinux -> " rbt.session=1 rbt.kind=component"
+        | EphemeralLinux -> " rbt.session=1 rbt.kind=ephemeral"
+    if boot.VenusGpu then baseArgs + " rbt.gpu=venus" else baseArgs
 
 // Only kernel and initrd configuration are common to sibling VMs. The
 // standalone console script and desktop exchange belong to System Linux.
@@ -581,12 +590,17 @@ let hvBoot () =
         let kind = if explicitKind then fwSwitch kindFile elif managed = 0 then 1 else 2
         let x11 = linux && fwSwitch "opt/fsc/hv/x11" = 1
         let componentId = if linux then fwComponentId () else ""
-        let pci = linux && fwSwitch "opt/fsc/hv/pci" = 1
+        let venusRequested = linux && fwSwitch "opt/fsc/hv/venus" = 1
+        let allowVirglCompat = linux && fwSwitch "opt/fsc/hv/virgl-compat" = 1
+        let pci = linux && (fwSwitch "opt/fsc/hv/pci" = 1 || venusRequested)
         let iommu = pci && fwSwitch "opt/fsc/hv/iommu" = 1
         let appliance = hvFwcfgFile "opt/fsc/home-appliance" <> 0L
         let applianceFault = if appliance then fwApplianceFault linux else ""
         let virglRequested = hvFwcfgFile "opt/fsc/hv/virgl" <> 0L
         let virgl = virglRequested && appliance && applianceFault = ""
+        let venusGpu =
+            linux && not virgl && not appliance && not iommu && fb = 0 &&
+            (venusRequested || (pci && explicitKind && managed = 0))
         let componentExchange = hvFwcfgFile "opt/fsc/hv/component-exchange" <> 0L
         let exchangeFault = if componentExchange then fwExchangeFault linux gpu else ""
         if applianceFault <> "" then
@@ -613,8 +627,8 @@ let hvBoot () =
                           hvFwcfgFile "opt/fsc/hv/cow-base" <> 0L) then
             putS "[HV] ephemeral Linux requires private RAM storage\n"
             None
-        elif (explicitKind || x11) && (pci || fwSwitch "opt/fsc/hv/pause-test" = 1 || hvFwcfgFile "opt/fsc/hv/edu-test" <> 0L) then
-            putS "[HV] Linux sessions require the virtio-MMIO profile\n"
+        elif (explicitKind || x11) && ((pci && not venusGpu) || fwSwitch "opt/fsc/hv/pause-test" = 1 || hvFwcfgFile "opt/fsc/hv/edu-test" <> 0L) then
+            putS "[HV] Linux sessions require virtio-MMIO or Wave M6 Crostini VirtIO 1.2 PCI Venus profile\n"
             None
         elif soundRequested && (not linux || sound < 1 || sound > 4 || managed <> 0 || iommu) then
             putS "[HV] sound requires a standalone Linux guest without virtio-IOMMU (1=play, 2=mix, 3=capture, 4=duplex)\n"
@@ -643,7 +657,8 @@ let hvBoot () =
                 Some { Mode = mode; RamMiB = mib
                        LinuxKind = if kind = 1 then SystemLinux elif kind = 2 then ComponentLinux else EphemeralLinux
                        LinuxSession = explicitKind || x11; LinuxX11 = x11
-                       HomeAppliance = appliance; Virgl = virgl; VirglWorker = None
+                       HomeAppliance = appliance; VenusGpu = venusGpu; AllowVirglCompat = allowVirglCompat
+                       Virgl = virgl; VirglWorker = None
                        ComponentExchange = componentExchange
                        ComponentId = componentId; PresentationId = ""
                        CpuCount = if sn >= 1 && sn <= 8 then sn else 1
@@ -690,7 +705,8 @@ let hvConsoleBoot () : HvBootInput option =
             | None -> None
             | Some media ->
                 Some { Mode = 2; LinuxKind = ComponentLinux; LinuxSession = false; LinuxX11 = false
-                       HomeAppliance = false; Virgl = false; VirglWorker = None
+                       HomeAppliance = false; VenusGpu = false; AllowVirglCompat = false
+                       Virgl = false; VirglWorker = None
                        ComponentExchange = false; ComponentId = "machine-console"; PresentationId = ""
                        RamMiB = mib; CpuCount = cpus
                        MaxBoots = 4; Repeats = 1
@@ -715,7 +731,8 @@ let hvNativeBoot (image: FrozenBuf) (length: int<bytes>) (ramMiB: int) : HvBootI
     if not (hvNativeLimits (int length) ramMiB) || image = noFrozenBuf || bufFrozenLength image < int length then None
     else
         Some { Mode = 3; LinuxKind = EphemeralLinux; LinuxSession = false; LinuxX11 = false
-               HomeAppliance = false; Virgl = false; VirglWorker = None
+               HomeAppliance = false; VenusGpu = false; AllowVirglCompat = false
+               Virgl = false; VirglWorker = None
                ComponentExchange = false; ComponentId = ""; PresentationId = ""; RamMiB = ramMiB; CpuCount = 1
                MaxBoots = 1; Repeats = 1
                PciProfile = false; BridgeXhci = false; Viommu = false

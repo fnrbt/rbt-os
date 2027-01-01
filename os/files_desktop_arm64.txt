@@ -457,6 +457,8 @@ user/libc/PalHost.fs
 ../rbt-gpu/src/Backends/Virgl.fs
 ../rbt-gpu/src/Backends/VirglDevice.fs
 ../rbt-gpu/src/Backends/VirglGpu1.fs
+../rbt-gpu/src/Backends/VenusProtocol.fs
+../rbt-gpu/src/Frontends/VenusHost.fs
 ../rbt-gpu/src/DirectGpuContext.fs
 drivers/graphics/gpu_pvg_metal.fs
 services/graphics/DirectDxbc.fs

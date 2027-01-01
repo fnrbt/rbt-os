@@ -10,7 +10,10 @@ module HvDev
 // ============================================================================
 
 // --- VM block layout (VM_PAGES pages) ---
-let VM_PAGES = 16
+// Pages 0..15: VM header, LAPIC/IOAPIC, 10 VirtIO slots, PCI config (10 slots + host/bridge),
+//              VP_VMM_STATE, VIOMMU, ACPI, beat, clock/exit stats, CPUID stub.
+// Pages 16..19 (0x10000..0x13FFF): HvMsi per-slot MSI/MSI-X tables (10 slots x 0x380).
+let VM_PAGES = 20
 let VM_VENDOR = 0x000
 let private VM_RAM_AUTH = 0x008<bytes> // negative owner serial (VMM), positive CPU ticket (vCPU)
 let VM_RAMSIZE = 0x010      // total RAM bytes, excluding the MMIO hole (VMM only)

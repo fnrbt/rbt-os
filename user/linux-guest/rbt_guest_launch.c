@@ -82,6 +82,14 @@ int main(int argc, char **argv) {
     }
     if (setenv("XDG_RUNTIME_DIR", runtime, 1) || setenv("WAYLAND_DISPLAY", "wayland-0", 1) ||
         unsetenv("WAYLAND_SOCKET") || unsetenv("DISPLAY")) return 1;
+    /* Wave M6 Crostini default: Mesa Venus (Vulkan capset=4) + Zink + cross-domain Wayland. */
+    const char *gpu_profile = getenv("RBT_GPU_PROFILE");
+    if (!gpu_profile || strcmp(gpu_profile, "virgl-compat") != 0) {
+        (void)setenv("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/virtio_icd.json", 0);
+        (void)setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 0);
+        (void)setenv("GALLIUM_DRIVER", "zink", 0);
+        (void)setenv("SOMMELIER_DRM_DEVICE", "/dev/dri/renderD128", 0);
+    }
 
     sigset_t mask;
     sigemptyset(&mask);

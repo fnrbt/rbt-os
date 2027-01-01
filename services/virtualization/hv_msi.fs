@@ -4,10 +4,10 @@ module HvMsi
 // VMM-owned PCI interrupt functions. Configuration and masked edges belong
 // to the function; an emitted edge waiting for ring space already has an
 // APIC destination and must not be rerouted by later table writes.
-let private VmMsi = 0x6000
-let private SlotCount = 8
+let private VmMsi = 0x10000
+let private SlotCount = 10
 let private SlotBytes = 0x380
-let private DirtySlots = 0x7C00<bytes>
+let private DirtySlots = 0x13C00<bytes>
 let private EntryCount = 32
 let private Table = 0x20<bytes>
 let private Pending = 0x14<bytes>
@@ -82,7 +82,7 @@ let hvMsiAttach (vm: KPtr) (slot: int) (mode: int) (entries: int) : unit =
         kWr8 s 1<bytes> entries
         hvMsiReset vm slot
 
-let hvMsiClear (vm: KPtr) : unit = kZero (kAdd vm (VmMsi * 1<bytes>)) 0x2000<bytes>
+let hvMsiClear (vm: KPtr) : unit = kZero (kAdd vm (VmMsi * 1<bytes>)) 0x4000<bytes>
 
 let private tryEdge (vm: KPtr) (cpu: int) (vector: int) =
     let r = vmVcpu vm cpu

@@ -1433,3 +1433,413 @@ let hvGpuProc (r: int) (up: int) (slot: int) (port: GpuPort) (kbdEv: SendEndpoin
         vgFreePages stage vgStagePages
         vgFreePages page vgStatePages
         vioBackendSend up slot (if connected then VIO_CODE_GONE else VIO_CODE_FAILED)
+
+// ============================================================================
+// Wave M6 Crostini VirtIO 1.2 PCI GPU Backend (`hvGpuVenusProc`):
+//   - `CONTEXT_INIT` + `RESOURCE_BLOB` mapped over 64-bit PCI SHM BAR4/5
+//   - Venus (`capset=4`) executed live in-process via shared-.text `Rbt.Gpu`
+//     `VenusHost` (0 proxy workers, 0 VirGL submits!)
+//   - `cross-domain` (`capset=5`) -> `WaylandAdapter` -> `SurfaceCap` ->
+//     `gpu_comp.fs` zero-copy `HostBufBacking` presentation (`pixel_copies=0`)!
+//   - VirGL (`capset=2`) disabled by default on `GpuCap`, opt-in compat only!
+// ============================================================================
+
+type HvVenusGpuSpec = {
+    Port: GpuPort
+    Vendor: int
+    NptRoot: PAddr
+    AllowVirglCompat: bool
+    CompartmentBadge: string
+}
+
+type private VenusWindowSlot = {
+    SurfaceId: int64
+    mutable CompSid: int
+    mutable SurfaceW: int
+    mutable SurfaceH: int
+    mutable Serial: int
+    mutable Title: string
+    mutable PendingFrame: CompositorCap.CommittedSurfaceFrame option
+}
+
+let private venusDrainCtrlQueue (bq: KPtr) (gpuState: HvGpuVenus.VirtioGpuState) (shmWin: HvCaps.ShmWindowCap) : int =
+    let mutable handled = 0
+    while bqReady bq = 1 && handled < 64 do
+        let head = bqPop bq
+        if head < 0 then
+            handled <- 64
+        else
+            // Walk descriptor chain to collect readable request bytes and writable reply descriptors.
+            let qNum = bqNum bq
+            let mutable cur = head
+            let mutable hops = 0
+            let mutable reqTotal = 0
+            let mutable more = true
+            let mutable valid = true
+            let readAddrs = ResizeArray<int64 * int>()
+            let writeAddrs = ResizeArray<int64 * int>()
+            while more && valid && hops < qNum do
+                let struct (ok, iova, dLenRaw, dFlags, dNext) = bqDesc bq cur
+                if not ok then valid <- false
+                else
+                    let dLen = int dLenRaw
+                    let dAddr = int64 iova
+                    if dLen > 0 then
+                        if (dFlags &&& 2) = 0 then
+                            readAddrs.Add (dAddr, dLen)
+                            reqTotal <- reqTotal + dLen
+                        else
+                            writeAddrs.Add (dAddr, dLen)
+                    hops <- hops + 1
+                    if (dFlags &&& 1) <> 0 then cur <- dNext else more <- false
+            let mutable writtenTotal = 0
+            if valid && reqTotal >= 24 && reqTotal <= 4 * 1024 * 1024 then
+                let reqBytes = Array.zeroCreate<byte> reqTotal
+                let mutable off = 0
+                let mutable readOk = true
+                let mutable i = 0
+                while i < readAddrs.Count && readOk do
+                    let (addr, len) = readAddrs.[i]
+                    let ok =
+                        bqTransferArray bq GuestDmaDirection.GuestDmaRead reqBytes (fun visit ->
+                            visit addr off len)
+                    if ok then off <- off + len else readOk <- false
+                    i <- i + 1
+                if readOk then
+                    let respBytes = HvGpuVenus.processControlCommand gpuState reqBytes (Some shmWin)
+                    let mutable wOff = 0
+                    let mutable j = 0
+                    let mutable writeOk = true
+                    while j < writeAddrs.Count && wOff < respBytes.Length && writeOk do
+                        let (addr, len) = writeAddrs.[j]
+                        let chunk = min len (respBytes.Length - wOff)
+                        let ok =
+                            bqTransferArray bq GuestDmaDirection.GuestDmaWrite respBytes (fun visit ->
+                                visit addr wOff chunk)
+                        if ok then wOff <- wOff + chunk else writeOk <- false
+                        j <- j + 1
+                    writtenTotal <- wOff
+            bqPush bq head writtenTotal |> ignore
+            handled <- handled + 1
+    handled
+
+let private venusDrainCursorQueue (bq: KPtr) : int =
+    let mutable handled = 0
+    while bqReady bq = 1 && handled < 64 do
+        let head = bqPop bq
+        if head < 0 then handled <- 64
+        else
+            bqPush bq head 0 |> ignore
+            handled <- handled + 1
+    handled
+
+/// Ring-0 VirtIO 1.2 PCI GPU worker for Wave M6 Crostini / Linux / Waydroid
+/// compartments (`CONTEXT_INIT` + `RESOURCE_BLOB` + Venus `capset=4` +
+/// `cross-domain` `capset=5` -> zero-copy `gpu_comp.fs`).
+let hvGpuVenusProc (r: int) (up: int) (slot: int) (spec: HvVenusGpuSpec) =
+    bufCapStrict ()
+    let qPage = pageAllocK ()
+    if kIsNull qPage then
+        gpuClosePort spec.Port
+        vioBackendSend up slot VIO_CODE_FAILED
+    else
+        kZero qPage pageBytes
+        let ctrlQ = qPage
+        let cursorQ = kAdd qPage (BQ_SIZE * 1<bytes>)
+        let compClient = gpuOpen spec.Port
+        let hasDesktop = gpuClientAvailable compClient
+        let windows = ResizeArray<VenusWindowSlot>()
+        let mutable zeroCopyFrames = 0L
+        let mutable pixelCopies = 0L
+        let mutable reportedZeroCopy = false
+
+        let findWinBySurf (sid: int64) : VenusWindowSlot option =
+            let mutable found = None
+            let mutable i = 0
+            while i < windows.Count && found.IsNone do
+                if windows.[i].SurfaceId = sid then found <- Some windows.[i]
+                i <- i + 1
+            found
+
+        let findWinByCompSid (compSid: int) : VenusWindowSlot option =
+            let mutable found = None
+            let mutable i = 0
+            while i < windows.Count && found.IsNone do
+                if windows.[i].CompSid = compSid then found <- Some windows.[i]
+                i <- i + 1
+            found
+
+        let tryPresentWindow (win: VenusWindowSlot) =
+            if hasDesktop && gpuClientAvailable compClient && win.CompSid >= 0 && not (gpuFramePending compClient) then
+                match win.PendingFrame with
+                | Some frame when win.Serial >= 0 && win.SurfaceW = frame.Width && win.SurfaceH = frame.Height ->
+                    match MemRegionCap.tryGetHostBufHandle frame.Buffer with
+                    | Some bufHandle ->
+                        let dx = frame.Damage.X
+                        let dy = frame.Damage.Y
+                        let dw = if frame.Damage.W > 0 then frame.Damage.W else frame.Width
+                        let dh = if frame.Damage.H > 0 then frame.Damage.H else frame.Height
+                        if gpuQueueFrame compClient win.CompSid win.Serial bufHandle frame.Stride dx dy dw dh then
+                            win.PendingFrame <- None
+                            MemRegionCap.release frame.Buffer
+                            zeroCopyFrames <- zeroCopyFrames + 1L
+                            if not reportedZeroCopy then
+                                reportedZeroCopy <- true
+                                putS "[HV-VENUS-CROSS] zero-copy frame presented to gpu_comp.fs sid="
+                                putd win.CompSid
+                                putS " "
+                                putd frame.Width
+                                putS "x"
+                                putd frame.Height
+                                putS " bufH="
+                                putd bufHandle
+                                putS " pixel_copies=0 badge="
+                                putS spec.CompartmentBadge
+                                putS " title="
+                                putS win.Title
+                                nl ()
+                    | None ->
+                        win.PendingFrame <- None
+                        MemRegionCap.release frame.Buffer
+                | _ -> ()
+
+        let onSurfaceCommit (frame: CompositorCap.CommittedSurfaceFrame) : unit =
+            if hasDesktop && gpuClientAvailable compClient then
+                // Retain a zero-copy read-only reference for pending presentation.
+                match MemRegionCap.attenuateRights frame.Buffer MemRegionCap.rightsReadOnly with
+                | MemRegionCap.MemResult.Err _ -> ()
+                | MemRegionCap.MemResult.Ok held ->
+                    let heldFrame = { frame with Buffer = held }
+                    let win =
+                        match findWinBySurf frame.SurfaceId with
+                        | Some existing -> existing
+                        | None ->
+                            let title =
+                                if frame.Meta.Title.Length > 0 then frame.Meta.Title
+                                else "Linux Venus 3D"
+                            // Opaque + decorated (no COMP_F_RESIZABLE so Prism opens at exact
+                            // guest buffer geometry for immediate 0-copy presentation).
+                            // Prefer WindowFactory (`Create`) for multi-window rootless sessions,
+                            // falling back to single-window `createWindow` when attenuated.
+                            let flags = COMP_F_OPAQUE ||| COMP_F_DECORATED
+                            let fx = 360 + (windows.Count * 32)
+                            let fy = 180 + (windows.Count * 28)
+                            let factorySid = (windowFactory compClient).Create(frame.Width, frame.Height, flags, fx, fy)
+                            let compSid =
+                                if factorySid >= 0 then factorySid
+                                else createWindow compClient frame.Width frame.Height flags 0 0 false
+                            if compSid >= 0 then
+                                let tlen = min 40 title.Length
+                                titleWindow compClient compSid tlen (fun i -> int title.[i]) |> ignore
+                            else
+                                putS "[HV-VENUS-CROSS] WARN window create failed\n"
+                            let created : VenusWindowSlot = {
+                                SurfaceId = frame.SurfaceId
+                                CompSid = compSid
+                                SurfaceW = 0
+                                SurfaceH = 0
+                                Serial = -1
+                                Title = title
+                                PendingFrame = None
+                            }
+                            windows.Add created
+                            created
+                    match win.PendingFrame with
+                    | Some oldF -> MemRegionCap.release oldF.Buffer
+                    | None -> ()
+                    win.PendingFrame <- Some heldFrame
+                    if frame.Meta.Title.Length > 0 && frame.Meta.Title <> win.Title && win.CompSid >= 0 then
+                        win.Title <- frame.Meta.Title
+                        let tlen = min 40 win.Title.Length
+                        titleWindow compClient win.CompSid tlen (fun i -> int win.Title.[i]) |> ignore
+                    tryPresentWindow win
+
+        let onSurfaceClosed (sid: int64) : unit =
+            let mutable idx = -1
+            let mutable i = 0
+            while i < windows.Count && idx < 0 do
+                if windows.[i].SurfaceId = sid then idx <- i
+                i <- i + 1
+            if idx >= 0 then
+                let win = windows.[idx]
+                match win.PendingFrame with
+                | Some f ->
+                    win.PendingFrame <- None
+                    MemRegionCap.release f.Buffer
+                | None -> ()
+                if win.CompSid >= 0 && gpuClientAvailable compClient then
+                    gpuDestroyWindow compClient win.CompSid |> ignore
+                windows.RemoveAt idx
+
+        let budgetRes = MemRegionCap.createKernelBufBudget 0L (64L * 1024L * 1024L)
+        let shmRes =
+            HvCaps.createKernelShmWindow spec.Vendor spec.NptRoot 4
+                (guestPA HvGpuVenus.HV_GPU_SHM_GPA) (HvGpuVenus.HV_GPU_SHM_BYTES * 1L<bytes>)
+        let compPolicy : CompositorCap.CompositorPolicy = {
+            MaxSurfaces = 16
+            MaxPixels = 4096L * 4096L
+            ForcedBadge = Some spec.CompartmentBadge
+            AllowOverlays = false
+        }
+        let compRes = CompositorCap.createRootCompositor compPolicy onSurfaceCommit onSurfaceClosed
+        let venusOpt = DirectVirgl.createVenusSubmitHook ()
+        let venusHookOpt = Option.map fst venusOpt
+        let venusClose = match venusOpt with Some (_, fn) -> fn | None -> ignore
+        let capMask =
+            if spec.AllowVirglCompat then HvGpuVenus.capsetsAll
+            else HvGpuVenus.capsetsVenusAndCrossOnly
+
+        match budgetRes, shmRes, compRes with
+        | MemRegionCap.MemResult.Ok budget, HvCaps.Ok shmWin, CompositorCap.Ok compCap ->
+            match HvGpuVenus.createGpuCap budget capMask 128 32 with
+            | HvCaps.Err _ ->
+                venusClose ()
+                CompositorCap.revokeCompositor compCap
+                HvCaps.shmRevoke shmWin
+                MemRegionCap.revokeBudget budget
+                gpuClose compClient
+                pageFreeK qPage
+                vioBackendSend up slot VIO_CODE_FAILED
+            | HvCaps.Ok gpuCap ->
+                match HvGpuVenus.createGpuState gpuCap (Some compCap) None venusHookOpt with
+                | HvCaps.Err _ ->
+                    HvGpuVenus.revokeGpuCap gpuCap
+                    venusClose ()
+                    CompositorCap.revokeCompositor compCap
+                    HvCaps.shmRevoke shmWin
+                    MemRegionCap.revokeBudget budget
+                    gpuClose compClient
+                    pageFreeK qPage
+                    vioBackendSend up slot VIO_CODE_FAILED
+                | HvCaps.Ok gpuState ->
+                    gpuState.ActiveShmWindow <- Some shmWin
+                    putS "[HV-VENUS] PCI virtio-gpu ready (Venus capset=4 + cross-domain capset=5, virgl_compat="
+                    putd (if spec.AllowVirglCompat then 1 else 0)
+                    putS ", shm=0xD4000000 32MiB, badge="
+                    putS spec.CompartmentBadge
+                    putS ")\n"
+                    vioBackendSend up slot VIO_CODE_READY
+
+                    let down = Recv r
+                    let mutable compositorEvt = false
+                    let source =
+                        if hasDesktop then Choose (down, Wrap(gpuFrameEvents compClient, fun x -> compositorEvt <- true; x))
+                        else down
+                    let mutable ctrl = false
+                    let mutable cursor = false
+                    let mutable paused = 0
+                    let mutable running = true
+
+                    while running do
+                        compositorEvt <- false
+                        let events = if hasDesktop && gpuClientAvailable compClient then source else down
+                        let x =
+                            if paused <> 0 then syncUntil down deadlineNever
+                            elif ctrl || cursor then trySync events
+                            else syncUntil events deadlineNever
+                        if compositorEvt then
+                            if x > 0 then
+                                let m = gpuClientReadEvent compClient x
+                                if m > 0 then
+                                    let len = msgSize m
+                                    let hdrLo = int (COMP_EV_CONFIGURE_HDR &&& 0xFFFFFFFFL)
+                                    let hdrHi = int (COMP_EV_CONFIGURE_HDR >>> 32)
+                                    if len = COMP_EV_CONFIGURE_SIZE && msgReadI32 m 0 = hdrLo && msgReadI32 m 4 = hdrHi then
+                                        let sid = msgReadI32 m 8
+                                        let cw = msgReadI32 m 12
+                                        let ch = msgReadI32 m 24
+                                        let cser = msgReadI32 m 28
+                                        match findWinByCompSid sid with
+                                        | Some win ->
+                                            win.SurfaceW <- cw
+                                            win.SurfaceH <- ch
+                                            win.Serial <- cser
+                                            tryPresentWindow win
+                                        | None -> ()
+                                    msgRelease m
+                            elif x = GPU_FRAME_RELEASED then
+                                let mutable wi = 0
+                                while wi < windows.Count do
+                                    tryPresentWindow windows.[wi]
+                                    wi <- wi + 1
+                            else
+                                gpuClose compClient
+                        else
+                            let m = hvRingUnpack x
+                            if m <> 0 then
+                                if msgSize m = VIO_SETUP_SIZE then
+                                    let q = msgReadI64 m 0
+                                    let n = msgReadI64 m 8
+                                    if n > 0 && n <= vgQueueMax then
+                                        if q = 0 then bqSetup ctrlQ m
+                                        elif q = 1 then bqSetup cursorQ m
+                                msgRelease m
+                            elif vioIsPauseControl x then paused <- vioBackendPause up slot paused x
+                            elif x &&& 0xF000 = VIO_CODE_RESET then
+                                ctrl <- false
+                                cursor <- false
+                                HvGpuVenus.resetGpuState gpuState
+                                kZero ctrlQ (2 * BQ_SIZE * 1<bytes>)
+                                paused <- paused &&& ~~~VIO_PAUSE_VM
+                                vioBackendSend up slot VIO_CODE_RESET_DONE
+                            elif x = RING_CLOSED || x &&& 0xF000 = VIO_CODE_EXIT then running <- false
+                            elif x &&& 0xF000 = VIO_CODE_DISABLE then
+                                let q = x &&& 0xFF
+                                if q = 0 then
+                                    ctrl <- false
+                                    kZero ctrlQ (BQ_SIZE * 1<bytes>)
+                                elif q = 1 then
+                                    cursor <- false
+                                    kZero cursorQ (BQ_SIZE * 1<bytes>)
+                                vioBackendSend up slot (VIO_CODE_DISABLED ||| (q <<< 4))
+                            elif x &&& 0xF000 = VIO_CODE_NOTIFY then
+                                if x &&& 0xFF = 0 then ctrl <- true
+                                elif x &&& 0xFF = 1 then cursor <- true
+
+                        if running && paused = 0 then
+                            let mutable used = 0
+                            if ctrl then
+                                if venusDrainCtrlQueue ctrlQ gpuState shmWin > 0 then used <- used ||| 1
+                                ctrl <- bqHasWork ctrlQ = 1
+                            if cursor then
+                                if venusDrainCursorQueue cursorQ > 0 then used <- used ||| 2
+                                cursor <- bqHasWork cursorQ = 1
+                            vioBackendQueuesUsed up slot used
+                            if ctrl || cursor then yield_ ()
+
+                    let mutable wi = windows.Count - 1
+                    while wi >= 0 do
+                        match windows.[wi].PendingFrame with
+                        | Some f ->
+                            windows.[wi].PendingFrame <- None
+                            MemRegionCap.release f.Buffer
+                        | None -> ()
+                        if windows.[wi].CompSid >= 0 && gpuClientAvailable compClient then
+                            gpuDestroyWindow compClient windows.[wi].CompSid |> ignore
+                        wi <- wi - 1
+                    windows.Clear ()
+                    HvGpuVenus.revokeGpuCap gpuCap
+                    CompositorCap.revokeCompositor compCap
+                    HvCaps.shmRevoke shmWin
+                    venusClose ()
+                    putS "[HV-VENUS] telemetry: venus_submits="; putd (int gpuState.VenusSubmits)
+                    putS " virgl_submits="; putd (int gpuState.VirglSubmits)
+                    putS " cross_submits="; putd (int gpuState.CrossDomainSubmits)
+                    putS " zero_copy_frames="; putd (int zeroCopyFrames)
+                    putS " pixel_copies="; putd (int pixelCopies)
+                    putS " blobs_created="; putd (int gpuState.BlobsCreated)
+                    putS " blobs_mapped="; putd (int gpuState.BlobsMapped)
+                    putS " blobs_unmapped="; putd (int gpuState.BlobsUnmapped)
+                    putS " blobs_active="; putd gpuState.Blobs.Count
+                    putS " budget_bytes="; putd (int budget.CurrentBytes)
+                    putS " virgl_rejected="; putd (int gpuState.VirglRejections)
+                    nl ()
+                    MemRegionCap.revokeBudget budget
+                    gpuClose compClient
+                    pageFreeK qPage
+                    vioBackendSend up slot VIO_CODE_GONE
+        | _ ->
+            venusClose ()
+            gpuClose compClient
+            pageFreeK qPage
+            vioBackendSend up slot VIO_CODE_FAILED

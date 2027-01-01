@@ -169,7 +169,13 @@ case $mode:$arch in
                      hv/disk=FSCVM-android hv/ram-mib=3072 hv/smp=2 hv/boots=1 \
                      "hv/cmdline=loglevel=7 $cmdline"; do
             args+=(-fw_cfg "name=opt/fsc/${value%%=*},string=${value#*=}")
-        done ;;
+        done
+        if [[ ${WAYDROID_GPU_PROFILE:-venus} == venus ]]; then
+            args+=(-fw_cfg "name=opt/fsc/hv/venus,string=1"
+                   -fw_cfg "name=opt/fsc/hv/pci,string=1")
+        elif [[ ${WAYDROID_GPU_PROFILE:-} == virgl-compat ]]; then
+            args+=(-fw_cfg "name=opt/fsc/hv/virgl-compat,string=1")
+        fi ;;
 esac
 args+=(-smp "$smp" -m "$memory" -display none -nic none -monitor none -no-reboot
        -serial file:serial.log -qmp unix:qmp.sock,server=on,wait=off)

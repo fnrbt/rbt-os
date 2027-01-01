@@ -1458,6 +1458,61 @@ let createKernelReclaimCap
                 Reclaimed4KPages = 0
                 RestoredHugepages = 0
             }
+
+/// Create a standalone Ring-0 ShmWindowCap on a worker's own private Cheney heap,
+/// strictly bounded to `[baseGpa, baseGpa + maxBytes)` and backed by real
+/// `hvNptMap4K` / `hvNptMap4KRo` / `hvNptUnmap4K` EPT/NPT leaf mappings.
+let createKernelShmWindow
+    (vendor: int)
+    (nptRoot: PAddr)
+    (barSlot: int)
+    (baseGpa: int64<guestpa>)
+    (maxBytes: int64<bytes>)
+    : HvCapResult<ShmWindowCap> =
+    let maxRaw = int64 maxBytes
+    if int64 nptRoot <= 0L || maxRaw <= 0L || (maxRaw &&& (PageSize64 - 1L)) <> 0L || (int64 baseGpa &&& (PageSize64 - 1L)) <> 0L then
+        Err InvalidArg
+    else
+        let root = kvaOfPaddr nptRoot
+        let rev = createRootRevocation ()
+        let mapPages (gpa: int64<guestpa>) (region: MemRegionCap) : HvCapResult<unit> =
+            match MemRegionCap.guestPhysFrames region with
+            | MemResult.Err e -> Err (mapMemError e)
+            | MemResult.Ok frames ->
+                let mutable i = 0
+                let mutable ok = true
+                while i < frames.Length && ok do
+                    let g = int64 gpa + int64 i * PageSize64
+                    let rc =
+                        if region.Rights.Write then hvNptMap4K vendor root g frames.[i]
+                        else hvNptMap4KRo vendor root g frames.[i]
+                    if rc <> 1 then ok <- false
+                    else i <- i + 1
+                if ok then Ok ()
+                else
+                    let mutable j = 0
+                    while j < i do
+                        hvNptUnmap4K vendor root (int64 gpa + int64 j * PageSize64) |> ignore
+                        j <- j + 1
+                    Err BackingError
+        let unmapPages (gpa: int64<guestpa>) (len: int64<bytes>) : unit =
+            let count = int (int64 len / PageSize64)
+            let mutable i = 0
+            while i < count do
+                hvNptUnmap4K vendor root (int64 gpa + int64 i * PageSize64) |> ignore
+                i <- i + 1
+        let win : ShmWindowCap = {
+            BarSlot = barSlot
+            BaseGpa = baseGpa
+            MaxBytes = maxBytes
+            RevNode = rev
+            Mappings = ResizeArray<ShmMappingEntry>()
+            MapRegionPages = mapPages
+            UnmapRegionPages = unmapPages
+        }
+        match registerRevocationHook rev (fun () -> shmUnmapAllEntries win) with
+        | MemResult.Err e -> Err (mapMemError e)
+        | MemResult.Ok () -> Ok win
 #endif
 
 // ============================================================================

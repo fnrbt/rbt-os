@@ -51,6 +51,14 @@ let VIRTIO_ID_GPU = 16
 [<Literal>]
 let VIRTIO_GPU_PCI_CLASS = 0x038000
 
+[<Literal>]
+let VIRTIO_GPU_SHM_ID_HOST_VISIBLE = 1uy
+
+/// Default 64-bit PCI SHM BAR4/5 aperture for virtio-gpu RESOURCE_BLOBs (32 MiB,
+/// non-overlapping with BAR0s 0xD0000000, EDU 0xD1000000, PMEM 0xD8000000).
+let HV_GPU_SHM_GPA = 0xD4000000L
+let HV_GPU_SHM_BYTES = 33554432L
+
 // Feature bits (OASIS VirtIO 1.2 §5.7.3)
 let VIRTIO_GPU_F_VIRGL         = 1UL <<< 0
 let VIRTIO_GPU_F_EDID          = 1UL <<< 1
@@ -62,11 +70,25 @@ let VIRTIO_GPU_F_CONTEXT_INIT  = 1UL <<< 4
 [<Literal>]
 let VIRTIO_GPU_CMD_GET_DISPLAY_INFO        = 0x0100
 [<Literal>]
+let VIRTIO_GPU_CMD_RESOURCE_CREATE_2D      = 0x0101
+[<Literal>]
 let VIRTIO_GPU_CMD_RESOURCE_UNREF          = 0x0102
+[<Literal>]
+let VIRTIO_GPU_CMD_SET_SCANOUT             = 0x0103
+[<Literal>]
+let VIRTIO_GPU_CMD_RESOURCE_FLUSH          = 0x0104
+[<Literal>]
+let VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D     = 0x0105
+[<Literal>]
+let VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING = 0x0106
+[<Literal>]
+let VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING = 0x0107
 [<Literal>]
 let VIRTIO_GPU_CMD_GET_CAPSET_INFO         = 0x0108
 [<Literal>]
 let VIRTIO_GPU_CMD_GET_CAPSET              = 0x0109
+[<Literal>]
+let VIRTIO_GPU_CMD_GET_EDID                = 0x010A
 [<Literal>]
 let VIRTIO_GPU_CMD_RESOURCE_ASSIGN_UUID    = 0x010B
 [<Literal>]
@@ -83,23 +105,31 @@ let VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE     = 0x0202
 [<Literal>]
 let VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE     = 0x0203
 [<Literal>]
+let VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D     = 0x0205
+[<Literal>]
+let VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D   = 0x0206
+[<Literal>]
 let VIRTIO_GPU_CMD_SUBMIT_3D               = 0x0207
 [<Literal>]
 let VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB       = 0x0208
 [<Literal>]
 let VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB     = 0x0209
 
-// Response types
+// Response types (exact OASIS VirtIO 1.2 / Linux uapi/linux/virtio_gpu.h values)
 [<Literal>]
 let VIRTIO_GPU_RESP_OK_NODATA              = 0x1100
+[<Literal>]
+let VIRTIO_GPU_RESP_OK_DISPLAY_INFO        = 0x1101
 [<Literal>]
 let VIRTIO_GPU_RESP_OK_CAPSET_INFO         = 0x1102
 [<Literal>]
 let VIRTIO_GPU_RESP_OK_CAPSET              = 0x1103
 [<Literal>]
-let VIRTIO_GPU_RESP_OK_RESOURCE_UUID       = 0x1104
+let VIRTIO_GPU_RESP_OK_EDID                = 0x1104
 [<Literal>]
-let VIRTIO_GPU_RESP_OK_MAP_INFO            = 0x1105
+let VIRTIO_GPU_RESP_OK_RESOURCE_UUID       = 0x1105
+[<Literal>]
+let VIRTIO_GPU_RESP_OK_MAP_INFO            = 0x1106
 
 [<Literal>]
 let VIRTIO_GPU_RESP_ERR_UNSPEC             = 0x1200
@@ -597,7 +627,7 @@ let private handleResourceCreateBlob (st: VirtioGpuState) (req: byte[]) : byte[]
                     Region = region
                     MappedOffset = None
                     MappedGpa = None
-                    AttachedCtxId = 0u
+                    AttachedCtxId = rdU32 req 16
                 }
                 st.BlobsCreated <- st.BlobsCreated + 1L
                 let resp = Array.zeroCreate<byte> 24
@@ -833,6 +863,44 @@ let private handleSubmit3d (st: VirtioGpuState) (req: byte[]) : byte[] =
                             writeCtrlHdr resp VIRTIO_GPU_RESP_OK_NODATA req
                             resp
 
+let private handleGetDisplayInfo (req: byte[]) : byte[] =
+    // virtio_gpu_resp_display_info: 24-byte hdr + 16 x 24-byte pmodes = 408 bytes
+    let resp = Array.zeroCreate<byte> 408
+    writeCtrlHdr resp VIRTIO_GPU_RESP_OK_DISPLAY_INFO req
+    // Scanout 0: 1024x768 enabled (rootless windows present via cross-domain capset=5)
+    wrU32 resp 24 0u
+    wrU32 resp 28 0u
+    wrU32 resp 32 1024u
+    wrU32 resp 36 768u
+    wrU32 resp 40 1u
+    wrU32 resp 44 0u
+    resp
+
+let private handleGetEdid (req: byte[]) : byte[] =
+    // virtio_gpu_resp_edid: 24-byte hdr + size(4) + pad(4) + edid[1024] = 1056 bytes
+    let resp = Array.zeroCreate<byte> 1056
+    writeCtrlHdr resp VIRTIO_GPU_RESP_OK_EDID req
+    wrU32 resp 24 128u
+    // Standard 128-byte EDID 1.4 header (1024x768 preferred)
+    resp.[33] <- 0xFFuy; resp.[34] <- 0xFFuy; resp.[35] <- 0xFFuy
+    resp.[36] <- 0xFFuy; resp.[37] <- 0xFFuy; resp.[38] <- 0xFFuy
+    resp.[40] <- 0x48uy; resp.[41] <- 0x44uy // manufacturer "RBT"
+    resp.[50] <- 0x01uy; resp.[51] <- 0x04uy // EDID 1.4
+    resp.[52] <- 0x80uy                      // digital input
+    resp.[53] <- 30uy; resp.[54] <- 22uy     // screen cm
+    resp.[55] <- 120uy                       // gamma 2.2
+    resp.[56] <- 0x02uy                      // preferred timing mode
+    // Checksum byte at 32 + 127 = 159
+    let mutable sum = 0
+    for i = 0 to 126 do sum <- sum + int resp.[32 + i]
+    resp.[32 + 127] <- byte ((-sum) &&& 0xFF)
+    resp
+
+let private makeOkNoData (req: byte[]) : byte[] =
+    let resp = Array.zeroCreate<byte> 24
+    writeCtrlHdr resp VIRTIO_GPU_RESP_OK_NODATA req
+    resp
+
 /// Dispatch any VirtIO-GPU 1.2 control command (`CONTEXT_INIT`, `RESOURCE_BLOB`,
 /// `MAP_BLOB`, `UNMAP_BLOB`, `Venus`, `cross-domain`, or gated `VirGL`).
 let processControlCommand (st: VirtioGpuState) (req: byte[]) (shmOpt: ShmWindowCap option) : byte[] =
@@ -842,7 +910,9 @@ let processControlCommand (st: VirtioGpuState) (req: byte[]) (shmOpt: ShmWindowC
         makeErrorResp VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER req
     else
         let cmdType = int (rdU32 req 0)
-        if cmdType = VIRTIO_GPU_CMD_GET_CAPSET_INFO then handleGetCapsetInfo st req
+        if cmdType = VIRTIO_GPU_CMD_GET_DISPLAY_INFO then handleGetDisplayInfo req
+        elif cmdType = VIRTIO_GPU_CMD_GET_EDID then handleGetEdid req
+        elif cmdType = VIRTIO_GPU_CMD_GET_CAPSET_INFO then handleGetCapsetInfo st req
         elif cmdType = VIRTIO_GPU_CMD_GET_CAPSET then handleGetCapset st req
         elif cmdType = VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB then handleResourceCreateBlob st req
         elif cmdType = VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB then handleResourceMapBlob st req shmOpt
@@ -854,6 +924,14 @@ let processControlCommand (st: VirtioGpuState) (req: byte[]) (shmOpt: ShmWindowC
         elif cmdType = VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE then handleCtxAttachDetach st req true
         elif cmdType = VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE then handleCtxAttachDetach st req false
         elif cmdType = VIRTIO_GPU_CMD_SUBMIT_3D then handleSubmit3d st req
+        elif cmdType = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D || cmdType = VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D then
+            // Host-visible RESOURCE_BLOBs are already coherent in host memory.
+            makeOkNoData req
+        elif cmdType = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D || cmdType = VIRTIO_GPU_CMD_SET_SCANOUT ||
+             cmdType = VIRTIO_GPU_CMD_RESOURCE_FLUSH || cmdType = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D ||
+             cmdType = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING || cmdType = VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING ||
+             cmdType = VIRTIO_GPU_CMD_SET_SCANOUT_BLOB then
+            makeOkNoData req
         else makeErrorResp VIRTIO_GPU_RESP_ERR_UNSPEC req
 
 // ============================================================================

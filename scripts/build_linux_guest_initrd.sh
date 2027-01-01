@@ -126,6 +126,14 @@ if [ -n "$MOD_ROOT" ]; then
         kernel/net/vmw_vsock/vsock.ko \
         kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko \
         kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko \
+        kernel/drivers/virtio/virtio_dma_buf.ko \
+        kernel/drivers/gpu/drm/virtio/virtio-gpu.ko \
+        kernel/drivers/char/hw_random/virtio-rng.ko \
+        kernel/drivers/nvdimm/nd_virtio.ko \
+        kernel/drivers/nvdimm/virtio_pmem.ko \
+        kernel/drivers/nvdimm/nd_pmem.ko \
+        kernel/drivers/dax/dax_pmem.ko \
+        kernel/sound/virtio/virtio_snd.ko \
         kernel/fs/fuse/virtiofs.ko \
         kernel/fs/overlayfs/overlay.ko; do
         if [[ $mod == */overlay.ko && ! -x $STAGE/usr/bin/podman ]]; then continue; fi
@@ -148,7 +156,7 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mkdir -p /nix/store
 
-for m in vsock.ko vmw_vsock_virtio_transport_common.ko vmw_vsock_virtio_transport.ko virtiofs.ko; do
+for m in vsock.ko vmw_vsock_virtio_transport_common.ko vmw_vsock_virtio_transport.ko virtio_dma_buf.ko virtio-gpu.ko virtio-rng.ko nd_virtio.ko virtio_pmem.ko nd_pmem.ko dax_pmem.ko virtio_snd.ko virtiofs.ko; do
     if [ -f "/lib/modules/$m" ]; then
         insmod "/lib/modules/$m" || echo "[LINUX-GUEST-INIT] insmod $m failed"
     fi
@@ -162,6 +170,7 @@ parse_options() {
     x11=0
     portal=0
     export RBT_LINUX_KIND=ephemeral
+    export RBT_GPU_PROFILE=venus
     kind_count=0
     exchange_count=0
     exchange=
@@ -169,6 +178,7 @@ parse_options() {
         case "$opt" in
             rbt.session=1) mode=session ;;
             rbt.kind=*) RBT_LINUX_KIND=${opt#rbt.kind=}; kind_count=$((kind_count + 1)) ;;
+            rbt.gpu=*) RBT_GPU_PROFILE=${opt#rbt.gpu=} ;;
             rbt.x11=1) x11=1 ;;
             rbt.component-exchange|rbt.component-exchange=*)
                 exchange=${opt#rbt.component-exchange}
@@ -243,6 +253,16 @@ session() {
     mkdir -p /dev/shm "$XDG_RUNTIME_DIR" || return 1
     chmod 0700 "$XDG_RUNTIME_DIR" || return 1
     chmod 1777 /tmp /dev/shm || return 1
+    # Wave M6 Crostini default: Mesa Venus (Vulkan capset=4) + Zink (GL over Venus)
+    # + sommelier/cross-domain zero-copy Wayland (capset=5). VirGL is opt-in compat only.
+    if [ "${RBT_GPU_PROFILE:-venus}" != "virgl-compat" ]; then
+        export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/virtio_icd.json
+        export MESA_LOADER_DRIVER_OVERRIDE=zink
+        export GALLIUM_DRIVER=zink
+        export SOMMELIER_DRM_DEVICE=/dev/dri/renderD128
+        export SOMMELIER_GLAMOR=0
+        export RBT_CROSS_DOMAIN_WAYLAND=1
+    fi
     case "$RBT_LINUX_KIND" in
         system|ephemeral|component) ;;
         *) echo "[LINUX-GUEST-INIT] invalid rbt.kind"; return 1 ;;

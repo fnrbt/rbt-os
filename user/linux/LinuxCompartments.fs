@@ -29,6 +29,26 @@ type RuntimeMode =
     | Persistent
     | Ephemeral
 
+/// Wave M6 Crostini VirtIO 1.2 PCI GPU/display profile for managed Linux, Flatpak,
+/// and Waydroid compartments. Venus (`capset=4`) + Cross-Domain (`capset=5`) is the
+/// default; VirGL (`capset=2`) is strictly an optional attenuated compat flag.
+type GpuDisplayProfile =
+    | VenusCrossDomainPci
+    | VirglCompat
+
+let DefaultGpuProfile : GpuDisplayProfile = VenusCrossDomainPci
+
+let defaultGuestGpuEnv (profile: GpuDisplayProfile) : (string * string)[] =
+    match profile with
+    | VenusCrossDomainPci ->
+        [| ("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/virtio_icd.json")
+           ("MESA_LOADER_DRIVER_OVERRIDE", "zink")
+           ("GALLIUM_DRIVER", "zink")
+           ("SOMMELIER_DRM_DEVICE", "/dev/dri/renderD128")
+           ("RBT_GPU_PROFILE", "venus") |]
+    | VirglCompat ->
+        [| ("RBT_GPU_PROFILE", "virgl-compat") |]
+
 type CompartmentState =
     | Stopped
     | Starting

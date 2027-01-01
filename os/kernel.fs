@@ -599,9 +599,9 @@ let private inputLink enabled =
 // The compositor owns the native producers only for an admitted desktop.
 let desktopInput =
     appDesktop || localDesktop || fwcfgFind "opt/fsc/render-probe" <> 0 || fwcfgFind "opt/rbt-os/native-window" <> 0 ||
-    (match hvInput with Some boot -> boot.GpuMode > 0 | None -> false)
-let guestDisplay0 = not homeLinux && (match hvInput with Some boot -> boot.GpuMode > 0 || boot.FbMode > 0 | None -> localDesktop)
-let guestDisplay1 = localDesktop || (match hvInput with Some boot -> boot.Managed <> 0 && boot.GpuMode > 0 | None -> false)
+    (match hvInput with Some boot -> boot.GpuMode > 0 || boot.VenusGpu | None -> false)
+let guestDisplay0 = not homeLinux && (match hvInput with Some boot -> boot.GpuMode > 0 || boot.VenusGpu || boot.FbMode > 0 | None -> localDesktop)
+let guestDisplay1 = localDesktop || (match hvInput with Some boot -> boot.Managed <> 0 && (boot.GpuMode > 0 || boot.VenusGpu) | None -> false)
 let private ps2Input = inputLink true
 #if ARM64
 let private virtioInput = inputLink desktopInput
@@ -1320,10 +1320,11 @@ let graphics =
                 let boldBuf = freezeFace "desktop bold" view (Fonts.desktopFace view true)
                 struct (regBuf, boldBuf, wm2TitleBuf, menuBuf)
     let struct (_, gpuAudio) = displayAudio
+    let venusDesktop = match hvInput with Some b -> b.VenusGpu | None -> false
     let presentation =
         if fwcfgFind "opt/fsc/compblit-test" <> 0 then GpuSurfaceProof
         elif fwcfgFind "opt/fsc/compdemo" <> 0 then GpuCompositorDemo
-        elif appDesktop || engineScreen || (winProbe && fwcfgFind "opt/fsc/win-left" <> 0) then GpuApplicationDesktop
+        elif appDesktop || engineScreen || venusDesktop || (winProbe && fwcfgFind "opt/fsc/win-left" <> 0) then GpuApplicationDesktop
         else GpuDemoDesktop
     let renderEnv = if fwcfgFind "opt/fsc/render-probe" <> 0 then BootExt.renderEnvironment () else None
     let struct (_, widgetServer) = widgetLane
@@ -1366,7 +1367,7 @@ let graphics =
     // The launcher alone chooses whether the two guest connections can
     // multiplex top-levels. Ordinary VM scanouts get a single window.
     let guestGrant =
-        if engineScreen && fwcfgFind "opt/fsc/engine-rootless" <> 0 then Presentation.Grant.WindowFactory
+        if (engineScreen && fwcfgFind "opt/fsc/engine-rootless" <> 0) || venusDesktop then Presentation.Grant.WindowFactory
         else
             match hvInput with
             | Some boot when boot.FbMode > 0 -> Presentation.Grant.Framebuffer
@@ -1389,11 +1390,11 @@ let graphics =
                 Option.iter Render.close rootLane
                 [||]
         else BootExt.startRenderWorker userBoot.Gate count
-    let bootArt = if ntClientEnabled || Option.isSome edgeDemoPlan then BootExt.readBootDesktopArt () else [||]
+    let bootArt = if ntClientEnabled || venusDesktop || Option.isSome edgeDemoPlan then BootExt.readBootDesktopArt () else [||]
     let bootOverlay =
         match edgeDemoPlan with
         | Some _ -> Some EdgeDemo.makeEdgePanelOverlay
-        | None -> if ntClientEnabled then Some BootExt.makeRootlessPrismOverlay else None
+        | None -> if ntClientEnabled || venusDesktop then Some BootExt.makeRootlessPrismOverlay else None
     gpuStartWithOverlay bootOverlay bootArt gpuDesktopInputs consoleInput.Tx gpuCapture gpuAudio firmware.Graphics guestGrant guestDisplay0 guestDisplay1 mixedDesktop presentation startWorker BootExt.readRenderScene renderEnv directApps ports uiRegFont uiBoldFont uiWm2TitleFont uiMenuFont uiThemeName
 
 // Start the namespace with separate clients for each role. A failed or absent
